@@ -1013,7 +1013,8 @@ pub(crate) enum DeferredTriggerKind {
         command: u32,
     },
     /// A key check queued among the row's AFTER triggers. `rowid` names the
-    /// written referencing or keyed row; a referenced-side check carries the
+    /// written referencing or keyed row, and `written` the command whose
+    /// write of it queued the check; a referenced-side check carries the
     /// old key as its OLD image of `effective_table`.
     KeyCheck {
         identity: ConstraintIdentity,
@@ -1022,6 +1023,7 @@ pub(crate) enum DeferredTriggerKind {
         trigger_depth: u16,
         command: u32,
         rowid: u64,
+        written: u32,
     },
     /// An AFTER STATEMENT trigger, queued after the rows of the statement
     /// that changed `effective_table`.
@@ -2145,6 +2147,12 @@ impl TxnState {
         });
     }
 
+    /// Whether a statement that waited left its command and snapshot for
+    /// its next run.
+    pub(super) fn has_suspended_statement(&self) -> bool {
+        self.suspended_statement.is_some()
+    }
+
     pub(super) fn resume_statement(&mut self) -> Option<SuspendedStatement> {
         let suspended = self.suspended_statement.take()?;
         self.command_id = suspended.command;
@@ -3051,6 +3059,7 @@ impl TxnState {
         effective_table: u16,
         event: u8,
         rowid: u64,
+        written: u32,
         old: Option<&[u8]>,
     ) -> Result<(), SqlError> {
         let (trigger_depth, command) = self.after_event_owner();
@@ -3061,6 +3070,7 @@ impl TxnState {
             trigger_depth,
             command,
             rowid,
+            written,
         };
         self.pending_row_events
             .push(table, trigger_name, kind, event, old)
@@ -3689,7 +3699,7 @@ impl TxnState {
         target: crate::storage::TableDefinitionTarget,
         definition: crate::storage::TableDefBuilder,
         column_mapping: &[Option<crate::storage::SqlName>; crate::storage::MAX_COLUMNS],
-        rewrites_rows: bool,
+        row_rewrite: crate::storage::RowRewrite,
         invalidated_statistics: crate::storage::ColumnSet,
     ) -> Result<crate::storage::TableDefinitionTarget, SqlError> {
         if target.transaction() != self.txid {
@@ -3702,7 +3712,7 @@ impl TxnState {
             target,
             definition,
             column_mapping,
-            rewrites_rows,
+            row_rewrite,
             invalidated_statistics,
         )?;
         if let Err(error) = self.record_ddl(storage, DdlUndo::TableAltered(change)) {
@@ -3775,6 +3785,57 @@ impl TxnState {
         }
         let stores_image = image.is_some();
         let written = storage.write_pending_image(target, rowid, command, image, statistics);
+        self.record_row_write(storage, target, rowid, stores_image, written)
+    }
+
+    /// Writes a table rewrite's image of a row under the rewritten
+    /// definition `target` selects, keeping the row's identifier.
+    pub(crate) fn write_rewritten_row(
+        &mut self,
+        storage: &crate::storage::Storage,
+        target: crate::storage::TableDefinitionTarget,
+        rowid: u64,
+        command: u32,
+        image: crate::storage::HeapRowRead,
+    ) -> Result<crate::storage::PendingWriteUndo, SqlError> {
+        if target.transaction() != self.txid {
+            return Err(sql_err!(
+                crate::sql::eval::sqlstate::SERIALIZATION_FAILURE,
+                "row definition selection belongs to another transaction"
+            ));
+        }
+        let written = storage.write_rewritten_image(target, rowid, command, image);
+        self.record_row_write(storage, target, rowid, true, written)
+    }
+
+    /// Writes a prepared transaction's final image of the row, replayed from
+    /// its journal.
+    pub(crate) fn write_replayed_row(
+        &mut self,
+        storage: &crate::storage::Storage,
+        target: crate::storage::TableDefinitionTarget,
+        rowid: u64,
+        command: u32,
+        image: crate::storage::HeapRowRead,
+    ) -> Result<crate::storage::PendingWriteUndo, SqlError> {
+        if target.transaction() != self.txid {
+            return Err(sql_err!(
+                crate::sql::eval::sqlstate::SERIALIZATION_FAILURE,
+                "row definition selection belongs to another transaction"
+            ));
+        }
+        let written = storage.write_replayed_image(target, rowid, command, image);
+        self.record_row_write(storage, target, rowid, true, written)
+    }
+
+    fn record_row_write(
+        &mut self,
+        storage: &crate::storage::Storage,
+        target: crate::storage::TableDefinitionTarget,
+        rowid: u64,
+        stores_image: bool,
+        written: Result<crate::storage::PendingWriteUndo, SqlError>,
+    ) -> Result<crate::storage::PendingWriteUndo, SqlError> {
         // The row is published (or not written): other writers' key checks
         // of the table may proceed.
         storage.release_table_keys(target.table());

@@ -39,7 +39,7 @@
 use super::*;
 use crate::mem::arena::{Arena, ArenaMark};
 use crate::mem::lease_pool::{LeaseError, LeasePool, MutableSlice};
-use crate::storage::{CursorScratch, RowCursorBuffers};
+use crate::storage::CursorScratch;
 use core::borrow::Borrow;
 use std::sync::Arc;
 
@@ -1135,7 +1135,7 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         storage: &Storage,
         written: &QueryScope<'a>,
         state_arena: &'a Arena,
-        buffers: &mut RowCursorBuffers,
+        scratch: CursorScratch<'_>,
         work: &Arena,
     ) -> Result<bool, SqlError> {
         let catalog = super::super::storage_catalog(storage, work, self.txid);
@@ -1143,14 +1143,7 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
             catalog: Some(&catalog),
             ..crate::sql::eval::NO_HOOKS
         };
-        self.advance(
-            storage,
-            written,
-            state_arena,
-            work,
-            CursorScratch::Reader(buffers),
-            &hooks,
-        )
+        self.advance(storage, written, state_arena, work, scratch, &hooks)
     }
 
     /// The general executor's [`Self::prepare_row`]: the scans hold the

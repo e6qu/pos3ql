@@ -2543,14 +2543,20 @@ impl<'d> QueryScope<'d> {
         self.names[self.n] = exposed;
         self.defs.set_arena(self.n, def_reference);
         let materialize = read.is_some();
-        // A correlated `WITH` query runs again for each scope reading it.
+        // A correlated `WITH` query PostgreSQL runs once per run of the
+        // subquery holding it runs again for each such run, shared by its
+        // readers there; one its readers inline runs for each scope.
         if materialize {
+            let run = |holder: Option<u64>| match holder {
+                Some(holder) => super::query_runs::current(holder, tref.table),
+                None => Ok(self.build),
+            };
             match m.source {
                 crate::sql::ast::MaterializedCteSource::Deferred(query) if query.correlated => {
-                    super::restart_correlated_cte(query, self.build, arena)?;
+                    super::restart_correlated_cte(query, run(query.holder())?, arena)?;
                 }
                 crate::sql::ast::MaterializedCteSource::Recursive(query) => {
-                    query.restart(self.build);
+                    query.restart(run(query.holder())?);
                 }
                 _ => {}
             }
@@ -5119,7 +5125,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     definition("pending", 1),
                     &[None; MAX_COLUMNS],
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -5135,7 +5141,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     definition("published", 1),
                     &[None; MAX_COLUMNS],
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -5370,7 +5376,7 @@ mod tests {
                 storage.select_table_definition(table, 7).0,
                 definition("source", 2),
                 &[None; MAX_COLUMNS],
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();

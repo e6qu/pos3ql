@@ -1628,19 +1628,31 @@ thread_local! {
 /// (a row subquery runs its set): only the outermost enters.
 #[must_use]
 pub(crate) fn enter_sublink(query: &crate::sql::ast::Select<'_>) -> SublinkEntered {
+    // Each run of a subquery is a run of its query level, which the `WITH`
+    // queries it holds share.
+    let run = super::query_runs::enter(query);
     let query = query.instrument_identity();
     if SUBLINK.with(Cell::get) == query {
-        return SublinkEntered(None);
+        return SublinkEntered {
+            block: None,
+            _run: run,
+        };
     }
     let prior = SUBLINK.with(|current| current.replace(query));
-    SublinkEntered(Some((enter(Segment::Sublink(query)), prior)))
+    SublinkEntered {
+        block: Some((enter(Segment::Sublink(query)), prior)),
+        _run: run,
+    }
 }
 
-pub(crate) struct SublinkEntered(Option<(Entered, u64)>);
+pub(crate) struct SublinkEntered {
+    block: Option<(Entered, u64)>,
+    _run: super::query_runs::QueryRun,
+}
 
 impl Drop for SublinkEntered {
     fn drop(&mut self) {
-        if let Some((_, prior)) = &self.0 {
+        if let Some((_, prior)) = &self.block {
             SUBLINK.with(|current| current.set(*prior));
         }
     }

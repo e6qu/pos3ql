@@ -567,7 +567,13 @@ mod tests {
             mapping[0] = Some(changed.columns[0].name);
             drop(current);
             storage
-                .write_table_def(target, changed, &mapping, false, ColumnSet::EMPTY)
+                .write_table_def(
+                    target,
+                    changed,
+                    &mapping,
+                    crate::storage::RowRewrite::Preserved,
+                    ColumnSet::EMPTY,
+                )
                 .unwrap();
             let index = storage
                 .create_index(

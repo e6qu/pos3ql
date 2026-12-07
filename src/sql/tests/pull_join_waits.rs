@@ -441,7 +441,13 @@ fn run(
         let result = {
             let _snapshot = storage.nested_statement_snapshot(storage.lsn());
             crate::mem::guard::forbid_alloc(|| {
-                pull.prepare_row(storage, &scope, &arena, &mut buffers, &work)
+                pull.prepare_row(
+                    storage,
+                    &scope,
+                    &arena,
+                    crate::storage::CursorScratch::Reader(&mut buffers),
+                    &work,
+                )
             })
         };
         checkpointer.block_reads().set_read_owner(prior_owner);

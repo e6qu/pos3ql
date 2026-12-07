@@ -1328,7 +1328,7 @@ mod tests {
                 target,
                 definition,
                 &mapping(),
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap()
@@ -1420,7 +1420,7 @@ mod tests {
                 target,
                 definition,
                 &mapping(),
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -1577,7 +1577,7 @@ mod tests {
                         selected,
                         definition.clone(),
                         &mapping(),
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .unwrap_err()
@@ -1591,7 +1591,7 @@ mod tests {
                     selected,
                     definition.clone(),
                     &mapping(),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1686,7 +1686,7 @@ mod tests {
                     target,
                     definition,
                     &mapping(),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1698,7 +1698,7 @@ mod tests {
                     target,
                     definition,
                     &mapping(),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1907,7 +1907,7 @@ mod tests {
                                     target,
                                     definition,
                                     &mapping(),
-                                    false,
+                                    crate::storage::RowRewrite::Preserved,
                                     crate::storage::ColumnSet::EMPTY,
                                 )
                                 .unwrap();
@@ -1991,7 +1991,7 @@ mod tests {
                     target,
                     definition,
                     &columns,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -2086,7 +2086,7 @@ mod tests {
                     target,
                     definition,
                     &mapping(),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();

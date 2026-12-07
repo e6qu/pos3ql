@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 17 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 12 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -413,10 +413,13 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `EXPLAIN` places the `ProjectSet` or `Result` above the sort and
   `DISTINCT ON`, `ProjectSet` counts only the rows it returns, and `VERBOSE`
   prints which node computes each output (1075).
-- [ ] `WITH` queries: a query PostgreSQL runs once runs whole at its first
-  read, and a recursive one read by a join runs an iteration at a time, so
-  rows PostgreSQL never computes are evaluated (and can error); a reader past
-  an earlier stop reruns it (`0A000` when volatile).
+- [x] `WITH` queries: a query PostgreSQL runs once computes only the rows its
+  readers read, as a `CTE Scan` pulls rows into the shared tuplestore: a
+  `LIMIT`, `EXISTS` or scalar reader stops it, so later rows call no
+  function, take no sequence value and raise no error, and readers of one
+  run share its rows. A recursive query runs an iteration at a time, only as
+  far as a `LIMIT`, join, `IN` or scalar reader reads it (1143). A reader
+  past an earlier stop is the next item.
 - [x] A `WITH` query that reads an enclosing level reads the level
   PostgreSQL's analysis bound each name to, even from a reader nested below
   query levels with a column of the same name: `SELECT a, (WITH w AS (SELECT
@@ -434,16 +437,104 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   recursive `WITH` query's scalar subquery output keeps the subquery's type
   (`(SELECT 1)` is an integer, not text), and an ambiguous `ORDER BY` or
   `GROUP BY` name reports its position (1129).
-- [ ] A correlated `WITH` query PostgreSQL does not inline (`MATERIALIZED`,
-  or volatile) runs once per run of the subquery holding it, shared by all
-  its readers there; pos3ql runs it again for each reader's scope: `SELECT
+- [x] A correlated `WITH` query PostgreSQL does not inline (`MATERIALIZED`,
+  volatile, or recursive) runs once per run of the subquery holding it,
+  shared by all its readers there, and again for the next run: `SELECT
   (WITH w AS MATERIALIZED (SELECT a + random() AS x) SELECT (SELECT x FROM
-  w) = (SELECT x FROM w)) FROM t` returns false where PostgreSQL returns
-  true. The restart needs the run of the holding subquery as its identity.
-- [ ] `EXPLAIN` of a subquery's own `WITH` list: when any view exists, the
-  statement's view expansion inlines a nested `MATERIALIZED` query (`Subquery
-  Scan` instead of `CTE Scan` and its `CTE` InitPlan), and a nested recursive
-  query is planned as its non-recursive term alone.
+  w) = (SELECT x FROM w)) FROM t` returns true, and `nextval` calls and
+  notices count once per outer row, for readers in the select list,
+  `WHERE`, joins, `LATERAL` items, set operations and nested subqueries, in
+  scalar, `EXISTS`, `IN`, `ARRAY` and `LATERAL` holders, and in routine
+  bodies. A reader finds the run by the holding query level's identity in
+  a fixed per-thread stack of subquery runs. A routine called in a nested
+  subquery of a view, SQL function or PL/pgSQL statement now resolves its
+  argument types against the levels around the subquery (`SELECT (SELECT
+  note(a)) FROM t` failed with `column "a" does not exist`) (1134).
+- [x] A non-recursive `WITH` query PostgreSQL runs once, read past the rows
+  an earlier read of it stopped at (`WITH w AS MATERIALIZED (SELECT note(g)
+  AS x FROM generate_series(1, 3) g) SELECT (SELECT x FROM w LIMIT 1) +
+  (SELECT sum(x) FROM w)`), continues its one run: each row's calls,
+  notices, `nextval` values and errors happen once, when the first reader
+  reaches it. The query's shared store holds a producer that pauses between
+  rows: a retained reader in statement mode per `UNION ALL` query (at most
+  eight), each in a block of the statement arena's persistent tail, read in
+  turn as an `Append` reads them. The producer holds leases and read
+  positions, so the arena drops it as a finalizer when it resets, and the
+  run closes it at its end or error. A top-level set operation other than
+  `UNION ALL`, a sort whose output nothing postpones, an aggregate without
+  `GROUP BY`, and a query without `FROM` run whole at the first read, as
+  PostgreSQL's plan computes them. A producer whose readers' read positions
+  do not fit the arena is not opened (1144). Everything the producer keeps,
+  its column types included, is in the persistent tail, so a correlated
+  reader whose outer scan waits on storage continues it (forced-spill 1144
+  failed with `cannot cast type integer to boolean[]`).
+- [ ] A non-recursive `WITH` query the producer cannot pull still runs again
+  from its first row when read past a stop, and fails with
+  `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:
+  a query reading another `WITH` query (`v AS (SELECT x * 10 AS y FROM
+  w)`), a sort with volatile output (`SELECT note(a) FROM t ORDER BY a`),
+  a grouping, a window function or set-returning output, a nested `WITH`,
+  more than eight `UNION ALL` queries, readers whose read positions do not
+  fit the statement arena, a run under `EXPLAIN ANALYZE` (retained readers
+  count no plan nodes), a correlated query (`SELECT (WITH w AS
+  MATERIALIZED (SELECT note(a * 10 + g) AS x FROM generate_series(1, 3) g)
+  SELECT (SELECT x FROM w LIMIT 1) + (SELECT sum(x) FROM w)) FROM t`), and
+  one inside a routine body, whose names include the routine's variables.
+  Each needs a retained reader of that shape: a deferred store as a retained
+  source, sorts and groupings that hold their input across pauses (step 3 of
+  "Pause and resume the remaining paths"), and the enclosing row and routine
+  variables as reader parameters.
+- [ ] An uncorrelated `EXISTS` subquery in a select list whose condition
+  compares an outer column for equality (`SELECT a, EXISTS (SELECT 1 FROM w
+  WHERE x = a + 1) FROM t`) runs per outer row and stops at its first match,
+  where PostgreSQL turns it into a hashed `ANY` subplan
+  (`convert_EXISTS_to_ANY`) that reads its whole input at its first
+  evaluation, so a volatile `WITH` query behind it computes rows past the
+  match.
+- [x] A recursive `WITH` query, or one with a column list, inside a
+  subquery is described with the columns of the query levels around it,
+  at any depth, in `LATERAL` items, `EXISTS`, `IN` and `ARRAY` holders, and
+  in `EXPLAIN` run directly, through PL/pgSQL's `EXECUTE` or for a prepared
+  statement. `EXPLAIN SELECT a, (WITH RECURSIVE w(x) AS (SELECT a UNION ALL
+  SELECT x + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t` failed with
+  `column "a" does not exist`, and so did running `SELECT a, (SELECT (WITH
+  RECURSIVE w(x) AS (SELECT a + b UNION ALL ...) SELECT count(*) FROM w)
+  FROM u2 LIMIT 1) FROM t`, whose middle subquery was taken for
+  uncorrelated because the correlation check skipped nested `WITH` queries.
+  The check now reads each nested `WITH` query, and a FROM item that reads
+  the levels around it, with those levels' columns, so a subquery reading
+  only its own levels stays an InitPlan (1135).
+- [x] `EXPLAIN` names repeated relations once over the statement's range
+  table, as `set_rtable_names` does: the statement's own first, then each
+  subplan's by number, so a recursive `WITH` query in a subquery prints
+  `WorkTable Scan on w` and `CTE Scan on w w_1`. `VERBOSE` prints a `WITH`
+  query's outputs in a subquery as expressions (`Output: (t.a + 1)`, a
+  constant folded to `2`), a removed subquery's outputs in parentheses
+  (`(count(*))`, `(5)`), the enclosing query's columns qualified, and
+  `sum(x)` over a subquery or `WITH` query. A `LATERAL` item's conditions
+  now print, on its scan when they read only it and the relations it reads,
+  pushed into it, or on its join, with `Inner Unique` over a one-row
+  aggregate; before, `EXPLAIN` dropped them. A correlated subquery over a
+  join, subquery, function or `WITH` query prints its subplan and filter
+  instead of being left out, and `EXPLAIN SELECT (WITH w ... SELECT sum(x)
+  FROM w)` no longer fails with `relation "w" does not exist` (1136).
+- [x] `EXPLAIN` of a subquery's own `WITH` list: a view is read through its
+  query as PostgreSQL's rewriter replaces it, and every `WITH` list stays
+  where it was written, in the statement, its subqueries, set operation
+  branches and writes, and the views' own queries. Before, once any view
+  existed, `EXPLAIN` inlined a nested `MATERIALIZED` query (`Subquery Scan`
+  instead of `CTE Scan` and its `CTE` InitPlan) and planned a nested
+  recursive query as its non-recursive term alone; a statement with its own
+  `WITH` list, or a set operation, did so even without a view. A `WITH`
+  query sees only the queries of its list written before it, so
+  `WITH x AS (SELECT * FROM w), w AS (...)` reads the enclosing query's `w`
+  instead of failing with `relation "w" does not exist`. `EXPLAIN INSERT ...
+  SELECT` over a query with its own `WITH` list no longer fails that way. A
+  `Subquery Scan` whose select list names its columns in order is removed
+  (`trivial_subqueryscan`), a removed scan keeps the `Materialize` above it,
+  a subquery reading no enclosing name no longer keeps a `WITH` subquery from
+  being merged, and a set operation names its branches' relations before
+  their subplans' (1140).
 - [x] Derived tables drop unread outputs (`remove_unused_subquery_outputs`),
   so `SELECT * FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 10 / t.x) s)` no
   longer fails on a zero `x`. A routine body's column names stay read, and
@@ -473,8 +564,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL the first reader's rows see the rows inserted before them:
   with `f` counting `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT
   INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` inserts 0, 1, 2
-  and 3 where pos3ql inserts four zeros. The later reader needs the source's
-  rows to stream rather than materialize.
+  and 3 where pos3ql inserts 0, 0, 0 and 3: the aggregate reader is not
+  split (`deferred_source.rs`), so `c` runs whole as the source
+  materializes, before the first row is written. The insert needs to write
+  each row as its reader pulls it from `c`'s paused run: the driven insert
+  (`driven_insert.rs`) reading a deferred `WITH` query and calling user
+  routines between rows.
 - [x] Constant folding of aggregate arguments, filters and orderings, window
   specifications, `FROM` subqueries, `MERGE` into a view, join conditions
   inside a parenthesized join and custom plan parameters: folding raises an
@@ -501,11 +596,27 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   the pending key index names, and stopping at the first conflict. Other
   indexes are not consulted, and a partition arbitrates on its own clones of
   the inferred keys even when its columns match the parent's.
-- [ ] Probe expression and partial exclusion constraints, and NULL keys of
-  `NULLS NOT DISTINCT` indexes, through a value binding. No binding holds
-  those keys today, so `ON CONFLICT` and the write checks read every row and
-  call the key and predicate functions of rows PostgreSQL's index never
-  returns.
+- [x] Exclusion constraints over expressions or with a predicate, and NULL
+  keys of `NULLS NOT DISTINCT` unique constraints and indexes, are probed
+  through a value binding, as PostgreSQL probes the constraint's index.
+  A table whose only key was an exclusion constraint had no binding at all,
+  so every exclusion check, even on plain columns, read the whole table; and
+  the resident binding of a `NULLS NOT DISTINCT` key dropped committed NULL
+  keys, so a duplicate `(1, NULL)` was accepted. An exclusion binding holds
+  the equality elements of rows its predicate admits; ranges now hash by
+  their bounds (a value index written before is rejected as an unsupported
+  format). A deferred unique or exclusion recheck skips a row version a later
+  command of the transaction replaced, as `unique_key_recheck` does, so the
+  key functions run as often as in PostgreSQL. Inserting 2,000 rows (ms,
+  before → after, PostgreSQL): plain exclusion 918 → 52 (59), expression
+  exclusion 1,017 → 254 (38), partial exclusion 913 → 61 (38), gist
+  `int4range =` with `&&` 31,705 → 148 (234), `UNIQUE NULLS NOT DISTINCT`
+  with NULL keys 831 → 50 (25), partial expression `NULLS NOT DISTINCT`
+  index 1,236 → 413 (24); 4,000 rows with the expression exclusion 3,616 →
+  531 (76). Fixture `1139_binding_probes` compares conflicts and key and
+  predicate call counts with PostgreSQL, for btree and gist exclusions,
+  single and multi-column `NULLS NOT DISTINCT` keys, `ON CONFLICT` arbiters
+  and deferred constraints.
 - [x] An `ALTER TABLE` rewrite computes each row's volatile value once
   (`random()`, `clock_timestamp()`, `gen_random_uuid()` in a default or
   `USING`), also when a PL/pgSQL default or `USING` expression makes the
@@ -533,11 +644,57 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (`round(random()::numeric, 6), f(a)`, `f(a + (random() * 0)::int)`) is
   computed once too: a replayed input restores the generator state its
   evaluation left. Fixture 1121.
-- [ ] A utility statement a routine body runs (`DO $$ BEGIN ALTER TABLE t
-  ADD COLUMN c int DEFAULT g(); END $$` with `g` in PL/pgSQL) raises `0A000`
-  (`PL/pgSQL functions require a resumable query executor`); its
-  `table_rewrite` triggers fire before it runs, for every table it rewrites,
-  even when a later check fails (`ALTER COLUMN missing TYPE bigint`).
+- [x] A utility statement a routine body runs (a `DO` block, a PL/pgSQL or
+  SQL function, procedure or trigger, `EXECUTE`) calls PL/pgSQL functions in
+  its defaults, `USING` clauses, `CHECK` constraints, generated columns and
+  `CREATE TABLE AS` or materialized view queries as a top-level one does;
+  it raised `0A000` (`PL/pgSQL functions require a resumable query
+  executor`). Its `table_rewrite` triggers fire where PostgreSQL fires them,
+  after the subcommands are checked and once per rewritten table, not all
+  before it runs (`ALTER COLUMN missing TYPE bigint` fires none). An `ALTER
+  TABLE` evaluates only the `CHECK` constraints it adds or rebuilds against
+  the stored rows, not every one; a rebuilt one resolves its functions again
+  for the new column type before the rewrite (`function positive(bigint)
+  does not exist`, without a position). A written row's checks run in name
+  order, and an SQL function's utility statements keep their notices.
+  The utility runs as a nested command like the body's other statements, so
+  an `AFTER` trigger that runs one and then waits (a cold read, a full
+  memtable) resumes instead of raising `40001` (`saved trigger firing
+  belongs to another execution`). Fixture 1141.
+- [x] `EXECUTE` of a prepared statement that waits on a cold read (a
+  forced-spill run of fixture 592's `EXECUTE a592(1)`) resumes it with the
+  command and snapshot it started with; the server panicked (`one retained
+  statement snapshot`), because the wrapper and the prepared statement each
+  kept a snapshot for the wait. The prepared statement alone keeps them.
+  Each such execution, `EXPLAIN EXECUTE` and `CREATE TABLE AS EXECUTE`
+  counts its plan in `pg_prepared_statements` once: an attempt a wait ends
+  takes its count back when the statement runs again, so `generic_plans`
+  no longer grows per attempt (fixture 592's `a592` showed 5 for
+  PostgreSQL's 2) and the switch to the generic plan after five custom
+  plans is not reached early. A Bind already counted once.
+- [x] A row that breaks several constraints reports the one PostgreSQL
+  reports. `INSERT`, `UPDATE`, `COPY`, `ON CONFLICT DO UPDATE`, `MERGE` and
+  replication apply check the domains of the values the statement forms
+  first (every column on insert, an omitted one as NULL; the assigned
+  columns on update; each `COPY` field as it is read, with its `column c:
+  "-2"` context, then the defaults it fills), before `BEFORE` triggers,
+  whose `NEW.b := -7` checks its domain at the assignment (a PL/pgSQL
+  variable's domain whose `CHECK` calls a PL/pgSQL function no longer
+  raises `0A000`, and its failure has no `PL/pgSQL assignment` context
+  line). Then come
+  generated columns with their domains, NOT NULL, `CHECK` constraints, the
+  partition constraint of a partition written directly (with its failing
+  row and table), keys, and a view's `CHECK OPTION` last. `ALTER TABLE`
+  computes each row's new values (retyped columns in subcommand order, then
+  added ones, a domain column's default or NULL checking its domain), then
+  checks NOT NULL and its rebuilt, added and `VALIDATE`d `CHECK`
+  constraints in PostgreSQL's queue order, row by row; a whole-row check is
+  not rebuilt. New keys are built before that scan when the table is not
+  rewritten and after it when it is; foreign keys follow, one at a time
+  over every row. An added `NOT NULL` column without a default fails in
+  that scan with its schema, table and column, and an added column's
+  generation expression is analysed before the next subcommand. Fixture
+  1142.
 
 **Messages, notices and positions:**
 
@@ -578,12 +735,49 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (`VACUUM FULL` after a spill raised `argument of WHERE must be type
   boolean, not type unknown`). A key evaluates its SQL functions directly in
   statements as it does outside them, so it is the same wherever computed.
+- [x] A key that calls `nextval()` through an SQL function advances its
+  sequence as PostgreSQL's does: PostgreSQL forms each index's key once per
+  row it stores or builds (`FormIndexDatum`), and tests a partial index's
+  predicate once per row it reads. pos3ql computes keys again (a unique
+  build's sort, a whole-table pass, uniqueness probes of other rows, value
+  bindings, commits, recovery); there the key's sequence functions read
+  their sequence and change nothing (`nextval` and `currval` return its
+  value, `setval` its argument). Counts match for `CREATE INDEX`,
+  `REINDEX INDEX`, `REINDEX TABLE`, `CONCURRENTLY` builds (whose validation
+  tests again the predicate of each row the build left out and forms no
+  key), `VACUUM FULL`, `CLUSTER`, `SET LOGGED` and `SET UNLOGGED`, `ALTER
+  TABLE` rewrites and the `ALTER`s PostgreSQL does not rewrite (none, also
+  for the rows the transaction inserted before), an exclusion constraint's
+  build and its second check (which `VACUUM FULL` and `CLUSTER` skip),
+  `INSERT`, `UPDATE` and `DELETE`, and `ON CONFLICT` (the arbiter's key,
+  then the key of the row it finds). Restarting a server with such an index
+  no longer fails with `SQL sequence functions require an active statement
+  session`. An SQL function that calls `lastval()` is refused in a key or
+  predicate with `0A000`, as recomputed keys have no session. An `UPDATE`
+  PostgreSQL makes HOT (no indexed column changed, room on the page) forms
+  the row's keys in pos3ql: HOT depends on page placement. Fixture 1138.
+- [x] A prepared transaction's table rewrite records the columns whose
+  values every row kept (WAL record version 39; older records are refused),
+  so `COMMIT PREPARED` after a restart keeps those columns' index keys and
+  computes none, as before the restart.
 - [ ] Index and exclusion keys that call PL/pgSQL or data-modifying SQL
   functions, which PostgreSQL allows: the keys must be computed once, in the
   statement that stores the row, and kept with it (in the row's WAL record,
   memtable entry and checkpoint image) so that checkpoints, spilled-row
   reads, recovery and unique-violation checks read them rather than
-  computing them again.
+  computing them again, as such a key's calls show each computation. The
+  same holds for an `ALTER TABLE` PostgreSQL does not rewrite after the
+  transaction wrote to the table: pos3ql writes every row again, so it
+  computes again the keys of the rows the transaction inserted (`BEGIN;
+  INSERT ...; ALTER TABLE t ADD COLUMN c int DEFAULT 5`), and, when the
+  transaction's writes probed a unique expression or partial index or an
+  exclusion constraint before any rewrite, that key for each row the
+  transaction had not written; PostgreSQL computes none at the `ALTER`.
+  Keys over SQL functions show none of these computations (see above).
+- [x] An index key in `CREATE INDEX` is a column, a function call or a
+  parenthesized expression, as PostgreSQL's `index_elem` reads it: `(a +
+  0)` and `(abs(a)::text)` are syntax errors there (they were accepted).
+  Fixture 1137.
 - [x] An error in an SQL function's body carries PostgreSQL's context: the
   body is the internal query with a `LINE n:` caret (folded and quoted names
   too), and the context line is `during startup`, `statement N` or `during
@@ -642,26 +836,38 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   tables or not. One that fails over the NULLs (`coalesce(b, 0) /
   coalesce(b, 0)`) fails once a row is null-extended, and only then.
   Fixture 1130.
-- [ ] An `ALTER TABLE` PostgreSQL does not rewrite (`ADD COLUMN c int DEFAULT
-  5`, `DROP COLUMN`, a binary-coercible retype) computes no index key there,
-  but pos3ql rewrites the rows itself and rebuilds each value binding, which
-  computes every expression key once. The rows keep their identifiers and
-  indexed values, so the bindings can be kept: the pending table definition
-  must record that its rewrite kept the indexed values, and binding
-  preparation and row publication must then reuse each binding whose
-  columns are unchanged.
+- [x] An `ALTER TABLE` PostgreSQL does not rewrite (`ADD COLUMN c int DEFAULT
+  5`, `DROP COLUMN`, a binary-coercible retype, `SET NOT NULL`, a `CHECK`)
+  computes no index key: the pending table definition records which columns
+  pos3ql's own row rewrite kept, and binding preparation and row
+  publication keep each binding over them. Validating stored rows computes
+  no key. A rewrite builds each index once, in OID order; a persistence or
+  access method change computes every key as PostgreSQL's rewrite does; a
+  binary-coercible retype builds again only the expression and partial
+  indexes over the retyped column. Fixture 1133.
 - [ ] Parse converts the literals of `CREATE TABLE AS` and `DECLARE` (their
   queries are parsed from text when they run, so their notices and analysis
   errors arrive at Execute today). A utility statement's type modifier
   checks wait for Execute (`CREATE TABLE t (a numeric(1001))` fails at Parse
   today). `EXPLAIN`'s statement, `CALL`'s arguments and `LIMIT`/`OFFSET`
   literals are analysed at Parse; fixture 1111.
-- [ ] `pg_get_viewdef` of a query holding a `USING` join whose merged
-  column is not one input's column (a `FULL` join's, or a coerced one)
-  renames every other column named as any `USING` column, as ruleutils'
-  `set_using_names` does: PostgreSQL prints `FULL JOIN t3 t3(a, d_1) USING
-  (a)` where pos3ql prints `FULL JOIN t3 USING (a)`, and a reference to the
-  column as `t3.d_1`.
+- [x] `pg_get_viewdef` and `pg_get_ruledef` name columns as ruleutils'
+  `set_using_names`, `set_relation_column_names` and
+  `set_join_column_names` do, in one pass per query level: a `USING`
+  column's name is pushed down to the columns it merges; when an unaliased
+  join merges a column into a new value (`FULL`, or a coerced input), every
+  other column named as any `USING` column of the level, a rule's `OLD`,
+  `NEW` and target included, gets the first free `_N` suffix (`t3 t3(a_1,
+  d)`, `t3.a_1`); an aliased join numbers repeated names (`j(a, d, d_1)`)
+  and pushes a merged column's alias down (`t1 t1(x, d)`); a relation's
+  alias list prints only when it changes a name, a subquery's repeated
+  names are numbered, and a written `WITH` query or target alias prints. A
+  sort key that would read back as another output column is qualified, and
+  a row passed as `record` prints without a cast. An aliased join's own
+  conditions name its hidden members (`(t1 JOIN t3 ON ((t1.a = t3.a)))
+  j(p, q, a, d)`), and `CREATE VIEW`, `CREATE TABLE AS` and `PREPARE`
+  analyse join conditions before the output list, reporting the same
+  error position as running the query. Fixture 1132.
 - [ ] Literal notices of routine calls: `PERFORM h('')` and `IF h('') = 1`
   raise an argument literal's notice unpositioned (twice for `PERFORM`)
   where PostgreSQL positions it once in the statement's query; a SQL function body's
@@ -1298,7 +1504,9 @@ worker instead of the server.
    queries and paged portals resume semi and anti joins on cold reads.
    Merge sorts and semi-join duplicate elimination use statement scratch
    for their ordering keys (`994` covers the first fetch with a small cursor
-   arena). The next step covers remaining sort, group and `LATERAL` shapes.
+   arena). A `WITH` query PostgreSQL runs once pauses between rows on
+   retained readers, so a later reader continues it (`1144`). The next step
+   covers remaining sort, group and `LATERAL` shapes.
 3. [ ] Keep sorts, `HashAggregate` and `LATERAL` bodies as subtrees a
    retained reader can resume. Retained ordered joins keep their input across
    cold waits and use leased sort runs, bounded heaps and incremental batches.
@@ -1686,12 +1894,12 @@ statistics as machinery. Figures come from the
 - [ ] Planning work: `\dfS+` over 3,400 routines takes 0.5 s against
   PostgreSQL's 0.24 s (release builds, one host, 2026-11-13): resolve each
   call once while planning, and fold a routine's statement once per session.
-- [ ] Exclusion constraints with no `=` element on a plain column, such as
-  `EXCLUDE USING gist (span WITH &&)` or an `=` element on an expression,
-  still compare a written row with every committed row of the table, and a
-  `DEFERRABLE` exclusion constraint does at commit. Narrowing them needs an
-  index that answers overlap and containment, as GiST does in PostgreSQL;
-  a hash names only rows with equal elements. The same holds for a unique
+- [ ] Exclusion constraints with no `=` element, such as
+  `EXCLUDE USING gist (span WITH &&)`, still compare a written row with
+  every committed row of the table, and a `DEFERRABLE` one does at commit;
+  one with an `=` element compares every row sharing it. Narrowing them
+  needs an index that answers overlap and containment, as GiST does in
+  PostgreSQL; a hash names only rows with equal elements. The same holds for a unique
   index position compared by a user-defined operator class, whose equality
   is a SQL function with no hash.
 - [ ] Benchmarks show the chosen plans beat the PostgreSQL-cost choices on

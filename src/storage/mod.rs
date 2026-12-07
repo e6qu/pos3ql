@@ -2253,6 +2253,21 @@ impl ExclusionConstraint {
         (n != 0).then_some((equality, n))
     }
 
+    /// The plain columns whose shared value binding names the rows holding
+    /// a row's equality elements: every equality element is a column
+    /// compared under its own collation, and no predicate selects the rows.
+    /// A constraint with another equality element has a binding of its own
+    /// ([`BindingSource::Exclusion`]).
+    pub(crate) fn binding_columns(
+        &self,
+        columns: &[ColumnMeta],
+    ) -> Option<([u16; MAX_INDEX_COLS], usize)> {
+        if self.predicate.is_some() {
+            return None;
+        }
+        self.equality_columns(columns)
+    }
+
     /// The table columns that are elements themselves (`conkey` entries
     /// other than 0).
     pub fn element_columns(&self) -> impl Iterator<Item = u16> + Clone + '_ {
@@ -4013,6 +4028,19 @@ pub(crate) struct PendingChange {
     pub moved_out: bool,
 }
 
+impl PendingChange {
+    /// Whether publishing this change replaces its row's entry in a binding
+    /// that reads `dependency_mask`: a deletion leaves every binding and an
+    /// insertion enters every one, while a changed image moves only the
+    /// entries whose key, predicate or payload read a changed column. A
+    /// binding this leaves alone computes no key for the row.
+    pub(super) fn moves_binding_entry(&self, dependency_mask: ColumnSet) -> bool {
+        self.loc.is_none()
+            || self.changes_existence
+            || dependency_mask.intersects(self.changed_columns)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingVersions {
     tail: Option<usize>,
@@ -5720,10 +5748,12 @@ impl SelectedValueIndex {
 pub(crate) struct EnforcerMetadata {
     columns: [u16; MAX_INDEX_COLS],
     n_cols: usize,
-    /// A partial or expression index owns a distinct physical binding. Full
-    /// plain-column indexes keep sharing the column tuple represented by
-    /// `None`.
-    index_created_at: Option<u64>,
+    /// Whose keys the binding holds.
+    source: BindingSource,
+    /// Whether it holds keys with a NULL element: a `NULLS NOT DISTINCT`
+    /// key it serves finds rows by them. Other keys never match a NULL, so
+    /// their bindings omit such keys from the resident map.
+    holds_null_keys: bool,
     key_types: [ColType; MAX_INDEX_COLS],
     collations: [Collation; MAX_INDEX_COLS],
     /// Whether immutable generations use PostgreSQL key order. Non-orderable
@@ -5752,6 +5782,62 @@ struct EnforcerPublicationState {
     /// reslices use it to retain an unpublished generation when only another
     /// binding changed after the prior slice.
     durable_dirty_lsn: u64,
+}
+
+impl EnforcerMetadata {
+    /// This binding's metadata with each table column renumbered by
+    /// `transition`; `None` when it reads a column `transition` drops. The
+    /// key positions in `expressions` name no table column and stay.
+    fn through_transition(&self, transition: &[u16], expressions: u32) -> Option<Self> {
+        let renumber = |column: usize| {
+            transition
+                .get(column)
+                .copied()
+                .filter(|&target| target != u16::MAX)
+        };
+        let renumber_set = |set: ColumnSet| {
+            let mut renumbered = ColumnSet::EMPTY;
+            for column in set.iter() {
+                renumbered.insert(usize::from(renumber(column)?));
+            }
+            Some(renumbered)
+        };
+        let mut renumbered = *self;
+        for (position, column) in renumbered.columns[..self.n_cols].iter_mut().enumerate() {
+            if expressions & (1 << position) == 0 {
+                *column = renumber(usize::from(*column))?;
+            }
+        }
+        renumbered.include_mask = renumber_set(self.include_mask)?;
+        renumbered.dependency_mask = renumber_set(self.dependency_mask)?;
+        Some(renumbered)
+    }
+}
+
+/// Whose keys a value binding holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BindingSource {
+    /// Plain table columns, shared by every key over the same columns.
+    Columns,
+    /// A named index with its own keys: a partial or expression index, or
+    /// one with its own collations or access method.
+    Index(u64),
+    /// The equality elements of an exclusion constraint whose elements
+    /// compute expressions or whose predicate selects its rows, identified
+    /// by its index's relation identity.
+    Exclusion(RelationIdentity),
+}
+
+impl BindingSource {
+    /// The identity durable images record: the index's or the exclusion
+    /// index's creation stamp, which one sequence allocates for both.
+    pub(crate) fn created_at(self) -> Option<u64> {
+        match self {
+            Self::Columns => None,
+            Self::Index(created_at) => Some(created_at),
+            Self::Exclusion(identity) => Some(identity.created_at()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -6064,7 +6150,29 @@ struct PendingTableDef {
     /// Every visible row was re-homed into the heap under this definition, so
     /// the committed spill list becomes obsolete when this version commits.
     pub rewrites_rows: bool,
+    /// What this version, rather than the ones before it, did to the rows.
+    pub row_rewrite: RowRewrite,
     pub class_tuple_private: bool,
+}
+
+/// What an `ALTER TABLE` did to a table's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // Inline storage avoids runtime heap allocation.
+pub(crate) enum RowRewrite {
+    /// The rows keep their images; only the definition changed.
+    Preserved,
+    /// Every visible row was written again under the new definition, under
+    /// its identifier. `kept_values`, in the new definition's ordinals, are
+    /// the columns whose value every row keeps. An index binding that reads
+    /// only those keeps its entries instead of computing its keys again, as
+    /// PostgreSQL computes no key when it does not rewrite the table.
+    Rewritten { kept_values: ColumnSet },
+}
+
+impl RowRewrite {
+    pub(crate) fn rewrites(self) -> bool {
+        matches!(self, Self::Rewritten { .. })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -17727,7 +17835,7 @@ impl LockState {
 #[derive(Clone, Copy)]
 struct ReplayTableRewrite {
     table: usize,
-    preserve_rows: bool,
+    rows: RowRewrite,
     column_mapping: [u16; MAX_COLUMNS],
 }
 
@@ -37813,6 +37921,12 @@ impl Storage {
         self.tables[table_slot].spill_generations().len()
     }
 
+    /// The most immutable row generations a table can hold, which bounds a
+    /// read position opened at any later time.
+    pub(crate) fn spill_generation_capacity(&self, table_slot: usize) -> usize {
+        self.tables[table_slot].spill_generations().capacity()
+    }
+
     /// The merged walk behind the row-state seam: every SST-resident rowid
     /// of `slot`'s spill list not covered by the retained overlay, in ascending
     /// rowid order. The greatest admissible commit LSN wins; equal keys prefer
@@ -41061,7 +41175,10 @@ impl Storage {
     }
 
     /// Resolves a logical insert target to its owning leaf.  One typed catalog
-    /// representation drives VALUES, COPY, MERGE and logical apply alike.
+    /// representation drives VALUES, COPY, MERGE and logical apply alike. A
+    /// leaf written directly is its own target: its partition constraint is
+    /// checked with the row's other constraints
+    /// ([`Self::partition_constraint_accepts`]).
     pub fn partition_target(
         &self,
         table: usize,
@@ -41069,6 +41186,9 @@ impl Storage {
         values: &[crate::sql::types::Datum],
         txid: u32,
     ) -> Result<usize, SqlError> {
+        if self.table_def(table, txid).partition.scheme.is_none() {
+            return Ok(table);
+        }
         let row = PartitionRow::new(definition, values)?;
         let mut current = table;
         loop {
@@ -41096,14 +41216,16 @@ impl Storage {
         }
     }
 
-    /// Checks each attachment using the row's own physical column definition.
-    pub(crate) fn validate_partition_target(
+    /// Whether a row of `leaf` satisfies its partition constraint: its own
+    /// bound and each ancestor's, read with the row's own physical column
+    /// definition.
+    pub(crate) fn partition_constraint_accepts(
         &self,
         leaf: usize,
         definition: &TableDefinition<impl DefinitionBacking>,
         values: &[crate::sql::types::Datum],
         txid: u32,
-    ) -> Result<(), SqlError> {
+    ) -> Result<bool, SqlError> {
         let row = PartitionRow::new(definition, values)?;
         let mut child = leaf;
         while let Some(PartitionAttachment { parent, bound, .. }) =
@@ -41116,15 +41238,11 @@ impl Storage {
                 row,
                 txid,
             )? {
-                return Err(sql_err!(
-                    sqlstate::CHECK_VIOLATION,
-                    "new row for relation \"{}\" violates partition constraint",
-                    self.table_def(child, txid).name.as_str()
-                ));
+                return Ok(false);
             }
             child = usize::from(parent);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn partition_child_target(
@@ -41443,35 +41561,9 @@ impl Storage {
         pending: &row_heap::HeapRowRead,
         schema: &[ColType],
     ) -> Result<ColumnSet, SqlError> {
-        let columns = schema.len();
-        let mut pending_payloads = [&[][..]; MAX_COLUMNS];
-        let mut pending_nulls = [false; MAX_COLUMNS];
-        rowenc::encoded_columns(
-            pending,
-            &schema[..columns],
-            &mut pending_payloads,
-            &mut pending_nulls,
-        )?;
-        let compare = |committed_bytes: &[u8]| {
-            let mut committed_payloads = [&[][..]; MAX_COLUMNS];
-            let mut committed_nulls = [false; MAX_COLUMNS];
-            rowenc::encoded_columns(
-                committed_bytes,
-                &schema[..columns],
-                &mut committed_payloads,
-                &mut committed_nulls,
-            )?;
-            let mut changed = ColumnSet::EMPTY;
-            for column in 0..columns {
-                if committed_nulls[column] != pending_nulls[column]
-                    || committed_payloads[column] != pending_payloads[column]
-                {
-                    changed.insert(column);
-                }
-            }
-            Ok(changed)
-        };
-        self.with_row_bytes(table_index, rowid, committed, compare)
+        self.with_row_bytes(table_index, rowid, committed, |committed| {
+            image_change_footprint(committed, pending, schema)
+        })
     }
 
     /// Shared row identities can fill before their row-byte heap, including
@@ -41789,8 +41881,14 @@ impl Storage {
             )),
         )?;
         drop(selected);
-        let prepared_keys =
-            key_preparation::PreparedRowKeyImage::capture(self, table_index, rowid, image, txid)?;
+        let prepared_keys = key_preparation::PreparedRowKeyImage::capture(
+            self,
+            table_index,
+            rowid,
+            image,
+            &pending,
+            txid,
+        )?;
 
         Ok(Some(key_preparation::PreparedCommittedRow {
             origin: self.catalog_sources.origin(),
@@ -42055,10 +42153,7 @@ impl Storage {
                         enforcer.as_ref().map(|enforcer| (binding, enforcer))
                     })
             {
-                if !rewritten
-                    && !pending.changes_existence
-                    && !enforcer.dependency_mask.intersects(pending.changed_columns)
-                {
+                if !pending.moves_binding_entry(enforcer.dependency_mask) {
                     continue;
                 }
                 let mut index = enforcer.cache.write();
@@ -42177,7 +42272,7 @@ impl Storage {
                 values,
                 |key, _, enforcer| {
                     let Some(key) = key else { return Ok(()) };
-                    if key.iter().any(Datum::is_null) {
+                    if !enforcer.holds_null_keys && key.iter().any(Datum::is_null) {
                         return Ok(());
                     }
                     let compact =
@@ -42250,7 +42345,30 @@ impl Storage {
         visit: impl FnOnce(Option<&[Datum]>, &[Datum], &Enforcer) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
         let index;
-        let key = if let Some(created_at) = enforcer.index_created_at {
+        let key = if let BindingSource::Exclusion(identity) = enforcer.source {
+            let definition = selection.definition();
+            let exclusion = definition
+                .exclusions()
+                .iter()
+                .find(|exclusion| exclusion.index_identity == Some(identity))
+                .ok_or_else(|| {
+                    sql_err!(
+                        sqlstate::SERIALIZATION_FAILURE,
+                        "exclusion constraint changed while its keys were being prepared"
+                    )
+                })?;
+            match crate::sql::exec::constraints::exclusion_binding_key(
+                self,
+                evaluation_txid,
+                definition,
+                exclusion,
+                values,
+                arena,
+            )? {
+                Some(key) => key,
+                None => return visit(None, values, enforcer),
+            }
+        } else if let BindingSource::Index(created_at) = enforcer.source {
             index = selection.index(self, created_at)?;
             if let Some(source) = index.predicate {
                 let predicate = crate::sql::exec::expression_bindings::bound_index_expression(
@@ -42267,6 +42385,7 @@ impl Storage {
                     selection.definition(),
                     values,
                     predicate,
+                    crate::sql::query::index_key_calls::KeyEvaluation::Recomputed,
                     arena,
                 )? {
                     return visit(None, values, enforcer);
@@ -42287,6 +42406,8 @@ impl Storage {
                     );
                 }
             }
+            // A binding's keys are those the row's write or the index's
+            // build formed.
             crate::sql::exec::constraints::index_key_values(
                 self,
                 evaluation_txid,
@@ -42294,6 +42415,7 @@ impl Storage {
                 values,
                 &index.columns[..index.n_cols],
                 &expressions[..index.n_cols],
+                crate::sql::query::index_key_calls::KeyEvaluation::Recomputed,
                 arena,
             )?
         } else {
@@ -42342,7 +42464,7 @@ impl Storage {
         let publication = self.tables[table_index].publication_read();
         publication.enforcers.iter().position(|enforcer| {
             enforcer.as_ref().is_some_and(|enforcer| {
-                enforcer.index_created_at.is_none() && enforcer.columns() == columns
+                enforcer.source == BindingSource::Columns && enforcer.columns() == columns
             })
         })
     }
@@ -42370,7 +42492,7 @@ impl Storage {
                     .zip(publication.enforcer_state.iter())
                     .position(|(enforcer, state)| {
                         enforcer.as_ref().is_some_and(|enforcer| {
-                            enforcer.index_created_at.is_none()
+                            enforcer.source == BindingSource::Columns
                                 && enforcer.columns() == columns
                                 && state.durable.is_some()
                         })
@@ -42495,7 +42617,7 @@ impl Storage {
         let table = &self.tables[table_index];
         (0..table.enforcer_count()).any(|index| {
             let enforcer = table.enforcer(index).expect("enforcer present");
-            enforcer.index_created_at.is_none()
+            enforcer.source == BindingSource::Columns
                 && enforcer.columns() == columns
                 && enforcer.cache.read().is_complete()
         })
@@ -42505,7 +42627,7 @@ impl Storage {
         let table = &self.tables[table_index];
         (0..table.enforcer_count()).any(|index| {
             let enforcer = table.enforcer(index).expect("enforcer present");
-            enforcer.index_created_at.is_none()
+            enforcer.source == BindingSource::Columns
                 && enforcer.columns() == columns
                 && (enforcer.cache.read().is_complete_at(self.commit_snapshot())
                     || enforcer
@@ -42519,7 +42641,7 @@ impl Storage {
         let table = &self.tables[table_index];
         (0..table.enforcer_count()).any(|index| {
             let enforcer = table.enforcer(index).expect("enforcer present");
-            enforcer.index_created_at.is_none()
+            enforcer.source == BindingSource::Columns
                 && enforcer.columns() == columns
                 && enforcer
                     .state
@@ -42533,12 +42655,29 @@ impl Storage {
         table_index: usize,
         created_at: u64,
     ) -> Option<usize> {
+        self.value_binding_for_source(table_index, BindingSource::Index(created_at))
+    }
+
+    /// The value binding of `table_index` holding `source`'s keys.
+    pub(crate) fn value_binding_for_source(
+        &self,
+        table_index: usize,
+        source: BindingSource,
+    ) -> Option<usize> {
         let table = &self.tables[table_index];
         (0..table.enforcer_count()).find(|binding| {
             table
                 .enforcer(*binding)
-                .is_some_and(|enforcer| enforcer.index_created_at == Some(created_at))
+                .is_some_and(|enforcer| enforcer.source == source)
         })
+    }
+
+    /// Whether binding `binding` of `table_index` holds keys with a NULL
+    /// element, so a `NULLS NOT DISTINCT` key can be probed through it.
+    pub(crate) fn value_binding_holds_null_keys(&self, table_index: usize, binding: usize) -> bool {
+        self.tables[table_index]
+            .enforcer(binding)
+            .is_some_and(|enforcer| enforcer.holds_null_keys)
     }
 
     fn brin_geometry(&self, index_slot: usize, txid: u32) -> Result<(u64, u64, u32), SqlError> {
@@ -42879,7 +43018,9 @@ impl Storage {
         use crate::sql::types::{GinOperatorClass, GistOperatorClass, SpGistOperatorClass};
         use crate::store::{NavigationKind, NavigationSpec};
         let enforcer = self.tables[table_index].enforcer(binding)?;
-        let created_at = enforcer.index_created_at?;
+        let BindingSource::Index(created_at) = enforcer.source else {
+            return None;
+        };
         let index = self
             .index_catalog()
             .iter()
@@ -43032,7 +43173,7 @@ impl Storage {
         binding: usize,
     ) -> Option<u64> {
         self.tables[table_index]
-            .read_enforcer(binding, |enforcer, _, _| enforcer.index_created_at)
+            .read_enforcer(binding, |enforcer, _, _| enforcer.source.created_at())
             .expect("binding")
     }
 
@@ -43128,7 +43269,7 @@ impl Storage {
         let table = &self.tables[table_index];
         let Some(binding) = (0..table.enforcer_count()).find(|binding| {
             let enforcer = table.enforcer(*binding).expect("enforcer");
-            enforcer.index_created_at.is_none() && enforcer.columns() == columns
+            enforcer.source == BindingSource::Columns && enforcer.columns() == columns
         }) else {
             return Ok(false);
         };
@@ -43651,11 +43792,11 @@ impl Storage {
     }
 
     pub(crate) fn value_binding_is_committed(&self, table_index: usize, binding: usize) -> bool {
-        let (evaluation_txid, index_created_at, key, n_cols) = self.tables[table_index]
+        let (evaluation_txid, source, key, n_cols) = self.tables[table_index]
             .read_enforcer(binding, |enforcer, _, evaluation_txid| {
                 (
                     evaluation_txid,
-                    enforcer.index_created_at,
+                    enforcer.source,
                     enforcer.columns,
                     enforcer.n_cols,
                 )
@@ -43667,7 +43808,14 @@ impl Storage {
             return false;
         }
         let table = &self.tables[table_index];
-        if let Some(created_at) = index_created_at {
+        if let BindingSource::Exclusion(identity) = source {
+            return table
+                .definition()
+                .exclusions()
+                .iter()
+                .any(|exclusion| exclusion.index_identity == Some(identity));
+        }
+        if let BindingSource::Index(created_at) = source {
             let (schema, name) = {
                 let definition = table.definition();
                 (definition.schema, definition.name)
@@ -43692,6 +43840,11 @@ impl Storage {
                 .uniques()
                 .iter()
                 .any(|unique| unique.columns() == columns)
+            || definition.exclusions().iter().any(|exclusion| {
+                exclusion
+                    .binding_columns(definition.columns())
+                    .is_some_and(|(equality, n)| equality[..n] == *columns)
+            })
             || self.index_catalog().iter().any(|index| {
                 index.ddl_state == CatalogDdlState::Present
                     && index.database == table.database()
@@ -43724,7 +43877,7 @@ impl Storage {
         let Some(binding) = publication.enforcers.iter().position(|enforcer| {
             enforcer.as_ref().is_some_and(|enforcer| {
                 enforcer.columns() == columns
-                    && enforcer.index_created_at == index_created_at
+                    && enforcer.source.created_at() == index_created_at
                     && enforcer.include_mask == include_mask
             })
         }) else {
@@ -44074,21 +44227,17 @@ impl Storage {
         }
     }
 
-    pub(crate) fn prepare_table_enforcers(
+    fn prepare_table_enforcers(
         &self,
         table: usize,
         transaction: u32,
         revision: u64,
-        rewrote_rows: bool,
+        rows: key_preparation::EnforcerRows,
     ) -> Result<(), SqlError> {
         self.build_enforcers_visible(
             table,
             Some(transaction),
-            if rewrote_rows {
-                key_preparation::EnforcerRows::Rebuild
-            } else {
-                key_preparation::EnforcerRows::ReusePrepared
-            },
+            rows,
             Some(BindingChange::TableDefinition { revision }),
         )
     }
@@ -44135,7 +44284,7 @@ impl Storage {
                 "table binding source no longer exists"
             )
         })?;
-        let rewritten = {
+        let rows = {
             let state = table.definition.read();
             if !target.matches_definition(self, &state) {
                 return Err(sql_err!(
@@ -44159,13 +44308,24 @@ impl Storage {
                         "selected table definition has no pending binding source"
                     )
                 })?;
-            pending.rewrites_rows
+            match pending.row_rewrite {
+                // The bindings the version before this one published, over
+                // columns this rewrite kept, keep their entries.
+                RowRewrite::Rewritten { kept_values } if !kept_values.is_empty() => {
+                    key_preparation::EnforcerRows::ReuseKept {
+                        kept_values,
+                        transition: pending.transition.clone(),
+                    }
+                }
+                _ if pending.rewrites_rows => key_preparation::EnforcerRows::Rebuild,
+                _ => key_preparation::EnforcerRows::ReusePrepared,
+            }
         };
         self.prepare_table_enforcers(
             target.table(),
             target.transaction,
             target.pending_revision,
-            rewritten,
+            rows,
         )
     }
 
@@ -44449,7 +44609,8 @@ impl Storage {
                 .columns()
                 .iter()
                 .any(|column| column.unique)
-                || definition.committed().n_uniques != 0;
+                || definition.committed().n_uniques != 0
+                || !definition.committed().exclusions().is_empty();
             let has_indexes = indexes.iter().any(|index| {
                 matches!(index.relation, IndexRelationSource::Table)
                     && txid.map_or(index.ddl_state == CatalogDdlState::Present, |owner| {
@@ -44544,17 +44705,22 @@ impl Storage {
         struct WantedBinding {
             columns: [u16; MAX_INDEX_COLS],
             n_columns: usize,
-            index_created_at: Option<u64>,
+            source: BindingSource,
+            holds_null_keys: bool,
             key_types: [ColType; MAX_INDEX_COLS],
             collations: [Collation; MAX_INDEX_COLS],
             ordered: bool,
             include_mask: ColumnSet,
             dependency_mask: ColumnSet,
+            /// Key positions computed by an expression, whose column entry
+            /// names no table column.
+            expressions: u32,
         }
         impl WantedBinding {
             fn matches(&self, enforcer: &EnforcerMetadata) -> bool {
                 enforcer.n_cols == self.n_columns
-                    && enforcer.index_created_at == self.index_created_at
+                    && enforcer.source == self.source
+                    && enforcer.holds_null_keys == self.holds_null_keys
                     && enforcer.include_mask == self.include_mask
                     && enforcer.dependency_mask == self.dependency_mask
                     && enforcer.ordered == self.ordered
@@ -44566,12 +44732,14 @@ impl Storage {
         const EMPTY_BINDING: WantedBinding = WantedBinding {
             columns: [0; MAX_INDEX_COLS],
             n_columns: 0,
-            index_created_at: None,
+            source: BindingSource::Columns,
+            holds_null_keys: false,
             key_types: [ColType::Bool; MAX_INDEX_COLS],
             collations: [Collation::None; MAX_INDEX_COLS],
             ordered: true,
             include_mask: ColumnSet::EMPTY,
             dependency_mask: ColumnSet::EMPTY,
+            expressions: 0,
         };
         let table_definition = selection.definition();
         let wanted_capacity = table_definition
@@ -44628,6 +44796,7 @@ impl Storage {
                 let cols = uk.columns();
                 want[n_want].columns[..cols.len()].copy_from_slice(cols);
                 want[n_want].n_columns = cols.len();
+                want[n_want].holds_null_keys = uk.kind.nulls_not_distinct();
                 for (position, column) in cols.iter().enumerate() {
                     want[n_want].key_types[position] = def.columns[*column as usize].ctype;
                     want[n_want].collations[position] = def.columns[*column as usize].collation;
@@ -44638,11 +44807,48 @@ impl Storage {
             // An exclusion constraint's index names the committed rows that
             // share a written row's equality elements.
             for exclusion in def.exclusions() {
-                let Some((columns, n)) = exclusion.equality_columns(def.columns()) else {
+                let Some((columns, n)) = exclusion.binding_columns(def.columns()) else {
+                    let Some(identity) = exclusion.index_identity else {
+                        continue;
+                    };
+                    let arena = self
+                        .index_arena
+                        .local()
+                        .lock()
+                        .expect("index expression arena lock poisoned");
+                    let mark = arena.mark();
+                    let shape = crate::sql::exec::constraints::exclusion_binding_shape(
+                        self,
+                        txid.unwrap_or(0),
+                        def,
+                        exclusion,
+                        &arena,
+                    );
+                    // SAFETY: the shape holds no parser node or value
+                    // allocated above this mark.
+                    unsafe { arena.rewind_to(mark) };
+                    drop(arena);
+                    let Some(shape) = shape? else {
+                        continue;
+                    };
+                    if n_want == want.len() {
+                        return Err(too_many());
+                    }
+                    let wanted = &mut want[n_want];
+                    wanted.columns = shape.columns;
+                    wanted.n_columns = shape.n;
+                    wanted.source = BindingSource::Exclusion(identity);
+                    wanted.key_types = shape.key_types;
+                    wanted.collations = shape.collations;
+                    // Probes compare equality only.
+                    wanted.ordered = false;
+                    wanted.dependency_mask = shape.dependencies;
+                    wanted.expressions = shape.expressions;
+                    n_want += 1;
                     continue;
                 };
                 if want[..n_want].iter().any(|cached| {
-                    cached.index_created_at.is_none()
+                    cached.source == BindingSource::Columns
                         && cached.columns[..cached.n_columns] == columns[..n]
                 }) {
                     continue;
@@ -44715,12 +44921,13 @@ impl Storage {
             include_mask = include_mask.difference(key_mask);
             if !special
                 && let Some(cached) = want[..n_want].iter_mut().find(|cached| {
-                    cached.index_created_at.is_none()
+                    cached.source == BindingSource::Columns
                         && &cached.columns[..cached.n_columns] == columns
                 })
             {
                 cached.include_mask |= include_mask;
                 cached.dependency_mask |= include_mask;
+                cached.holds_null_keys |= index.nulls_not_distinct;
                 continue;
             }
             if n_want == want.len() {
@@ -44728,7 +44935,12 @@ impl Storage {
             }
             want[n_want].columns[..columns.len()].copy_from_slice(columns);
             want[n_want].n_columns = columns.len();
-            want[n_want].index_created_at = special.then_some(index.created_at);
+            want[n_want].source = if special {
+                BindingSource::Index(index.created_at)
+            } else {
+                BindingSource::Columns
+            };
+            want[n_want].holds_null_keys = index.nulls_not_distinct;
             want[n_want].ordered = !matches!(
                 index.method,
                 crate::sql::ast::IndexAccessMethod::Gist
@@ -44742,6 +44954,11 @@ impl Storage {
                 *collation = index.comparison_collation(position);
             }
             want[n_want].dependency_mask = key_mask | include_mask;
+            for (position, expression) in index.expressions[..index.n_cols].iter().enumerate() {
+                if expression.is_some() {
+                    want[n_want].expressions |= 1 << position;
+                }
+            }
             let arena = self
                 .index_arena
                 .local()
@@ -44830,18 +45047,30 @@ impl Storage {
                 .push_reserved(true)
                 .expect("reserved binding population count");
         }
-        let reused = |wanted: &WantedBinding| match rows {
+        let reused = |wanted: &WantedBinding| match &rows {
             key_preparation::EnforcerRows::ReusePrepared => true,
-            key_preparation::EnforcerRows::RebuildIndex(created_at) => wanted
-                .index_created_at
-                .is_some_and(|index| index != created_at),
+            key_preparation::EnforcerRows::RebuildIndex(created_at) => {
+                !matches!(wanted.source, BindingSource::Index(index) if index == *created_at)
+                    && wanted.source != BindingSource::Columns
+            }
+            key_preparation::EnforcerRows::ReuseKept { kept_values, .. } => {
+                wanted.dependency_mask.is_subset_of(*kept_values)
+            }
             key_preparation::EnforcerRows::Rebuild
             | key_preparation::EnforcerRows::RebuildRecovered => false,
+        };
+        // A published binding as the wanted shape numbers its columns.
+        let published_as = |metadata: &EnforcerMetadata, wanted: &WantedBinding| match &rows {
+            key_preparation::EnforcerRows::ReuseKept { transition, .. } => {
+                metadata.through_transition(transition, wanted.expressions)
+            }
+            _ => Some(*metadata),
         };
         if matches!(
             rows,
             key_preparation::EnforcerRows::ReusePrepared
                 | key_preparation::EnforcerRows::RebuildIndex(_)
+                | key_preparation::EnforcerRows::ReuseKept { .. }
         ) {
             let mut used = self
                 .metadata_pool
@@ -44856,24 +45085,23 @@ impl Storage {
                 if !reused(wanted) {
                     continue;
                 }
-                let Some((slot, enforcer)) =
-                    published[..n_published]
-                        .iter()
-                        .enumerate()
-                        .find_map(|(slot, enforcer)| {
-                            enforcer
-                                .as_ref()
-                                .filter(|enforcer| {
-                                    !used[slot] && wanted.matches(&enforcer.metadata)
-                                })
-                                .map(|enforcer| (slot, enforcer))
-                        })
+                let Some((slot, enforcer, metadata)) = published[..n_published]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(slot, enforcer)| {
+                        let enforcer = enforcer.as_ref().filter(|_| !used[slot])?;
+                        let metadata = published_as(&enforcer.metadata, wanted)
+                            .filter(|metadata| wanted.matches(metadata))?;
+                        Some((slot, enforcer, metadata))
+                    })
                 else {
                     continue;
                 };
                 used[slot] = true;
-                let enforcer = enforcer.clone();
-                candidate[position] = Some(enforcer);
+                candidate[position] = Some(Enforcer {
+                    cache: enforcer.cache.clone(),
+                    metadata,
+                });
                 candidate_state[position] = prior_metadata[slot].state;
                 populate[position] = false;
                 count += 1;
@@ -44945,7 +45173,8 @@ impl Storage {
                 metadata: EnforcerMetadata {
                     columns: wanted.columns,
                     n_cols: wanted.n_columns,
-                    index_created_at: wanted.index_created_at,
+                    source: wanted.source,
+                    holds_null_keys: wanted.holds_null_keys,
                     key_types: wanted.key_types,
                     collations: wanted.collations,
                     ordered: wanted.ordered,
@@ -45370,6 +45599,13 @@ impl Storage {
             .is_some_and(|pending| pending.txid == txid && pending.rewrites_rows)
     }
 
+    /// What the newest pending definition of table `index` did to its rows.
+    #[cfg(test)]
+    pub(crate) fn pending_row_rewrite(&self, index: usize) -> Option<RowRewrite> {
+        self.pending_table_def(index)
+            .map(|pending| pending.row_rewrite)
+    }
+
     fn pending_table_def(&self, index: usize) -> Option<PendingDefinitionRead<'_>> {
         PendingDefinitionRead::current(&self.tables[index].definition, &self.pending_table_defs)
     }
@@ -45387,7 +45623,7 @@ impl Storage {
         target: TableDefinitionTarget,
         mut def: TableDefBuilder,
         column_mapping: &[Option<SqlName>; MAX_COLUMNS],
-        rewrites_rows: bool,
+        row_rewrite: RowRewrite,
         invalidated_statistics: ColumnSet,
     ) -> Result<TableDefinitionChange, SqlError> {
         if self.tables.get(target.table()).is_none() {
@@ -45400,7 +45636,7 @@ impl Storage {
             target,
             def,
             column_mapping,
-            rewrites_rows,
+            row_rewrite,
             invalidated_statistics,
         )
     }
@@ -45477,11 +45713,11 @@ impl Storage {
     }
 
     /// Starts replaying ALTER TABLE's two-record in-place rewrite.
-    pub fn begin_replay_table_rewrite(
+    pub(crate) fn begin_replay_table_rewrite(
         &mut self,
         previous_schema: &str,
         previous_name: &str,
-        preserve_rows: bool,
+        rows: RowRewrite,
         column_mapping: [u16; MAX_COLUMNS],
     ) -> Result<(), SqlError> {
         if self.replay_table_rewrite.is_some() {
@@ -45499,7 +45735,7 @@ impl Storage {
         };
         self.replay_table_rewrite = Some(ReplayTableRewrite {
             table: index,
-            preserve_rows,
+            rows,
             column_mapping,
         });
         Ok(())
@@ -45559,7 +45795,7 @@ impl Storage {
             revision,
             false,
         )?;
-        if !rewrite.preserve_rows {
+        if rewrite.rows.rewrites() {
             self.clear_table_rows(index);
             self.tables[index]
                 .statistics
@@ -48921,15 +49157,6 @@ impl Storage {
             return definition.set_value_with(value, is_called, &mut catalog.values[slot].pending);
         }
         sequence.set_value_with(value, is_called, &mut catalog.values[slot].committed)
-    }
-
-    pub(crate) fn check_sequence_value(
-        &self,
-        slot: usize,
-        txid: u32,
-        value: i64,
-    ) -> Result<(), SqlError> {
-        self.sequence_for(slot, txid).check_setval(value)
     }
 
     pub(crate) fn sequence_value_image_for(
@@ -63572,3 +63799,28 @@ mod table_name_tests;
     not(feature = "sql-fixture-suite")
 ))]
 mod startup_budget;
+
+/// The columns whose encoded value differs between two images of a row,
+/// both encoded under `schema`.
+fn image_change_footprint(
+    before: &[u8],
+    after: &[u8],
+    schema: &[ColType],
+) -> Result<ColumnSet, SqlError> {
+    let columns = schema.len();
+    let mut before_payloads = [&[][..]; MAX_COLUMNS];
+    let mut before_nulls = [false; MAX_COLUMNS];
+    rowenc::encoded_columns(before, schema, &mut before_payloads, &mut before_nulls)?;
+    let mut after_payloads = [&[][..]; MAX_COLUMNS];
+    let mut after_nulls = [false; MAX_COLUMNS];
+    rowenc::encoded_columns(after, schema, &mut after_payloads, &mut after_nulls)?;
+    let mut changed = ColumnSet::EMPTY;
+    for column in 0..columns {
+        if before_nulls[column] != after_nulls[column]
+            || before_payloads[column] != after_payloads[column]
+        {
+            changed.insert(column);
+        }
+    }
+    Ok(changed)
+}

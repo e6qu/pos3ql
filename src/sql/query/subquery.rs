@@ -2387,13 +2387,27 @@ pub(crate) fn select_correlated<'a>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<bool, SqlError> {
-    // Its own `WITH` queries are FROM items of the query: read through their
-    // queries, which may name outer columns themselves. Each is analysed
-    // before the query's FROM items, so a name its query reads around it is
-    // an outer reference even where a reader's level has a column of that
-    // name.
+    nested_select_has_outer_ref(select, None, &[], storage, txid, arena, &mut |_| true)
+}
+
+/// Whether `select`, a query inside the levels `parent` holds, reads a name
+/// none of them answers.
+///
+/// Its own `WITH` queries are FROM items of the query: read through their
+/// queries, which may name the levels around it themselves. Each is analysed
+/// before the query's FROM items, so a name its query reads around it is an
+/// outer reference even where a reader's level has a column of that name.
+fn nested_select_has_outer_ref<'a>(
+    select: &'a Select<'a>,
+    parent: Option<&ScopeChain<'_, 'a>>,
+    shadowed: &'a [crate::sql::ast::ShadowedReference<'a>],
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    outer: &mut dyn FnMut(&'a Expr<'a>) -> bool,
+) -> Result<bool, SqlError> {
     if select.with.is_empty() {
-        return expanded_select_correlated(select, storage, txid, arena);
+        return scoped_select_has_outer_ref(select, parent, shadowed, storage, txid, arena, outer);
     }
     for cte in select.with {
         if cte.dml.is_some() {
@@ -2403,34 +2417,102 @@ pub(crate) fn select_correlated<'a>(
             .alloc(SetTree::Select(cte.query))
             .map_err(|_| arena_full())?;
         let alone = super::wrap_set_tree_with(select.with, body, arena)?;
-        let alone = super::expand_ctes(alone, storage, txid, arena)?;
-        if expanded_select_correlated(alone, storage, txid, arena)? {
+        let found = match expand_ctes_around(alone, parent, storage, txid, arena)? {
+            Some(alone) => {
+                scoped_select_has_outer_ref(alone, parent, &[], storage, txid, arena, outer)?
+            }
+            // Its query reads a name the levels do not answer by type: the
+            // names it reads are found as written.
+            None => {
+                nested_select_has_outer_ref(cte.query, parent, &[], storage, txid, arena, outer)?
+            }
+        };
+        if found {
             return Ok(true);
         }
     }
-    let select = super::expand_ctes(select, storage, txid, arena)?;
-    expanded_select_correlated(select, storage, txid, arena)
+    let select = expand_ctes_around(select, parent, storage, txid, arena)?.unwrap_or(select);
+    scoped_select_has_outer_ref(select, parent, shadowed, storage, txid, arena, outer)
 }
 
-/// [`select_correlated`] for a query whose `WITH` queries are expanded.
-fn expanded_select_correlated<'a>(
+/// [`select_has_outer_ref`] for `select` read as its own query level inside
+/// `parent`; its `WITH` queries, if any, are analysed apart.
+fn scoped_select_has_outer_ref<'a>(
     select: &'a Select<'a>,
+    parent: Option<&ScopeChain<'_, 'a>>,
+    shadowed: &'a [crate::sql::ast::ShadowedReference<'a>],
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
+    outer: &mut dyn FnMut(&'a Expr<'a>) -> bool,
 ) -> Result<bool, SqlError> {
     let scope = select
         .from
         .as_ref()
-        .map(|from| correlation_schema(storage, txid, from, arena))
+        .map(|from| correlation_schema(storage, txid, from, parent, arena))
         .transpose()?
         .flatten();
     let chain = ScopeChain {
         scope: scope.as_ref(),
-        parent: None,
-        shadowed: &[],
+        parent,
+        shadowed,
     };
-    select_has_outer_ref(select, &chain, storage, txid, arena, &mut |_| true)
+    select_has_outer_ref(select, &chain, storage, txid, arena, outer)
+}
+
+/// `select` with its `WITH` queries expanded inside the levels `parent`
+/// holds, which a recursive query, or one with a column list, is described
+/// with. `None` when one of them reads a name those levels do not answer by
+/// type: one around them, or one nothing answers, which the query's own
+/// analysis reports.
+fn expand_ctes_around<'a>(
+    select: &'a Select<'a>,
+    parent: Option<&ScopeChain<'_, 'a>>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<Option<&'a Select<'a>>, SqlError> {
+    let expanded = with_chain_lookup(parent, &mut |lookup| {
+        crate::sql::error_position::preserving_pending(|| {
+            super::cte::expand_ctes_in(select, storage, txid, lookup, arena)
+        })
+    });
+    match expanded {
+        Ok(select) => Ok(Some(select)),
+        Err(error)
+            if matches!(
+                error.sqlstate.as_str(),
+                sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A reader of the lookup [`with_chain_lookup`] builds.
+type ChainRun<'r, 'a, R> = dyn FnMut(Option<&dyn ColumnLookup<'a>>) -> Result<R, SqlError> + 'r;
+
+/// Runs `run` with the columns of `chain`'s levels, innermost first, by
+/// type. A level whose FROM items do not resolve on their own answers none.
+fn with_chain_lookup<'a, R>(
+    chain: Option<&ScopeChain<'_, 'a>>,
+    run: &mut ChainRun<'_, 'a, R>,
+) -> Result<R, SqlError> {
+    let Some(level) = chain else {
+        return run(None);
+    };
+    with_chain_lookup(level.parent, &mut |outer| match level.scope {
+        Some(scope) => {
+            let schema = super::materialize::ScopeSchema(scope);
+            run(Some(&super::scan::Chained {
+                inner: &schema,
+                outer,
+            }))
+        }
+        None => run(outer),
+    })
 }
 
 /// Visits each column `select` reads from the query levels around it, as
@@ -2443,18 +2525,7 @@ pub(crate) fn select_outer_columns<'a>(
     arena: &'a Arena,
     visit: &mut dyn FnMut(Option<&'a str>, &'a str),
 ) -> Result<(), SqlError> {
-    let scope = select
-        .from
-        .as_ref()
-        .map(|from| correlation_schema(storage, txid, from, arena))
-        .transpose()?
-        .flatten();
-    let chain = ScopeChain {
-        scope: scope.as_ref(),
-        parent: None,
-        shadowed: &[],
-    };
-    select_has_outer_ref(select, &chain, storage, txid, arena, &mut |reference| {
+    nested_select_has_outer_ref(select, None, &[], storage, txid, arena, &mut |reference| {
         if let Expr::Column { qualifier, name } = *reference {
             visit(qualifier, name);
         }
@@ -2505,7 +2576,7 @@ pub(crate) fn select_from_resolves<'a>(
     arena: &'a Arena,
 ) -> Result<bool, SqlError> {
     match select.from.as_ref() {
-        Some(from) => Ok(correlation_schema(storage, txid, from, arena)?.is_some()),
+        Some(from) => Ok(correlation_schema(storage, txid, from, None, arena)?.is_some()),
         None => Ok(true),
     }
 }
@@ -2528,11 +2599,13 @@ pub(crate) fn expression_has_correlated_subquery<'a>(
 
 /// A scope that needs an enclosing row cannot be described as a stand-alone
 /// schema. Preserve that state explicitly so correlation analysis can inspect
-/// its outer references in the statement's catalog snapshot.
+/// its outer references in the statement's catalog snapshot. `parent` holds
+/// the query levels around `from`'s query.
 fn correlation_schema<'a>(
     storage: &Storage,
     txid: u32,
     from: &'a crate::sql::ast::FromClause<'a>,
+    parent: Option<&ScopeChain<'_, 'a>>,
     arena: &'a Arena,
 ) -> Result<Option<QueryScope<'a>>, SqlError> {
     // A function source can name an outer column only through its
@@ -2582,13 +2655,17 @@ fn correlation_schema<'a>(
             None => Ok(false),
         }
     };
-    if references_outer(&from.base)? {
+    // Inside query levels whose FROM items resolve, it is described with
+    // their columns by type.
+    if parent.is_none() && references_outer(&from.base)? {
         return Ok(None);
     }
     // A derived table that reads an enclosing query does not resolve on its
     // own either; the query's own analysis reports a name nothing answers.
     match crate::sql::error_position::preserving_pending(|| {
-        QueryScope::resolve_schema(storage, from, txid, arena, None)
+        with_chain_lookup(parent, &mut |lookup| {
+            QueryScope::resolve_schema(storage, from, txid, arena, lookup)
+        })
     }) {
         Ok(scope) => Ok(Some(scope)),
         Err(error)
@@ -2618,18 +2695,7 @@ fn select_has_outer_ref<'a>(
         let mut leaves = ArenaList::new(arena);
         super::setops::collect_set_leaves(tree, &mut leaves)?;
         for leaf in leaves.as_slice() {
-            let scope = leaf
-                .from
-                .as_ref()
-                .map(|from| correlation_schema(storage, txid, from, arena))
-                .transpose()?
-                .flatten();
-            let child = ScopeChain {
-                scope: scope.as_ref(),
-                parent: Some(chain),
-                shadowed: &[],
-            };
-            if select_has_outer_ref(leaf, &child, storage, txid, arena, outer)? {
+            if nested_select_has_outer_ref(leaf, Some(chain), &[], storage, txid, arena, outer)? {
                 return Ok(true);
             }
         }
@@ -2729,12 +2795,6 @@ fn table_ref_has_outer_ref<'a>(
         (None, Some(tree)) => super::wrap_set_tree_with(&[], tree, arena)?,
         (None, None) => return Ok(false),
     };
-    let scope = select
-        .from
-        .as_ref()
-        .map(|from| correlation_schema(storage, txid, from, arena))
-        .transpose()?
-        .flatten();
     // Only a `LATERAL` item reads the FROM items beside it; any other reads
     // the levels around its query.
     let around = ScopeChain {
@@ -2742,12 +2802,15 @@ fn table_ref_has_outer_ref<'a>(
         parent: chain.parent,
         shadowed: chain.shadowed,
     };
-    let child = ScopeChain {
-        scope: scope.as_ref(),
-        parent: Some(if table.lateral { chain } else { &around }),
-        shadowed: table.cte.map_or(&[], |cte| cte.shadowed()),
-    };
-    select_has_outer_ref(select, &child, storage, txid, arena, outer)
+    nested_select_has_outer_ref(
+        select,
+        Some(if table.lateral { chain } else { &around }),
+        table.cte.map_or(&[], |cte| cte.shadowed()),
+        storage,
+        txid,
+        arena,
+        outer,
+    )
 }
 
 /// Whether any column reference in `expression` resolves only in an enclosing scope
@@ -2779,18 +2842,7 @@ fn expr_has_outer_ref<'a>(
         | Expr::RowSubquery { select: s, .. }
         | Expr::Exists(s)
         | Expr::ArraySubquery(s) => {
-            let sscope = s
-                .from
-                .as_ref()
-                .map(|from| correlation_schema(storage, txid, from, arena))
-                .transpose()?
-                .flatten();
-            let child = ScopeChain {
-                scope: sscope.as_ref(),
-                parent: Some(chain),
-                shadowed: &[],
-            };
-            select_has_outer_ref(s, &child, storage, txid, arena, outer)
+            nested_select_has_outer_ref(s, Some(chain), &[], storage, txid, arena, outer)
         }
         Expr::InSubquery {
             operand, select, ..
@@ -2798,19 +2850,8 @@ fn expr_has_outer_ref<'a>(
         | Expr::QuantifiedSubquery {
             operand, select, ..
         } => {
-            let sscope = select
-                .from
-                .as_ref()
-                .map(|from| correlation_schema(storage, txid, from, arena))
-                .transpose()?
-                .flatten();
-            let child = ScopeChain {
-                scope: sscope.as_ref(),
-                parent: Some(chain),
-                shadowed: &[],
-            };
             Ok(
-                select_has_outer_ref(select, &child, storage, txid, arena, outer)?
+                nested_select_has_outer_ref(select, Some(chain), &[], storage, txid, arena, outer)?
                     || expr_has_outer_ref(operand, chain, storage, txid, arena, outer)?,
             )
         }

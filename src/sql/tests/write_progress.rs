@@ -1126,6 +1126,182 @@ fn after_row_reads_yield_after_storage_waits() {
     }
 }
 
+/// `EXECUTE` of a prepared query or write that waits on a cold read resumes
+/// the prepared statement with the command and snapshot it started with:
+/// the wrapper keeps none of its own. Each execution counts its plan in
+/// `pg_prepared_statements` once, and a statement that finished before the
+/// waiting one in the same request keeps its count. Both protocols, implicit
+/// and explicit transactions; PostgreSQL 18.6 gives the same rows, tags and
+/// counts.
+#[test]
+fn execute_resumes_its_prepared_statement_after_storage_waits() {
+    for (extended, explicit) in [(false, false), (true, false), (false, true)] {
+        let context = format!("extended={extended} explicit={explicit}");
+        let mut cold = cold_table(
+            &format!("execute-waits-{extended}-{explicit}"),
+            crate::config::TransactionMode::Mvcc,
+            "CREATE TABLE hot_log(stage text);",
+        );
+        cold.writer.success(
+            &mut cold.engine,
+            "PREPARE a(int) AS SELECT code FROM cold_items WHERE id = $1",
+            true,
+        );
+        cold.writer.success(
+            &mut cold.engine,
+            "PREPARE w(int) AS INSERT INTO hot_log SELECT code FROM cold_items WHERE id <= $1",
+            true,
+        );
+        cold.writer.success(
+            &mut cold.engine,
+            "PREPARE n AS SELECT count(*) FROM hot_log",
+            true,
+        );
+        // A simple request runs `n` to completion before `a` waits.
+        let (first, first_rows, first_tags): (_, &[&str], &[&str]) = if extended {
+            ("EXECUTE a(1)", &["c1"], &["SELECT 1"])
+        } else {
+            (
+                "EXECUTE n; EXECUTE a(1)",
+                &["0", "c1"],
+                &["SELECT 1", "SELECT 1"],
+            )
+        };
+        if explicit {
+            cold.writer.success(&mut cold.engine, "BEGIN", true);
+        }
+        for (sql, rows, tags) in [
+            (first, first_rows, first_tags),
+            ("EXECUTE w(3)", &[][..], &["INSERT 0 3"][..]),
+        ] {
+            let waits = cold.run(sql, extended, other_client_progresses_on_reads);
+            let output = cold.writer.send.readable().to_vec();
+            assert!(
+                error_sqlstates(&output).is_empty(),
+                "{context}: {sql}: {}",
+                String::from_utf8_lossy(&output)
+            );
+            assert!(waits > 0, "{context}: {sql} must wait on its cold read");
+            assert_eq!(data_rows(&output), rows, "{context}: {sql}");
+            assert_eq!(command_tags(&output), tags, "{context}: {sql}");
+            cold.sync();
+        }
+        if explicit {
+            cold.writer.success(&mut cold.engine, "COMMIT", true);
+        }
+        assert_eq!(
+            cold.rows("SELECT string_agg(stage, ',' ORDER BY stage) FROM hot_log"),
+            ["c1,c2,c3"],
+            "{context}"
+        );
+        let n_plans = if extended { "n:0:0" } else { "n:1:0" };
+        assert_eq!(
+            cold.rows(
+                "SELECT name || ':' || generic_plans || ':' || custom_plans \
+                 FROM pg_prepared_statements ORDER BY name"
+            ),
+            ["a:0:1", n_plans, "w:0:1"],
+            "{context}"
+        );
+        cold.finish();
+    }
+}
+
+/// Another client reads while the statement waits.
+fn other_client_progresses_on_reads(engine: &mut Engine, other: &mut ConfiguredTransactionSession) {
+    assert_eq!(
+        data_rows(&other.success(engine, "SELECT 40 + 2", true)),
+        ["42"]
+    );
+}
+
+/// An AFTER trigger that runs a utility statement and then waits on a cold
+/// read resumes as the same firing: the utility ran as a nested command, so
+/// the firing still belongs to its statement's command. PostgreSQL 18.6 gives
+/// the same notices, tag and columns.
+#[test]
+fn after_row_firing_waits_after_a_utility_statement() {
+    let mut cold = cold_table(
+        "after-utility-wait",
+        crate::config::TransactionMode::Mvcc,
+        "CREATE TABLE log(a int); CREATE TABLE src(a int); \
+         CREATE FUNCTION on_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         DECLARE c text; BEGIN \
+         EXECUTE format('ALTER TABLE log ADD COLUMN c%s int DEFAULT %s', NEW.a, NEW.a + 7); \
+         SELECT code INTO c FROM cold_items WHERE id = NEW.a; \
+         RAISE NOTICE 'row % %', NEW.a, c; RETURN NULL; END$$; \
+         CREATE TRIGGER src_insert AFTER INSERT ON src \
+         FOR EACH ROW EXECUTE FUNCTION on_insert();",
+    );
+    // The rewritten table stays in memory: only the firing's read is cold.
+    cold.writer
+        .success(&mut cold.engine, "INSERT INTO log VALUES (5)", true);
+    let waits = cold.run("INSERT INTO src VALUES (1), (2)", false, |_, _| {});
+    let output = cold.writer.send.readable().to_vec();
+    assert!(
+        error_sqlstates(&output).is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    assert!(waits > 0, "the firing must wait on its cold read");
+    assert!(
+        cold.completion_waits > 0,
+        "the wait must keep the finished AFTER work"
+    );
+    assert_eq!(notice_messages(&output), ["row 1 c1", "row 2 c2"]);
+    assert_eq!(command_tags(&output), ["INSERT 0 2"]);
+    assert_eq!(cold.rows("SELECT a, c1, c2 FROM log"), ["5|8|9"]);
+    cold.finish();
+}
+
+/// A `WITH` query run once and continued by a correlated subquery for each
+/// row of a cold table keeps one paused run across the scan's waits: each
+/// row's call runs once, when the first reader reaches it, as in PostgreSQL
+/// 18.6.
+#[test]
+fn paused_with_query_runs_continue_across_cold_reads() {
+    for (sql, rows, notices) in [
+        (
+            "WITH w AS MATERIALIZED (SELECT note(g) AS x FROM generate_series(1, 4) g) \
+             SELECT id, (SELECT x FROM w WHERE x >= id LIMIT 1) FROM cold_items \
+             WHERE id <= 3 ORDER BY id",
+            &["1|1", "2|2", "3|3"][..],
+            &["note 1", "note 2", "note 3"][..],
+        ),
+        (
+            "WITH w AS MATERIALIZED (SELECT note(g) AS x FROM generate_series(1, 6) g) \
+             SELECT id, (SELECT x FROM w WHERE x > id * 2 - 2 LIMIT 1) FROM cold_items \
+             WHERE id <= 3 ORDER BY id",
+            &["1|1", "2|3", "3|5"][..],
+            &["note 1", "note 2", "note 3", "note 4", "note 5"][..],
+        ),
+        (
+            "WITH w AS MATERIALIZED (SELECT note(id) AS x FROM cold_items) \
+             SELECT (SELECT x FROM w LIMIT 1), (SELECT x FROM w LIMIT 1 OFFSET 2)",
+            &["1|3"][..],
+            &["note 1", "note 2", "note 3"][..],
+        ),
+    ] {
+        let mut cold = cold_table(
+            "with-run-waits",
+            crate::config::TransactionMode::Mvcc,
+            "CREATE FUNCTION note(int) RETURNS int LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE NOTICE 'note %', $1; RETURN $1; END $$;",
+        );
+        let waits = cold.run(sql, false, |_, _| {});
+        let output = cold.writer.send.readable().to_vec();
+        assert!(
+            error_sqlstates(&output).is_empty(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(waits > 0, "{sql}: the scan must wait on its cold read");
+        assert_eq!(data_rows(&output), rows, "{sql}");
+        assert_eq!(notice_messages(&output), notices, "{sql}");
+        cold.finish();
+    }
+}
+
 /// With no block or disk cache, every restartable statement shape finishes:
 /// an attempt after a wait that would download a block the statement already
 /// downloaded reads the rest of the statement synchronously, so restarts

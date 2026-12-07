@@ -2617,19 +2617,29 @@ pub(crate) fn describe_derived_definition<'a>(
     arena: &'a Arena,
     outer: Option<&dyn ColumnLookup<'_>>,
 ) -> Result<RelationDefinition<'a>, SqlError> {
+    let outer_types = outer.map(super::scope::OuterColumnTypes);
     let sub = if sub.with.is_empty() {
         sub
     } else {
         // Its local WITH names must be bound before resolving this table's
-        // columns, including during procedural input/dependency analysis.
-        super::expand_ctes(sub, storage, txid, arena)?
+        // columns, including during procedural input/dependency analysis. A
+        // recursive query, or one with a column list, is described with the
+        // names the derived table reads around it.
+        super::cte::expand_ctes_in(
+            sub,
+            storage,
+            txid,
+            outer_types
+                .as_ref()
+                .map(|types| types as &dyn ColumnLookup<'_>),
+            arena,
+        )?
     };
     let outer_columns = outer;
     let mut descriptors = [ColDesc::new("", 0, 0); MAX_PROJ];
     let mut type_oids = [0_i32; MAX_PROJ];
     let n_cols = match sub.set_body {
         Some(tree) => {
-            let outer_types = outer.map(super::scope::OuterColumnTypes);
             let n = describe_set_body(
                 storage,
                 tree,

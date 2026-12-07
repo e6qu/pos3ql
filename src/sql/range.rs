@@ -608,6 +608,37 @@ fn cmp_elem(a: &str, b: &str, kind: RangeKind) -> Result<Ordering, SqlError> {
     })
 }
 
+/// What equal ranges share under [`cmp_ranges`]: emptiness, then each
+/// bound's presence, inclusivity and element value. A `numrange` or
+/// `tstzrange` bound gives only its presence and inclusivity: equal numerics
+/// may differ in scale, and a `timestamptz` bound's text in its offset.
+pub(crate) fn range_hash_key(text: &str, kind: RangeKind) -> Result<[u8; 19], SqlError> {
+    let parsed = parse(text)?;
+    let mut key = [0u8; 19];
+    key[0] = u8::from(parsed.empty);
+    for (at, bound, inclusive) in [
+        (1, parsed.lower, parsed.lower_inc),
+        (10, parsed.upper, parsed.upper_inc),
+    ] {
+        let Some(bound) = bound else {
+            key[at] = 2;
+            continue;
+        };
+        key[at] = u8::from(inclusive);
+        let value = match kind {
+            RangeKind::Int4 => {
+                super::eval::parse_int_bounded(bound, i32::MIN as i64, i32::MAX as i64, "integer")?
+            }
+            RangeKind::Int8 => super::eval::parse_int_bounded(bound, i64::MIN, i64::MAX, "bigint")?,
+            RangeKind::Date => i64::from(super::datetime::parse_date(bound.trim())?),
+            RangeKind::Ts => super::datetime::parse_timestamp(bound.trim(), false)?,
+            RangeKind::Num | RangeKind::Tstz => continue,
+        };
+        key[at + 1..at + 9].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(key)
+}
+
 pub fn lower_datum<'a>(
     text: &str,
     kind: RangeKind,

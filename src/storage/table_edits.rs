@@ -188,7 +188,7 @@ impl<'storage> TableDefinitionEdit<'storage> {
         target: TableDefinitionTarget,
         mut definition: TableDefBuilder,
         column_mapping: &[Option<SqlName>; MAX_COLUMNS],
-        rewrites_rows: bool,
+        row_rewrite: super::RowRewrite,
         invalidated_statistics: super::ColumnSet,
     ) -> Result<TableDefinitionChange, SqlError> {
         let transaction = target.transaction;
@@ -422,8 +422,9 @@ impl<'storage> TableDefinitionEdit<'storage> {
                 def: stored,
                 transition,
                 column_mapping: composed,
-                rewrites_rows: rewrites_rows
+                rewrites_rows: row_rewrite.rewrites()
                     || prior.as_ref().is_some_and(|version| version.rewrites_rows),
+                row_rewrite,
                 class_tuple_private,
             },
             self.storage.max_catalog_versions_per_object,
@@ -454,8 +455,13 @@ impl<'storage> TableDefinitionEdit<'storage> {
         drop(_source);
         drop(comments);
         drop(self);
-        if !rewrites_rows
-            && let Err(error) = storage.prepare_table_enforcers(table, transaction, revision, false)
+        if !row_rewrite.rewrites()
+            && let Err(error) = storage.prepare_table_enforcers(
+                table,
+                transaction,
+                revision,
+                super::key_preparation::EnforcerRows::ReusePrepared,
+            )
         {
             storage.rollback_table_def(change);
             return Err(error);
@@ -693,7 +699,7 @@ mod tests {
                         storage.select_table_definition(first, 7).0,
                         updated,
                         &mapping("id"),
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                 });
@@ -726,7 +732,7 @@ mod tests {
                                 storage.select_table_definition(other, 8).0,
                                 changed,
                                 &mapping("id"),
-                                false,
+                                crate::storage::RowRewrite::Preserved,
                                 crate::storage::ColumnSet::EMPTY,
                             )
                             .unwrap();
@@ -803,7 +809,9 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     first.clone(),
                     &mapping("renamed_id"),
-                    true,
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    },
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -815,7 +823,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     second.clone(),
                     &mapping("final_id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -832,7 +840,7 @@ mod tests {
                         storage.select_table_definition(table, 7).0,
                         rejected,
                         &mapping("final_id"),
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .unwrap_err()
@@ -878,7 +886,7 @@ mod tests {
                     storage.select_table_definition(table, 9).0,
                     first,
                     &mapping("renamed_id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -900,7 +908,7 @@ mod tests {
                         storage.select_table_definition(first, 8).0,
                         changed.clone(),
                         &mapping("id"),
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .is_err()
@@ -920,6 +928,7 @@ mod tests {
                             .copy_slice(&mapping("id")[..1])
                             .unwrap(),
                         rewrites_rows: false,
+                        row_rewrite: crate::storage::RowRewrite::Preserved,
                         class_tuple_private: false,
                     },
                     storage.max_catalog_versions_per_object,
@@ -932,7 +941,7 @@ mod tests {
                     storage.select_table_definition(first, 7).0,
                     changed,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -969,7 +978,7 @@ mod tests {
                         storage.select_table_definition(first, 7).0,
                         definition.clone(),
                         &mapping("id"),
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .unwrap_err()
@@ -984,7 +993,7 @@ mod tests {
                     storage.select_table_definition(next, 9).0,
                     definition.clone(),
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1000,7 +1009,7 @@ mod tests {
                         storage.select_table_definition(next, 9).0,
                         definition.clone(),
                         &mapping("id"),
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .unwrap_err()
@@ -1013,7 +1022,7 @@ mod tests {
                     storage.select_table_definition(next, 9).0,
                     definition,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1062,7 +1071,7 @@ mod tests {
                     storage.select_table_definition(first, 9).0,
                     renamed.clone(),
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap_err();
@@ -1082,7 +1091,7 @@ mod tests {
                     storage.select_table_definition(first, 9).0,
                     renamed,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1115,7 +1124,7 @@ mod tests {
                     original_target,
                     first.clone(),
                     &mapping("first_column"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1124,7 +1133,7 @@ mod tests {
                     original_target,
                     first,
                     &mapping("first_column"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap_err();
@@ -1137,7 +1146,7 @@ mod tests {
                     next_target,
                     second,
                     &mapping("second_column"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1165,7 +1174,7 @@ mod tests {
                     committed_target,
                     committed,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap_err();
@@ -1177,7 +1186,7 @@ mod tests {
                     other_target,
                     other_definition,
                     &mapping("unrelated_column"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1199,7 +1208,7 @@ mod tests {
                     target,
                     definition.clone(),
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1208,7 +1217,7 @@ mod tests {
                     target,
                     definition.clone(),
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap_err();
@@ -1229,7 +1238,7 @@ mod tests {
                     replacement_target,
                     replacement_definition,
                     &mapping("replacement_column"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1243,7 +1252,7 @@ mod tests {
                     target,
                     definition,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap_err();
@@ -1267,7 +1276,7 @@ mod tests {
                         target,
                         proposed,
                         &mapping("id"),
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                 })
@@ -1297,7 +1306,7 @@ mod tests {
                             new_target,
                             newer,
                             &mapping("newer_column"),
-                            false,
+                            crate::storage::RowRewrite::Preserved,
                             crate::storage::ColumnSet::EMPTY,
                         )
                         .unwrap();
@@ -1309,7 +1318,7 @@ mod tests {
                             other_target,
                             other_definition,
                             &mapping("id"),
-                            false,
+                            crate::storage::RowRewrite::Preserved,
                             crate::storage::ColumnSet::EMPTY,
                         )
                         .unwrap();
@@ -1366,7 +1375,7 @@ mod tests {
                     target,
                     first,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1379,7 +1388,7 @@ mod tests {
                     target,
                     second,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap_err();
@@ -1394,7 +1403,7 @@ mod tests {
                     foreign_target,
                     unchanged,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap_err();
@@ -1427,7 +1436,7 @@ mod tests {
                     target,
                     definition,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap_err();

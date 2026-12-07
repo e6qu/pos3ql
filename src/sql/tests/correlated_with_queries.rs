@@ -201,3 +201,89 @@ fn nested_readers_read_the_level_the_with_query_names() {
         }
     });
 }
+
+#[test]
+fn correlated_with_queries_run_once_per_run_of_their_subquery() {
+    with_engine("correlated-with-runs", |engine, budget| {
+        for sql in [
+            "CREATE TABLE t (a int)",
+            "INSERT INTO t VALUES (1), (2), (2)",
+            "CREATE TABLE u2 (b int)",
+            "INSERT INTO u2 VALUES (10), (20)",
+            "CREATE SEQUENCE s",
+        ] {
+            run_with(engine, budget, sql);
+        }
+        // Every reader in one run of the subquery holding the query reads
+        // one run of it; the next outer row, even with an equal value,
+        // starts a new one.
+        let cases: [(&str, &[&str]); 5] = [
+            (
+                "SELECT a, (WITH w AS MATERIALIZED (SELECT a * 0 + nextval('s') AS x) \
+                 SELECT (SELECT x FROM w) * 10 + (SELECT x FROM w)) FROM t ORDER BY 1, 2",
+                &["1|11", "2|22", "2|33"],
+            ),
+            (
+                "SELECT a, (WITH w AS MATERIALIZED (SELECT a * 0 + nextval('s') AS x) \
+                 SELECT (SELECT x FROM w) * 10 + (SELECT (SELECT x FROM w) FROM u2 LIMIT 1)) \
+                 FROM t ORDER BY 1, 2",
+                &["1|44", "2|55", "2|66"],
+            ),
+            (
+                "SELECT a, (d.p = d.q)::int FROM t, LATERAL (WITH w AS MATERIALIZED \
+                 (SELECT a + random() AS x) SELECT (SELECT x FROM w) AS p, \
+                 (SELECT x FROM w) AS q) d ORDER BY 1",
+                &["1|1", "2|1", "2|1"],
+            ),
+            (
+                "SELECT a, (WITH RECURSIVE w(x) AS (SELECT a * 0 + nextval('s') \
+                 UNION ALL SELECT x + 1 FROM w WHERE x < 8) \
+                 SELECT (SELECT min(x) FROM w) * 10 + (SELECT count(*) FROM w)) \
+                 FROM t ORDER BY 1, 2",
+                &["1|72", "2|81", "2|91"],
+            ),
+            ("SELECT nextval('s')", &["10"]),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(data_rows(&run_with(engine, budget, sql)), expected, "{sql}");
+        }
+    });
+}
+
+/// `EXPLAIN` of subqueries holding `WITH` queries that read the levels
+/// around them, at any depth: each query is described with those levels'
+/// columns. A recursive query in a subplan prints PostgreSQL's nodes; the
+/// relation names it repeats are numbered per query level.
+#[test]
+fn explain_describes_correlated_with_queries_with_their_levels() {
+    with_engine("explain-correlated-with", |engine, budget| {
+        for sql in [
+            "CREATE TABLE t (a int)",
+            "INSERT INTO t VALUES (1), (2)",
+            "CREATE TABLE u2 (b int)",
+            "INSERT INTO u2 VALUES (10), (20)",
+        ] {
+            run_with(engine, budget, sql);
+        }
+        for sql in [
+            "EXPLAIN (COSTS OFF) SELECT a, (WITH RECURSIVE w(x) AS (SELECT a \
+             UNION ALL SELECT x + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t",
+            "EXPLAIN (COSTS OFF) SELECT a, (WITH RECURSIVE w AS (SELECT a AS x \
+             UNION ALL SELECT x + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t",
+            "EXPLAIN (COSTS OFF) SELECT a, (SELECT (WITH RECURSIVE w(x) AS \
+             (SELECT a + b UNION ALL SELECT x + 1 FROM w WHERE x < 25) \
+             SELECT count(*) FROM w) FROM u2 LIMIT 1) FROM t",
+            "EXPLAIN (COSTS OFF) SELECT a FROM t WHERE EXISTS (WITH RECURSIVE w(x) AS \
+             (SELECT a UNION ALL SELECT x + 1 FROM w WHERE x < 3) SELECT 1 FROM w WHERE x = 3)",
+            "EXPLAIN (COSTS OFF, VERBOSE) SELECT a, (WITH RECURSIVE w(x) AS (SELECT a \
+             UNION ALL SELECT x + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t",
+        ] {
+            let plan = data_rows(&run_with(engine, budget, sql));
+            assert!(
+                plan.iter().any(|line| line.contains("Recursive Union"))
+                    && plan.iter().any(|line| line.contains("WorkTable Scan on w")),
+                "{sql}: {plan:?}"
+            );
+        }
+    });
+}

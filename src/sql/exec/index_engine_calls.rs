@@ -11,7 +11,9 @@
 //!
 //! A key reaches a routine through a function call, an operator or a cast,
 //! and through the bodies of the SQL functions it calls, which are followed
-//! to the routines their statements call.
+//! to the routines their statements call. An SQL function that calls
+//! `lastval()` is refused too: it reads the session's last sequence, which a
+//! key computed outside the statement that formed it does not have.
 
 use super::*;
 
@@ -105,7 +107,7 @@ pub(crate) fn require_engine_free_index_expression<
     ))
 }
 
-const ENGINE_DETAIL: &str = "pos3ql computes index keys outside statements, where PL/pgSQL and data-modifying SQL functions cannot run.";
+const ENGINE_DETAIL: &str = "pos3ql computes index keys outside statements, where PL/pgSQL functions, data-modifying SQL functions and lastval() cannot run.";
 
 /// Refuses a routine change after which an index or exclusion constraint
 /// of the current database would reach a routine needing the routine engine.
@@ -309,8 +311,8 @@ fn engine_routine(
     Ok(None)
 }
 
-/// Whether an SQL function's body writes, and queues the routines its
-/// statements call.
+/// Whether an SQL function's body writes or calls `lastval()`, and queues
+/// the routines its statements call.
 fn sql_body_needs_engine(
     routine: &crate::storage::RoutineDef,
     followed: &mut FollowedRoutines,
@@ -344,7 +346,23 @@ fn sql_body_needs_engine(
         .next_stmt()
         .map_err(|error| crate::sql::parse_error_to_sql(&error))?
     {
-        if crate::sql::query::statement_needs_engine(&statement) {
+        let query = match &statement {
+            crate::sql::ast::Stmt::Select(select)
+                if !crate::sql::query::statement_needs_engine(&statement) =>
+            {
+                crate::sql::query::RoutineQuery::Select(select)
+            }
+            crate::sql::ast::Stmt::SetQuery(query)
+                if !crate::sql::query::statement_needs_engine(&statement) =>
+            {
+                crate::sql::query::RoutineQuery::Set(query)
+            }
+            _ => return Ok(true),
+        };
+        let lastval = |name: &str, arguments: usize| {
+            arguments == 0 && matches!(name, "lastval" | "pg_catalog.lastval")
+        };
+        if crate::sql::query::query_calls_function(&query, &lastval) {
             return Ok(true);
         }
         let mut dependencies = storage.empty_stored_query_dependencies(arena)?;

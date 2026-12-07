@@ -194,14 +194,6 @@ impl RoutineInvocationState {
     }
 }
 
-/// Whether the active statement's owner fires its event triggers where its
-/// attempts stop for them.
-pub(crate) fn event_firings_armed() -> bool {
-    with_active_routine_invocations(|context| {
-        context.is_some_and(|(calls, _)| calls.events.get().armed)
-    })
-}
-
 /// The running attempt reaches `firing`: it passes a firing an earlier
 /// attempt completed, and otherwise stops with the firing pending.
 pub(crate) fn reach_event_firing(firing: EventFiring) -> Result<FiringReached, SqlError> {

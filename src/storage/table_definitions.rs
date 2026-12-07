@@ -597,6 +597,54 @@ impl DefinitionVersions {
             .map(|head| self.read(head.tail as usize).version.clone())
     }
 
+    /// For each of the `columns` of `transaction`'s newest definition, the
+    /// committed column whose value every row keeps in it through the
+    /// transaction's definitions, or `u16::MAX` for a column a rewrite
+    /// computed again or a definition added.
+    pub(super) fn kept_value_sources(
+        &self,
+        state: &DefinitionState,
+        transaction: u32,
+        columns: usize,
+    ) -> Result<[u16; MAX_COLUMNS], SqlError> {
+        let mut sources = [u16::MAX; MAX_COLUMNS];
+        for (column, source) in sources.iter_mut().enumerate().take(columns) {
+            *source = column as u16;
+        }
+        let mut tail = state.pending.map(|head| head.tail);
+        while let Some(slot) = tail {
+            let entry = self.read(slot as usize);
+            if entry.version.txid != transaction {
+                return Err(sql_err!(
+                    sqlstate::SERIALIZATION_FAILURE,
+                    "table definitions belong to another transaction"
+                ));
+            }
+            let kept = match entry.version.row_rewrite {
+                super::RowRewrite::Preserved => None,
+                super::RowRewrite::Rewritten { kept_values } => Some(kept_values),
+            };
+            for source in &mut sources[..columns] {
+                if *source == u16::MAX {
+                    continue;
+                }
+                let current = usize::from(*source);
+                *source = if kept.is_some_and(|kept| !kept.contains(current)) {
+                    u16::MAX
+                } else {
+                    entry
+                        .version
+                        .transition
+                        .iter()
+                        .position(|&next| usize::from(next) == current)
+                        .map_or(u16::MAX, |preceding| preceding as u16)
+                };
+            }
+            tail = entry.previous;
+        }
+        Ok(sources)
+    }
+
     pub(super) fn try_for_each_locked(
         &self,
         state: &DefinitionState,
@@ -1047,6 +1095,7 @@ mod tests {
             transition: crate::mem::lease_pool::SharedSlice::EMPTY,
             column_mapping: crate::mem::lease_pool::SharedSlice::EMPTY,
             rewrites_rows: false,
+            row_rewrite: crate::storage::RowRewrite::Preserved,
             class_tuple_private: true,
         }
     }
@@ -1091,7 +1140,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     changed,
                     &mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();

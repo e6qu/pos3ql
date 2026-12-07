@@ -186,7 +186,7 @@ pub(crate) struct TriggerEventQueue {
 // the OLD and NEW row images.
 const FIRED_AT: u64 = 4;
 const FIXED_HEADER: usize = 20;
-const MAX_HEADER: usize = FIXED_HEADER + 1 + 4 + 2 + 1 + 63 + 8 + ColumnSet::ENCODED_BYTES + 8;
+const MAX_HEADER: usize = FIXED_HEADER + 1 + 4 + 2 + 1 + 63 + 8 + 4 + ColumnSet::ENCODED_BYTES + 8;
 const FLAG_OLD: u8 = 1;
 const FLAG_NEW: u8 = 2;
 const FLAG_COLUMNS: u8 = 4;
@@ -722,10 +722,14 @@ fn encode_header(
             encode_identity(identity, header, &mut at)?;
         }
         DeferredTriggerKind::KeyCheck {
-            identity, rowid, ..
+            identity,
+            rowid,
+            written,
+            ..
         } => {
             encode_identity(identity, header, &mut at)?;
             put(header, &mut at, &rowid.to_le_bytes())?;
+            put(header, &mut at, &written.to_le_bytes())?;
         }
     }
     if columns {
@@ -776,6 +780,7 @@ fn decode_header(id: u64, header: &[u8]) -> Result<(DeferredTriggerEvent, u32, b
         KIND_FOREIGN_KEY => {
             let identity = decode_identity(header, &mut at)?;
             let rowid = u64::from_le_bytes(take(header, &mut at, 8)?.try_into().expect("eight"));
+            let written = u32::from_le_bytes(take(header, &mut at, 4)?.try_into().expect("four"));
             DeferredTriggerKind::KeyCheck {
                 identity,
                 check: KeyCheck::from_code(check).ok_or_else(corrupt)?,
@@ -783,6 +788,7 @@ fn decode_header(id: u64, header: &[u8]) -> Result<(DeferredTriggerEvent, u32, b
                 trigger_depth,
                 command,
                 rowid,
+                written,
             }
         }
         _ => return Err(corrupt()),

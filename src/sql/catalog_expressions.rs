@@ -577,6 +577,7 @@ pub(super) fn deparse<'a>(
                             sublinks: None,
                             references: None,
                             folded: false,
+                            order_targets: None,
                             bare: None,
                         },
                         element,
@@ -619,6 +620,7 @@ pub(super) fn deparse<'a>(
             sublinks: None,
             references: None,
             folded: false,
+            order_targets: None,
             bare: None,
         };
         let destination = match destination {

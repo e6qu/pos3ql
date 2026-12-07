@@ -3631,6 +3631,13 @@ pub(crate) struct DeferredCteQuery<'a> {
     /// The query calls a volatile function, so running it again to reach
     /// rows past an earlier run would evaluate its first rows twice.
     pub volatile: bool,
+    /// The query calls a user-defined routine, whose body running again
+    /// for rows already returned would repeat its notices.
+    pub calls_routines: bool,
+    /// The query was analysed with names around its statement (a routine's
+    /// variables, or the query levels of a subquery planned on its own),
+    /// which only a run pushing rows to its reader can read.
+    pub enclosed: bool,
     /// The query reads columns of the query levels around the subquery
     /// whose `WITH` clause holds it, as PostgreSQL's CTE plan takes their
     /// values as parameters: it runs with its reader's enclosing row, and
@@ -3649,6 +3656,13 @@ impl<'a> DeferredCteQuery<'a> {
     /// level holding the `WITH` clause.
     pub(crate) fn shadowed(&self) -> &'a [ShadowedReference<'a>] {
         self.shadowing.map_or(&[], |shadowing| shadowing.shadowed)
+    }
+
+    /// The identity of the subquery whose runs each run a correlated query
+    /// once, shared by its readers there.
+    pub(crate) fn holder(&self) -> Option<u64> {
+        self.shadowing
+            .and_then(|shadowing| shadowing.enclosing.holder())
     }
 }
 

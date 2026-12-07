@@ -5933,7 +5933,7 @@ impl<'a> Parser<'a> {
         let mut columns = ArenaList::new(self.arena);
         loop {
             let start = self.peek_at;
-            let mut expression = self.expression(0)?;
+            let mut expression = self.index_element_key()?;
             let mut source = self.text[start..self.peek_at].trim_end();
             let mut expression_collation = None;
             while let Expr::Collate {
@@ -9317,6 +9317,27 @@ impl<'a> Parser<'a> {
             predicate,
             predicate_text,
             timing,
+        })
+    }
+
+    /// The key of PostgreSQL's `index_elem` in `CREATE INDEX`: a column, a
+    /// function call (`func_expr_windowless`) or a parenthesized expression;
+    /// any other expression is a syntax error (`(a + 0)` needs parentheses).
+    fn index_element_key(&mut self) -> Result<&'a Expr<'a>, ParseError> {
+        if self.peeked == Tok::Op("(") {
+            return self.prefix();
+        }
+        if matches!(self.lookahead(1)?, Tok::Op("(" | ".")) {
+            let expression = self.prefix()?;
+            if !matches!(expression, Expr::Call { .. } | Expr::Cast { .. }) {
+                return Err(self.syntax_error_here());
+            }
+            return Ok(expression);
+        }
+        let name = self.col_ident("index column")?;
+        self.arena_expr(Expr::Column {
+            qualifier: None,
+            name,
         })
     }
 

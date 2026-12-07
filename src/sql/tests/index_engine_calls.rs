@@ -18,8 +18,8 @@ fn outcome(engine: &mut Engine, budget: &mut Budget, sql: &str) -> Option<(Strin
                 assert_eq!(
                     detail.as_deref(),
                     Some(
-                        "pos3ql computes index keys outside statements, where PL/pgSQL and \
-                     data-modifying SQL functions cannot run."
+                        "pos3ql computes index keys outside statements, where PL/pgSQL \
+                         functions, data-modifying SQL functions and lastval() cannot run."
                     ),
                     "{sql}"
                 );
@@ -46,6 +46,12 @@ fn index_keys_that_need_the_routine_engine_are_refused() {
         "CREATE FUNCTION kop(a int, b int) RETURNS bool LANGUAGE plpgsql IMMUTABLE \
          AS $$ BEGIN RETURN a = b; END $$",
         "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = kop)",
+        "CREATE SEQUENCE seq",
+        "SELECT nextval('seq')",
+        "CREATE FUNCTION lv(i int) RETURNS int LANGUAGE sql IMMUTABLE \
+         AS 'SELECT $1 + 0 * lastval()::int'",
+        "CREATE FUNCTION nv(i int) RETURNS int LANGUAGE sql IMMUTABLE \
+         AS 'SELECT $1 + 0 * nextval(''public.seq'')::int'",
     ] {
         assert_eq!(outcome(&mut engine, &mut budget, sql), None, "{sql}");
     }
@@ -77,6 +83,19 @@ fn index_keys_that_need_the_routine_engine_are_refused() {
             "CREATE INDEX ON t (w(a))",
             refused("expression", "w(integer)"),
         ),
+        // lastval() reads the session's last sequence, which a key computed
+        // outside its statement does not have; nextval() is computed again
+        // without effects.
+        (
+            "CREATE INDEX ON t (lv(a))",
+            refused("expression", "lv(integer)"),
+        ),
+        (
+            "CREATE INDEX ON t (a) WHERE lv(b) > 0",
+            refused("predicate", "lv(integer)"),
+        ),
+        ("CREATE INDEX tn ON t (nv(a))", None),
+        ("DROP INDEX tn", None),
         // Exclusion constraints alike, in CREATE TABLE and ALTER TABLE.
         (
             "CREATE TABLE e (a int, EXCLUDE USING btree (k(a) WITH =))",

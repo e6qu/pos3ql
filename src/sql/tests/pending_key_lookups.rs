@@ -304,3 +304,193 @@ fn nondeterministic_collations_are_rejected() {
         false,
     );
 }
+
+fn key_table_walks() -> u64 {
+    crate::sql::exec::constraints::KEY_TABLE_WALKS.with(core::cell::Cell::get)
+}
+
+const BOUND_KEY_TABLES: &str = "CREATE TABLE ex_expr(a int, b int, \
+     EXCLUDE USING btree ((a % 1000) WITH =) WHERE (b > 0)); \
+     CREATE TABLE ex_range(r int, lo int, hi int, \
+     EXCLUDE USING gist (int4range(r, r, '[]') WITH =, int4range(lo, hi) WITH &&) \
+     WHERE (r > 0)); \
+     CREATE TABLE nnd(a int, b int, c int, UNIQUE NULLS NOT DISTINCT (a, b)); \
+     CREATE UNIQUE INDEX nnd_cb ON nnd ((c % 2000), b) NULLS NOT DISTINCT WHERE a > 0; \
+     CREATE TABLE deferred(a int, b int, \
+     CONSTRAINT deferred_x EXCLUDE USING btree ((a % 100) WITH =) DEFERRABLE INITIALLY DEFERRED, \
+     CONSTRAINT deferred_u UNIQUE NULLS NOT DISTINCT (b) DEFERRABLE INITIALLY DEFERRED)";
+
+/// Exclusion constraints over expressions or with a predicate, and NULL keys
+/// of `NULLS NOT DISTINCT` unique keys, are held by value bindings: a write
+/// compares only the rows that may share its key and never reads the whole
+/// table, so a bulk insert checks in linear time.
+#[test]
+fn evaluated_exclusion_and_null_keys_probe_bindings() {
+    let config = test_config("bound-key-probes");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(&mut engine, BOUND_KEY_TABLES, false);
+    let walks = key_table_walks();
+    let mut compared = [0; 2];
+    for (position, (first, last)) in [(1, 400), (401, 1200)].into_iter().enumerate() {
+        let before = candidates_compared();
+        for insert in [
+            "INSERT INTO ex_expr SELECT g, g % 3 - 1",
+            "INSERT INTO ex_range SELECT g / 4, g * 10, g * 10 + 5",
+            "INSERT INTO nnd SELECT g, CASE WHEN g % 2 = 0 THEN g END, g",
+        ] {
+            session.success(
+                &mut engine,
+                &format!("{insert} FROM generate_series({first}, {last}) g"),
+                false,
+            );
+        }
+        compared[position] = candidates_compared() - before;
+    }
+    assert_eq!(key_table_walks(), walks);
+    assert!(compared[1] <= 2 * compared[0] + 64, "{compared:?}");
+    let mut run = |sql: &str, expected: &[&str]| {
+        let output = session.execute(&mut engine, sql, false);
+        assert_eq!(error_sqlstates(&output), expected, "{sql}");
+    };
+    // Committed keys, rows outside a predicate, and one statement's rows.
+    run("INSERT INTO ex_expr VALUES (1001, 1)", &["23P01"]);
+    run("INSERT INTO ex_expr VALUES (1003, 1)", &[]);
+    run("INSERT INTO ex_expr VALUES (2003, 0)", &[]);
+    run(
+        "INSERT INTO ex_expr VALUES (1999, 1), (2999, 1)",
+        &["23P01"],
+    );
+    run("INSERT INTO ex_range VALUES (1, 42, 43)", &["23P01"]);
+    run("INSERT INTO ex_range VALUES (0, 15, 18)", &[]);
+    run(
+        "INSERT INTO ex_range VALUES (6, 1, 2), (6, 1, 3)",
+        &["23P01"],
+    );
+    run("INSERT INTO nnd VALUES (1, NULL, 5001)", &["23505"]);
+    run("INSERT INTO nnd VALUES (5001, NULL, 201)", &["23505"]);
+    run("INSERT INTO nnd VALUES (-1, NULL, 201)", &[]);
+    run(
+        "INSERT INTO nnd VALUES (NULL, NULL, 7001), (NULL, NULL, 7002)",
+        &["23505"],
+    );
+    // Arbiters.
+    run(
+        "INSERT INTO ex_expr VALUES (1002, 2) ON CONFLICT DO NOTHING; \
+         INSERT INTO nnd VALUES (3, NULL, 9003) ON CONFLICT (a, b) DO UPDATE SET c = 1903; \
+         INSERT INTO nnd VALUES (9005, NULL, 1005) ON CONFLICT ((c % 2000), b) WHERE a > 0 \
+         DO UPDATE SET c = 1905",
+        &[],
+    );
+    assert_eq!(key_table_walks(), walks);
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "SELECT count(*) FROM ex_expr WHERE a = 1002 AND b = 2; \
+             SELECT a, c FROM nnd WHERE a IN (3, 1005, 9005) ORDER BY a",
+            false
+        )),
+        ["0", "3|1903", "1005|1905"]
+    );
+}
+
+/// The bindings of evaluated exclusion keys and `NULLS NOT DISTINCT` NULL
+/// keys survive a restart, a checkpoint and a cold read from object storage,
+/// deferred keys are checked at commit, and none of it reads the whole table.
+#[test]
+fn bound_keys_survive_restart_checkpoint_and_cold_reads() {
+    // (object storage, checkpoint, cold read)
+    for (stored, checkpoint, cold) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let name = format!("bound-key-recovery-{stored}-{checkpoint}-{cold}");
+        let mut config = test_config(&name);
+        config.object_store_on = stored;
+        config.object_store_sim = stored;
+        config.wal_upload = stored;
+        config.wal_upload_sync = stored;
+        config.object_store_bucket = format!("{name}-{}", std::process::id());
+        if stored {
+            crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+        }
+        let mut budget = test_engine_budget(&config, 1 << 29);
+        let mut engine = Engine::new(&config, &mut budget).unwrap();
+        let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+        session.success(&mut engine, BOUND_KEY_TABLES, false);
+        session.success(
+            &mut engine,
+            "INSERT INTO ex_expr SELECT g, g % 3 - 1 FROM generate_series(1, 300) g; \
+             INSERT INTO ex_range SELECT g / 4, g * 10, g * 10 + 5 \
+             FROM generate_series(1, 300) g; \
+             INSERT INTO nnd SELECT g, CASE WHEN g % 2 = 0 THEN g END, g \
+             FROM generate_series(1, 300) g; \
+             INSERT INTO deferred VALUES (1, NULL), (2, 2)",
+            false,
+        );
+        if checkpoint {
+            assert!(engine.checkpoint().unwrap());
+        }
+        if stored {
+            engine.commit_wal().unwrap();
+        }
+        drop(session);
+        drop(engine);
+        if cold {
+            std::fs::remove_dir_all(&config.data_dir).unwrap();
+        }
+        let mut budget = test_engine_budget(&config, 1 << 29);
+        let mut engine = Engine::new(&config, &mut budget).unwrap();
+        let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+        let walks = key_table_walks();
+        let mut run = |sql: &str, expected: &[&str]| {
+            let output = session.execute(&mut engine, sql, false);
+            assert_eq!(error_sqlstates(&output), expected, "{name}: {sql}");
+        };
+        run("INSERT INTO ex_expr VALUES (1002, 1)", &["23P01"]);
+        run("INSERT INTO ex_expr VALUES (1003, 1)", &[]);
+        run("INSERT INTO ex_range VALUES (1, 42, 43)", &["23P01"]);
+        run("INSERT INTO ex_range VALUES (0, 15, 18)", &[]);
+        run("INSERT INTO nnd VALUES (1, NULL, 5001)", &["23505"]);
+        run("INSERT INTO nnd VALUES (5001, NULL, 201)", &["23505"]);
+        run(
+            "INSERT INTO nnd VALUES (3, NULL, 9003) ON CONFLICT (a, b) DO UPDATE SET c = 1903",
+            &[],
+        );
+        // A deferred key is checked at commit; a later write that
+        // replaced the conflicting row version leaves nothing to check.
+        run(
+            "BEGIN; INSERT INTO deferred VALUES (101, 3), (3, NULL); \
+             UPDATE deferred SET a = 4 WHERE a = 101; \
+             UPDATE deferred SET b = 5 WHERE a = 3; COMMIT",
+            &[],
+        );
+        run(
+            "BEGIN; INSERT INTO deferred VALUES (102, 6); COMMIT",
+            &["23P01"],
+        );
+        run(
+            "BEGIN; INSERT INTO deferred VALUES (6, NULL); COMMIT",
+            &["23505"],
+        );
+        assert_eq!(key_table_walks(), walks, "{name}");
+        assert_eq!(
+            data_rows(&session.success(
+                &mut engine,
+                "SELECT c FROM nnd WHERE a = 3; SELECT count(*) FROM deferred",
+                false
+            )),
+            ["1903", "4"],
+            "{name}"
+        );
+        drop(session);
+        drop(engine);
+        if stored {
+            crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+        }
+        std::fs::remove_dir_all(&config.data_dir).unwrap();
+    }
+}

@@ -56,7 +56,9 @@ fn table_name_publication_remaps_index_keys_and_includes_before_rebinding() {
                     storage.select_table_definition(table, 7).0,
                     definition.clone(),
                     &mapping,
-                    true,
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    },
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -71,7 +73,9 @@ fn table_name_publication_remaps_index_keys_and_includes_before_rebinding() {
                     storage.select_table_definition(table, 7).0,
                     definition,
                     &mapping,
-                    true,
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    },
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -220,7 +224,7 @@ fn table_name_lookup_tracks_create_rename_rollback_and_drop_visibility() {
                 storage.select_table_definition(created, 7).0,
                 updated.clone(),
                 &[None; MAX_COLUMNS],
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -230,7 +234,7 @@ fn table_name_lookup_tracks_create_rename_rollback_and_drop_visibility() {
                 storage.select_table_definition(created, 7).0,
                 updated,
                 &[None; MAX_COLUMNS],
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -284,7 +288,7 @@ fn table_name_lookup_tracks_create_rename_rollback_and_drop_visibility() {
                 storage.select_table_definition(target, 9).0,
                 committed,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();

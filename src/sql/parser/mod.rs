@@ -62,11 +62,10 @@ fn alter_pass(action: &AlterAction) -> u8 {
     match action {
         AlterAction::DropColumn { .. } | AlterAction::DropConstraint { .. } => 0,
         AlterAction::AlterColumnType { .. } => 1,
-        AlterAction::AddColumn { .. } => 2,
+        AlterAction::AddColumn { .. } => ADD_COLUMN_PASS,
         AlterAction::AddConstraint(_)
         | AlterAction::AttachIndexConstraint { .. }
-        | AlterAction::AlterConstraint { .. }
-        | AlterAction::ValidateConstraint(_) => 3,
+        | AlterAction::AlterConstraint { .. } => 3,
         AlterAction::SetDefault { .. }
         | AlterAction::DropDefault { .. }
         | AlterAction::SetNotNull { .. }
@@ -109,9 +108,13 @@ fn alter_pass(action: &AlterAction) -> u8 {
         | AlterAction::SetWithoutOids
         | AlterAction::SetTypeMembership(_) => 5,
         // `AT_PASS_MISC`, the last.
-        AlterAction::Owner(_) => 6,
+        AlterAction::Owner(_) | AlterAction::ValidateConstraint(_) => 6,
     }
 }
+
+/// The pass of `ADD COLUMN`; the constraints written on its column follow
+/// that pass.
+const ADD_COLUMN_PASS: u8 = 2;
 
 pub const MAX_ROWS: usize = 256;
 
@@ -7793,16 +7796,13 @@ impl<'a> Parser<'a> {
             ));
         }
         // Otherwise a comma-separated list of subcommands.
+        let mut column_constraints = ArenaList::new(self.arena);
         loop {
             if matches!(self.peeked, Tok::Ident("attach" | "detach" | "rename")) {
                 return Err(self.syntax_error_here());
             }
-            let mut column_constraints = ArenaList::new(self.arena);
             let action = self.alter_table_cmd(foreign, table.name, &mut column_constraints)?;
             self.push(&mut buffer, action)?;
-            for constraint in column_constraints.as_slice() {
-                self.push(&mut buffer, AlterAction::AddConstraint(*constraint))?;
-            }
             if !self.eat_op(",")? {
                 break;
             }
@@ -7821,6 +7821,20 @@ impl<'a> Parser<'a> {
                 j -= 1;
             }
         }
+        // The constraints written on added columns are queued as their
+        // columns are added, so they come before every ADD CONSTRAINT
+        // subcommand, in the columns' order.
+        let added_columns = actions
+            .iter()
+            .take_while(|action| alter_pass(action) <= ADD_COLUMN_PASS)
+            .count();
+        for constraint in column_constraints.as_slice() {
+            self.push(&mut buffer, AlterAction::AddConstraint(*constraint))?;
+        }
+        let actions = buffer
+            .as_mut_slice()
+            .map_err(|_| self.arena_full("ALTER TABLE actions exceed statement arena"))?;
+        actions[added_columns..].rotate_right(column_constraints.as_slice().len());
         Ok(Self::alter_table_statement(
             foreign,
             AlterTable {

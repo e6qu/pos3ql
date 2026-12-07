@@ -37,6 +37,9 @@ SELECT bc < 'a' FROM v;
 SELECT bc < 'a' COLLATE "POSIX" FROM v;
 SELECT * FROM v;
 SELECT * FROM agg_t;
+-- Which of several dependents PostgreSQL names follows pg_depend's physical
+-- row order, which CREATE OR REPLACE VIEW changes; keep one dependent here.
+DROP VIEW agg_t;
 -- PostgreSQL refuses to change the type of a column a view, policy or
 -- SQL-standard routine body reads.
 ALTER TABLE t ALTER COLUMN a TYPE varchar(10);

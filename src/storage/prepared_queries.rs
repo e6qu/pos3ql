@@ -540,7 +540,7 @@ mod tests {
                     target,
                     replacement,
                     &mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();

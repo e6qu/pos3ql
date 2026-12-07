@@ -34,13 +34,13 @@ impl<'a> ScanNode<'a> {
     pub(super) fn read(
         &mut self,
         state_arena: &'a Arena,
-        buffers: &mut RowCursorBuffers,
+        scratch: CursorScratch<'_>,
     ) -> Result<bool, SqlError> {
         if self.pending.is_some() {
             return Ok(true);
         }
         let mark = state_arena.mark();
-        match next_source_row(&mut self.source, state_arena, buffers, self.decoded_columns) {
+        match next_source_row(&mut self.source, state_arena, scratch, self.decoded_columns) {
             Ok(Some(row)) => {
                 self.pending = Some(PendingRow {
                     row,
@@ -146,7 +146,9 @@ pub(super) struct Pull<'c, 'a> {
     pub(super) txid: u32,
     pub(super) observed_at: i64,
     pub(super) state_arena: &'a Arena,
-    pub(super) buffers: &'c mut RowCursorBuffers,
+    /// The scan scratch: a reader's own buffers, or the storage's shared
+    /// contexts held only during each call.
+    pub(super) scratch: CursorScratch<'c>,
     pub(super) work: &'c Arena,
     pub(super) params: &'c [Datum<'c>],
     /// The statement's subquery results, run before its first row.
@@ -427,7 +429,7 @@ impl<'a> PlanTree<'a> {
                 pull.txid,
                 pull.observed_at,
                 pull.state_arena,
-                pull.buffers,
+                pull.scratch.reborrow(),
                 pull.work,
             ),
             _ => Ok(()),
@@ -530,7 +532,7 @@ fn advance<'a>(
                 });
                 return Ok(true);
             }
-            if !scan.read(pull.state_arena, pull.buffers)? {
+            if !scan.read(pull.state_arena, pull.scratch.reborrow())? {
                 *state = ReaderState::Complete;
                 if !keep_finished {
                     scan.source.close();
@@ -560,7 +562,7 @@ fn advance<'a>(
                 pull.txid,
                 pull.observed_at,
                 pull.state_arena,
-                pull.buffers,
+                pull.scratch.reborrow(),
                 pull.work,
                 pull.params,
                 pull.subqueries,
@@ -581,7 +583,7 @@ fn advance<'a>(
                 pull.storage,
                 pull.scope,
                 pull.state_arena,
-                pull.buffers,
+                pull.scratch.reborrow(),
                 pull.work,
             )?;
             if !ready {

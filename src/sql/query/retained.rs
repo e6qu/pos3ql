@@ -30,9 +30,13 @@ enum StatementUse {
     /// handing calls off on their row; it may read data-modifying `WITH`
     /// queries as they run.
     Driven,
+    /// The query of an ordinary `WITH` query its readers pull row by row
+    /// from expression evaluation, whatever its calls: it keeps no
+    /// description and reads no data-modifying `WITH` query.
+    Pulled,
 }
 use crate::storage::{
-    CursorRow, MAX_COLUMNS, RowCursor, RowCursorBuffers, SpilledRowRepresentation, rowenc,
+    CursorRow, CursorScratch, MAX_COLUMNS, RowCursor, SpilledRowRepresentation, rowenc,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,11 +345,17 @@ fn describe<'a>(
     columns: &[ColDesc<'a>],
     mode: RetainedMode,
     arena: &'a Arena,
-    responder: &mut Responder<'_>,
+    responder: Option<&mut Responder<'_>>,
 ) -> Result<Option<&'a [ColDesc<'a>]>, SqlError> {
     match mode {
         RetainedMode::Cursor => {
             responder
+                .ok_or_else(|| {
+                    sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "a cursor's reader opened without its client"
+                    )
+                })?
                 .row_description(columns)
                 .map_err(|_| description_too_large(mode))?;
             Ok(None)
@@ -1775,17 +1785,12 @@ fn start_generator_source<'a>(
 fn next_source_row<'a>(
     source: &mut RetainedSource<'a>,
     state_arena: &'a Arena,
-    buffers: &mut RowCursorBuffers,
+    scratch: CursorScratch<'_>,
     decoded_columns: Option<&[bool; MAX_COLUMNS]>,
 ) -> Result<Option<RetainedRow<'a>>, SqlError> {
     match source {
         RetainedSource::Physical(source) => source
-            .next(
-                crate::storage::CursorScratch::Reader(buffers),
-                state_arena,
-                state_arena,
-                decoded_columns,
-            )
+            .next(scratch, state_arena, state_arena, decoded_columns)
             .map(|row| row.map(RetainedRow::Physical)),
         RetainedSource::Singleton { available } => {
             Ok(core::mem::replace(available, false).then_some(RetainedRow::Singleton))
@@ -3218,7 +3223,7 @@ impl<'a> RetainedSelect<'a> {
             params,
             arena,
             planning,
-            responder,
+            Some(responder),
             RetainedMode::Cursor,
             reader_use,
             StatementUse::Handoff,
@@ -3239,7 +3244,7 @@ impl<'a> RetainedSelect<'a> {
             statement,
             params,
             arena,
-            responder,
+            Some(responder),
             StatementUse::Handoff,
         )
     }
@@ -3261,7 +3266,7 @@ impl<'a> RetainedSelect<'a> {
             statement,
             params,
             arena,
-            responder,
+            Some(responder),
             StatementUse::WriteSource,
         )
     }
@@ -3282,9 +3287,47 @@ impl<'a> RetainedSelect<'a> {
             statement,
             params,
             arena,
-            responder,
+            Some(responder),
             StatementUse::Driven,
         )
+    }
+
+    /// A reader of the query of an ordinary `WITH` query, which the query's
+    /// store pulls one row at a time as its readers read past the rows it
+    /// holds, as PostgreSQL's `CTE Scan` pulls its query's plan. It sends
+    /// nothing to the client and reads through the storage's shared scan
+    /// contexts, as the general executor running its readers does.
+    pub(crate) fn open_pulled_query(
+        storage: &Storage,
+        txid: u32,
+        statement: &'a Select<'a>,
+        params: &[Datum<'a>],
+        arena: &'a Arena,
+        planning: &Arena,
+    ) -> Result<Option<Self>, SqlError> {
+        let mut reader = RetainedSelect::open_mode(
+            storage,
+            txid,
+            statement,
+            params,
+            arena,
+            planning,
+            None,
+            RetainedMode::Statement,
+            RetainedUse::Stream,
+            StatementUse::Pulled,
+        )?;
+        if let Some(reader) = reader.as_mut() {
+            reader.discard_description();
+            reader.start_generator(storage, txid, arena, params)?;
+        }
+        Ok(reader)
+    }
+
+    /// Whether the reader sorts or groups its input itself, which reads the
+    /// whole input before its first row.
+    pub(crate) fn sorts_or_groups(&self) -> bool {
+        self.plan.sort().is_some() || self.plan.group().is_some()
     }
 
     fn open_statement_for(
@@ -3293,7 +3336,7 @@ impl<'a> RetainedSelect<'a> {
         statement: &'a Select<'a>,
         params: &[Datum<'a>],
         arena: &'a Arena,
-        responder: &mut Responder<'_>,
+        responder: Option<&mut Responder<'_>>,
         statement_use: StatementUse,
     ) -> Result<Option<Self>, SqlError> {
         // A statement plans in its own arena, which it reclaims when it
@@ -3324,7 +3367,7 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'a>],
         arena: &'a Arena,
         planning: &Arena,
-        responder: &mut Responder<'_>,
+        mut responder: Option<&mut Responder<'_>>,
         mode: RetainedMode,
         reader_use: RetainedUse,
         statement_use: StatementUse,
@@ -3421,7 +3464,10 @@ impl<'a> RetainedSelect<'a> {
                 from.joins.is_empty()
                     && from.base.sample.is_none()
                     && mode == RetainedMode::Statement
-                    && statement_use != StatementUse::WriteSource
+                    && !matches!(
+                        statement_use,
+                        StatementUse::WriteSource | StatementUse::Pulled
+                    )
             })
             .and_then(|from| from.base.cte)
             .and_then(|cte| match cte.source {
@@ -3847,7 +3893,7 @@ impl<'a> RetainedSelect<'a> {
                     params,
                     arena,
                     planning,
-                    responder,
+                    responder.as_deref_mut(),
                     RetainedMode::Branch,
                     RetainedUse::Stream,
                     StatementUse::Handoff,
@@ -3993,7 +4039,7 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'a>],
         arena: &'a Arena,
         planning: &Arena,
-        responder: &mut Responder<'_>,
+        responder: Option<&mut Responder<'_>>,
         mode: RetainedMode,
         self_sorts: bool,
         groups_itself: bool,
@@ -4346,7 +4392,7 @@ impl<'a> RetainedSelect<'a> {
         txid: u32,
         observed_at: i64,
         state_arena: &'a Arena,
-        buffers: &mut RowCursorBuffers,
+        scratch: CursorScratch<'_>,
         work: &Arena,
         params: &[Datum<'_>],
     ) -> Result<bool, SqlError> {
@@ -4391,7 +4437,7 @@ impl<'a> RetainedSelect<'a> {
             txid,
             observed_at,
             state_arena,
-            buffers,
+            scratch,
             work,
             params,
             subqueries: subqueries.as_ref(),
@@ -4446,7 +4492,7 @@ impl<'a> RetainedSelect<'a> {
             txid: pull.txid,
             observed_at: pull.observed_at,
             state_arena: pull.state_arena,
-            buffers: pull.buffers,
+            scratch: pull.scratch.reborrow(),
             work: pull.work,
             params: pull.params,
             subqueries: None,
@@ -4674,7 +4720,7 @@ impl<'a> RetainedSelect<'a> {
         txid: u32,
         observed_at: i64,
         state_arena: &'a Arena,
-        buffers: &mut RowCursorBuffers,
+        scratch: CursorScratch<'_>,
         work: &Arena,
     ) -> Result<(), SqlError> {
         self.plan.build(&mut Pull {
@@ -4683,7 +4729,7 @@ impl<'a> RetainedSelect<'a> {
             txid,
             observed_at,
             state_arena,
-            buffers,
+            scratch,
             work,
             params: &[],
             subqueries: None,
@@ -4700,7 +4746,7 @@ impl<'a> RetainedSelect<'a> {
         txid: u32,
         observed_at: i64,
         state_arena: &'a Arena,
-        buffers: &mut RowCursorBuffers,
+        scratch: CursorScratch<'_>,
         work: &'work Arena,
         params: &[Datum<'a>],
     ) -> Result<bool, SqlError>
@@ -4731,7 +4777,7 @@ impl<'a> RetainedSelect<'a> {
             txid,
             observed_at,
             state_arena,
-            buffers,
+            scratch,
             work,
             params,
         )

@@ -6,7 +6,8 @@
 //! its index keys computed again. pos3ql's own storage rewrite is broader
 //! (it re-homes rows for a dropped column too); this module decides
 //! PostgreSQL's, from the table's definition before the statement and the
-//! subcommands that reach it.
+//! subcommands that reach it, and which columns keep their values through
+//! pos3ql's, so the index bindings over them keep their keys.
 
 use super::*;
 
@@ -105,6 +106,50 @@ pub(crate) fn rewrite_reason<D: crate::storage::DefinitionBacking>(
         };
     }
     Ok(reason)
+}
+
+/// The columns of `definition` whose values every row keeps through
+/// `actions`: all but a retyped column whose values change
+/// (`ATColumnChangeRequiresRewrite`) and a stored generated column whose
+/// expression `SET EXPRESSION` replaces.
+pub(crate) fn kept_columns<D: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    txid: u32,
+    definition: &crate::storage::TableDefinition<D>,
+    actions: &[AlterAction<'_>],
+) -> crate::storage::ColumnSet {
+    let mut changed = crate::storage::ColumnSet::EMPTY;
+    for action in actions {
+        match action {
+            AlterAction::AlterColumnType {
+                column,
+                type_name,
+                type_mod,
+                using,
+                ..
+            } => {
+                if let Some(index) = definition.column_index(column)
+                    && retyped_column_reason(
+                        storage,
+                        txid,
+                        &definition.columns()[index],
+                        type_name,
+                        *type_mod,
+                        *using,
+                    ) != 0
+                {
+                    changed.insert(index);
+                }
+            }
+            AlterAction::SetGeneratedExpression { column, .. } => {
+                if let Some(index) = definition.column_index(column) {
+                    changed.insert(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    crate::storage::ColumnSet::all(definition.n_columns).difference(changed)
 }
 
 /// `ATExecAddColumn`: a column whose default cannot be stored once as the
@@ -352,73 +397,5 @@ fn typmod_change_requires_rewrite(ctype: ColType, old: i32, new: i32) -> bool {
         ) => new_scale != old_scale || new_precision < old_precision,
         (TypeMod::TemporalPrecision(old), TypeMod::TemporalPrecision(new)) => new < old,
         _ => true,
-    }
-}
-
-/// Every table PostgreSQL rewrites for `statement` and why, in the order its
-/// work queue holds them: the named table, then the descendants the
-/// subcommands recurse to (`ONLY` stops recursion). Persistence and access
-/// method changes do not recurse. Used where the statement cannot stop at
-/// each rewrite to fire the event (a statement run by a routine body).
-pub(crate) fn rewrite_targets(
-    storage: &Storage,
-    txid: u32,
-    statement: &AlterTable<'_>,
-    arena: &Arena,
-    visit: &mut dyn FnMut(usize, i32) -> Result<(), SqlError>,
-) -> Result<(), SqlError> {
-    let Some(crate::storage::ResolvedRelation::Table(root)) =
-        storage.resolve_relation(statement.table.schema, statement.table.name, txid)
-    else {
-        return Ok(());
-    };
-    let reason = rewrite_reason(
-        storage,
-        txid,
-        &storage.table_def(root, txid),
-        statement.actions,
-        arena,
-    )?;
-    if reason != 0 {
-        visit(root, reason)?;
-    }
-    if statement.only {
-        return Ok(());
-    }
-    let reachable = arena
-        .alloc_slice_with(storage.table_count(), |slot| slot == root)
-        .map_err(|_| crate::sql::query::arena_full_pub())?;
-    // Parents precede children: each pass adds the tables whose parents
-    // are reached, as the work queue appends each recursion's children.
-    loop {
-        let mut changed = false;
-        for child in 0..storage.table_count() {
-            if reachable[child] || !storage.relation_visible_to_current_session(child, txid) {
-                continue;
-            }
-            let definition = storage.table_def(child, txid);
-            let parent_reached = definition
-                .inheritance
-                .parents_ref()
-                .iter()
-                .any(|parent| reachable[usize::from(*parent)])
-                || definition
-                    .partition
-                    .attachment
-                    .is_some_and(|attachment| reachable[usize::from(attachment.parent)]);
-            if !parent_reached {
-                continue;
-            }
-            reachable[child] = true;
-            changed = true;
-            let reason = rewrite_reason(storage, txid, &definition, statement.actions, arena)?
-                & !(REWRITE_ALTER_PERSISTENCE | REWRITE_ACCESS_METHOD);
-            if reason != 0 {
-                visit(child, reason)?;
-            }
-        }
-        if !changed {
-            return Ok(());
-        }
     }
 }

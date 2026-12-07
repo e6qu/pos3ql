@@ -902,7 +902,7 @@ impl<'a> JoinState<'a> {
         txid: u32,
         observed_at: i64,
         state_arena: &'a Arena,
-        buffers: &mut RowCursorBuffers,
+        mut scratch: CursorScratch<'_>,
         work: &Arena,
         params: &[Datum<'_>],
         subqueries: Option<&crate::sql::eval::SubqueryValues<'_, '_>>,
@@ -926,7 +926,7 @@ impl<'a> JoinState<'a> {
                         txid,
                         observed_at,
                         state_arena,
-                        buffers,
+                        scratch.reborrow(),
                         work,
                     )?;
                     if pass == RightPass::Unmatched {
@@ -994,7 +994,7 @@ impl<'a> JoinState<'a> {
                     None => next_source_row(
                         &mut level.scan.source,
                         state_arena,
-                        buffers,
+                        scratch.reborrow(),
                         level.scan.decoded_columns,
                     ),
                 };
@@ -1149,7 +1149,7 @@ impl<'a> JoinState<'a> {
         txid: u32,
         observed_at: i64,
         state_arena: &'a Arena,
-        buffers: &mut RowCursorBuffers,
+        mut scratch: CursorScratch<'_>,
         work: &Arena,
     ) -> Result<(), SqlError> {
         for depth in 0..self.levels.len() {
@@ -1161,7 +1161,7 @@ impl<'a> JoinState<'a> {
                     txid,
                     observed_at,
                     state_arena,
-                    buffers,
+                    scratch.reborrow(),
                     work,
                 )?;
             }
@@ -1180,7 +1180,7 @@ impl<'a> JoinState<'a> {
         txid: u32,
         observed_at: i64,
         state_arena: &'a Arena,
-        buffers: &mut RowCursorBuffers,
+        mut scratch: CursorScratch<'_>,
         work: &Arena,
     ) -> Result<(), SqlError> {
         let level = &mut self.levels[depth];
@@ -1202,7 +1202,7 @@ impl<'a> JoinState<'a> {
             let row = next_source_row(
                 &mut level.scan.source,
                 state_arena,
-                buffers,
+                scratch.reborrow(),
                 level.scan.decoded_columns,
             );
             let row = match row {

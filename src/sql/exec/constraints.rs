@@ -15,6 +15,7 @@ use crate::sql::eval::{
     ColumnLookup, EvalHooks, SqlError, compare_datums_collated, eval_full, hash_key_catalog,
     resolved_expression_collation, sqlstate,
 };
+use crate::sql::query::index_key_calls::KeyEvaluation;
 use crate::sql::txn::TxnState;
 use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
@@ -734,61 +735,92 @@ pub(crate) fn column_domain_target(
     Ok(Some(crate::storage::TypeDefinitionTarget::Bound(reference)))
 }
 
-/// Enforces every domain-typed column's NOT NULL and CHECK constraints against a
-/// candidate row: base coercion has already happened, so this only runs the
-/// domain's own rules, binding `VALUE` to each column's value.
+/// Enforces the NOT NULL and CHECK constraints of the domains of `columns`
+/// of a row being written, in column order, binding `VALUE` to each value.
+/// PostgreSQL coerces each value it assigns to its column's domain
+/// (`CoerceToDomain`) as it forms the row, so these run before any trigger,
+/// NOT NULL or CHECK constraint of the table sees the row.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "domain checks evaluate with the statement's parameters and sequences"
+)]
 pub(crate) fn check_domain_constraints(
     storage: &Storage,
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
     values: &[Datum],
+    columns: crate::storage::ColumnSet,
     txid: u32,
     arena: &Arena,
     params: &[Datum],
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
 ) -> Result<(), SqlError> {
     for (i, col) in def.columns().iter().enumerate() {
-        if let Some(domain) = col
-            .user_type
-            .and_then(crate::storage::UserTypeName::information_schema_domain_binding)
-        {
-            match (col.ctype, values.get(i).copied().unwrap_or(Datum::Null)) {
-                (ColType::Array(element), Datum::Array { raw, .. }) => {
-                    for item in crate::sql::array::elements(raw, element) {
-                        // The element's declared length applies as it does
-                        // to a scalar of the domain.
-                        let item = crate::sql::exec::apply_typmod(
-                            item,
-                            domain.base(),
-                            domain.base_type_mod(),
-                            arena,
-                        )?;
-                        domain.validate(&item)?;
-                    }
-                }
-                (ColType::Array(_), _) => {}
-                (_, value) => domain.validate(&value)?,
-            }
-            continue;
+        if columns.contains(i) {
+            check_column_domain(
+                storage,
+                col,
+                values.get(i).copied().unwrap_or(Datum::Null),
+                txid,
+                arena,
+                params,
+                sequences,
+            )?;
         }
-        let Some(slot) = column_domain_target(storage, col, txid)? else {
-            continue;
-        };
-        let value = values.get(i).copied().unwrap_or(Datum::Null);
-        // The column was already coerced to the base representation. Reusing
-        // the catalog-aware path applies every inherited constraint as well as
-        // the leaf domain's rules.
-        let _ = coerce_domain_value(
-            storage,
-            slot,
-            value,
-            crate::sql::eval::DomainCoercion::Assignment,
-            txid,
-            arena,
-            params,
-            sequences,
-        )?;
     }
     Ok(())
+}
+
+/// Enforces the constraints of `column`'s domain, when it has one, on
+/// `value`. Base coercion has already happened; this runs only the domain's
+/// own rules.
+pub(crate) fn check_column_domain(
+    storage: &Storage,
+    column: &ColumnMeta,
+    value: Datum,
+    txid: u32,
+    arena: &Arena,
+    params: &[Datum],
+    sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+) -> Result<(), SqlError> {
+    if let Some(domain) = column
+        .user_type
+        .and_then(crate::storage::UserTypeName::information_schema_domain_binding)
+    {
+        match (column.ctype, value) {
+            (ColType::Array(element), Datum::Array { raw, .. }) => {
+                for item in crate::sql::array::elements(raw, element) {
+                    // The element's declared length applies as it does to a
+                    // scalar of the domain.
+                    let item = crate::sql::exec::apply_typmod(
+                        item,
+                        domain.base(),
+                        domain.base_type_mod(),
+                        arena,
+                    )?;
+                    domain.validate(&item)?;
+                }
+            }
+            (ColType::Array(_), _) => {}
+            (_, value) => domain.validate(&value)?,
+        }
+        return Ok(());
+    }
+    let Some(slot) = column_domain_target(storage, column, txid)? else {
+        return Ok(());
+    };
+    // Reusing the catalog-aware path applies every inherited constraint as
+    // well as the leaf domain's rules.
+    coerce_domain_value(
+        storage,
+        slot,
+        value,
+        crate::sql::eval::DomainCoercion::Assignment,
+        txid,
+        arena,
+        params,
+        sequences,
+    )
+    .map(|_| ())
 }
 
 /// 23505 for the key `columns` of `values`, with PostgreSQL's detail and
@@ -898,13 +930,131 @@ pub(crate) fn exclusion_entry_hash<'a>(
     arena: &'a Arena,
 ) -> Result<Option<u64>, SqlError> {
     if let Some(predicate) = exclusion_predicate(storage, txid, def, exclusion, arena)?
-        && !exclusion_predicate_holds(storage, txid, def, predicate, row, arena)?
+        && !exclusion_predicate_holds(
+            storage,
+            txid,
+            def,
+            predicate,
+            row,
+            KeyEvaluation::Recomputed,
+            arena,
+        )?
     {
         return Ok(None);
     }
     let scan = ExclusionScan::new(exclusion, storage, txid, def, arena)?;
-    let keys = scan.keys(storage, txid, def, row, arena)?;
+    let keys = scan.keys(storage, txid, def, row, KeyEvaluation::Recomputed, arena)?;
     scan.entry_hash(storage, txid, &keys)
+}
+
+/// The equality elements of an exclusion constraint as its own value
+/// binding holds them ([`crate::storage::BindingSource::Exclusion`]): for
+/// each, its table column, or the type its expression computes (whose
+/// column entry is 0); and the columns the elements and predicate read.
+pub(crate) struct ExclusionBindingShape {
+    pub(crate) columns: [u16; crate::storage::MAX_INDEX_COLS],
+    pub(crate) n: usize,
+    /// The key positions an expression computes.
+    pub(crate) expressions: u32,
+    pub(crate) key_types: [ColType; crate::storage::MAX_INDEX_COLS],
+    pub(crate) collations: [crate::sql::ast::Collation; crate::storage::MAX_INDEX_COLS],
+    pub(crate) dependencies: crate::storage::ColumnSet,
+}
+
+/// The binding shape of `exclusion`, a constraint of `def`, or `None`
+/// without an equality element: every row would share one key.
+pub(crate) fn exclusion_binding_shape(
+    storage: &Storage,
+    txid: u32,
+    def: &crate::storage::TableDef,
+    exclusion: &crate::storage::ExclusionConstraint,
+    arena: &Arena,
+) -> Result<Option<ExclusionBindingShape>, SqlError> {
+    let scan = ExclusionScan::new(exclusion, storage, txid, def, arena)?;
+    let mut shape = ExclusionBindingShape {
+        columns: [0; crate::storage::MAX_INDEX_COLS],
+        n: 0,
+        expressions: 0,
+        key_types: [ColType::Bool; crate::storage::MAX_INDEX_COLS],
+        collations: [crate::sql::ast::Collation::None; crate::storage::MAX_INDEX_COLS],
+        dependencies: crate::storage::ColumnSet::EMPTY,
+    };
+    for (position, operator) in exclusion.operators().iter().enumerate() {
+        if operator.binary() != Some(crate::sql::ast::BinaryOp::Eq) {
+            continue;
+        }
+        let at = shape.n;
+        match scan.expressions[position] {
+            None => {
+                let column = scan.columns[position];
+                shape.columns[at] = column;
+                shape.key_types[at] = def.columns()[usize::from(column)].ctype;
+                shape.dependencies.insert(usize::from(column));
+            }
+            Some(expression) => {
+                shape.expressions |= 1 << at;
+                shape.dependencies |= super::check_referenced_columns(expression, def)?;
+                let (type_oid, _) =
+                    super::infer_type_catalog(expression, Some(def), storage, txid, arena)?;
+                shape.key_types[at] = storage
+                    .routine_result_for_oid(type_oid, txid)
+                    .map(|result| result.ctype)
+                    .ok_or_else(|| {
+                        sql_err!(
+                            sqlstate::UNDEFINED_OBJECT,
+                            "exclusion element data type does not exist"
+                        )
+                    })?;
+            }
+        }
+        shape.collations[at] = scan.collations[position];
+        shape.n += 1;
+    }
+    if shape.n == 0 {
+        return Ok(None);
+    }
+    if let Some(predicate) = exclusion_predicate(storage, txid, def, exclusion, arena)? {
+        shape.dependencies |= super::check_referenced_columns(predicate, def)?;
+    }
+    Ok(Some(shape))
+}
+
+/// The key `row` has in the value binding of exclusion constraint
+/// `exclusion` of `def`: its equality elements, whose hash
+/// [`ExclusionScan::entry_hash`] probes, or `None` when the constraint's
+/// predicate excludes the row. PostgreSQL formed these with the row.
+pub(crate) fn exclusion_binding_key<'a>(
+    storage: &Storage,
+    txid: u32,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    exclusion: &crate::storage::ExclusionConstraint,
+    row: &[Datum<'a>],
+    arena: &'a Arena,
+) -> Result<Option<[Datum<'a>; crate::storage::MAX_INDEX_COLS]>, SqlError> {
+    if let Some(predicate) = exclusion_predicate(storage, txid, def, exclusion, arena)?
+        && !exclusion_predicate_holds(
+            storage,
+            txid,
+            def,
+            predicate,
+            row,
+            KeyEvaluation::Recomputed,
+            arena,
+        )?
+    {
+        return Ok(None);
+    }
+    let scan = ExclusionScan::new(exclusion, storage, txid, def, arena)?;
+    let elements = scan.keys(storage, txid, def, row, KeyEvaluation::Recomputed, arena)?;
+    let mut key = [Datum::Null; crate::storage::MAX_INDEX_COLS];
+    let mut n = 0;
+    for (position, operator) in exclusion.operators().iter().enumerate() {
+        if operator.binary() == Some(crate::sql::ast::BinaryOp::Eq) {
+            key[n] = elements[position];
+            n += 1;
+        }
+    }
+    Ok(Some(key))
 }
 
 /// Whether an exclusion constraint's `predicate` selects `row`.
@@ -914,6 +1064,7 @@ pub(crate) fn exclusion_predicate_holds(
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
     predicate: &Expr,
     row: &[Datum],
+    evaluation: KeyEvaluation,
     arena: &Arena,
 ) -> Result<bool, SqlError> {
     let catalog = crate::sql::query::storage_catalog(storage, arena, txid);
@@ -928,7 +1079,7 @@ pub(crate) fn exclusion_predicate_holds(
         alias: None,
     };
     Ok(matches!(
-        crate::sql::query::index_key_calls::evaluating_key(|| eval_full(
+        crate::sql::query::index_key_calls::evaluating_key(evaluation, || eval_full(
             predicate,
             arena,
             &[],
@@ -1057,6 +1208,7 @@ impl<'e, 'a> ExclusionScan<'e, 'a> {
         txid: u32,
         def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
         row: &[Datum<'a>],
+        evaluation: KeyEvaluation,
         arena: &'a Arena,
     ) -> Result<ExclusionKeys<'a>, SqlError> {
         let n = self.exclusion.len();
@@ -1067,6 +1219,7 @@ impl<'e, 'a> ExclusionScan<'e, 'a> {
             row,
             &self.columns[..n],
             &self.expressions[..n],
+            evaluation,
             arena,
         )
     }
@@ -1476,6 +1629,7 @@ pub(crate) fn index_key_collations(
     Ok(collations)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn index_key_values<'a>(
     storage: &Storage,
     txid: u32,
@@ -1483,6 +1637,7 @@ pub(crate) fn index_key_values<'a>(
     row: &[Datum<'a>],
     columns: &[u16],
     expressions: &[Option<&'a Expr<'a>>],
+    evaluation: KeyEvaluation,
     arena: &'a Arena,
 ) -> Result<[Datum<'a>; crate::storage::MAX_INDEX_COLS], SqlError> {
     let mut keys = [Datum::Null; crate::storage::MAX_INDEX_COLS];
@@ -1494,7 +1649,7 @@ pub(crate) fn index_key_values<'a>(
     for (position, expression) in expressions.iter().enumerate() {
         keys[position] = match expression {
             Some(expression) => {
-                crate::sql::query::index_key_calls::evaluating_key(|| {
+                crate::sql::query::index_key_calls::evaluating_key(evaluation, || {
                     eval_full(
                         expression,
                         arena,
@@ -1588,11 +1743,20 @@ thread_local! {
     /// with a written row.
     pub(crate) static KEY_CANDIDATES_COMPARED: core::cell::Cell<u64> =
         const { core::cell::Cell::new(0) };
+    /// Key checks that read the whole table because no value binding named
+    /// the rows that may hold the key.
+    pub(crate) static KEY_TABLE_WALKS: core::cell::Cell<u64> =
+        const { core::cell::Cell::new(0) };
 }
 
 fn count_key_candidate() {
     #[cfg(test)]
     KEY_CANDIDATES_COMPARED.with(|compared| compared.set(compared.get() + 1));
+}
+
+fn count_key_table_walk() {
+    #[cfg(test)]
+    KEY_TABLE_WALKS.with(|walks| walks.set(walks.get() + 1));
 }
 
 /// `row`'s entry under unique index `index` of `def`, as the index's value
@@ -1616,7 +1780,15 @@ pub(crate) fn unique_index_entry_hash<'a>(
             txid,
             arena,
         )?;
-        if !index_predicate_matches(storage, txid, def, row, predicate, arena)? {
+        if !index_predicate_matches(
+            storage,
+            txid,
+            def,
+            row,
+            predicate,
+            KeyEvaluation::Recomputed,
+            arena,
+        )? {
             return Ok(None);
         }
     }
@@ -1640,6 +1812,7 @@ pub(crate) fn unique_index_entry_hash<'a>(
         row,
         &index.columns[..index.n_cols],
         &expressions[..index.n_cols],
+        KeyEvaluation::Recomputed,
         arena,
     )?;
     index_entry_key_hash(storage, txid, index, &keys[..index.n_cols])
@@ -1828,6 +2001,34 @@ impl<'i, 'a> EvaluatedIndexKey<'i, 'a> {
         &self.expressions[..self.index.n_cols]
     }
 
+    /// Forms the key of `row`, a row the index holds, as PostgreSQL forms
+    /// the key of each row its index scan finds holding a probed key
+    /// (`check_exclusion_or_unique_constraint`); the key is not kept.
+    pub(crate) fn form_held_key(
+        &self,
+        storage: &Storage,
+        txid: u32,
+        def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+        row: &[Datum],
+        arena: &Arena,
+    ) -> Result<(), SqlError> {
+        let mark = arena.mark();
+        let formed = index_key_values(
+            storage,
+            txid,
+            def,
+            row,
+            self.columns(),
+            self.expressions(),
+            KeyEvaluation::Formed,
+            arena,
+        )
+        .map(drop);
+        // SAFETY: the formed key is dropped unread.
+        unsafe { arena.rewind_to(mark) };
+        formed
+    }
+
     /// `row`'s key, its predicate tested first as PostgreSQL's executor
     /// tests it: `None` when the row is outside the predicate.
     pub(crate) fn row_key(
@@ -1836,10 +2037,11 @@ impl<'i, 'a> EvaluatedIndexKey<'i, 'a> {
         txid: u32,
         def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
         row: &[Datum<'a>],
+        evaluation: KeyEvaluation,
         arena: &'a Arena,
     ) -> Result<Option<[Datum<'a>; crate::storage::MAX_INDEX_COLS]>, SqlError> {
         if let Some(predicate) = self.predicate
-            && !index_predicate_matches(storage, txid, def, row, predicate, arena)?
+            && !index_predicate_matches(storage, txid, def, row, predicate, evaluation, arena)?
         {
             return Ok(None);
         }
@@ -1850,6 +2052,7 @@ impl<'i, 'a> EvaluatedIndexKey<'i, 'a> {
             row,
             self.columns(),
             self.expressions(),
+            evaluation,
             arena,
         )
         .map(Some)
@@ -1911,7 +2114,15 @@ impl KeyProbe<'_, '_, '_> {
                 count_key_candidate();
                 if outside_index
                     && let Some(predicate) = key.predicate
-                    && !index_predicate_matches(storage, txid, def, other, predicate, arena)?
+                    && !index_predicate_matches(
+                        storage,
+                        txid,
+                        def,
+                        other,
+                        predicate,
+                        KeyEvaluation::Recomputed,
+                        arena,
+                    )?
                 {
                     return Ok(false);
                 }
@@ -1923,6 +2134,7 @@ impl KeyProbe<'_, '_, '_> {
                     other,
                     key.columns(),
                     key.expressions(),
+                    KeyEvaluation::Recomputed,
                     arena,
                 )?;
                 index_key_values_equal(
@@ -2015,8 +2227,9 @@ pub(crate) fn for_each_key_holder(
     // A rewrite made every row this transaction's own: the pending pass
     // reads them all.
     if !(pending_definition && storage.pending_table_rows_rewritten(table_index, txid)) {
-        // A binding omits NULL keys and holds the committed table shape.
-        let binding = if pending_definition || has_null {
+        // A binding holds the committed table shape, and keys with a NULL
+        // element only when a `NULLS NOT DISTINCT` key it serves needs them.
+        let binding = if pending_definition {
             None
         } else {
             match probe {
@@ -2026,6 +2239,11 @@ pub(crate) fn for_each_key_holder(
                     storage.value_binding_for_index(table_index, key.index.created_at)
                 }
             }
+            .filter(|&binding| {
+                !has_null
+                    || (nulls_not_distinct
+                        && storage.value_binding_holds_null_keys(table_index, binding))
+            })
         };
         let mut flow = ControlFlow::Continue(());
         let served = match binding {
@@ -2069,6 +2287,7 @@ pub(crate) fn for_each_key_holder(
             None => false,
         };
         if !served {
+            count_key_table_walk();
             storage.validation_read().for_each_row_state(
                 storage,
                 table_index,
@@ -2136,7 +2355,9 @@ fn enforce_expression_index_uniqueness<'a>(
     // The check and the publication of the checked row are one step for
     // other writers of this table.
     storage.claim_table_keys(table_index)?;
-    let Some(keys) = key.row_key(storage, txid, def, values, arena)? else {
+    // The row's write formed the key (`IndexKeyOrder`) before this check.
+    let Some(keys) = key.row_key(storage, txid, def, values, KeyEvaluation::Recomputed, arena)?
+    else {
         return Ok(());
     };
     let n = key.index.n_cols;
@@ -2285,6 +2506,7 @@ pub(crate) fn index_predicate_matches(
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
     values: &[Datum],
     predicate: &Expr,
+    evaluation: KeyEvaluation,
     arena: &Arena,
 ) -> Result<bool, SqlError> {
     let catalog = crate::sql::query::storage_catalog(storage, arena, txid);
@@ -2292,7 +2514,7 @@ pub(crate) fn index_predicate_matches(
         catalog: Some(&catalog),
         ..crate::sql::eval::NO_HOOKS
     };
-    let matched = crate::sql::query::index_key_calls::evaluating_key(|| {
+    let matched = crate::sql::query::index_key_calls::evaluating_key(evaluation, || {
         eval_full(
             predicate,
             arena,
@@ -2399,6 +2621,7 @@ impl IndexKeyOrder {
                 values,
                 IndexSizes::Index(oid),
                 HeapTuple::New,
+                IndexRowEvaluation::Each(KeyEvaluation::Formed),
                 txid,
                 arena,
             )?;
@@ -2527,6 +2750,12 @@ fn check_row_keys(
                 return Ok(());
             }
             let identity = transaction.constraint_identity(constraint_table as u32, name);
+            // The recheck is of the row version this command wrote.
+            let written = storage
+                .row_state(table_index, rowid)?
+                .and_then(|state| state.pending_last())
+                .filter(|pending| pending.txid == transaction.txid)
+                .map_or(transaction.command_id(), |pending| pending.cid);
             return transaction.pend_key_check_event(
                 table_index as u16,
                 key_recheck_trigger_name(def, name)?,
@@ -2539,6 +2768,7 @@ fn check_row_keys(
                     crate::sql::ast::TriggerEvents::INSERT
                 },
                 rowid,
+                written,
                 None,
             );
         }
@@ -2865,32 +3095,49 @@ fn check_btree_item_size(
     ))
 }
 
+/// How a pass over rows evaluates each index's predicate and keys.
+#[derive(Clone, Copy)]
+pub(crate) enum IndexRowEvaluation {
+    /// Every predicate and key, as the `KeyEvaluation` says.
+    Each(KeyEvaluation),
+    /// The validation after a concurrent build (PostgreSQL's
+    /// `validate_index`) inserts only the rows the index lacks: it tests the
+    /// predicate of each row the build left out again, and forms no key of
+    /// a row the build indexed.
+    Validation,
+}
+
 /// Validates every persistent tuple shape visible on a table, including
 /// non-unique named indexes (which uniqueness-only enforcement does not walk),
 /// or only the index whose OID is `only`, which an index build forms.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_index_tuple_sizes(
     storage: &Storage,
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
     values: &[Datum],
     only: IndexSizes,
     heap: HeapTuple,
+    evaluation: IndexRowEvaluation,
     txid: u32,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let mark = arena.mark();
-    let result = check_index_tuple_sizes_inner(storage, def, values, only, heap, txid, arena);
+    let result =
+        check_index_tuple_sizes_inner(storage, def, values, only, heap, evaluation, txid, arena);
     // SAFETY: parsed definitions and evaluated keys are consumed completely
     // by the size check and never escape this call.
     unsafe { arena.rewind_to(mark) };
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_index_tuple_sizes_inner(
     storage: &Storage,
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
     values: &[Datum],
     only: IndexSizes,
     heap: HeapTuple,
+    evaluation: IndexRowEvaluation,
     txid: u32,
     arena: &Arena,
 ) -> Result<(), SqlError> {
@@ -3026,8 +3273,21 @@ fn check_index_tuple_sizes_inner(
                 txid,
                 arena,
             )?;
-            if !index_predicate_matches(storage, txid, def, values, predicate, arena)? {
-                continue;
+            let matches = |evaluation| {
+                index_predicate_matches(storage, txid, def, values, predicate, evaluation, arena)
+            };
+            match evaluation {
+                IndexRowEvaluation::Each(evaluation) => {
+                    if !matches(evaluation)? {
+                        continue;
+                    }
+                }
+                IndexRowEvaluation::Validation => {
+                    if !matches(KeyEvaluation::Recomputed)? {
+                        matches(KeyEvaluation::Formed)?;
+                        continue;
+                    }
+                }
             }
         }
         let mut expressions = [None; crate::storage::MAX_INDEX_COLS];
@@ -3050,6 +3310,10 @@ fn check_index_tuple_sizes_inner(
             values,
             &columns[..index.n_cols],
             &expressions[..index.n_cols],
+            match evaluation {
+                IndexRowEvaluation::Each(evaluation) => evaluation,
+                IndexRowEvaluation::Validation => KeyEvaluation::Recomputed,
+            },
             arena,
         )?;
         if index.method == crate::sql::ast::IndexAccessMethod::Btree {
@@ -3358,8 +3622,8 @@ impl ConstraintRow {
 }
 
 /// Enforces constraints using the exact identity that the caller will store,
-/// in PostgreSQL's order: the row's own CHECK and domain constraints before
-/// its index keys and foreign keys.
+/// in PostgreSQL's order: the row's own CHECK constraints before its index
+/// keys and foreign keys. The row's domains were checked as it was formed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_row_constraints(
     storage: &Storage,
@@ -3401,8 +3665,8 @@ pub(crate) fn enforce_row_constraints(
     )
 }
 
-/// The row's CHECK, partition bound and domain constraints, which
-/// PostgreSQL's `ExecConstraints` tests before the row is stored.
+/// The row's CHECK and partition bound constraints, which PostgreSQL's
+/// `ExecConstraints` tests before the row is stored.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_row_checks(
     storage: &Storage,
@@ -3426,8 +3690,7 @@ pub(crate) fn enforce_row_checks(
         params,
         sequences,
         description,
-    )?;
-    check_domain_constraints(storage, def, values, txid, arena, params, sequences)
+    )
 }
 
 /// The row's unique, exclusion and foreign key constraints, which PostgreSQL
@@ -3445,16 +3708,25 @@ pub(crate) fn enforce_row_keys(
     checks: &ParsedChecks,
     arena: &Arena,
 ) -> Result<(), SqlError> {
-    check_index_tuple_sizes(
-        storage,
-        def,
-        values,
-        IndexSizes::Constraints,
-        HeapTuple::New,
-        txid,
-        arena,
-    )?;
-    let mut order = IndexKeyOrder::default();
+    // A stored row validated against a changed definition keeps the keys
+    // its indexes hold: PostgreSQL's validation scan computes none.
+    let existing = matches!(row, ConstraintRow::Existing { .. });
+    if !existing {
+        check_index_tuple_sizes(
+            storage,
+            def,
+            values,
+            IndexSizes::Constraints,
+            HeapTuple::New,
+            IndexRowEvaluation::Each(KeyEvaluation::Formed),
+            txid,
+            arena,
+        )?;
+    }
+    let mut order = IndexKeyOrder {
+        after: None,
+        done: existing,
+    };
     let constraint_table = storage
         .find_visible(def.schema.as_str(), def.name.as_str(), txid)
         .unwrap_or(table_index);
@@ -3516,13 +3788,11 @@ pub(crate) fn enforce_row_keys(
     Ok(())
 }
 
-/// Validates a candidate row's *content* — NOT NULL, CHECK, and outbound
-/// foreign keys — without the uniqueness scan or index keys, which the
-/// rebuilt indexes evaluate after the rewrite. ALTER's row rewrite uses this to
-/// validate freshly transformed images before any of them is journaled: the
-/// uniqueness of a rewritten column against the other rewritten rows can't be
-/// judged against storage (which still holds the old images), so it is checked
-/// separately once the new images are in place.
+/// Validates a rewritten row's content as `ATRewriteTable` does: its NOT
+/// NULL constraints in column order, then the CHECK constraints of `def` in
+/// its order. The row's new values checked their domains as they were
+/// computed; its keys and foreign keys are checked once every row is
+/// rewritten.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_row_content(
     storage: &Storage,
@@ -3532,7 +3802,6 @@ pub(crate) fn check_row_content(
     arena: &Arena,
     params: &[Datum],
     txid: u32,
-    read: ValidationRead,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     description: RowDescription,
 ) -> Result<(), SqlError> {
@@ -3548,10 +3817,62 @@ pub(crate) fn check_row_content(
         params,
         sequences,
         description,
-    )?;
-    check_domain_constraints(storage, def, values, txid, arena, params, sequences)?;
-    check_fk_child(storage, def, values, txid, read, arena)?;
-    Ok(())
+    )
+}
+
+/// Checks one stored or rewritten row against the foreign key `fk` of
+/// `def`, as `validateForeignKeyConstraint` checks each row of the table.
+pub(crate) fn check_row_foreign_key(
+    storage: &Storage,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    fk: &crate::storage::ForeignKey,
+    values: &[Datum],
+    txid: u32,
+    read: ValidationRead,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    if fk
+        .columns()
+        .iter()
+        .any(|&column| values[column as usize].is_null())
+    {
+        return Ok(());
+    }
+    check_fk_child_one_at(
+        storage,
+        def,
+        fk,
+        values,
+        txid,
+        ParentRead::Validation(read),
+        arena,
+    )
+}
+
+/// The partition constraint of a row written to `leaf`, whose definition
+/// is `def`, as `ExecPartitionCheck` tests it: PostgreSQL names the
+/// partition the row is written to, whichever bound rejects it.
+pub(crate) fn check_partition_constraint(
+    storage: &Storage,
+    leaf: usize,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    values: &[Datum],
+    txid: u32,
+    description: RowDescription,
+) -> Result<(), SqlError> {
+    if storage.partition_constraint_accepts(leaf, def, values, txid)? {
+        return Ok(());
+    }
+    let detail = failing_row_detail(storage, txid, description, def.columns(), values)?;
+    crate::sql::eval::stash_object_diagnostic(
+        detail.as_ref().map(DetailText::as_str),
+        crate::sql::eval::ErrorObjects::table(def.schema.as_str(), def.name.as_str()),
+    );
+    Err(sql_err!(
+        crate::sql::eval::sqlstate::CHECK_VIOLATION,
+        "new row for relation \"{}\" violates partition constraint",
+        def.name.as_str()
+    ))
 }
 
 fn check_detached_partition_bound(
@@ -3605,7 +3926,29 @@ fn check_row_checks(
         sequences,
         ..crate::sql::eval::NO_HOOKS
     };
-    for (i, c) in def.checks().iter().enumerate() {
+    // A written row's checks run in name order, as PostgreSQL's relation
+    // cache sorts them (`checkcmp`); ALTER TABLE tests stored rows against
+    // the checks in the order it added or rebuilt them.
+    let constraints = def.checks();
+    let mut order = [0usize; crate::storage::MAX_CHECKS];
+    let order = &mut order[..constraints.len()];
+    for (position, slot) in order.iter_mut().enumerate() {
+        *slot = position;
+    }
+    if description != RowDescription::Existing {
+        for unsorted in 1..order.len() {
+            let mut position = unsorted;
+            while position > 0
+                && constraints[order[position - 1]].name.as_str()
+                    > constraints[order[position]].name.as_str()
+            {
+                order.swap(position - 1, position);
+                position -= 1;
+            }
+        }
+    }
+    for &i in order.iter() {
+        let c = &constraints[i];
         if !c.validation.enforced() {
             continue;
         }
@@ -3653,38 +3996,6 @@ fn check_row_checks(
                 def.name.as_str(),
                 c.name.as_str()
             ));
-        }
-    }
-    Ok(())
-}
-
-/// Enforces this table's outbound foreign keys: each non-NULL referencing tuple
-/// must match a row in the parent (MATCH SIMPLE — a NULL in any referencing
-/// column satisfies the constraint). Missing referent raises 23503.
-fn check_fk_child(
-    storage: &Storage,
-    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    values: &[Datum],
-    txid: u32,
-    read: ValidationRead,
-    arena: &Arena,
-) -> Result<(), SqlError> {
-    for fk in def.fkeys() {
-        if fk.validation.enforced()
-            && !fk
-                .columns()
-                .iter()
-                .any(|&column| values[column as usize].is_null())
-        {
-            check_fk_child_one_at(
-                storage,
-                def,
-                fk,
-                values,
-                txid,
-                ParentRead::Validation(read),
-                arena,
-            )?;
         }
     }
     Ok(())
@@ -3745,12 +4056,20 @@ fn enforce_exclusion_constraint_in<'a>(
         storage.claim_table_keys(table_index)?;
     }
     if let Some(predicate) = predicate
-        && !exclusion_predicate_holds(storage, txid, def, predicate, values, arena)?
+        && !exclusion_predicate_holds(
+            storage,
+            txid,
+            def,
+            predicate,
+            values,
+            KeyEvaluation::Formed,
+            arena,
+        )?
     {
         return Ok(());
     }
     let scan = ExclusionScan::new(exclusion, storage, txid, def, arena)?;
-    let keys = scan.keys(storage, txid, def, values, arena)?;
+    let keys = scan.keys(storage, txid, def, values, KeyEvaluation::Formed, arena)?;
     let Some(hash) = scan.entry_hash(storage, txid, &keys)? else {
         return Ok(());
     };
@@ -3835,14 +4154,26 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
             let row_mark = arena.mark();
             let flow = (|| {
                 if let Some(predicate) = predicate
-                    && !exclusion_predicate_holds(storage, txid, def, predicate, other, arena)?
+                    && !exclusion_predicate_holds(
+                        storage,
+                        txid,
+                        def,
+                        predicate,
+                        other,
+                        KeyEvaluation::Recomputed,
+                        arena,
+                    )?
                 {
                     return Ok(ControlFlow::Continue(()));
                 }
-                let other_keys = scan.keys(storage, txid, def, other, arena)?;
+                let other_keys =
+                    scan.keys(storage, txid, def, other, KeyEvaluation::Recomputed, arena)?;
                 if !scan.conflicts(storage, txid, keys, &other_keys, arena)? {
                     return Ok(ControlFlow::Continue(()));
                 }
+                // PostgreSQL forms the key of each row its index scan finds
+                // conflicting (`check_exclusion_or_unique_constraint`).
+                scan.keys(storage, txid, def, other, KeyEvaluation::Formed, arena)?;
                 found(
                     &KeyHolder {
                         rowid,
@@ -3867,13 +4198,26 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
     };
     let pending_seen =
         |change: crate::storage::PendingChange| change.txid == txid && change.cid < own_snapshot;
-    let binding = match scan.exclusion.equality_columns(def.columns()) {
-        Some((columns, n)) if !storage.has_pending_table_def(table_index, txid) => {
-            let physical =
-                super::remap_columns(&storage.table_def(table_index, txid), def, &columns[..n])?;
-            storage.value_binding_for_columns(table_index, &physical[..n])
+    // A binding holds the committed table shape.
+    let binding = if storage.has_pending_table_def(table_index, txid) {
+        None
+    } else {
+        match scan.exclusion.binding_columns(def.columns()) {
+            Some((columns, n)) => {
+                let physical = super::remap_columns(
+                    &storage.table_def(table_index, txid),
+                    def,
+                    &columns[..n],
+                )?;
+                storage.value_binding_for_columns(table_index, &physical[..n])
+            }
+            None => scan.exclusion.index_identity.and_then(|identity| {
+                storage.value_binding_for_source(
+                    table_index,
+                    crate::storage::BindingSource::Exclusion(identity),
+                )
+            }),
         }
-        _ => None,
     };
     let mut flow = ControlFlow::Continue(());
     let served = match binding {
@@ -3896,6 +4240,7 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
         None => false,
     };
     if !served {
+        count_key_table_walk();
         let mut others = |rowid, state: crate::storage::RowRead<'_>| {
             if state.pending_last().is_some_and(pending_seen) {
                 return Ok(ControlFlow::Continue(()));
@@ -3990,6 +4335,7 @@ fn check_or_defer_fk_child(
                 constraint_table as u16,
                 event,
                 rowid,
+                transaction.command_id(),
                 None,
             )?;
             continue;
@@ -4437,6 +4783,7 @@ fn fire_key_check_event(
         check,
         effective_table,
         rowid,
+        written,
         ..
     } = event.kind
     else {
@@ -4461,6 +4808,10 @@ fn fire_key_check_event(
                 storage,
                 current,
                 rowid,
+                // PostgreSQL's recheck of a unique or exclusion key skips a
+                // row version a later write replaced (`unique_key_recheck`):
+                // that write checked its own key.
+                (check == crate::sql::txn::KeyCheck::Unique).then_some(written),
                 txn.txid,
                 txn.isolation,
                 read,
@@ -4508,10 +4859,15 @@ fn fire_key_check_event(
 /// A deleted row has discharged its obligation. This row scope is essential
 /// for NOT VALID constraints, whose pre-existing rows are not retroactively
 /// subject to ordinary DML enforcement.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an obligation check names its row version, transaction and read"
+)]
 pub(crate) fn validate_constraint_obligation(
     storage: &Storage,
     constraint: crate::sql::txn::ConstraintIdentity,
     rowid: u64,
+    written: Option<u32>,
     txid: u32,
     isolation: crate::sql::ast::TransactionIsolation,
     current: ValidationRead,
@@ -4558,6 +4914,13 @@ pub(crate) fn validate_constraint_obligation(
         let Some(state) = storage.row_state(row_table, rowid)? else {
             return Ok(());
         };
+        if let Some(written) = written
+            && state
+                .pending_last()
+                .is_some_and(|pending| pending.txid == txid && pending.cid > written)
+        {
+            return Ok(());
+        }
         let Some(home) = storage.visible_row_home(row_table, rowid, state, txid)? else {
             return Ok(());
         };
@@ -5365,6 +5728,7 @@ pub(crate) fn apply_fk_parent_actions(
                 parent_index as u16,
                 event,
                 0,
+                txn.command_id(),
                 Some(encoded),
             )?;
         }

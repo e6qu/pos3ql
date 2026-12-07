@@ -984,7 +984,7 @@ mod tests {
                                         submitting_storage.select_table_definition(unrelated, 11).0,
                                         definition,
                                         &mapping("id"),
-                                        false,
+                                        crate::storage::RowRewrite::Preserved,
                                         crate::storage::ColumnSet::EMPTY,
                                     )
                                     .map(|_change| unrelated)
@@ -1475,7 +1475,7 @@ mod tests {
                         selected_table,
                         selected_definition,
                         &mapping("id"),
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .unwrap_err();
@@ -1554,7 +1554,7 @@ mod tests {
                             selected,
                             definition.clone(),
                             &mapping("id"),
-                            false,
+                            crate::storage::RowRewrite::Preserved,
                             crate::storage::ColumnSet::EMPTY,
                         )
                         .unwrap_err()
@@ -2464,7 +2464,7 @@ mod tests {
                                         storage.select_table_definition(related, 7).0,
                                         definition,
                                         &mapping("id"),
-                                        false,
+                                        crate::storage::RowRewrite::Preserved,
                                         crate::storage::ColumnSet::EMPTY,
                                     )
                                     .map(|_change| related)
@@ -2526,7 +2526,7 @@ mod tests {
                             storage.select_table_definition(table, 9).0,
                             captured.clone(),
                             &mapping("id"),
-                            false,
+                            crate::storage::RowRewrite::Preserved,
                             crate::storage::ColumnSet::EMPTY,
                         )
                         .unwrap_err()
@@ -2539,7 +2539,7 @@ mod tests {
                         storage.select_table_definition(table, 9).0,
                         captured,
                         &mapping("id"),
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .unwrap();
@@ -2748,7 +2748,7 @@ mod tests {
                                 storage.select_table_definition(table, 7).0,
                                 submitted,
                                 &mapping("id"),
-                                false,
+                                crate::storage::RowRewrite::Preserved,
                                 crate::storage::ColumnSet::EMPTY,
                             )
                             .unwrap_err()
@@ -3092,7 +3092,7 @@ mod tests {
                             storage.select_table_definition(unrelated, 7).0,
                             pending,
                             &mapping("id"),
-                            false,
+                            crate::storage::RowRewrite::Preserved,
                             crate::storage::ColumnSet::EMPTY,
                         )
                     }))
@@ -3237,7 +3237,7 @@ mod tests {
                             storage.select_table_definition(related, 7).0,
                             definition,
                             &mapping(name),
-                            false,
+                            crate::storage::RowRewrite::Preserved,
                             crate::storage::ColumnSet::EMPTY,
                         )
                         .unwrap()
@@ -3296,7 +3296,7 @@ mod tests {
                                         storage.select_table_definition(unrelated, 9).0,
                                         definition,
                                         &mapping("id"),
-                                        false,
+                                        crate::storage::RowRewrite::Preserved,
                                         crate::storage::ColumnSet::EMPTY,
                                     )
                                     .unwrap();
@@ -3381,7 +3381,7 @@ mod tests {
                     storage.select_table_definition(related, 7).0,
                     pending,
                     &mapping("id"),
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();

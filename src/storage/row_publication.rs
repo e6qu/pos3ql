@@ -93,6 +93,22 @@ pub(crate) enum RowWriteStatistics {
     Untracked,
 }
 
+/// How the columns a pending image changes are found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangeFootprint {
+    /// Compared with the committed image when statistics are tracked;
+    /// otherwise every column.
+    Compared,
+    /// A table rewrite's image of the row: every column but those whose
+    /// values the rewrite kept, and those the row's earlier pending version
+    /// changed.
+    Rewrite,
+    /// A prepared transaction's final image of the row, replayed from its
+    /// journal: the columns whose values its definitions' rewrites did not
+    /// keep, and the kept ones whose values differ from the committed row's.
+    Replayed,
+}
+
 enum PendingPublication {
     Written(PendingWriteUndo),
     Retry,
@@ -119,6 +135,49 @@ impl Storage {
             image,
             matches!(statistics, RowWriteStatistics::Tracked),
             false,
+            ChangeFootprint::Compared,
+        )
+    }
+
+    /// Writes a table rewrite's image of the row under the rewritten
+    /// definition `target` selects. Its bindings keep the row's entries for
+    /// the columns whose values the rewrite kept.
+    pub(crate) fn write_rewritten_image(
+        &self,
+        target: TableDefinitionTarget,
+        rowid: u64,
+        cid: u32,
+        image: super::row_heap::HeapRowRead,
+    ) -> Result<PendingWriteUndo, SqlError> {
+        self.write_pending_image_inner(
+            target,
+            rowid,
+            cid,
+            Some(image),
+            false,
+            false,
+            ChangeFootprint::Rewrite,
+        )
+    }
+
+    /// Writes a prepared transaction's final image of the row, replayed from
+    /// its journal. Its bindings keep the row's entries for the columns whose
+    /// values the transaction kept.
+    pub(crate) fn write_replayed_image(
+        &self,
+        target: TableDefinitionTarget,
+        rowid: u64,
+        cid: u32,
+        image: super::row_heap::HeapRowRead,
+    ) -> Result<PendingWriteUndo, SqlError> {
+        self.write_pending_image_inner(
+            target,
+            rowid,
+            cid,
+            Some(image),
+            false,
+            false,
+            ChangeFootprint::Replayed,
         )
     }
 
@@ -138,6 +197,7 @@ impl Storage {
             None,
             matches!(statistics, RowWriteStatistics::Tracked),
             true,
+            ChangeFootprint::Compared,
         )
     }
 
@@ -185,9 +245,11 @@ impl Storage {
             image,
             track_statistics,
             false,
+            ChangeFootprint::Compared,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_pending_image_inner(
         &self,
         target: TableDefinitionTarget,
@@ -196,6 +258,7 @@ impl Storage {
         mut image: Option<super::row_heap::HeapRowRead>,
         track_statistics: bool,
         moved_out: bool,
+        footprint: ChangeFootprint,
     ) -> Result<PendingWriteUndo, SqlError> {
         let table_index = target.table();
         if table_index >= self.tables.len() {
@@ -221,6 +284,7 @@ impl Storage {
                 image.as_ref(),
                 track_statistics,
                 moved_out,
+                footprint,
             )?;
             match self.publish_pending_write(prepared)? {
                 PendingPublication::Written(undo) => return Ok(undo),
@@ -294,9 +358,18 @@ impl Storage {
         let definition = self.table_def(table, txid);
         let target = self.table_definition_target(table, txid, &definition);
         drop(definition);
-        self.prepare_pending_write_image_for(target, rowid, cid, image, track_statistics, false)
+        self.prepare_pending_write_image_for(
+            target,
+            rowid,
+            cid,
+            image,
+            track_statistics,
+            false,
+            ChangeFootprint::Compared,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_pending_write_image_for(
         &self,
         target: TableDefinitionTarget,
@@ -305,6 +378,7 @@ impl Storage {
         image: Option<&super::row_heap::HeapRowRead>,
         track_statistics: bool,
         moved_out: bool,
+        footprint: ChangeFootprint,
     ) -> Result<PreparedPendingWrite, SqlError> {
         if moved_out && image.is_some() {
             return Err(sql_err!(
@@ -331,7 +405,18 @@ impl Storage {
             }
             definition.schema(&mut schema)
         };
-        let keys = self.prepare_pending_keys(table, txid, image, &schema[..columns])?;
+        let rewrite = match footprint {
+            ChangeFootprint::Rewrite => Some(self.pending_rewrite(target)?),
+            ChangeFootprint::Compared | ChangeFootprint::Replayed => None,
+        };
+        let rewritten =
+            rewrite
+                .as_ref()
+                .map(|(kept_values, _)| super::pending_keys::RewrittenKeys {
+                    rowid,
+                    kept_values: *kept_values,
+                });
+        let keys = self.prepare_pending_keys(table, txid, image, &schema[..columns], rewritten)?;
         let resident = self.resident_row_state(table, rowid)?;
         if let Some(owner) = resident
             .as_ref()
@@ -372,7 +457,37 @@ impl Storage {
             None => (None, 0, None),
         };
         let changes_existence = committed.is_some() != image.is_some();
-        let changed_columns = if track_statistics
+        let changed_columns = if let Some((kept_values, transition)) = &rewrite {
+            let prior = resident
+                .as_ref()
+                .and_then(|state| state.pending_last())
+                .filter(|pending| pending.txid == txid);
+            rewrite_change_footprint(columns, *kept_values, transition, prior)
+        } else if footprint == ChangeFootprint::Replayed
+            && committed.is_some()
+            && let Some(input) = image
+        {
+            let committed_image = match resident {
+                Some(state) => self.committed_row_home(table, rowid, state)?,
+                None => match spilled {
+                    Some(source) => source.visible_at(u64::MAX)?.map(VisibleRowHome::spilled),
+                    None => None,
+                },
+            }
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "replayed update has no retained row source"
+                )
+            })?;
+            self.replayed_change_footprint(
+                target,
+                rowid,
+                committed_image,
+                input,
+                &schema[..columns],
+            )?
+        } else if track_statistics
             && target.pending_revision == 0
             && committed.is_some()
             && let Some(input) = image
@@ -391,6 +506,24 @@ impl Storage {
                 )
             })?;
             self.pending_change_footprint(table, rowid, committed_image, input, &schema[..columns])?
+        } else if track_statistics
+            && committed.is_some()
+            && let Some(input) = image
+            && let Some(prior) = resident
+                .as_ref()
+                .and_then(|state| state.pending_last())
+                .filter(|prior| prior.txid == txid)
+            && let Some(prior_location) = prior.loc
+        {
+            // Under this transaction's own definition the committed image
+            // has another layout; this row's earlier pending image has the
+            // current one and holds every change before this write.
+            let prior_image = self.heap.get(prior_location)?;
+            prior.changed_columns.union(super::image_change_footprint(
+                &prior_image,
+                input,
+                &schema[..columns],
+            )?)
         } else {
             ColumnSet::all(columns)
         };
@@ -415,6 +548,34 @@ impl Storage {
             track_statistics,
             keys,
         })
+    }
+
+    /// The columns whose values the rewrite `target` selects kept, and its
+    /// transition from the preceding definition's ordinals.
+    fn pending_rewrite(
+        &self,
+        target: TableDefinitionTarget,
+    ) -> Result<(ColumnSet, crate::mem::lease_pool::SharedSlice<u16>), SqlError> {
+        let state = self.tables[target.table()].definition.read();
+        let pending = self
+            .pending_table_defs
+            .latest_locked(&state)
+            .filter(|version| {
+                version.txid == target.transaction() && version.revision == target.pending_revision
+            })
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::SERIALIZATION_FAILURE,
+                    "a rewritten row's table definition is no longer pending"
+                )
+            })?;
+        let RowRewrite::Rewritten { kept_values } = pending.row_rewrite else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a rewritten row's table definition rewrote no rows"
+            ));
+        };
+        Ok((kept_values, pending.transition.clone()))
     }
 
     fn publish_pending_write(
@@ -647,6 +808,86 @@ impl Storage {
     }
 }
 
+impl Storage {
+    /// The columns of `pending`, a transaction's replayed image of a row
+    /// under the definition `target` selects, that differ from the row's
+    /// `committed` image: every column whose values a rewrite among the
+    /// transaction's definitions did not keep, and each kept one whose value
+    /// differs from the committed column it holds.
+    fn replayed_change_footprint(
+        &self,
+        target: TableDefinitionTarget,
+        rowid: u64,
+        committed: VisibleRowHome,
+        pending: &super::row_heap::HeapRowRead,
+        schema: &[ColType],
+    ) -> Result<ColumnSet, SqlError> {
+        let table = target.table();
+        let mut committed_schema = [ColType::Bool; MAX_COLUMNS];
+        let (committed_columns, sources) = {
+            let state = self.tables[table].definition.read();
+            let committed_columns = state.committed().schema(&mut committed_schema);
+            (
+                committed_columns,
+                self.pending_table_defs.kept_value_sources(
+                    &state,
+                    target.transaction(),
+                    schema.len(),
+                )?,
+            )
+        };
+        let mut pending_payloads = [&[][..]; MAX_COLUMNS];
+        let mut pending_nulls = [false; MAX_COLUMNS];
+        rowenc::encoded_columns(pending, schema, &mut pending_payloads, &mut pending_nulls)?;
+        self.with_row_bytes(table, rowid, committed, |committed| {
+            let mut committed_payloads = [&[][..]; MAX_COLUMNS];
+            let mut committed_nulls = [false; MAX_COLUMNS];
+            rowenc::encoded_columns(
+                committed,
+                &committed_schema[..committed_columns],
+                &mut committed_payloads,
+                &mut committed_nulls,
+            )?;
+            let mut changed = ColumnSet::EMPTY;
+            for column in 0..schema.len() {
+                let source = usize::from(sources[column]);
+                if sources[column] == u16::MAX
+                    || source >= committed_columns
+                    || committed_nulls[source] != pending_nulls[column]
+                    || committed_payloads[source] != pending_payloads[column]
+                {
+                    changed.insert(column);
+                }
+            }
+            Ok(changed)
+        })
+    }
+}
+
+/// The columns of a rewritten definition's `columns` a table rewrite's image
+/// changes relative to the committed row: those whose values the rewrite did
+/// not keep, and those `prior`, the row's pending version under the
+/// preceding definition, changed, renumbered by `transition`.
+fn rewrite_change_footprint(
+    columns: usize,
+    kept_values: ColumnSet,
+    transition: &[u16],
+    prior: Option<PendingChange>,
+) -> ColumnSet {
+    let mut changed = ColumnSet::all(columns).difference(kept_values);
+    for column in prior
+        .map_or(ColumnSet::EMPTY, |prior| prior.changed_columns)
+        .iter()
+    {
+        if let Some(&renumbered) = transition.get(column)
+            && renumbered != u16::MAX
+        {
+            changed.insert(usize::from(renumbered));
+        }
+    }
+    changed
+}
+
 #[cfg(all(
     test,
     not(all(miri, feature = "miri-ownership")),
@@ -689,7 +930,7 @@ mod tests {
                 target,
                 definition,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap()
@@ -820,7 +1061,9 @@ mod tests {
                     original,
                     expanded,
                     &mapping,
-                    true,
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    },
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -968,14 +1211,30 @@ mod tests {
             storage.compact_heap(&mut scratch).unwrap();
             let change = rename_definition(&storage, table, 7, "after_wait");
             let error = storage
-                .prepare_pending_write_image_for(target, 1, 1, Some(&input), true, false)
+                .prepare_pending_write_image_for(
+                    target,
+                    1,
+                    1,
+                    Some(&input),
+                    true,
+                    false,
+                    ChangeFootprint::Compared,
+                )
                 .err()
                 .unwrap();
             assert_eq!(error.sqlstate, sqlstate::SERIALIZATION_FAILURE);
             assert!(storage.tables[table].rows.is_empty());
             storage.rollback_table_def(change);
             let prepared = storage
-                .prepare_pending_write_image_for(target, 1, 1, Some(&input), true, false)
+                .prepare_pending_write_image_for(
+                    target,
+                    1,
+                    1,
+                    Some(&input),
+                    true,
+                    false,
+                    ChangeFootprint::Compared,
+                )
                 .unwrap();
             assert!(matches!(
                 storage.publish_pending_write(prepared).unwrap(),
@@ -983,7 +1242,15 @@ mod tests {
             ));
             let image = storage.heap.retain_for_publication(&input).unwrap();
             let prepared = storage
-                .prepare_pending_write_image_for(target, 1, 1, Some(&image), true, false)
+                .prepare_pending_write_image_for(
+                    target,
+                    1,
+                    1,
+                    Some(&image),
+                    true,
+                    false,
+                    ChangeFootprint::Compared,
+                )
                 .unwrap();
             let PendingPublication::Written(undo) =
                 storage.publish_pending_write(prepared).unwrap()
@@ -1044,7 +1311,9 @@ mod tests {
                     target,
                     expanded,
                     &mapping,
-                    true,
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    },
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1563,6 +1832,7 @@ mod tests {
                     Some(input.clone()),
                     true,
                     false,
+                    ChangeFootprint::Compared,
                 )
                 .unwrap();
             let row = storage.resident_row_state(table, 1).unwrap().unwrap();
@@ -1612,6 +1882,7 @@ mod tests {
                     Some(input.clone()),
                     true,
                     false,
+                    ChangeFootprint::Compared,
                 )
                 .unwrap();
             let row = storage.resident_row_state(table, 1).unwrap().unwrap();
@@ -1662,6 +1933,7 @@ mod tests {
                     Some(input),
                     true,
                     false,
+                    ChangeFootprint::Compared,
                 )
                 .unwrap_err();
             assert_eq!(error.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);

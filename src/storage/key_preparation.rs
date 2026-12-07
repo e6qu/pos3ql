@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[allow(clippy::large_enum_variant)] // Inline storage avoids runtime heap allocation.
 pub(super) enum EnforcerRows {
     Rebuild,
     ReusePrepared,
@@ -9,6 +10,14 @@ pub(super) enum EnforcerRows {
     /// Rebuilds every binding but other indexes' expression or partial
     /// ones, whose keys `REINDEX INDEX` does not compute.
     RebuildIndex(u64),
+    /// After a rewrite that kept the values of `kept_values` (new ordinals),
+    /// keeps each published binding that reads only those, its columns
+    /// renumbered by `transition` (published ordinal to new ordinal), and
+    /// rebuilds the others.
+    ReuseKept {
+        kept_values: ColumnSet,
+        transition: SharedSlice<u16>,
+    },
 }
 
 pub(super) struct ValueKeyPreparation {
@@ -170,7 +179,7 @@ impl ValueBindingRead {
         let n_columns = definition.schema(&mut schema);
         let created_at = definition.identity().created_at;
         drop(definition);
-        let definition = if enforcer.index_created_at.is_some() {
+        let definition = if enforcer.source != super::BindingSource::Columns {
             let selection = ValueKeyPreparation::capture(storage, table, transaction)?;
             let definition = storage.tables[table].definition.read();
             if !target.matches_definition(storage, &definition) {
@@ -284,9 +293,11 @@ impl PreparedRowKeyImage {
         table: usize,
         rowid: u64,
         home: Option<VisibleRowHome>,
+        change: &PendingChange,
         transaction: u32,
     ) -> Result<Self, SqlError> {
-        let mut prepared = PreparedRowKeys::capture(storage, table, rowid, home, transaction)?;
+        let mut prepared =
+            PreparedRowKeys::capture(storage, table, rowid, home, change, transaction)?;
         while prepared.hashes.len() > prepared.count {
             let _ = prepared.hashes.pop();
         }
@@ -352,11 +363,14 @@ impl PreparedRowKeyImage {
 }
 
 impl PreparedRowKeys {
+    /// Computes the keys `change` moves in the published bindings: only
+    /// those whose entry for the row it replaces.
     pub(super) fn capture(
         storage: &Storage,
         table: usize,
         rowid: u64,
         home: Option<VisibleRowHome>,
+        change: &PendingChange,
         transaction: u32,
     ) -> Result<Self, SqlError> {
         let definition = storage.table_def(table, transaction);
@@ -372,7 +386,7 @@ impl PreparedRowKeys {
         let plain = bindings
             .iter()
             .flatten()
-            .all(|binding| binding.index_created_at.is_none());
+            .all(|binding| binding.source == super::BindingSource::Columns);
         let mut schema = [ColType::Bool; MAX_COLUMNS];
         let n_columns = if plain {
             definition.schema(&mut schema)
@@ -414,10 +428,12 @@ impl PreparedRowKeys {
                     rowenc::decode(bytes, &schema[..n_columns], &mut values)?;
                     for (binding, enforcer) in result.bindings[..count].iter().enumerate() {
                         let enforcer = enforcer.as_ref().expect("selected binding");
-                        if enforcer
-                            .columns()
-                            .iter()
-                            .any(|&column| values[usize::from(column)].is_null())
+                        if !change.moves_binding_entry(enforcer.dependency_mask)
+                            || (!enforcer.holds_null_keys
+                                && enforcer
+                                    .columns()
+                                    .iter()
+                                    .any(|&column| values[usize::from(column)].is_null()))
                         {
                             continue;
                         }
@@ -441,13 +457,27 @@ impl PreparedRowKeys {
             result.validate_definition(storage, &definition)?;
             selection.validate_definition(storage, &definition)?;
             drop(definition);
+            let mut moved = storage
+                .metadata_pool
+                .lease(count)
+                .map_err(|error| sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "{}", error))?;
+            for enforcer in &result.bindings[..count] {
+                moved
+                    .push_reserved(
+                        enforcer
+                            .as_ref()
+                            .filter(|enforcer| change.moves_binding_entry(enforcer.dependency_mask))
+                            .cloned(),
+                    )
+                    .expect("reserved binding count");
+            }
             result.count = storage.row_enforcer_hashes_for(
                 table,
                 rowid,
                 home,
                 &selection,
                 EnforcerBindings {
-                    entries: &result.bindings[..count],
+                    entries: &moved[..count],
                     evaluation_txid: result.evaluation_txid,
                 },
                 &mut result.hashes,
@@ -808,7 +838,16 @@ mod tests {
             .unwrap();
         crate::mem::guard::forbid_alloc(|| {
             assert_eq!(storage.tables[table].enforcer_count(), 0);
-            let prepared = PreparedRowKeys::capture(&storage, table, 1, None, 0).unwrap();
+            let deletion = PendingChange {
+                txid: 0,
+                cid: 0,
+                loc: None,
+                changed_columns: ColumnSet::EMPTY,
+                changes_existence: true,
+                moved_out: false,
+            };
+            let prepared =
+                PreparedRowKeys::capture(&storage, table, 1, None, &deletion, 0).unwrap();
             assert_eq!(prepared.count, 0);
             prepared
                 .validate_bindings(&storage.tables[table].publication())
@@ -1202,7 +1241,9 @@ mod tests {
                     target,
                     definition,
                     &mapping,
-                    true,
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    },
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1255,7 +1296,7 @@ mod tests {
                     target,
                     definition,
                     &mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();

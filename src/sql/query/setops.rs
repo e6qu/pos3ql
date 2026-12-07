@@ -2657,7 +2657,7 @@ fn stream_set_tree<'a>(
 }
 
 /// The unified column types and collations of a set-operation body.
-fn set_body_columns<'a>(
+pub(super) fn set_body_columns<'a>(
     storage: &Storage,
     txid: u32,
     tree: &'a SetTree<'a>,

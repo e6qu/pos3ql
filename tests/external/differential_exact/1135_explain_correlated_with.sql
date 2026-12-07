@@ -1,0 +1,71 @@
+-- A WITH query inside a subquery that reads the query levels around it is
+-- described with their columns: a recursive query, or one with a column
+-- list, at any depth, in LATERAL items and EXISTS, in EXPLAIN as in the
+-- statement. A query nested two levels down that reads only the levels
+-- inside the statement's subquery leaves that subquery uncorrelated.
+CREATE TABLE t (a int);
+INSERT INTO t VALUES (1), (2);
+CREATE TABLE u2 (b int);
+INSERT INTO u2 VALUES (10), (20);
+EXPLAIN (COSTS OFF) SELECT a, (WITH w AS MATERIALIZED (SELECT a AS x) SELECT x FROM w) FROM t;
+EXPLAIN (COSTS OFF) SELECT a, (WITH w(x) AS MATERIALIZED (SELECT a + 1) SELECT x FROM w) FROM t;
+EXPLAIN (COSTS OFF) SELECT a, d.c FROM t,
+  LATERAL (WITH RECURSIVE w(x) AS (SELECT a UNION ALL SELECT x + 1 FROM w WHERE x < 3)
+           SELECT count(*) AS c FROM w) d;
+EXPLAIN (COSTS OFF) SELECT a, d.c FROM t,
+  LATERAL (WITH w(x) AS MATERIALIZED (SELECT a * 2) SELECT x AS c FROM w) d;
+EXPLAIN (COSTS OFF) SELECT a, (SELECT (WITH w AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM w)
+  FROM u2 LIMIT 1) FROM t;
+EXPLAIN (COSTS OFF) SELECT a, (SELECT (WITH w(x) AS MATERIALIZED (SELECT b) SELECT x FROM w)
+  FROM u2 LIMIT 1) FROM t;
+EXPLAIN (COSTS OFF) SELECT a FROM t
+  WHERE EXISTS (WITH w AS MATERIALIZED (SELECT a AS x) SELECT 1 FROM w WHERE x = 2);
+EXPLAIN (COSTS OFF) SELECT a,
+  ARRAY(WITH w(x) AS MATERIALIZED (SELECT a UNION ALL SELECT a + 1) SELECT x FROM w) FROM t;
+-- The statements run with the same descriptions.
+SELECT a, (SELECT (WITH RECURSIVE w(x) AS (SELECT a + b UNION ALL SELECT x + 1 FROM w WHERE x < 25)
+  SELECT count(*) FROM w) FROM u2 ORDER BY b LIMIT 1) FROM t ORDER BY a;
+SELECT a, (SELECT (WITH RECURSIVE w(x) AS (SELECT b UNION ALL SELECT x + a FROM w WHERE x < 25)
+  SELECT count(*) FROM w) FROM u2 ORDER BY b LIMIT 1) FROM t ORDER BY a;
+SELECT a, (SELECT (WITH w(x) AS MATERIALIZED (SELECT a + b) SELECT count(*) FROM w WHERE x > 15)
+  FROM u2 ORDER BY b LIMIT 1) FROM t ORDER BY a;
+SELECT a, (SELECT (WITH w(x) AS (SELECT a * b) SELECT count(*) FROM w WHERE x > 15)
+  FROM u2 ORDER BY b LIMIT 1) FROM t ORDER BY a;
+SELECT a, (SELECT (SELECT (WITH RECURSIVE w(x) AS (SELECT a UNION ALL SELECT x + 1 FROM w WHERE x < 4)
+  SELECT count(*) FROM w))) FROM t ORDER BY a;
+SELECT a, d.c FROM t,
+  LATERAL (WITH RECURSIVE w(x) AS (SELECT a UNION ALL SELECT x + 1 FROM w WHERE x < 3)
+           SELECT count(*) AS c FROM w) d ORDER BY a;
+SELECT a FROM t WHERE EXISTS (WITH RECURSIVE w(x) AS (SELECT a UNION ALL SELECT x + 1 FROM w WHERE x < 3)
+  SELECT 1 FROM w WHERE x = 3) ORDER BY a;
+SELECT a, (WITH w(x) AS MATERIALIZED (SELECT a + 1) SELECT x FROM w) FROM t ORDER BY a;
+-- EXPLAIN run by PL/pgSQL's EXECUTE, and a prepared statement's parameter
+-- read by a correlated recursive query.
+CREATE FUNCTION plan_lines(k int) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE n bigint := 0; line text;
+BEGIN
+  FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) SELECT a, (WITH RECURSIVE w(x) AS (SELECT a + '
+      || k || ' UNION ALL SELECT x + 1 FROM w WHERE x < 5) SELECT sum(x) FROM w) FROM t' LOOP
+    n := n + 1;
+  END LOOP;
+  RETURN n;
+END $$;
+SELECT plan_lines(1);
+SELECT p FROM (SELECT 1) s, LATERAL (SELECT plan_lines(2) AS p) l;
+CREATE FUNCTION plan_text() RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN QUERY EXECUTE 'EXPLAIN (COSTS OFF) SELECT a, (WITH w(x) AS MATERIALIZED (SELECT a + 1) SELECT x FROM w) FROM t';
+END $$;
+SELECT * FROM plan_text();
+PREPARE q(int) AS SELECT a, (WITH RECURSIVE w(x) AS (SELECT a + $1 UNION ALL SELECT x + 1 FROM w WHERE x < 5)
+  SELECT count(*) FROM w) FROM t ORDER BY a;
+EXECUTE q(1);
+-- Routine bodies and views holding them.
+CREATE FUNCTION f1() RETURNS SETOF bigint LANGUAGE sql AS $$ SELECT (SELECT (WITH RECURSIVE w(x) AS (SELECT a + b UNION ALL SELECT x + 1 FROM w WHERE x < 25) SELECT count(*) FROM w) FROM u2 ORDER BY b LIMIT 1) FROM t ORDER BY a $$;
+SELECT * FROM f1();
+CREATE FUNCTION f2() RETURNS SETOF bigint LANGUAGE sql BEGIN ATOMIC SELECT (WITH RECURSIVE w(x) AS (SELECT a UNION ALL SELECT x + 1 FROM w WHERE x < 4) SELECT count(*) FROM w) FROM t ORDER BY a; END;
+SELECT * FROM f2();
+CREATE VIEW v1 AS SELECT a, (SELECT (WITH w(x) AS MATERIALIZED (SELECT a + b) SELECT x FROM w) FROM u2 ORDER BY b LIMIT 1) AS y FROM t;
+SELECT * FROM v1 ORDER BY a;
+CREATE FUNCTION f3() RETURNS SETOF bigint LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT (WITH RECURSIVE w(x) AS (SELECT a UNION ALL SELECT x + 1 FROM w WHERE x < 4) SELECT count(*) FROM w) FROM t ORDER BY a; END $$;
+SELECT * FROM f3();

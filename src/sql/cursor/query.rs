@@ -700,7 +700,7 @@ impl CursorQuery {
                     txid,
                     observed_at,
                     arena,
-                    buffers,
+                    crate::storage::CursorScratch::Reader(&mut *buffers),
                     work,
                     bound.params,
                 )
@@ -727,7 +727,14 @@ impl CursorQuery {
         let source = self.retained.as_mut().expect("retained cursor input");
         // Retention stores bytes in this allocation, never the movable Arena object.
         let arena: &'static Arena = unsafe { &*(&self.arena as *const Arena) };
-        source.build_tables(storage, txid, observed_at, arena, buffers, work)
+        source.build_tables(
+            storage,
+            txid,
+            observed_at,
+            arena,
+            crate::storage::CursorScratch::Reader(&mut *buffers),
+            work,
+        )
     }
 
     /// Drops a retained source whose builds did not fit, with its leases,

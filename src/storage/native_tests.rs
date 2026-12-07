@@ -1675,7 +1675,7 @@ fn cluster_metadata_table_names_reserve_only_within_their_database() {
                     target,
                     renamed.clone(),
                     &[None; MAX_COLUMNS],
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap_err()
@@ -1688,7 +1688,7 @@ fn cluster_metadata_table_names_reserve_only_within_their_database() {
             target,
             renamed,
             &[None; MAX_COLUMNS],
-            false,
+            crate::storage::RowRewrite::Preserved,
             crate::storage::ColumnSet::EMPTY,
         );
         crate::sql::set_execution_database_oid(prior_database);
@@ -3761,7 +3761,7 @@ fn table_definition_images_survive_publication_rollback_and_slot_reuse() {
                 storage.select_table_definition(table, 7).0,
                 make_def("pending", &[("id", ColType::Int8, true)]),
                 &[None; MAX_COLUMNS],
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -3796,7 +3796,7 @@ fn table_definition_images_survive_publication_rollback_and_slot_reuse() {
                 storage.select_table_definition(table, 7).0,
                 make_def("published", &[("id", ColType::Int8, true)]),
                 &[None; MAX_COLUMNS],
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -5206,7 +5206,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
                 target,
                 next,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -5225,7 +5225,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
                 target,
                 next,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -5256,7 +5256,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
                 target,
                 next,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -5285,7 +5285,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
                 target,
                 next,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -5305,7 +5305,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
                 target,
                 next,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -5327,7 +5327,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
                 target,
                 next,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -5339,7 +5339,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
                 target,
                 next,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -5443,7 +5443,7 @@ fn index_statistics_admission_exhaustion_preserves_catalogs_and_active_readers()
                 target,
                 next,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap_err();
@@ -9952,11 +9952,25 @@ fn replay_table_rewrite_marker_must_be_paired_exactly_once() {
     column_mapping[0] = 0;
 
     storage
-        .begin_replay_table_rewrite("public", "t", false, column_mapping)
+        .begin_replay_table_rewrite(
+            "public",
+            "t",
+            crate::storage::RowRewrite::Rewritten {
+                kept_values: crate::storage::ColumnSet::EMPTY,
+            },
+            column_mapping,
+        )
         .unwrap();
     assert_eq!(
         storage
-            .begin_replay_table_rewrite("public", "t", false, column_mapping)
+            .begin_replay_table_rewrite(
+                "public",
+                "t",
+                crate::storage::RowRewrite::Rewritten {
+                    kept_values: crate::storage::ColumnSet::EMPTY,
+                },
+                column_mapping,
+            )
             .unwrap_err()
             .sqlstate,
         sqlstate::INTERNAL_ERROR
@@ -10270,7 +10284,7 @@ fn table_retirement_waits_for_its_definition_without_reserving_unrelated_tables(
             storage.select_table_definition(first, 7).0,
             updated,
             &[None; MAX_COLUMNS],
-            false,
+            crate::storage::RowRewrite::Preserved,
             crate::storage::ColumnSet::EMPTY,
         )
         .unwrap();

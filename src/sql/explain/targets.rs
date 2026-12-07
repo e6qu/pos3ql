@@ -124,20 +124,24 @@ pub(super) struct BlockTargets<'a> {
 fn relations<'a>(
     storage: &Storage,
     txid: u32,
-    scope: &'a QueryScope<'_>,
+    scope: Option<&'a QueryScope<'_>>,
     statement: &Select<'_>,
     nameless: &[bool],
     arena: &'a Arena,
 ) -> Result<&'a [Joined<'a>], Fail> {
+    let own = scope.map_or(0, |scope| scope.n);
     let items = statement
         .from
         .as_ref()
         .map(|from| core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table)));
     let mut items = items.into_iter().flatten();
     let joined = arena
-        .alloc_slice_with(scope.n, |_| None::<Joined<'a>>)
+        .alloc_slice_with(own, |_| None::<Joined<'a>>)
         .map_err(|_| arena_full())?;
     for (table, slot) in joined.iter_mut().enumerate() {
+        let Some(scope) = scope else {
+            break;
+        };
         let item = items.next();
         if let Some(definition) = scope.defs.stored(table) {
             // A relation the plan never scans has no name to print.
@@ -156,12 +160,16 @@ fn relations<'a>(
             return Err(unsupported());
         };
         let values = item.is_some_and(|item| item.subquery.and_then(super::values_list).is_some());
+        // A function call's deparse reads its arguments' types.
         let columns = arena
-            .alloc_slice_with(definition.n_columns, |index| Column {
-                name: definition.columns[index].name.as_str(),
-                type_oid: None,
-                merged: None,
-                type_mod: -1,
+            .alloc_slice_with(definition.n_columns, |index| {
+                let meta = &definition.columns[index];
+                Column {
+                    name: meta.name.as_str(),
+                    type_oid: storage.routine_type_oid(meta.ctype, meta.user_type, txid),
+                    merged: None,
+                    type_mod: -1,
+                }
             })
             .map_err(|_| arena_full())?;
         if values {
@@ -182,26 +190,53 @@ fn relations<'a>(
     // names after the block's own.
     let (outer, outer_count) = super::OUTER_RELATIONS.with(|outer| *outer.borrow());
     let outer = &outer[..outer_count];
-    let total = scope.n + outer.len();
+    let total = own + outer.len();
     let mut outer_joined = [None::<Joined<'a>>; 8];
-    for (held, (name, table)) in outer_joined.iter_mut().zip(outer) {
-        let definition = storage.table_def(*table, txid);
-        let name = arena.alloc_str(name.as_str()).map_err(|_| arena_full())?;
-        let columns = arena
-            .alloc_slice_with(definition.n_columns, |_| Column {
-                name: "",
-                type_oid: None,
-                merged: None,
-                type_mod: -1,
-            })
+    for (held, relation) in outer_joined.iter_mut().zip(outer) {
+        let name = arena
+            .alloc_str(relation.name.as_str())
             .map_err(|_| arena_full())?;
-        // The names live in the definition the guard holds: copy them.
-        for (column, meta) in columns.iter_mut().zip(definition.columns()) {
-            column.name = arena
-                .alloc_str(meta.name.as_str())
-                .map_err(|_| arena_full())?;
-            column.type_oid = storage.routine_type_oid(meta.ctype, meta.user_type, txid);
-        }
+        let columns = match relation.source {
+            super::OuterSource::Stored(slot) => {
+                let definition = storage.table_def(slot, txid);
+                let columns = arena
+                    .alloc_slice_with(definition.n_columns, |_| Column {
+                        name: "",
+                        type_oid: None,
+                        merged: None,
+                        type_mod: -1,
+                    })
+                    .map_err(|_| arena_full())?;
+                // The names live in the definition the guard holds: copy them.
+                for (column, meta) in columns.iter_mut().zip(definition.columns()) {
+                    column.name = arena
+                        .alloc_str(meta.name.as_str())
+                        .map_err(|_| arena_full())?;
+                    column.type_oid = storage.routine_type_oid(meta.ctype, meta.user_type, txid);
+                }
+                columns
+            }
+            super::OuterSource::Columns { start, count } => {
+                let held = super::OUTER_COLUMNS.with(|held| held.borrow().0);
+                let columns = arena
+                    .alloc_slice_with(count, |_| Column {
+                        name: "",
+                        type_oid: None,
+                        merged: None,
+                        type_mod: -1,
+                    })
+                    .map_err(|_| arena_full())?;
+                for (column, (held_name, type_oid)) in
+                    columns.iter_mut().zip(&held[start..start + count])
+                {
+                    column.name = arena
+                        .alloc_str(held_name.as_str())
+                        .map_err(|_| arena_full())?;
+                    column.type_oid = *type_oid;
+                }
+                columns
+            }
+        };
         *held = Some(Joined {
             unqualified: true,
             printed: crate::sql::catalog::deparse::printed_name(name),
@@ -211,10 +246,10 @@ fn relations<'a>(
     }
     Ok(&*arena
         .alloc_slice_with(total, |at| {
-            if at < scope.n {
+            if at < own {
                 joined[at].expect("set above")
             } else {
-                outer_joined[at - scope.n].expect("set above")
+                outer_joined[at - own].expect("set above")
             }
         })
         .map_err(|_| arena_full())?)
@@ -309,10 +344,8 @@ impl<'a> BlockTargets<'a> {
         nameless: &[bool],
         arena: &'a Arena,
     ) -> Result<Self, Fail> {
-        let joined = match scope {
-            Some(scope) => relations(storage, txid, scope, statement, nameless, arena)?,
-            None => &[],
-        };
+        // A query without FROM reads only the enclosing queries' relations.
+        let joined = relations(storage, txid, scope, statement, nameless, arena)?;
         let relation_count = scope.map_or(0, |scope| scope.n);
         let context = Context {
             storage,
@@ -322,6 +355,7 @@ impl<'a> BlockTargets<'a> {
             joined,
             pretty: false,
             qualify,
+            order_targets: None,
             bare: None,
             domain_value: None,
             sublinks: Some(&super::registered_sublink),
@@ -1405,6 +1439,7 @@ impl<'a> RelationTargets<'a> {
                 joined,
                 pretty: false,
                 qualify,
+                order_targets: None,
                 bare,
                 domain_value: None,
                 sublinks: Some(&super::registered_sublink),

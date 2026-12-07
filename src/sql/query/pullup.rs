@@ -974,12 +974,12 @@ fn push_down_restrictions<'a>(
         let Some(body) = table.subquery else {
             continue;
         };
-        if table.lateral
-            || (position > 0
-                && matches!(
-                    from.joins[position - 1].kind,
-                    JoinKind::Left | JoinKind::Full
-                ))
+        // A `LATERAL` subquery takes the conjuncts that read only it too.
+        if (position > 0
+            && matches!(
+                from.joins[position - 1].kind,
+                JoinKind::Left | JoinKind::Full
+            ))
             || from.joins[position..]
                 .iter()
                 .any(|join| matches!(join.kind, JoinKind::Right | JoinKind::Full))
@@ -3196,8 +3196,13 @@ impl<'a> Rewrite<'_, 'a> {
         select: &'a Select<'a>,
         level: Option<&Level<'_, 'a>>,
     ) -> Step<&'a Select<'a>> {
+        // A query with its own `WITH` list that reads no name around it
+        // cannot read the merged item.
         if !select.with.is_empty() {
-            return Err(Stop::Keep);
+            return match super::select_correlated(select, self.storage, self.txid, self.arena)? {
+                false => Ok(select),
+                true => Err(Stop::Keep),
+            };
         }
         if let Some(tree) = select.set_body {
             let body = self.set_tree(tree, level)?;

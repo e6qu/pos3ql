@@ -47,7 +47,7 @@ pub(crate) fn thread_commit_lsn() -> Option<u64> {
 
 /// On-disk record header length shared by recovery and logical decoding.
 pub(crate) const HEADER_LEN: usize = 24;
-pub(crate) const RECORD_VERSION: u8 = 38;
+pub(crate) const RECORD_VERSION: u8 = 39;
 
 /// One contiguous, committed journal range ready for immutable publication.
 /// Construction is private to the journal, so callers cannot pair an LSN with
@@ -1892,11 +1892,13 @@ pub(crate) enum WalOp<'a> {
     /// Begins ALTER TABLE's in-place definition/row rewrite. The immediately
     /// following CreateTable record supplies the final definition; this marker
     /// carries the old identity and composed column ordinals without inflating
-    /// every WAL operation by another inline TableDefBuilder.
+    /// every WAL operation by another inline TableDefBuilder. `rows` is what
+    /// the rewrite did to the rows, so a prepared transaction's rows keep the
+    /// index keys of the columns whose values it kept.
     BeginTableRewrite {
         previous_schema: &'a str,
         previous_name: &'a str,
-        preserve_rows: bool,
+        rows: crate::storage::RowRewrite,
         column_mapping: [u16; MAX_COLUMNS],
     },
     DropTable {
@@ -4043,8 +4045,20 @@ fn encoded_payload_len(operation: &WalOp) -> usize {
         WalOp::BeginTableRewrite {
             previous_schema,
             previous_name,
+            rows,
             ..
-        } => 1 + previous_schema.len() + 1 + previous_name.len() + 1 + MAX_COLUMNS * 2,
+        } => {
+            1 + previous_schema.len()
+                + 1
+                + previous_name.len()
+                + 1
+                + if rows.rewrites() {
+                    ColumnSet::ENCODED_BYTES
+                } else {
+                    0
+                }
+                + MAX_COLUMNS * 2
+        }
         WalOp::DropTable { schema, name, .. } => 10 + 1 + name.len() + 1 + schema.len(),
         WalOp::Upsert {
             schema,
@@ -5659,12 +5673,16 @@ fn append_payload(buffer: &mut FixedBuf, operation: &WalOp) -> bool {
         WalOp::BeginTableRewrite {
             previous_schema,
             previous_name,
-            preserve_rows,
+            rows,
             column_mapping,
         } => {
-            let mut ok = name_bytes(buffer, previous_schema)
-                && name_bytes(buffer, previous_name)
-                && buffer.append(&[u8::from(*preserve_rows)]);
+            let mut ok = name_bytes(buffer, previous_schema) && name_bytes(buffer, previous_name);
+            ok &= match rows {
+                crate::storage::RowRewrite::Preserved => buffer.append(&[0]),
+                crate::storage::RowRewrite::Rewritten { kept_values } => {
+                    buffer.append(&[1]) && append_column_set(buffer, *kept_values)
+                }
+            };
             for column in column_mapping {
                 ok &= buffer.append(&column.to_le_bytes());
             }
@@ -9181,12 +9199,15 @@ fn decode_op_inner<'a>(
         KIND_REWRITE_TABLE => decode_large_op(|| {
             let previous_schema = take_name(&mut at)?;
             let previous_name = take_name(&mut at)?;
-            let preserve_rows = match *payload.get(at)? {
-                0 => false,
-                1 => true,
+            let tag = *payload.get(at)?;
+            at += 1;
+            let rows = match tag {
+                0 => crate::storage::RowRewrite::Preserved,
+                1 => crate::storage::RowRewrite::Rewritten {
+                    kept_values: take_column_set(payload, &mut at)?,
+                },
                 _ => return None,
             };
-            at += 1;
             let mut column_mapping = [u16::MAX; MAX_COLUMNS];
             for target in &mut column_mapping {
                 *target = u16::from_le_bytes(payload.get(at..at + 2)?.try_into().ok()?);
@@ -9195,7 +9216,7 @@ fn decode_op_inner<'a>(
             (at == payload.len()).then_some(WalOp::BeginTableRewrite {
                 previous_schema,
                 previous_name,
-                preserve_rows,
+                rows,
                 column_mapping,
             })
         }),
@@ -17869,6 +17890,9 @@ mod tests {
         let mut column_mapping = [u16::MAX; MAX_COLUMNS];
         column_mapping[0] = 0;
         column_mapping[1] = 1;
+        let mut kept_values = ColumnSet::EMPTY;
+        kept_values.insert(1);
+        kept_values.insert(MAX_COLUMNS - 1);
         let mut budget = Budget::new(1 << 20);
         {
             let wal = Wal::open(&config, &mut budget).unwrap();
@@ -17877,7 +17901,7 @@ mod tests {
                 &WalOp::BeginTableRewrite {
                     previous_schema: "public",
                     previous_name: "t",
-                    preserve_rows: true,
+                    rows: crate::storage::RowRewrite::Rewritten { kept_values },
                     column_mapping,
                 },
             )
@@ -17904,7 +17928,7 @@ mod tests {
             let WalOp::BeginTableRewrite {
                 previous_schema,
                 previous_name,
-                preserve_rows,
+                rows,
                 column_mapping,
             } = operation
             else {
@@ -17913,7 +17937,7 @@ mod tests {
             assert_eq!(lsn, 1);
             assert_eq!(previous_schema, "public");
             assert_eq!(previous_name, "t");
-            assert!(preserve_rows);
+            assert_eq!(rows, crate::storage::RowRewrite::Rewritten { kept_values });
             assert_eq!(column_mapping[0], 0);
             assert_eq!(column_mapping[1], 1);
             assert!(column_mapping[2..].iter().all(|column| *column == u16::MAX));

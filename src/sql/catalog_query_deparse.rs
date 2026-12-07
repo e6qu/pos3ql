@@ -5,14 +5,16 @@
 //! after another, from which column references are qualified and typed as
 //! PostgreSQL's range table and namespaces qualify them. Each level's items
 //! get unique printed names (`t1_1` for a second `t1` under a query that
-//! already names `t1`), as `set_rtable_names` assigns them. Shapes outside
-//! this coverage mark the output unsupported.
+//! already names `t1`), as `set_rtable_names` assigns them, and their
+//! columns the names `set_using_names`, `set_relation_column_names` and
+//! `set_join_column_names` choose ([`ColumnPass`]). Shapes outside this
+//! coverage mark the output unsupported.
 //! Source: <https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ruleutils.c>
 //! (`get_query_def`, `get_select_query_def`, `get_basic_select_query`,
 //! `get_setop_query`, `get_with_clause`, `get_target_list`,
 //! `get_from_clause_item`, `get_rule_groupingset`, `get_rule_windowspec`).
 
-use super::{Column, Columns, Context, Joined, Output, arena_full, write_identifier};
+use super::{Column, ColumnNames, Columns, Context, Joined, Output, arena_full, write_identifier};
 use crate::mem::arena::{ArenaList, ArenaString};
 use crate::sql::ast::{
     Expr, FrameBound, FrameExclusion, FrameUnits, FromClause, GroupingElement, JoinKind,
@@ -201,8 +203,6 @@ struct Target<'x> {
     expression: &'x Expr<'x>,
     /// The name the query gives it (`tle->resname`).
     name: &'x str,
-    /// A reference to an item's column, which needs no `AS` of its own name.
-    column: Option<&'x str>,
     /// A searched `CASE` printed as an indented block.
     case_block: bool,
 }
@@ -240,6 +240,7 @@ impl<'r> Writer<'r> {
             sublinks: None,
             references: None,
             folded: false,
+            order_targets: None,
             bare: None,
         }
     }
@@ -338,35 +339,25 @@ impl<'r> Writer<'r> {
         let Some(ctes) = self.ctes(around, select, arena)? else {
             return Ok(None);
         };
-        let mut builder = Builder {
-            writer: *self,
-            around: ctes,
-            entries: ArenaList::new(arena),
-            arena,
-        };
+        let mut builder = Builder::new(*self, ctes, arena);
         let mut parts = ArenaList::new(arena);
+        let mut roots = ArenaList::new(arena);
         if let Some(from) = &select.from {
             for segment in segments(from, arena)? {
-                let Some(part) = builder.segment(segment.0, segment.1)? else {
+                let Some((part, root)) = builder.segment(segment.0, segment.1)? else {
                     return Ok(None);
                 };
                 parts.push(part).map_err(full)?;
+                roots.push(root).map_err(full)?;
             }
         }
         if builder.entries.len() > MAX_LEVEL_ITEMS {
             return Ok(None);
         }
         let own = builder.entries.len();
-        let scope = arena
-            .alloc_slice_with(own + ctes.len(), |index| {
-                if index < own {
-                    builder.entries.as_slice()[index]
-                } else {
-                    ctes[index - own]
-                }
-            })
-            .map_err(full)?;
-        let scope: &'x [Joined<'x>] = scope;
+        let Some(scope) = builder.scope(roots.as_slice())? else {
+            return Ok(None);
+        };
         let mut targets = ArenaList::new(arena);
         let star = |targets: &mut ArenaList<'x, Target<'x>>,
                     part: &[(u16, u16)]|
@@ -384,7 +375,6 @@ impl<'r> Writer<'r> {
                     .push(Target {
                         expression,
                         name,
-                        column: Some(name),
                         case_block: false,
                     })
                     .map_err(full)?;
@@ -402,10 +392,6 @@ impl<'r> Writer<'r> {
                     } else {
                         expression
                     };
-                    let column = match expression {
-                        Expr::Column { name, .. } => Some(*name),
-                        _ => None,
-                    };
                     let case_block = matches!(
                         expression,
                         Expr::Case {
@@ -417,7 +403,6 @@ impl<'r> Writer<'r> {
                         .push(Target {
                             expression,
                             name: alias.unwrap_or_else(|| crate::sql::exec::derived_name(written)),
-                            column,
                             case_block,
                         })
                         .map_err(full)?;
@@ -478,6 +463,7 @@ impl<'r> Writer<'r> {
                     row_type: None,
                     hides: 0,
                     cte: true,
+                    column_names: ColumnNames::OWN,
                 })
                 .map_err(full)?;
         }
@@ -890,7 +876,26 @@ impl<'r> Writer<'r> {
         {
             return output.unsupported();
         }
-        let context = self.context(level.scope, nested, level.own, arena);
+        let mut context = self.context(level.scope, nested, level.own, arena);
+        // Sort keys are checked against the output columns' names: the
+        // view's, else the query's own.
+        let mut order_targets = ArenaList::new(arena);
+        for (index, target) in level.targets.iter().enumerate() {
+            let name = match naming.names.and_then(|names| names.get(index)) {
+                Some(name) => arena.alloc_str(name).map_err(full)?,
+                None => target.name,
+            };
+            order_targets
+                .push((name, target.expression))
+                .map_err(full)?;
+        }
+        context.order_targets = Some(order_targets.into_mut_slice().map_err(full)?);
+        let context = context;
+        // `GROUP BY` keys are not checked (`inGroupBy`).
+        let group_context = Context {
+            order_targets: None,
+            ..context
+        };
         let bind = |expression: &'x Expr<'x>| -> Result<&'x Expr<'x>, SqlError> {
             self.bind(expression, arena)
         };
@@ -958,14 +963,14 @@ impl<'r> Writer<'r> {
                         output.push(", ")?;
                     }
                     first = false;
-                    sort_group(&context, expression, output)?;
+                    sort_group(&group_context, expression, output)?;
                 }
             } else {
                 for (index, element) in select.written.grouping.iter().enumerate() {
                     if index != 0 {
                         output.push(", ")?;
                     }
-                    grouping_element(&context, items, element, true, output)?;
+                    grouping_element(&group_context, items, element, true, output)?;
                 }
             }
         }
@@ -1166,10 +1171,13 @@ impl<'r> Writer<'r> {
             } else {
                 let natural = context.type_of(target.expression)?;
                 context.write(target.expression, natural, &mut piece)?;
-                match target.column {
-                    Some(column) => Some(column),
-                    None if naming.visible => None,
-                    None => Some("?column?"),
+                // A column reference needs no `AS` of the name it prints.
+                match target.expression {
+                    Expr::Column { qualifier, name } => {
+                        Some(context.printed_column(*qualifier, name))
+                    }
+                    _ if naming.visible => None,
+                    _ => Some("?column?"),
                 }
             };
             let name = naming
@@ -1250,28 +1258,15 @@ impl<'r> Writer<'r> {
     where
         'r: 'x,
     {
-        let mut builder = Builder {
-            writer: *self,
-            around,
-            entries: ArenaList::new(arena),
-            arena,
-        };
+        let mut builder = Builder::new(*self, around, arena);
+        let mut roots = ArenaList::new(arena);
         for segment in segments(from, arena)? {
-            if builder.segment(segment.0, segment.1)?.is_none() {
+            let Some((_, root)) = builder.segment(segment.0, segment.1)? else {
                 return Ok(None);
-            }
+            };
+            roots.push(root).map_err(full)?;
         }
-        let own = builder.entries.len();
-        let scope = arena
-            .alloc_slice_with(own + around.len(), |index| {
-                if index < own {
-                    builder.entries.as_slice()[index]
-                } else {
-                    around[index - own]
-                }
-            })
-            .map_err(full)?;
-        Ok(Some(scope))
+        builder.scope(roots.as_slice())
     }
 
     /// `get_from_clause` of an `UPDATE` or `DELETE`: `keyword`, then the
@@ -1338,22 +1333,118 @@ fn segments<'x>(
 /// A join tree's output columns: (item, column) by position in the level.
 type Part<'x> = &'x [(u16, u16)];
 
+/// A `USING` column as written, and the input columns it merges.
+type UsingColumn<'x> = (&'x str, (u16, u16), (u16, u16));
+
+/// A node of a level's join tree: an entry, or a join of two nodes.
+#[derive(Clone, Copy)]
+enum Node {
+    Entry(u16),
+    Join(u16),
+}
+
+/// What a level's entry is, which decides how its columns are named and
+/// whether it prints a column alias list (`set_relation_column_names`).
+#[derive(Clone, Copy)]
+enum Source<'x> {
+    /// A table or view, with its catalog columns.
+    Relation(&'x [Column<'x>]),
+    /// A function, which always prints its column list.
+    Function,
+    /// A `JSON_TABLE`, whose columns are part of the clause.
+    TableFunction,
+    /// A subquery, `VALUES` list or `WITH` query reference, and whether its
+    /// column aliases were written.
+    Derived { written: bool },
+    /// A `USING` join's merged columns.
+    Merged,
+    /// An aliased join, by its node.
+    Join(u16),
+    /// A rule's `OLD`, `NEW` or target row, in the level's range table but
+    /// not its FROM list.
+    RuleRow,
+}
+
+/// A join of two FROM items (PostgreSQL's `JoinExpr` and its range table
+/// entry).
+#[derive(Clone, Copy)]
+struct JoinNode<'x> {
+    left: Node,
+    right: Node,
+    /// The entry of its `USING` (or `NATURAL`) columns, if any.
+    merged: Option<u16>,
+    /// Each `USING` column as written, and the input columns it merges.
+    using: &'x [UsingColumn<'x>],
+    /// Its output columns: the merged ones, then each input's others.
+    output: Part<'x>,
+    /// An aliased join's entry, whose columns are `output` renamed.
+    named: Option<u16>,
+    /// An aliased join's written column aliases.
+    aliases: &'x [&'x str],
+    /// Whether a merged column reads neither input's column unchanged (a
+    /// `FULL` join's `COALESCE`, or a coerced input).
+    coerced: bool,
+}
+
 /// Builds one level's FROM items in the order the printer reads them.
 struct Builder<'r, 'x> {
     writer: Writer<'r>,
     around: &'x [Joined<'x>],
     entries: ArenaList<'x, Joined<'x>>,
+    /// What each entry is.
+    sources: ArenaList<'x, Source<'x>>,
+    /// The level's joins, each after its inputs.
+    joins: ArenaList<'x, JoinNode<'x>>,
     arena: &'x Arena,
 }
 
 impl<'r: 'x, 'x> Builder<'r, 'x> {
-    fn push(&mut self, entry: Joined<'x>) -> Result<u16, SqlError> {
+    fn new(writer: Writer<'r>, around: &'x [Joined<'x>], arena: &'x Arena) -> Self {
+        Self {
+            writer,
+            around,
+            entries: ArenaList::new(arena),
+            sources: ArenaList::new(arena),
+            joins: ArenaList::new(arena),
+            arena,
+        }
+    }
+
+    fn push(&mut self, entry: Joined<'x>, source: Source<'x>) -> Result<u16, SqlError> {
         let index = self.entries.len();
         if index >= MAX_LEVEL_ITEMS {
             return Err(arena_full());
         }
         self.entries.push(entry).map_err(full)?;
+        self.sources.push(source).map_err(full)?;
         Ok(index as u16)
+    }
+
+    /// The level's scope: its own entries, then `around`, with the names
+    /// the level gives their columns (`set_deparse_for_query`'s column
+    /// passes over `roots`, the FROM list's join trees). `None` when an
+    /// entry is outside the naming's coverage.
+    fn scope(&self, roots: &[Node]) -> Result<Option<&'x [Joined<'x>]>, SqlError> {
+        let own = self.entries.as_slice();
+        let around = self.around;
+        let scope = self
+            .arena
+            .alloc_slice_with(own.len() + around.len(), |index| {
+                if index < own.len() {
+                    own[index]
+                } else {
+                    around[index - own.len()]
+                }
+            })
+            .map_err(full)?;
+        let named = ColumnPass::run(
+            scope,
+            self.sources.as_slice(),
+            self.joins.as_slice(),
+            roots,
+            self.arena,
+        )?;
+        Ok(named.then_some(&*scope))
     }
 
     fn whole(&self, entry: u16) -> Result<Part<'x>, SqlError> {
@@ -1394,36 +1485,41 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
         alias: Option<&'x str>,
         name: &'x str,
         columns: &'x [Column<'x>],
-    ) -> Result<Option<Part<'x>>, SqlError> {
+        source: Source<'x>,
+    ) -> Result<Option<(Part<'x>, Node)>, SqlError> {
         let printed = self.named(alias, name)?;
-        let entry = self.push(Joined {
-            name: alias.unwrap_or(name),
-            printed,
-            columns: Columns::Derived(columns),
-            unqualified: true,
-            addressable: true,
-            level: 0,
-            row_type: Some(oid::RECORD),
-            hides: 0,
-            cte: false,
-        })?;
-        self.whole(entry).map(Some)
+        let entry = self.push(
+            Joined {
+                name: alias.unwrap_or(name),
+                printed,
+                columns: Columns::Derived(columns),
+                unqualified: true,
+                addressable: true,
+                level: 0,
+                row_type: Some(oid::RECORD),
+                hides: 0,
+                cte: false,
+                column_names: ColumnNames::OWN,
+            },
+            source,
+        )?;
+        Ok(Some((self.whole(entry)?, Node::Entry(entry))))
     }
 
     fn segment(
         &mut self,
         base: &'x TableRef<'x>,
         joins: &'x [crate::sql::ast::Join<'x>],
-    ) -> Result<Option<Part<'x>>, SqlError> {
+    ) -> Result<Option<(Part<'x>, Node)>, SqlError> {
         let first = self.entries.len();
-        let Some(mut left) = self.item(base)? else {
+        let Some((mut left, mut node)) = self.item(base)? else {
             return Ok(None);
         };
         for join in joins {
             if join.kind == JoinKind::Comma {
                 return Ok(None);
             }
-            let Some(right) = self.item(&join.table)? else {
+            let Some((right, right_node)) = self.item(&join.table)? else {
                 return Ok(None);
             };
             let names: &[&str] = match (join.using, join.natural) {
@@ -1456,17 +1552,30 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                         }
                     })
                     .map_err(full)?;
+                node = self.join(JoinNode {
+                    left: node,
+                    right: right_node,
+                    merged: None,
+                    using: &[],
+                    output: joined,
+                    named: None,
+                    aliases: &[],
+                    coerced: false,
+                })?;
                 left = joined;
                 continue;
             }
             let entries = self.entries.as_slice();
             let mut merged = ArenaList::new(self.arena);
+            let mut using = ArenaList::new(self.arena);
+            let mut coerced = false;
             for name in names {
                 let (Some(from_left), Some(from_right)) =
                     (find(entries, left, name), find(entries, right, name))
                 else {
                     return Ok(None);
                 };
+                using.push((*name, from_left, from_right)).map_err(full)?;
                 let target = |(entry, column): (u16, u16)| {
                     let joined = &entries[usize::from(entry)];
                     joined.columns.merged(usize::from(column)).unwrap_or((
@@ -1522,18 +1631,20 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                             (left.or(right).map(|(type_oid, _)| type_oid), -1, true, true)
                         }
                     };
+                let plain = match join.kind {
+                    JoinKind::Right if right_plain => Some(from_right),
+                    JoinKind::Left if left_plain => Some(from_left),
+                    JoinKind::Inner if left_plain => Some(from_left),
+                    JoinKind::Inner if right_plain => Some(from_right),
+                    _ => None,
+                };
+                coerced |= plain.is_none();
                 merged
                     .push(Column {
                         name,
                         type_oid,
                         type_mod,
-                        merged: Some(match join.kind {
-                            JoinKind::Right if right_plain => target(from_right),
-                            JoinKind::Left if left_plain => target(from_left),
-                            JoinKind::Inner if left_plain => target(from_left),
-                            JoinKind::Inner if right_plain => target(from_right),
-                            _ => (None, name),
-                        }),
+                        merged: Some(plain.map_or((None, name), target)),
                     })
                     .map_err(full)?;
             }
@@ -1542,17 +1653,21 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                 hides |= 1 << index;
             }
             let alias = join.using.and_then(|using| using.alias);
-            let entry = self.push(Joined {
-                name: alias.unwrap_or(""),
-                printed: alias.unwrap_or(""),
-                columns: Columns::Derived(merged.as_slice()),
-                unqualified: true,
-                addressable: alias.is_some(),
-                level: 0,
-                row_type: Some(oid::RECORD),
-                hides,
-                cte: false,
-            })?;
+            let entry = self.push(
+                Joined {
+                    name: alias.unwrap_or(""),
+                    printed: alias.unwrap_or(""),
+                    columns: Columns::Derived(merged.as_slice()),
+                    unqualified: true,
+                    addressable: alias.is_some(),
+                    level: 0,
+                    row_type: Some(oid::RECORD),
+                    hides,
+                    cte: false,
+                    column_names: ColumnNames::OWN,
+                },
+                Source::Merged,
+            )?;
             let mut part = ArenaList::new(self.arena);
             for column in 0..names.len() {
                 part.push((entry, column as u16)).map_err(full)?;
@@ -1566,11 +1681,30 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                 }
             }
             left = part.as_slice();
+            node = self.join(JoinNode {
+                left: node,
+                right: right_node,
+                merged: Some(entry),
+                using: using.as_slice(),
+                output: left,
+                named: None,
+                aliases: &[],
+                coerced,
+            })?;
         }
-        Ok(Some(left))
+        Ok(Some((left, node)))
     }
 
-    fn item(&mut self, item: &'x TableRef<'x>) -> Result<Option<Part<'x>>, SqlError> {
+    fn join(&mut self, join: JoinNode<'x>) -> Result<Node, SqlError> {
+        let index = self.joins.len();
+        if index >= MAX_LEVEL_ITEMS {
+            return Err(arena_full());
+        }
+        self.joins.push(join).map_err(full)?;
+        Ok(Node::Join(index as u16))
+    }
+
+    fn item(&mut self, item: &'x TableRef<'x>) -> Result<Option<(Part<'x>, Node)>, SqlError> {
         if item.cte.is_some() || item.bound_table.is_some() || item.view_access.is_some() {
             return Ok(None);
         }
@@ -1589,11 +1723,15 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                 };
                 parts.push(part).map_err(full)?;
             }
-            let [part] = parts.as_slice() else {
+            let [(part, node)] = parts.as_slice() else {
                 return Ok(None);
             };
             let Some(alias) = item.alias else {
-                return Ok(Some(part));
+                return Ok(Some((part, *node)));
+            };
+            // The alias names the outermost join of the parentheses.
+            let Node::Join(join) = *node else {
+                return Ok(None);
             };
             // An alias hides the members; their names stay reserved.
             let entries = self.entries.as_mut_slice().map_err(full)?;
@@ -1620,25 +1758,35 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                     })
                     .map_err(full)?;
             }
-            let Some(columns) = rename(
-                columns.as_slice(),
-                item.col_alias.unwrap_or(&[]),
-                self.arena,
-            )?
-            else {
+            let aliases = item.col_alias.unwrap_or(&[]);
+            let Some(columns) = rename(columns.as_slice(), aliases, self.arena)? else {
                 return Ok(None);
             };
-            return self.derived(Some(alias), alias, columns);
+            let named = self.derived(Some(alias), alias, columns, Source::Join(join))?;
+            if let Some((_, Node::Entry(entry))) = named {
+                let joins = self.joins.as_mut_slice().map_err(full)?;
+                joins[usize::from(join)].named = Some(entry);
+                joins[usize::from(join)].aliases = aliases;
+            }
+            return Ok(named.map(|(part, _)| (part, Node::Join(join))));
         }
         if let Some(subquery) = item.subquery {
             let scope = self.inner_scope()?;
             let Some(columns) = self.writer.output_columns(scope, subquery, self.arena)? else {
                 return Ok(None);
             };
-            let Some(columns) = rename(columns, item.col_alias.unwrap_or(&[]), self.arena)? else {
+            let aliases = item.col_alias.unwrap_or(&[]);
+            let Some(columns) = rename(columns, aliases, self.arena)? else {
                 return Ok(None);
             };
-            return self.derived(item.alias, "unnamed_subquery", columns);
+            return self.derived(
+                item.alias,
+                "unnamed_subquery",
+                columns,
+                Source::Derived {
+                    written: !aliases.is_empty(),
+                },
+            );
         }
         if item.is_function_source() {
             return self.function(item);
@@ -1653,13 +1801,21 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
             let Columns::Derived(columns) = cte.columns else {
                 return Ok(None);
             };
-            let Some(columns) = rename(columns, item.col_alias.unwrap_or(&[]), self.arena)? else {
+            let aliases = item.col_alias.unwrap_or(&[]);
+            let Some(columns) = rename(columns, aliases, self.arena)? else {
                 return Ok(None);
             };
             if item.sample.is_some() {
                 return Ok(None);
             }
-            return self.derived(item.alias, item.table, columns);
+            return self.derived(
+                item.alias,
+                item.table,
+                columns,
+                Source::Derived {
+                    written: !aliases.is_empty(),
+                },
+            );
         }
         let Some(relation) = self.relation(item)? else {
             return Ok(None);
@@ -1669,18 +1825,22 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
             return Ok(None);
         };
         let printed = self.named(item.alias, relation.name)?;
-        let entry = self.push(Joined {
-            name: item.alias.unwrap_or(item.table),
-            printed,
-            columns: Columns::Derived(columns),
-            unqualified: true,
-            addressable: true,
-            level: 0,
-            row_type: Some(relation.row_type),
-            hides: 0,
-            cte: false,
-        })?;
-        self.whole(entry).map(Some)
+        let entry = self.push(
+            Joined {
+                name: item.alias.unwrap_or(item.table),
+                printed,
+                columns: Columns::Derived(columns),
+                unqualified: true,
+                addressable: true,
+                level: 0,
+                row_type: Some(relation.row_type),
+                hides: 0,
+                cte: false,
+                column_names: ColumnNames::OWN,
+            },
+            Source::Relation(relation.columns),
+        )?;
+        Ok(Some((self.whole(entry)?, Node::Entry(entry))))
     }
 
     fn relation(&self, item: &TableRef<'_>) -> Result<Option<Relation<'x>>, SqlError> {
@@ -1798,7 +1958,7 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
     }
 
     /// A function in FROM whose result is one scalar column per function.
-    fn function(&mut self, item: &'x TableRef<'x>) -> Result<Option<Part<'x>>, SqlError> {
+    fn function(&mut self, item: &'x TableRef<'x>) -> Result<Option<(Part<'x>, Node)>, SqlError> {
         let scope = self.inner_scope()?;
         let context = self.writer.context(scope, true, 0, self.arena);
         let mut columns = ArenaList::new(self.arena);
@@ -1902,7 +2062,12 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
             Some(_) => "rows_from",
             None => unqualified_name(item.table),
         };
-        self.derived(item.alias, name, columns)
+        let source = if item.rows_from.is_none() && name == "json_table" {
+            Source::TableFunction
+        } else {
+            Source::Function
+        };
+        self.derived(item.alias, name, columns, source)
     }
 }
 
@@ -2020,6 +2185,310 @@ fn find(entries: &[Joined<'_>], part: Part<'_>, name: &str) -> Option<(u16, u16)
     found
 }
 
+/// `NAMEDATALEN`: a chosen column name is shorter.
+const NAME_LENGTH: usize = 64;
+
+/// The columns a name must differ from (a `deparse_columns`).
+#[derive(Clone, Copy)]
+enum Names<'x> {
+    /// An entry's columns.
+    Entry(usize),
+    /// An unaliased join's output columns.
+    Pairs(Part<'x>),
+}
+
+/// One query level's column names, chosen as ruleutils'
+/// `set_deparse_for_query` chooses them: `set_using_names` walks the FROM
+/// list's join trees from the top, naming each `USING` column and pushing
+/// the name down to the input columns it merges; then
+/// `set_relation_column_names` and `set_join_column_names` name the other
+/// columns of each entry, inputs before the joins over them. A name already
+/// taken in its item, by a `USING` column above it, or, when an unaliased
+/// join merges a column into a new value (`unique_using`), by any `USING`
+/// column of the level gets the first free `_N` suffix.
+struct ColumnPass<'x, 's> {
+    scope: &'s [Joined<'x>],
+    sources: &'s [Source<'x>],
+    joins: &'s [JoinNode<'x>],
+    /// Where each entry's columns start in `names`.
+    starts: &'x [usize],
+    /// Each column's chosen name.
+    names: &'x mut [Option<&'x str>],
+    /// The `USING` names of the joins above each entry and each join
+    /// (`parentUsing`).
+    entry_parents: &'x mut [&'x [&'x str]],
+    join_parents: &'x mut [&'x [&'x str]],
+    /// `using_names`: with `unique_using`, every `USING` name of the level.
+    using_names: ArenaList<'x, &'x str>,
+    unique_using: bool,
+    arena: &'x Arena,
+}
+
+impl<'x, 's> ColumnPass<'x, 's> {
+    /// Names the columns of `scope`'s level entries: its own entries (the
+    /// front of `scope`, one per source) and a rule's rows around them.
+    /// False when the join trees do not cover the entries.
+    fn run(
+        scope: &mut [Joined<'x>],
+        sources: &[Source<'x>],
+        joins: &[JoinNode<'x>],
+        roots: &[Node],
+        arena: &'x Arena,
+    ) -> Result<bool, SqlError> {
+        let named = |scope: &[Joined<'_>], entry: usize| {
+            entry < sources.len() || (scope[entry].level == 0 && !scope[entry].cte)
+        };
+        let mut total = 0;
+        let starts = arena
+            .alloc_slice_with(scope.len(), |entry| {
+                let start = total;
+                if named(scope, entry) {
+                    total += scope[entry].columns.len();
+                }
+                start
+            })
+            .map_err(full)?;
+        let mut pass = ColumnPass {
+            scope,
+            sources,
+            joins,
+            starts,
+            names: arena.alloc_slice_with(total, |_| None).map_err(full)?,
+            entry_parents: arena
+                .alloc_slice_with(scope.len(), |_| &[][..])
+                .map_err(full)?,
+            join_parents: arena
+                .alloc_slice_with(joins.len(), |_| &[][..])
+                .map_err(full)?,
+            using_names: ArenaList::new(arena),
+            unique_using: joins
+                .iter()
+                .any(|join| join.named.is_none() && join.merged.is_some() && join.coerced),
+            arena,
+        };
+        for root in roots {
+            pass.using(*root, &[])?;
+        }
+        let mut chosen = ArenaList::new(arena);
+        for entry in 0..scope.len() {
+            if !named(scope, entry) {
+                chosen.push(None).map_err(full)?;
+                continue;
+            }
+            let Some(names) = pass.entry(entry)? else {
+                return Ok(false);
+            };
+            chosen.push(Some(names)).map_err(full)?;
+        }
+        for (joined, names) in scope.iter_mut().zip(chosen.as_slice()) {
+            let Some((names, listed)) = *names else {
+                continue;
+            };
+            let own = (0..joined.columns.len())
+                .all(|column| names[column] == joined.columns.name(column));
+            joined.column_names = ColumnNames {
+                printed: (!own).then_some(names),
+                listed,
+            };
+            // A merged column printed as an input's column or as itself
+            // reads its chosen name.
+            if let Columns::Derived(columns) = joined.columns
+                && columns.iter().any(|column| column.merged.is_some())
+            {
+                let columns = arena
+                    .alloc_slice_with(columns.len(), |column| Column {
+                        merged: columns[column]
+                            .merged
+                            .map(|(qualifier, _)| (qualifier, names[column])),
+                        ..columns[column]
+                    })
+                    .map_err(full)?;
+                joined.columns = Columns::Derived(columns);
+            }
+        }
+        Ok(true)
+    }
+
+    fn slot(&self, (entry, column): (u16, u16)) -> usize {
+        self.starts[usize::from(entry)] + usize::from(column)
+    }
+
+    /// Where a join's output column's name is kept: an aliased join's
+    /// entry, or the column of an input the unaliased join passes through.
+    fn join_slot(&self, join: &JoinNode<'x>, column: usize) -> usize {
+        match join.named {
+            Some(entry) => self.starts[usize::from(entry)] + column,
+            None => self.slot(join.output[column]),
+        }
+    }
+
+    fn join_names(join: &JoinNode<'x>) -> Names<'x> {
+        match join.named {
+            Some(entry) => Names::Entry(usize::from(entry)),
+            None => Names::Pairs(join.output),
+        }
+    }
+
+    /// `colname_is_unique`, negated.
+    fn taken(&self, set: Names<'_>, parents: &[&str], name: &str) -> bool {
+        let in_set = match set {
+            Names::Entry(entry) => {
+                let start = self.starts[entry];
+                self.names[start..start + self.scope[entry].columns.len()].contains(&Some(name))
+            }
+            Names::Pairs(pairs) => pairs
+                .iter()
+                .any(|&pair| self.names[self.slot(pair)] == Some(name)),
+        };
+        in_set || parents.contains(&name) || self.using_names.as_slice().contains(&name)
+    }
+
+    /// `make_colname_unique`: `name`, or `name_N` for the first free `N`,
+    /// dropping characters from `name` to keep the result under
+    /// `NAMEDATALEN`.
+    fn unique(&self, name: &'x str, set: Names<'_>, parents: &[&str]) -> Result<&'x str, SqlError> {
+        if !self.taken(set, parents, name) {
+            return Ok(name);
+        }
+        let mut length = name.len();
+        for suffix in 1u32.. {
+            let candidate = loop {
+                let candidate = crate::stack_format!(160, "{}_{}", &name[..length], suffix);
+                if candidate.len() < NAME_LENGTH {
+                    break candidate;
+                }
+                length -= 1;
+                while !name.is_char_boundary(length) {
+                    length -= 1;
+                }
+            };
+            if !self.taken(set, parents, candidate.as_str()) {
+                return self.arena.alloc_str(candidate.as_str()).map_err(full);
+            }
+        }
+        unreachable!("an unused suffix exists")
+    }
+
+    /// `set_using_names` of `node`, under the `USING` names above it.
+    fn using(&mut self, node: Node, parents: &'x [&'x str]) -> Result<(), SqlError> {
+        let index = match node {
+            Node::Entry(entry) => {
+                self.entry_parents[usize::from(entry)] = parents;
+                return Ok(());
+            }
+            Node::Join(index) => usize::from(index),
+        };
+        self.join_parents[index] = parents;
+        let join = self.joins[index];
+        let mut below = parents;
+        if let Some(merged) = join.merged {
+            let mut chosen = ArenaList::new(self.arena);
+            for name in parents {
+                chosen.push(*name).map_err(full)?;
+            }
+            for (column, &(written, left, right)) in join.using.iter().enumerate() {
+                let at = self.join_slot(&join, column);
+                // A name pushed down from a join above, else the join's
+                // alias for the column or its written name.
+                let name = match self.names[at] {
+                    Some(pushed) => pushed,
+                    None => {
+                        let preferred = join.aliases.get(column).copied().unwrap_or(written);
+                        let name = self.unique(preferred, Self::join_names(&join), parents)?;
+                        if self.unique_using {
+                            self.using_names.push(name).map_err(full)?;
+                        }
+                        self.names[at] = Some(name);
+                        name
+                    }
+                };
+                for pair in [(merged, column as u16), left, right] {
+                    let slot = self.slot(pair);
+                    self.names[slot] = Some(name);
+                }
+                chosen.push(name).map_err(full)?;
+            }
+            below = chosen.into_mut_slice().map_err(full)?;
+        }
+        self.using(join.left, below)?;
+        self.using(join.right, below)
+    }
+
+    /// `set_relation_column_names` or `set_join_column_names` of `entry`:
+    /// its columns' names and whether it prints them as an alias list.
+    fn entry(&mut self, entry: usize) -> Result<Option<(&'x [&'x str], bool)>, SqlError> {
+        let joined = self.scope[entry];
+        let source = self.sources.get(entry).copied().unwrap_or(Source::RuleRow);
+        let start = self.starts[entry];
+        let width = joined.columns.len();
+        let mut changed = false;
+        match source {
+            // Every `USING` column was named from the top.
+            Source::Merged => {}
+            Source::Join(index) => {
+                let join = self.joins[usize::from(index)];
+                if join.output.len() != width {
+                    return Ok(None);
+                }
+                let parents = self.join_parents[usize::from(index)];
+                // The merged columns were named from the top; each other
+                // column is its input's, unless pushed down or aliased.
+                for column in join.using.len()..width {
+                    let Some(input) = self.names[self.slot(join.output[column])] else {
+                        return Ok(None);
+                    };
+                    let name = match self.names[start + column] {
+                        Some(pushed) => pushed,
+                        None => {
+                            let preferred = join.aliases.get(column).copied().unwrap_or(input);
+                            let name = self.unique(preferred, Names::Entry(entry), parents)?;
+                            self.names[start + column] = Some(name);
+                            name
+                        }
+                    };
+                    changed |= name != input;
+                }
+            }
+            _ => {
+                let parents = self.entry_parents[entry];
+                for column in 0..width {
+                    // A written alias, else the column's own name.
+                    let own = joined.columns.name(column);
+                    let real = match source {
+                        Source::Relation(columns) => {
+                            columns.get(column).map_or(own, |real| real.name)
+                        }
+                        _ => own,
+                    };
+                    let name = match self.names[start + column] {
+                        Some(pushed) => pushed,
+                        None => {
+                            let name = self.unique(own, Names::Entry(entry), parents)?;
+                            self.names[start + column] = Some(name);
+                            name
+                        }
+                    };
+                    changed |= name != real;
+                }
+            }
+        }
+        let mut names = ArenaList::new(self.arena);
+        for chosen in &self.names[start..start + width] {
+            let Some(name) = *chosen else {
+                return Ok(None);
+            };
+            names.push(name).map_err(full)?;
+        }
+        let listed = match source {
+            Source::Relation(_) | Source::RuleRow | Source::Join(_) => changed,
+            Source::Function => true,
+            Source::TableFunction | Source::Merged => false,
+            Source::Derived { written } => written || changed,
+        };
+        Ok(Some((names.into_mut_slice().map_err(full)?, listed)))
+    }
+}
+
 /// A FROM function as the call it makes.
 fn function_call<'x>(function: &TableRef<'x>, arena: &'x Arena) -> Result<&'x Expr<'x>, SqlError> {
     let args = function.func_args.unwrap_or(&[]);
@@ -2056,6 +2525,74 @@ fn function_call<'x>(function: &TableRef<'x>, arena: &'x Arena) -> Result<&'x Ex
         })
         .map(|call| &*call)
         .map_err(full)
+}
+
+/// The entries `item` adds to its level, as [`Builder::item`] adds them.
+fn item_entries<'x>(item: &'x TableRef<'x>, arena: &'x Arena) -> Result<usize, SqlError> {
+    let (
+        Some(_),
+        Some(Select {
+            from: Some(inner), ..
+        }),
+    ) = (item.join_members, item.subquery)
+    else {
+        return Ok(1);
+    };
+    let mut count = usize::from(item.alias.is_some());
+    for (base, joins) in segments(inner, arena)? {
+        count += item_entries(base, arena)?;
+        for join in *joins {
+            count += item_entries(&join.table, arena)?;
+            count += usize::from(join.using.is_some() || join.natural);
+        }
+    }
+    Ok(count)
+}
+
+/// Marks in `visible` the entries an aliased join's conditions read: its
+/// members from `start`, but of an inner aliased join only its own entry.
+/// Returns the position after them.
+fn members<'x>(
+    level: &[(&'x TableRef<'x>, &'x [crate::sql::ast::Join<'x>])],
+    start: usize,
+    visible: &mut u64,
+    arena: &'x Arena,
+) -> Result<usize, SqlError> {
+    let mark = |visible: &mut u64, position: usize| {
+        if position < MAX_LEVEL_ITEMS {
+            *visible |= 1 << position;
+        }
+    };
+    let mut position = start;
+    for (base, joins) in level {
+        let items = core::iter::once(*base).chain(joins.iter().map(|join| &join.table));
+        for (index, item) in items.enumerate() {
+            match (item.join_members, item.subquery) {
+                (
+                    Some(_),
+                    Some(Select {
+                        from: Some(inner), ..
+                    }),
+                ) if item.alias.is_none() => {
+                    position = members(segments(inner, arena)?, position, visible, arena)?;
+                }
+                (Some(_), _) => {
+                    position += item_entries(item, arena)?;
+                    mark(visible, position - 1);
+                }
+                _ => {
+                    mark(visible, position);
+                    position += 1;
+                }
+            }
+            // A `USING` join's merged columns follow its right input.
+            if index != 0 && (joins[index - 1].using.is_some() || joins[index - 1].natural) {
+                mark(visible, position);
+                position += 1;
+            }
+        }
+    }
+    Ok(position)
 }
 
 /// Prints a level's FROM items, reading their entries in build order.
@@ -2113,23 +2650,14 @@ impl<'r: 'x, 'c, 'x> Printer<'r, 'c, 'x> {
             }
             let names = join.using.map(|using| (using.columns, using.alias));
             if join.using.is_some() || join.natural {
+                // The names chosen for the merged columns (`usingNames`).
                 let merged = self.take();
                 output.push(" USING (")?;
-                let columns = names.map_or(&[][..], |(columns, _)| columns);
-                if join.natural {
-                    for index in 0..merged.columns.len() {
-                        if index != 0 {
-                            output.push(", ")?;
-                        }
-                        push_name(output, merged.columns.name(index))?;
+                for index in 0..merged.columns.len() {
+                    if index != 0 {
+                        output.push(", ")?;
                     }
-                } else {
-                    for (index, column) in columns.iter().enumerate() {
-                        if index != 0 {
-                            output.push(", ")?;
-                        }
-                        push_name(output, column)?;
-                    }
+                    push_name(output, merged.printed_column(index))?;
                 }
                 output.push(")")?;
                 if let Some((_, Some(alias))) = names {
@@ -2190,13 +2718,14 @@ impl<'r: 'x, 'c, 'x> Printer<'r, 'c, 'x> {
         })
     }
 
+    /// `get_column_alias_list`: the item's column names.
     fn column_aliases(&self, entry: &Joined<'_>, output: &mut Output<'_>) -> Result<(), SqlError> {
         output.push("(")?;
         for index in 0..entry.columns.len() {
             if index != 0 {
                 output.push(", ")?;
             }
-            push_name(output, entry.columns.name(index))?;
+            push_name(output, entry.printed_column(index))?;
         }
         output.push(")")
     }
@@ -2216,7 +2745,42 @@ impl<'r: 'x, 'c, 'x> Printer<'r, 'c, 'x> {
             if aliased && self.writer.pretty {
                 output.push("(")?;
             }
-            self.segment(base, joins, output)?;
+            if aliased {
+                // The join's conditions read the items its alias hides.
+                let mut visible = 0u64;
+                members(
+                    segments(inner, self.arena)?,
+                    self.next,
+                    &mut visible,
+                    self.arena,
+                )?;
+                let joined = self
+                    .arena
+                    .alloc_slice_with(self.context.joined.len(), |index| {
+                        let mut joined = self.context.joined[index];
+                        if index < MAX_LEVEL_ITEMS && visible & (1 << index) != 0 {
+                            joined.unqualified = true;
+                            joined.addressable = !joined.name.is_empty();
+                        }
+                        joined
+                    })
+                    .map_err(full)?;
+                let context = Context {
+                    joined,
+                    ..*self.context
+                };
+                let mut printer = Printer {
+                    writer: self.writer,
+                    context: &context,
+                    scope: self.scope,
+                    next: self.next,
+                    arena: self.arena,
+                };
+                printer.segment(base, joins, output)?;
+                self.next = printer.next;
+            } else {
+                self.segment(base, joins, output)?;
+            }
             if aliased && self.writer.pretty {
                 output.push(")")?;
             }
@@ -2224,7 +2788,7 @@ impl<'r: 'x, 'c, 'x> Printer<'r, 'c, 'x> {
                 let entry = self.take();
                 output.push(" ")?;
                 push_name(output, entry.printed)?;
-                if item.col_alias.is_some() {
+                if entry.column_names.listed {
                     self.column_aliases(&entry, output)?;
                 }
             }
@@ -2254,8 +2818,7 @@ impl<'r: 'x, 'c, 'x> Printer<'r, 'c, 'x> {
             )?;
             output.push(") ")?;
             push_name(output, entry.printed)?;
-            // A derived item's column list prints when it renamed columns.
-            if item.col_alias.is_some_and(|aliases| !aliases.is_empty()) {
+            if entry.column_names.listed {
                 self.column_aliases(&entry, output)?;
             }
             return Ok(());
@@ -2306,15 +2869,15 @@ impl<'r: 'x, 'c, 'x> Printer<'r, 'c, 'x> {
             if let (None, Some(definitions)) = (item.rows_from, column_definitions(item)) {
                 output.push("(")?;
                 for (index, definition) in definitions.iter().enumerate() {
-                    let Some((name, type_oid, type_mod)) =
-                        column_definition(self.context, definition)
+                    let Some((_, type_oid, type_mod)) = column_definition(self.context, definition)
                     else {
                         return output.unsupported();
                     };
                     if index != 0 {
                         output.push(", ")?;
                     }
-                    push_name(output, name)?;
+                    // The definition list names the columns as the level does.
+                    push_name(output, entry.printed_column(index))?;
                     output.push(" ")?;
                     self.context.type_name_mod(type_oid, type_mod, output)?;
                 }
@@ -2329,23 +2892,16 @@ impl<'r: 'x, 'c, 'x> Printer<'r, 'c, 'x> {
                 .any(|joined| joined.cte && joined.name == item.table)
         {
             push_name(output, item.table)?;
-            if entry.printed != item.table {
+            if item.alias.is_some() || entry.column_names.listed || entry.printed != item.table {
                 output.push(" ")?;
                 push_name(output, entry.printed)?;
             }
-            if item.col_alias.is_some() {
+            if entry.column_names.listed {
                 self.column_aliases(&entry, output)?;
             }
             return Ok(());
         }
-        let Some(relation) = (Builder {
-            writer: self.writer,
-            around: &[],
-            entries: ArenaList::new(self.arena),
-            arena: self.arena,
-        })
-        .relation(item)?
-        else {
+        let Some(relation) = Builder::new(self.writer, &[], self.arena).relation(item)? else {
             return output.unsupported();
         };
         if item.inheritance == RelationInheritance::Only {
@@ -2356,11 +2912,11 @@ impl<'r: 'x, 'c, 'x> Printer<'r, 'c, 'x> {
             output.push(".")?;
         }
         push_name(output, relation.name)?;
-        if item.alias.is_some() || entry.printed != relation.name {
+        if item.alias.is_some() || entry.column_names.listed || entry.printed != relation.name {
             output.push(" ")?;
             push_name(output, entry.printed)?;
         }
-        if item.col_alias.is_some() {
+        if entry.column_names.listed {
             self.column_aliases(&entry, output)?;
         }
         if let Some(sample) = item.sample {
@@ -2468,7 +3024,10 @@ pub(super) fn sort_group_typed(
     let natural = context.type_of(expression)?;
     let coerced =
         matches!((natural, expected), (Some(natural), Some(expected)) if natural != expected);
-    if matches!(expression, Expr::Column { .. } | Expr::WholeRow(_)) && !coerced {
+    if matches!(expression, Expr::Column { .. }) && !coerced {
+        return context.sort_column(expression, output);
+    }
+    if matches!(expression, Expr::WholeRow(_)) && !coerced {
         return context.write(expression, None, output);
     }
     let paren = context.pretty

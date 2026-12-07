@@ -1851,7 +1851,9 @@ mod tests {
                     target,
                     changed,
                     &mapping,
-                    true,
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    },
                     super::super::ColumnSet::EMPTY,
                 )
                 .unwrap_err();
@@ -1867,7 +1869,9 @@ mod tests {
                     target,
                     changed,
                     &mapping,
-                    true,
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    },
                     super::super::ColumnSet::EMPTY,
                 )
                 .unwrap();

@@ -1,0 +1,204 @@
+-- USING and parenthesized joins: a merged column needing a coercion (int
+-- with bigint, date with timestamp, varchar with text, char with text,
+-- numeric modifiers) or merging more than two columns, a member named as
+-- a later FROM item, a whole-row reference to the join, USING joins nested
+-- in parenthesized joins, USING ... AS, nested aliased joins, and views
+-- over them. A merged column reads buildMergedJoinVar's choice: an inner
+-- join's side that needs no coercion, else the coerced left side; a LEFT
+-- or RIGHT join's coerced preserved side; a FULL join's COALESCE. Its type
+-- modifier is the sides' shared one. A missing = operator fails at parse
+-- time with its hint.
+CREATE TABLE uji (a int, x int);
+CREATE TABLE ujb (a bigint, y int);
+CREATE TABLE ujc (a int, z int);
+CREATE TABLE ujd (a numeric, w int);
+CREATE TABLE ujs (a smallint, w int);
+CREATE TABLE ujt (a text, t int);
+CREATE TABLE ujv (a varchar(5), v int);
+CREATE TABLE ujm1 (a varchar(5), n numeric(10,2), d date, f float4, c char(3), i int);
+CREATE TABLE ujm2 (a varchar(10), n numeric(12,2), d timestamp, f float8, c text, i numeric);
+CREATE TABLE ujm3 (a text, n numeric(10,2), d timestamptz, f int, c varchar, i bigint);
+CREATE TABLE uje1 (id int, n numeric(10,2), m numeric(10,1), j json, p point, v varchar(4));
+CREATE TABLE uje2 (id int, n numeric(10,2), m numeric, j json, p point, v varchar);
+CREATE TABLE uje3 (id bigint, n numeric(10,2), m numeric(10,1), v text);
+INSERT INTO uji VALUES (1, 10), (2, 20), (3, 30), (NULL, 40);
+INSERT INTO ujb VALUES (2, 200), (3, 300), (4, 400), (NULL, 500);
+INSERT INTO ujc VALUES (3, 3000), (4, 4000), (5, 5000);
+INSERT INTO ujd VALUES (1, 1), (3, 3), (5, 5);
+INSERT INTO ujs VALUES (1, 1), (3, 3), (5, 5);
+INSERT INTO ujt VALUES ('x', 1), ('y', 2);
+INSERT INTO ujv VALUES ('x', 1), ('z', 2);
+INSERT INTO ujm1 VALUES ('ab', 1.5, '2024-01-02', 1.5, 'x', 1), ('cd', 2.25, '2024-01-03', 2.5, 'y', 2);
+INSERT INTO ujm2 VALUES ('ab', 1.5, '2024-01-02', 1.5, 'x', 1), ('ef', 3, '2024-01-04', 3, 'z', 3);
+INSERT INTO ujm3 VALUES ('ab', 1.5, '2024-01-02', 1, 'x', 1), ('cd', 2.25, '2024-01-03', 2, 'y', 2);
+INSERT INTO uje1 VALUES (1, 1.5, 1.5, '{}', '(1,1)', 'ab'), (2, 2, 2, '[]', '(2,2)', 'cd');
+INSERT INTO uje2 VALUES (1, 1.5, 1.50, '{}', '(1,1)', 'ab'), (3, 3, 3.000, '[]', '(3,3)', 'ef');
+INSERT INTO uje3 VALUES (1, 1.5, 1.5, 'ab'), (2, 2, 2, 'cd');
+ANALYZE uji, ujb, ujc, ujd, ujs, ujt, ujv, ujm1, ujm2, ujm3, uje1, uje2, uje3;
+-- coercion
+SELECT a, pg_typeof(a), x, y FROM uji JOIN ujb USING (a) ORDER BY a;
+SELECT * FROM uji JOIN ujb USING (a) ORDER BY a;
+SELECT a, pg_typeof(a), x, y FROM uji LEFT JOIN ujb USING (a) ORDER BY a, x;
+SELECT a, pg_typeof(a), x, y FROM uji RIGHT JOIN ujb USING (a) ORDER BY a, y;
+SELECT a, pg_typeof(a), x, y FROM uji FULL JOIN ujb USING (a) ORDER BY a, x, y;
+SELECT * FROM ujb JOIN ujd USING (a) ORDER BY a;
+SELECT a, pg_typeof(a) FROM uji FULL JOIN ujd USING (a) ORDER BY a;
+SELECT * FROM uji NATURAL JOIN ujb ORDER BY a;
+SELECT * FROM uji JOIN ujb USING (a) WHERE a = 3;
+SELECT a FROM uji FULL JOIN ujb USING (a) WHERE a > 2 ORDER BY a;
+-- three-way merges
+SELECT * FROM uji JOIN ujb USING (a) JOIN ujc USING (a);
+SELECT a, pg_typeof(a), x, y, z FROM uji FULL JOIN ujb USING (a) FULL JOIN ujc USING (a) ORDER BY a, x, y, z;
+SELECT a, x, y, z FROM uji LEFT JOIN ujb USING (a) RIGHT JOIN ujc USING (a) ORDER BY a;
+SELECT a, x, y, z, w FROM uji FULL JOIN ujb USING (a) FULL JOIN ujc USING (a) FULL JOIN ujd USING (a) ORDER BY a, x, y, z, w;
+SELECT * FROM uji JOIN ujc USING (a) JOIN ujb USING (a);
+-- later FROM item
+SELECT * FROM (uji JOIN ujc USING (a)) j, uji ORDER BY 1, 4 LIMIT 3;
+SELECT * FROM (uji JOIN ujc USING (a)), uji;
+SELECT j.a, uji.x FROM (uji JOIN ujc USING (a)) j JOIN uji ON uji.a = j.a;
+SELECT * FROM (uji JOIN ujc USING (a)) j JOIN uji USING (a);
+-- whole row
+SELECT j FROM (uji JOIN ujb USING (a)) j ORDER BY 1;
+SELECT j FROM (uji FULL JOIN ujb USING (a)) j ORDER BY 1;
+SELECT j.* FROM (uji JOIN ujb USING (a)) j ORDER BY 1;
+SELECT row_to_json(j) FROM (uji JOIN ujc USING (a)) j;
+SELECT j::text FROM (uji JOIN ujc USING (a)) j;
+-- nested
+SELECT * FROM uji JOIN (ujb JOIN (ujc JOIN ujd USING (a)) ON ujb.a = ujc.a) ON uji.a = ujb.a;
+SELECT * FROM uji JOIN (ujb JOIN (ujc JOIN ujd USING (a)) USING (a)) USING (a);
+SELECT * FROM uji LEFT JOIN (ujb LEFT JOIN (ujc JOIN ujd USING (a)) USING (a)) USING (a) ORDER BY a;
+-- USING ... AS
+SELECT u.a, pg_typeof(u.a) FROM uji JOIN ujb USING (a) AS u ORDER BY 1;
+SELECT u.* FROM uji JOIN ujb USING (a) AS u ORDER BY 1;
+SELECT u FROM uji JOIN ujb USING (a) AS u ORDER BY 1;
+SELECT u.x FROM uji JOIN ujb USING (a) AS u;
+SELECT * FROM uji JOIN ujb USING (a) AS uji;
+SELECT u.a FROM uji FULL JOIN ujb USING (a) AS u ORDER BY 1;
+SELECT u.a, v.a FROM uji JOIN ujb USING (a) AS u JOIN ujc USING (a) AS v ORDER BY 1;
+SELECT * FROM (uji JOIN ujb USING (a) AS u) j WHERE u.a = 2;
+SELECT j.* FROM (uji JOIN ujb USING (a) AS u) j;
+-- nested aliased
+SELECT * FROM ((uji JOIN ujb USING (a)) AS j1 JOIN ujc USING (a)) AS j2;
+SELECT j2.* FROM ((uji JOIN ujb USING (a)) AS j1 JOIN ujc USING (a)) AS j2;
+SELECT j1.a FROM ((uji JOIN ujb USING (a)) AS j1 JOIN ujc USING (a)) AS j2;
+SELECT j2.a, j2.x FROM ((uji JOIN ujb USING (a)) AS j1 JOIN ujc USING (a)) AS j2;
+SELECT * FROM ((uji JOIN ujb USING (a)) AS j1(p, q, r) JOIN ujc ON j1.p = ujc.a) AS j2;
+SELECT j2 FROM ((uji JOIN ujb USING (a)) AS j1 JOIN ujc USING (a)) AS j2;
+EXPLAIN (COSTS OFF) SELECT * FROM ((uji JOIN ujb USING (a)) AS j1 JOIN ujc USING (a)) AS j2;
+EXPLAIN (COSTS OFF) SELECT * FROM uji FULL JOIN ujb USING (a) FULL JOIN ujc USING (a);
+EXPLAIN (COSTS OFF) SELECT * FROM uji JOIN ujb USING (a);
+EXPLAIN (COSTS OFF) SELECT * FROM (uji JOIN ujc USING (a)) j, uji;
+EXPLAIN (COSTS OFF) SELECT j FROM (uji JOIN ujb USING (a)) j;
+EXPLAIN (COSTS OFF) SELECT u.* FROM uji JOIN ujb USING (a) AS u;
+EXPLAIN (COSTS OFF) SELECT * FROM uji JOIN (ujb JOIN (ujc JOIN ujd USING (a)) USING (a)) USING (a);
+ANALYZE uji, ujb, ujc, ujs, ujt, ujv;
+SELECT * FROM uji JOIN ujt USING (a);
+SELECT * FROM uji JOIN ujb USING (a) JOIN ujt USING (a);
+SELECT * FROM uji NATURAL JOIN ujt;
+SELECT a, pg_typeof(a) FROM ujt JOIN ujv USING (a);
+SELECT a, pg_typeof(a) FROM ujv FULL JOIN ujt USING (a) ORDER BY 1;
+SELECT a, pg_typeof(a) FROM ujs JOIN uji USING (a);
+SELECT a, pg_typeof(a), w, x, y FROM ujs RIGHT JOIN uji USING (a) FULL JOIN ujb USING (a) ORDER BY 1, 4, 5;
+SELECT j, j::text, pg_typeof(j.a) FROM (ujs FULL JOIN ujb USING (a)) j ORDER BY 2;
+SELECT (j).a FROM (ujs JOIN ujb USING (a)) j;
+SELECT * FROM (ujs JOIN ujb USING (a)) j(k, l, m) ORDER BY k;
+SELECT k, pg_typeof(k) FROM (ujs FULL JOIN ujb USING (a)) j(k) ORDER BY k;
+SELECT * FROM (ujs JOIN ujb USING (a)) j JOIN (uji JOIN ujc USING (a)) k USING (a);
+SELECT a, pg_typeof(a) FROM (ujs FULL JOIN ujb USING (a)) j FULL JOIN (uji FULL JOIN ujc USING (a)) k USING (a) ORDER BY 1;
+SELECT u.a, pg_typeof(u.a), ujs.a, ujb.a FROM ujs FULL JOIN ujb USING (a) AS u ORDER BY 1, 3;
+SELECT u.*, j.* FROM (ujs FULL JOIN ujb USING (a) AS u) j ORDER BY 1;
+SELECT * FROM ujs JOIN ujb USING (a) AS u JOIN ujc USING (a) AS u;
+SELECT * FROM ujs JOIN ujb USING (a) AS ujs;
+SELECT * FROM (ujs JOIN ujb USING (a) AS u) JOIN ujc USING (a) AS u;
+SELECT u.a FROM (ujs JOIN ujb USING (a) AS u) JOIN ujc USING (a) ORDER BY 1;
+SELECT u.a, u.w FROM (ujs JOIN ujb USING (a) AS u) j;
+SELECT u FROM ujs JOIN ujb USING (a) AS u;
+SELECT row_to_json(u) FROM ujs JOIN ujb USING (a) AS u;
+SELECT * FROM (uji JOIN ujc USING (a)) j, uji WHERE j.a = uji.a;
+SELECT * FROM (uji JOIN ujc USING (a)) j, ujc, uji WHERE j.a = uji.a AND ujc.a = uji.a;
+SELECT * FROM (uji JOIN ujc USING (a)), uji;
+SELECT * FROM uji, (uji JOIN ujc USING (a));
+SELECT * FROM uji JOIN (ujc JOIN ujb USING (a)) j USING (a) JOIN ujc ON ujc.a = j.a;
+SELECT * FROM ((uji JOIN ujc USING (a)) j1 JOIN ujb USING (a)) j2, uji, ujc WHERE j2.a = uji.a AND ujc.a = uji.a;
+SELECT ((uji JOIN ujc USING (a)) j1 JOIN ujb USING (a)) FROM uji;
+SELECT j2.j1 FROM ((uji JOIN ujc USING (a)) j1 JOIN ujb USING (a)) j2;
+SELECT j2 FROM ((uji JOIN ujc USING (a)) j1 JOIN ujb USING (a)) j2;
+SELECT j2.a FROM ((uji JOIN ujc USING (a)) j1 RIGHT JOIN (ujb FULL JOIN ujs USING (a)) j3 USING (a)) j2 ORDER BY 1;
+SELECT * FROM ((uji JOIN ujc USING (a)) j1 RIGHT JOIN (ujb FULL JOIN ujs USING (a)) j3 USING (a)) j2 ORDER BY 1;
+SELECT uji.x FROM ((uji JOIN ujc USING (a)) j1 JOIN ujb USING (a)) j2;
+SELECT * FROM (((uji JOIN ujc USING (a))) JOIN ujb USING (a));
+SELECT * FROM ((uji JOIN ujc USING (a)) JOIN (ujb JOIN ujs USING (a)) USING (a));
+SELECT uji.*, ujb.*, a FROM ((uji JOIN ujc USING (a)) JOIN (ujb JOIN ujs USING (a)) USING (a));
+SELECT * FROM uji JOIN (ujc JOIN (ujb JOIN ujs USING (a) AS q) USING (a) AS r) USING (a) AS s;
+SELECT q.a, r.a, s.a FROM uji JOIN (ujc JOIN (ujb JOIN ujs USING (a) AS q) USING (a) AS r) USING (a) AS s;
+SELECT * FROM uji JOIN (ujc JOIN (ujb JOIN ujs USING (a)) USING (b)) USING (a);
+SELECT * FROM uji JOIN (ujc JOIN uji USING (a)) USING (a);
+SELECT x FROM uji JOIN (ujc JOIN ujb USING (a)) j ON j.a = uji.a WHERE j.y > 0;
+SELECT * FROM uji JOIN (ujb NATURAL JOIN ujc) USING (a);
+SELECT * FROM uji t1 JOIN uji t2 USING (a, x) JOIN uji t3 USING (a, x) ORDER BY 1;
+SELECT a FROM uji t1 FULL JOIN uji t2 USING (a, x) FULL JOIN ujb USING (a) ORDER BY 1;
+CREATE VIEW ujvw1 AS SELECT * FROM ujm1 JOIN ujm2 USING (a, n, d, f, c, i);
+CREATE VIEW ujvw2 AS SELECT * FROM ujm1 FULL JOIN ujm2 USING (a, n, d, f, c, i);
+CREATE VIEW ujvw3 AS SELECT a, n, d, f, c, i FROM ujm2 FULL JOIN ujm1 USING (a, n, d, f, c, i) FULL JOIN ujm3 USING (a, n, d, f, c, i);
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ujvw1'::regclass AND attnum > 0 ORDER BY attnum;
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ujvw2'::regclass AND attnum > 0 ORDER BY attnum;
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ujvw3'::regclass AND attnum > 0 ORDER BY attnum;
+SELECT * FROM ujvw1;
+SELECT * FROM ujvw2 ORDER BY a;
+SELECT * FROM ujvw3 ORDER BY a, i;
+SELECT pg_get_viewdef('ujvw1'::regclass);
+SELECT pg_get_viewdef('ujvw2'::regclass);
+SELECT pg_get_viewdef('ujvw3'::regclass);
+CREATE VIEW ujvw4 AS SELECT j, u.a FROM (ujm1 JOIN ujm3 USING (a) AS u) j;
+CREATE VIEW ujvw4 AS SELECT u.a, u FROM ujm1 JOIN ujm3 USING (a, i) AS u;
+CREATE VIEW ujvw4 AS SELECT u.a, u.i, ujm1.d FROM ujm1 JOIN ujm3 USING (a, i) AS u;
+SELECT * FROM ujvw4;
+SELECT pg_get_viewdef('ujvw4'::regclass);
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ujvw4'::regclass AND attnum > 0 ORDER BY attnum;
+SELECT * FROM ujm1 JOIN ujm3 USING (d);
+SELECT d, pg_typeof(d) FROM ujm1 FULL JOIN ujm3 USING (d) ORDER BY 1;
+SELECT c, pg_typeof(c), length(c) FROM ujm1 JOIN ujm2 USING (c);
+SELECT * FROM uje1 JOIN uje2 USING (j);
+SELECT * FROM uje1 JOIN uje2 USING (p);
+SELECT m FROM uje1 JOIN uje2 USING (m);
+SELECT m FROM uje1 LEFT JOIN uje2 USING (m) ORDER BY 1;
+SELECT m FROM uje2 JOIN uje1 USING (m);
+SELECT m FROM uje1 FULL JOIN uje2 USING (m) ORDER BY 1;
+CREATE VIEW ujw1 AS SELECT id, uje1.n, uje2.m FROM uje1 JOIN uje2 USING (id);
+CREATE VIEW ujw2 AS SELECT id, uje1.v FROM uje1 LEFT JOIN uje3 USING (id);
+CREATE VIEW ujw3 AS SELECT id, uje3.v FROM uje1 RIGHT JOIN uje3 USING (id);
+CREATE VIEW ujw4 AS SELECT id FROM uje1 FULL JOIN uje3 USING (id);
+CREATE VIEW ujw5 AS SELECT id, n, m FROM uje1 JOIN uje3 USING (id, n, m);
+CREATE VIEW ujw6 AS SELECT id, n, m, v FROM uje1 JOIN uje2 USING (id, n, m, v);
+CREATE VIEW ujw7 AS SELECT id, n FROM uje1 JOIN uje2 USING (id) JOIN uje3 USING (id, n);
+CREATE VIEW ujw7 AS SELECT id, n FROM uje1 JOIN uje2 USING (id, n) JOIN uje3 USING (id, n);
+CREATE VIEW ujw8 AS SELECT u.id, u, j.* FROM (uje1 JOIN uje3 USING (id) AS u) j;
+CREATE VIEW ujw8 AS SELECT u.id, u FROM uje1 JOIN uje3 USING (id, v) AS u;
+CREATE VIEW ujw8 AS SELECT u.id, u.v, uje1.m FROM uje1 JOIN uje3 USING (id, v) AS u;
+SELECT pg_get_viewdef('ujw1'::regclass);
+SELECT pg_get_viewdef('ujw2'::regclass);
+SELECT pg_get_viewdef('ujw3'::regclass);
+SELECT pg_get_viewdef('ujw4'::regclass);
+SELECT pg_get_viewdef('ujw5'::regclass);
+SELECT pg_get_viewdef('ujw6'::regclass);
+SELECT pg_get_viewdef('ujw7'::regclass);
+SELECT pg_get_viewdef('ujw8'::regclass);
+SELECT * FROM ujw8;
+SELECT c.relname, attname, format_type(atttypid, atttypmod) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname IN ('ujw1', 'ujw2', 'ujw3', 'ujw4', 'ujw5', 'ujw6', 'ujw7', 'ujw8') AND attnum > 0 ORDER BY 1, attnum;
+SELECT * FROM ujw5;
+SELECT * FROM ujw6 ORDER BY 1;
+-- Nested parenthesized joins of coerced merged columns, read through their
+-- members, as the join search plans them.
+SELECT a, pg_typeof(a), x, y, z, w FROM uji JOIN (ujb JOIN (ujc JOIN ujd USING (a)) USING (a)) USING (a);
+SELECT a, pg_typeof(a), x, y, z, w FROM uji FULL JOIN (ujb FULL JOIN (ujc FULL JOIN ujd USING (a)) USING (a)) USING (a) ORDER BY 1, 3, 4, 5, 6;
+SELECT a, pg_typeof(a), x, y, z, w FROM uji LEFT JOIN (ujb RIGHT JOIN (ujc JOIN ujd USING (a)) USING (a)) USING (a) ORDER BY 1, 3;
+SELECT * FROM uji JOIN (ujb JOIN (ujc JOIN ujd USING (a)) ON ujb.a = ujc.a) ON uji.a = ujb.a;
+SELECT * FROM uji JOIN (ujb JOIN (ujc JOIN ujd USING (a)) j1 USING (a)) j2 USING (a);
+SELECT j2.a, j2.y, j2.z FROM ((ujb JOIN ujd USING (a)) j1 FULL JOIN ujc USING (a)) j2 ORDER BY 1;
+SELECT a, count(*), sum(x) FROM uji FULL JOIN ujb USING (a) FULL JOIN ujc USING (a) FULL JOIN ujd USING (a) GROUP BY a ORDER BY a;
+SELECT a, x FROM uji JOIN (ujb JOIN ujd USING (a)) USING (a) WHERE a > 1;
+EXPLAIN (COSTS OFF) SELECT * FROM uji JOIN (ujb JOIN (ujc JOIN ujd USING (a)) USING (a)) USING (a);
+EXPLAIN (COSTS OFF) SELECT * FROM uji FULL JOIN ujb USING (a) FULL JOIN ujc USING (a) FULL JOIN ujd USING (a);
+EXPLAIN (COSTS OFF) SELECT * FROM uji JOIN (ujb JOIN (ujc JOIN ujd USING (a)) j1 USING (a)) j2 USING (a);
+DROP VIEW ujvw1, ujvw2, ujvw3, ujvw4, ujw1, ujw2, ujw3, ujw4, ujw5, ujw6, ujw7, ujw8;
+DROP TABLE uji, ujb, ujc, ujd, ujs, ujt, ujv, ujm1, ujm2, ujm3, uje1, uje2, uje3;

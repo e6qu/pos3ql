@@ -42,6 +42,43 @@ pub fn expand_ctes<'a>(
     )
 }
 
+/// [`expand_ctes`] for an analysis that knows the names around `sel` by
+/// type only (`outer`), such as a routine's variables: a `WITH` query nested
+/// in `sel` that reads them is described with them.
+pub(crate) fn expand_ctes_in<'a>(
+    sel: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    outer: Option<&dyn crate::sql::eval::ColumnLookup<'a>>,
+    arena: &'a Arena,
+) -> Result<&'a Select<'a>, SqlError> {
+    if !select_contains_with(sel) && !storage.has_any_view() {
+        return Ok(sel);
+    }
+    with_schema_context(
+        sel.with,
+        storage,
+        txid,
+        None,
+        None,
+        0,
+        ViewReader::Session,
+        arena,
+        None,
+        None,
+        |context| {
+            subst_select_body(
+                sel,
+                Subst {
+                    analysis_outer: outer,
+                    ..context
+                },
+                arena,
+            )
+        },
+    )
+}
+
 /// Expands a view body under the search path captured when that view was
 /// created, qualifying its base relations before the ordinary describe path
 /// resolves the resulting query.
@@ -113,6 +150,8 @@ pub(crate) fn expand_stored_query_exec<'a>(
         Some(dependencies),
         ViewReader::Session,
         None,
+        None,
+        &[],
         |name| body_references(select, name),
         |context| subst_select_body(select, context, arena),
     )
@@ -143,6 +182,9 @@ pub(crate) fn bind_stored_level_expression<'a>(
             recursive_state: None,
             execution: None,
             shallow: true,
+            enclosing: None,
+            deferred_inline: &[],
+            analysis_outer: None,
         },
         arena,
     )
@@ -171,6 +213,9 @@ pub(crate) fn expand_stored_expression<'a>(
             recursive_state: None,
             execution: None,
             shallow: false,
+            enclosing: None,
+            deferred_inline: &[],
+            analysis_outer: None,
         },
         arena,
     )
@@ -236,6 +281,9 @@ pub(super) fn expand_stored_expression_under<'a>(
             recursive_state: None,
             execution: None,
             shallow: false,
+            enclosing: None,
+            deferred_inline: &[],
+            analysis_outer: None,
         },
         arena,
     )
@@ -278,6 +326,15 @@ fn table_contains_with(table: &TableRef<'_>) -> bool {
             expression_contains_with(sample.percentage)
                 || sample.repeatable.is_some_and(expression_contains_with)
         })
+}
+
+fn items_contain_with(items: &[SelectItem<'_>]) -> bool {
+    items.iter().any(|item| match item {
+        SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
+            expression_contains_with(expression)
+        }
+        SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => false,
+    })
 }
 
 fn set_tree_contains_with(tree: &SetTree<'_>) -> bool {
@@ -378,13 +435,6 @@ fn with_schema_context<'a, 's, R>(
     let mut materialized = ArenaList::new(arena);
     for &index in cte_order(with, arena)? {
         let cte = &with[index];
-        if with[..index].iter().any(|prior| prior.name == cte.name) {
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_ALIAS,
-                "WITH query name \"{}\" specified more than once",
-                cte.name
-            ));
-        }
         let context = Subst {
             ctes: resolved.as_slice(),
             materialized: materialized.as_slice(),
@@ -399,6 +449,9 @@ fn with_schema_context<'a, 's, R>(
             recursive_state: None,
             execution: None,
             shallow: false,
+            enclosing: None,
+            deferred_inline: &[],
+            analysis_outer: None,
         };
         let self_references = select_references(cte.query, cte.name);
         if (cte.search.is_some() || cte.cycle.is_some()) && (!cte.recursive || self_references == 0)
@@ -409,18 +462,7 @@ fn with_schema_context<'a, 's, R>(
             ));
         }
         if let Some(dml) = cte.dml {
-            let expanded = match dml {
-                Stmt::Insert(insert) => Stmt::Insert(subst_insert(insert, context, arena)?),
-                Stmt::Update(update) => Stmt::Update(subst_update(update, context, arena)?),
-                Stmt::Delete(delete) => Stmt::Delete(subst_delete(delete, context, arena)?),
-                Stmt::Merge(merge) => Stmt::Merge(subst_merge(merge, context, arena)?),
-                _ => {
-                    return Err(sql_err!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "a data-modifying WITH sub-statement must be INSERT, UPDATE, DELETE or MERGE"
-                    ));
-                }
-            };
+            let expanded = subst_dml(dml, context, arena)?;
             let entry = describe_dml_materialized(cte, &expanded, storage, txid, arena)?;
             let expanded = &*arena.alloc(expanded).map_err(|_| arena_full())?;
             if let Some(visit) = &mut visit {
@@ -441,7 +483,12 @@ fn with_schema_context<'a, 's, R>(
                 .push((cte.name, entry))
                 .map_err(|_| arena_full())?;
         } else if cte.recursive && self_references > 0 {
-            let entry = describe_recursive_materialized(cte, context, storage, txid, arena)?;
+            let root = CteOuter {
+                levels: None,
+                root: planned.as_ref().and_then(|planned| planned.outer),
+                root_levels: true,
+            };
+            let entry = describe_recursive_materialized(cte, context, root, storage, txid, arena)?;
             materialized
                 .push((cte.name, entry))
                 .map_err(|_| arena_full())?;
@@ -462,6 +509,9 @@ fn with_schema_context<'a, 's, R>(
                     recursive_state: None,
                     execution: None,
                     shallow: false,
+                    enclosing: None,
+                    deferred_inline: &[],
+                    analysis_outer: None,
                 };
                 planned
                     .list
@@ -487,12 +537,22 @@ fn with_schema_context<'a, 's, R>(
                     recursive_state: None,
                     execution: None,
                     shallow: false,
+                    enclosing: None,
+                    deferred_inline: &[],
+                    analysis_outer: None,
                 };
                 visit(ScopedCte::Select(subst_select(cte.query, context, arena)?))?;
             }
         } else {
             let query = subst_select(cte.query, context, arena)?;
-            check_inlined_columns(cte, query, storage, txid, arena)?;
+            if !cte.columns.is_empty() {
+                let outer = CteOuter {
+                    levels: None,
+                    root: planned.as_ref().and_then(|planned| planned.outer),
+                    root_levels: true,
+                };
+                check_query_columns(cte, query, outer, storage, txid, arena)?;
+            }
             if let Some(visit) = &mut visit {
                 visit(ScopedCte::Select(query))?;
             }
@@ -506,8 +566,20 @@ fn with_schema_context<'a, 's, R>(
             };
             if let Some(planned) = planned.as_mut().filter(|_| runs_once_planned) {
                 // Described, not run: a plan reads only the rows' shape.
-                let relation =
-                    materialize_query_cte(cte, index, query, volatile, storage, txid, arena, None)?;
+                let relation = materialize_query_cte(
+                    cte,
+                    index,
+                    query,
+                    volatile,
+                    storage,
+                    txid,
+                    arena,
+                    CteOuter {
+                        levels: None,
+                        root: planned.outer,
+                        root_levels: true,
+                    },
+                )?;
                 materialized
                     .push((cte.name, relation))
                     .map_err(|_| arena_full())?;
@@ -542,6 +614,9 @@ fn with_schema_context<'a, 's, R>(
         recursive_state: None,
         execution: None,
         shallow: false,
+        enclosing: None,
+        deferred_inline: &[],
+        analysis_outer: None,
     };
     build(context)
 }
@@ -586,6 +661,9 @@ pub(crate) enum PlannedCteQuery<'a> {
 /// the statement is expanded for planning.
 struct PlannedCtes<'l, 'a> {
     root_references: &'l dyn Fn(&str) -> usize,
+    /// The types of the query levels around the statement, for a subquery
+    /// planned on its own.
+    outer: Option<&'l dyn crate::sql::eval::ColumnLookup<'a>>,
     list: ArenaList<'a, PlannedCte<'a>>,
 }
 
@@ -598,10 +676,15 @@ pub(crate) fn expand_ctes_for_plan<'a>(
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
+    outer: Option<&dyn crate::sql::eval::ColumnLookup<'_>>,
 ) -> Result<(&'a Select<'a>, &'a [PlannedCte<'a>]), SqlError> {
     let references = |name: &str| body_references(sel, name);
+    let types = outer.map(super::scope::OuterColumnTypes);
     let mut planned = PlannedCtes {
         root_references: &references,
+        outer: types
+            .as_ref()
+            .map(|types| types as &dyn crate::sql::eval::ColumnLookup<'a>),
         list: ArenaList::new(arena),
     };
     let expanded = with_schema_context(
@@ -706,6 +789,7 @@ pub(crate) fn expand_dml_ctes_for_plan<'a>(
     let references = |name: &str| statement_references(statement, name);
     let mut planned = PlannedCtes {
         root_references: &references,
+        outer: None,
         list: ArenaList::new(arena),
     };
     let expanded = with_schema_context(
@@ -868,6 +952,8 @@ pub(crate) fn expand_enclosed_ctes_exec<'a>(
         None,
         ViewReader::Session,
         enclosing,
+        None,
+        &[],
         |name| body_references(sel, name),
         |context| subst_select_body(sel, context, arena),
     )
@@ -911,6 +997,8 @@ pub(crate) fn expand_stream_ctes<'a>(
         None,
         ViewReader::Session,
         None,
+        None,
+        &[],
         |name| body_references(sel, name),
         |context| subst_select_body(sel, context, arena),
     );
@@ -1066,6 +1154,9 @@ fn materialized_input_context<'a, 's>(
         recursive_state: None,
         execution: None,
         shallow: false,
+        enclosing: None,
+        deferred_inline: &[],
+        analysis_outer: None,
     }
 }
 
@@ -1074,15 +1165,7 @@ fn materialized_input_context<'a, 's>(
 /// ones it reads, as PostgreSQL's `TopologicalSort` orders them. A cycle
 /// through two or more queries is PostgreSQL's 0A000.
 fn cte_order<'a>(with: &[Cte<'_>], arena: &'a Arena) -> Result<&'a [usize], SqlError> {
-    for (index, cte) in with.iter().enumerate() {
-        if with[..index].iter().any(|prior| prior.name == cte.name) {
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_ALIAS,
-                "WITH query name \"{}\" specified more than once",
-                cte.name
-            ));
-        }
-    }
+    check_with_names(with)?;
     let order = arena
         .alloc_slice_with(with.len(), |index| index)
         .map_err(|_| arena_full())?;
@@ -1318,6 +1401,8 @@ pub(crate) fn expand_stored_rule_expression_exec<'a>(
         Some(dependencies),
         ViewReader::Role(authorization_role),
         None,
+        None,
+        &[],
         |_| 0,
         |context| {
             subst_expr(
@@ -2682,6 +2767,9 @@ pub(crate) fn rule_returning_items<'a>(
         recursive_state: None,
         execution: None,
         shallow: false,
+        enclosing: None,
+        deferred_inline: &[],
+        analysis_outer: None,
     };
     let push_source_star = |items: &mut ArenaList<'a, SelectItem<'a>>,
                             source: RuleReturningSource<'a>|
@@ -3563,6 +3651,8 @@ fn expand_stored_statement_with_transition<'a>(
         Some(dependencies),
         authorization_role,
         None,
+        None,
+        &[],
         |name| statement_references(body, name),
         |context| {
             let context = Subst {
@@ -3653,6 +3743,8 @@ fn expand_dml_ctes_with_relations<'a>(
         None,
         ViewReader::Session,
         None,
+        None,
+        &[],
         |name| statement_references(statement, name),
         |context| {
             let expanded = match statement {
@@ -3848,6 +3940,9 @@ pub(crate) fn filter_view_rows<'a>(
         recursive_state: None,
         execution: None,
         shallow: false,
+        enclosing: None,
+        deferred_inline: &[],
+        analysis_outer: None,
     };
     let outer_columns = crate::sql::exec::CatalogCols {
         remote_ctid: false,
@@ -4267,6 +4362,9 @@ pub(super) fn substitute_relation_columns<'a>(
         recursive_state: None,
         execution: None,
         shallow: false,
+        enclosing: None,
+        deferred_inline: &[],
+        analysis_outer: None,
     };
     subst_expr(expression, context, arena)
 }
@@ -4408,6 +4506,9 @@ pub fn rewrite_view_dml<'a>(
         recursive_state: None,
         execution: None,
         shallow: false,
+        enclosing: None,
+        deferred_inline: &[],
+        analysis_outer: None,
     };
     // `*` also covers the FROM items of `UPDATE ... FROM` and `DELETE ... USING`,
     // and MERGE's source.
@@ -4898,11 +4999,17 @@ fn with_exec_context<'a, 's, 'e, R>(
     dependencies: Option<crate::storage::StoredQueryDependencyView<'s>>,
     authorization_role: ViewReader,
     enclosing: Option<&dyn crate::sql::eval::ColumnLookup<'a>>,
+    levels: Option<&'a EnclosingLevel<'a>>,
+    inherited_deferred: &[InlineCorrelated<'a>],
     root_references: impl Fn(&str) -> usize,
     build: impl for<'c> FnOnce(Subst<'c, 'a, 's, 'e>) -> Result<R, SqlError>,
 ) -> Result<R, SqlError> {
     let mut resolved = ArenaList::new(arena);
     let mut materialized = ArenaList::new(arena);
+    let mut scoped_deferred = ArenaList::new(arena);
+    for binding in inherited_deferred {
+        scoped_deferred.push(*binding).map_err(|_| arena_full())?;
+    }
     for &(name, relation) in relations {
         if materialized
             .as_slice()
@@ -4921,13 +5028,6 @@ fn with_exec_context<'a, 's, 'e, R>(
     }
     for &cte_index in cte_order(with, arena)? {
         let cte = &with[cte_index];
-        if with[..cte_index].iter().any(|prior| prior.name == cte.name) {
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_ALIAS,
-                "WITH query name \"{}\" specified more than once",
-                cte.name
-            ));
-        }
         let mut scoped_ctes = ArenaList::new(arena);
         let mut scoped_materialized = ArenaList::new(arena);
         fill_scoped_bindings(
@@ -4953,6 +5053,9 @@ fn with_exec_context<'a, 's, 'e, R>(
             recursive_state: None,
             execution: Some(execution),
             shallow: false,
+            enclosing: levels,
+            deferred_inline: scoped_deferred.as_slice(),
+            analysis_outer: None,
         };
         let self_references = select_references(cte.query, cte.name);
         if (cte.search.is_some() || cte.cycle.is_some())
@@ -5025,14 +5128,58 @@ fn with_exec_context<'a, 's, 'e, R>(
                 // query reading it, folding the CTE's constants then, even
                 // when no row of the query ever reads the CTE.
                 super::check_select_constants(query, arena, storage, txid)?;
+                // A query nested in a subquery that reads the levels around
+                // it runs again each time its readers are, with their row.
+                let variables = enclosing.map(crate::sql::eval::RoutineVariables);
                 let relation = materialize_query_cte(
-                    cte, cte_index, query, volatile, storage, txid, arena, enclosing,
+                    cte,
+                    cte_index,
+                    query,
+                    volatile,
+                    storage,
+                    txid,
+                    arena,
+                    CteOuter {
+                        levels,
+                        root: variables
+                            .as_ref()
+                            .map(|row| row as &dyn crate::sql::eval::ColumnLookup<'a>),
+                        root_levels: false,
+                    },
                 )?;
                 materialized
                     .push((cte.name, relation))
                     .map_err(|_| arena_full())?;
             } else {
-                check_inlined_columns(cte, query, storage, txid, arena)?;
+                let variables = enclosing.map(crate::sql::eval::RoutineVariables);
+                let outer = CteOuter {
+                    levels,
+                    root: variables
+                        .as_ref()
+                        .map(|row| row as &dyn crate::sql::eval::ColumnLookup<'a>),
+                    root_levels: false,
+                };
+                if !cte.columns.is_empty() {
+                    check_query_columns(cte, query, outer, storage, txid, arena)?;
+                }
+                // A reader below query levels that answer the names the
+                // query reads around it runs the query as a deferred one.
+                if references > 0 && levels.is_some() {
+                    let tree = arena
+                        .alloc(SetTree::Select(query))
+                        .map_err(|_| arena_full())?;
+                    if outer.correlated(tree, storage, txid, arena)? {
+                        let relation = materialize_query_cte(
+                            cte, cte_index, query, volatile, storage, txid, arena, outer,
+                        )?;
+                        scoped_deferred
+                            .push(InlineCorrelated {
+                                query,
+                                deferred: DeferredForm::Built(relation),
+                            })
+                            .map_err(|_| arena_full())?;
+                    }
+                }
                 resolved
                     .push((cte.name, query, cte.columns))
                     .map_err(|_| arena_full())?;
@@ -5064,43 +5211,41 @@ fn with_exec_context<'a, 's, 'e, R>(
         recursive_state: None,
         execution: Some(execution),
         shallow: false,
+        enclosing: levels,
+        deferred_inline: scoped_deferred.as_slice(),
+        analysis_outer: None,
     };
     build(context)
 }
 
-/// PostgreSQL analyses a CTE's column list against its query wherever it
-/// is read: an inlined CTE reports a list longer than its output as the WITH
-/// query's, at its name.
-fn check_inlined_columns<'a>(
+/// PostgreSQL's analysis of a `WITH` query read as written: its query is
+/// described, reading the levels `outer` holds, and a column list longer
+/// than its output is reported as the query's, at its name.
+fn check_query_columns<'a>(
     cte: &Cte<'a>,
     query: &'a Select<'a>,
+    outer: CteOuter<'_, 'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
 ) -> Result<(), SqlError> {
-    if cte.columns.is_empty() {
-        return Ok(());
-    }
     let mark = arena.mark();
     let described = arena
         .alloc(SetTree::Select(query))
         .map_err(|_| arena_full())
         .and_then(|tree| {
+            let correlated = outer.correlated(tree, storage, txid, arena)?;
             let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
-            describe_set_body(
-                storage,
-                tree,
-                txid,
-                &mut described,
-                arena,
-                None,
-                crate::sql::exec::DescriptionTarget::Sql,
-                None,
-            )
+            outer.describe(tree, correlated, &mut described, storage, txid, arena)
         });
     // SAFETY: only the column count leaves the description.
     unsafe { arena.rewind_to(mark) };
-    let available = described?;
+    check_column_list(cte, described?)
+}
+
+/// A `WITH` query's column list naming more columns than its `available`
+/// output columns, reported at its name.
+fn check_column_list(cte: &Cte<'_>, available: usize) -> Result<(), SqlError> {
     if cte.columns.len() > available {
         return Err(crate::sql::error_position::at_reference(
             sql_err!(
@@ -5155,7 +5300,7 @@ fn materialize_query_cte<'a>(
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
-    enclosing: Option<&dyn crate::sql::eval::ColumnLookup<'a>>,
+    outer: CteOuter<'_, 'a>,
 ) -> Result<&'a MaterializedCte<'a>, SqlError> {
     let (name, aliases) = (cte.name, cte.columns);
     // A WITH query run once is its own block of an explained plan.
@@ -5164,29 +5309,10 @@ fn materialize_query_cte<'a>(
     let tree = arena
         .alloc(SetTree::Select(query))
         .map_err(|_| arena_full())?;
+    let correlated = outer.correlated(tree, storage, txid, arena)?;
     let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
-    let variables = enclosing.map(crate::sql::eval::RoutineVariables);
-    let ncols = describe_set_body(
-        storage,
-        tree,
-        txid,
-        &mut described,
-        arena,
-        None,
-        crate::sql::exec::DescriptionTarget::Sql,
-        variables
-            .as_ref()
-            .map(|row| row as &dyn crate::sql::eval::ColumnLookup<'_>),
-    )?;
-    if aliases.len() > ncols {
-        return Err(sql_err!(
-            sqlstate::INVALID_COLUMN_REFERENCE,
-            "WITH query \"{}\" has {} columns available but {} columns specified",
-            name,
-            ncols,
-            aliases.len()
-        ));
-    }
+    let ncols = outer.describe(tree, correlated, &mut described, storage, txid, arena)?;
+    check_column_list(cte, ncols)?;
     let column_names = {
         let mut names = [""; MAX_PROJ];
         for (index, output) in names.iter_mut().enumerate().take(ncols) {
@@ -5210,12 +5336,20 @@ fn materialize_query_cte<'a>(
     let column_collations = arena
         .alloc_slice_with(ncols, |index| described[index].collation)
         .map_err(|_| arena_full())?;
+    let shadowing = if correlated {
+        let enclosing = cte_enclosing(tree, outer.levels, storage, txid, arena)?;
+        Some(cte_shadowing(enclosing, &[], arena)?)
+    } else {
+        None
+    };
     let deferred = crate::sql::ast::DeferredCteQuery {
         name,
         tree,
         block,
         volatile,
+        correlated,
         rows: arena.alloc_atomic_usize(0).map_err(|_| arena_full())?,
+        shadowing,
     };
     arena
         .alloc(MaterializedCte {
@@ -5227,6 +5361,105 @@ fn materialize_query_cte<'a>(
         })
         .map(|relation| &*relation)
         .map_err(|_| arena_full())
+}
+
+/// What a `WITH` query's names may read beyond its own FROM items: the
+/// query levels around the subquery whose `WITH` clause holds it, innermost
+/// first, over `root`, the columns around the statement itself.
+#[derive(Clone, Copy)]
+struct CteOuter<'l, 'a> {
+    levels: Option<&'a EnclosingLevel<'a>>,
+    root: Option<&'l dyn crate::sql::eval::ColumnLookup<'a>>,
+    /// `root` holds query levels, as when a subquery is planned on its own,
+    /// rather than only a routine's variables.
+    root_levels: bool,
+}
+
+impl<'l, 'a> CteOuter<'l, 'a> {
+    const NONE: Self = Self {
+        levels: None,
+        root: None,
+        root_levels: false,
+    };
+
+    /// Whether `tree` reads a query level around it, so that it runs again
+    /// for each of its readers' rows rather than once per statement.
+    fn correlated(
+        self,
+        tree: &'a SetTree<'a>,
+        storage: &Storage,
+        txid: u32,
+        arena: &'a Arena,
+    ) -> Result<bool, SqlError> {
+        if self.levels.is_none() && !self.root_levels {
+            return Ok(false);
+        }
+        let select = match tree {
+            SetTree::Select(select) => *select,
+            tree => wrap_set_tree_with(&[], tree, arena)?,
+        };
+        super::subquery::select_correlated(select, storage, txid, arena)
+    }
+
+    /// Describes `tree` into `columns`; a `correlated` one reads the levels.
+    /// The levels are read by type only, so the description borrows `tree`
+    /// and `storage` for no longer than its caller does.
+    fn describe<'d>(
+        self,
+        tree: &'d SetTree<'d>,
+        correlated: bool,
+        columns: &mut [ColDesc<'d>],
+        storage: &'d Storage,
+        txid: u32,
+        arena: &'a Arena,
+    ) -> Result<usize, SqlError>
+    where
+        'a: 'd,
+    {
+        let levels = if correlated { self.levels } else { None };
+        with_enclosing_lookup(levels, self.root, storage, txid, arena, &mut |outer| {
+            let types = outer.map(super::scope::OuterColumnTypes);
+            describe_set_body(
+                storage,
+                tree,
+                txid,
+                columns,
+                arena,
+                None,
+                crate::sql::exec::DescriptionTarget::Sql,
+                types
+                    .as_ref()
+                    .map(|types| types as &dyn crate::sql::eval::ColumnLookup<'d>),
+            )
+        })
+    }
+}
+
+/// A reader of the lookup [`with_enclosing_lookup`] builds.
+type EnclosingRun<'r, 'a, R> =
+    dyn FnMut(Option<&dyn crate::sql::eval::ColumnLookup<'a>>) -> Result<R, SqlError> + 'r;
+
+/// Runs `run` with the columns of `levels`, innermost first, over `root`:
+/// each level's FROM items as its expressions read them.
+fn with_enclosing_lookup<'a, R>(
+    levels: Option<&'a EnclosingLevel<'a>>,
+    root: Option<&dyn crate::sql::eval::ColumnLookup<'a>>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    run: &mut EnclosingRun<'_, 'a, R>,
+) -> Result<R, SqlError> {
+    let Some(level) = levels else {
+        return run(root);
+    };
+    with_enclosing_lookup(level.parent, root, storage, txid, arena, &mut |outer| {
+        let scope = super::QueryScope::resolve_schema(storage, level.from, txid, arena, outer)?;
+        let schema = super::materialize::ScopeSchema(&scope);
+        run(Some(&super::scan::Chained {
+            inner: &schema,
+            outer,
+        }))
+    })
 }
 
 /// Describes a whole set-operation query (Describe path): expands CTEs and
@@ -5456,6 +5689,347 @@ struct Subst<'c, 'a, 's, 'e> {
     /// Leave subqueries as they are, for a caller that binds each query
     /// level itself (the deparser, which prints each level's own FROM).
     shallow: bool,
+    /// The query levels around the expression being expanded, innermost
+    /// first: a `WITH` query nested in a subquery may read their columns.
+    enclosing: Option<&'a EnclosingLevel<'a>>,
+    /// The correlated `WITH` queries in `ctes`, with their deferred forms.
+    deferred_inline: &'c [InlineCorrelated<'a>],
+    /// For an expansion that only analyses a query, the names around it the
+    /// analysis knows by type (a routine's variables), which a nested `WITH`
+    /// query is described with.
+    analysis_outer: Option<&'c dyn crate::sql::eval::ColumnLookup<'a>>,
+}
+
+/// A correlated `WITH` query its readers inline, and its deferred form: a
+/// reader nested below the subquery holding it reads that instead, so the
+/// names its query reads around that subquery resolve past the query levels
+/// in between.
+#[derive(Clone, Copy)]
+struct InlineCorrelated<'a> {
+    query: &'a Select<'a>,
+    deferred: DeferredForm<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum DeferredForm<'a> {
+    /// Built when the statement is expanded to run.
+    Built(&'a MaterializedCte<'a>),
+    /// For an expansion that only analyses the statement, built only at a
+    /// reader below a level that answers one of the query's names: the
+    /// query is described with the names the analysis knows around the
+    /// statement (`Subst::analysis_outer`), so it is described only where
+    /// the inline form would read the wrong level.
+    Pending {
+        cte: &'a Cte<'a>,
+        position: usize,
+        volatile: bool,
+        levels: Option<&'a EnclosingLevel<'a>>,
+        enclosing: &'a CteEnclosing<'a>,
+    },
+}
+
+/// One query level around an expanded subquery: the FROM items, as
+/// expanded, that its expressions may read. Inside a `LATERAL` item or a
+/// join's `ON` condition these are only the items before it.
+#[derive(Clone, Copy)]
+pub(crate) struct EnclosingLevel<'a> {
+    from: &'a FromClause<'a>,
+    parent: Option<&'a EnclosingLevel<'a>>,
+}
+
+/// What a correlated `WITH` query reads around the subquery whose `WITH`
+/// clause holds it: the query levels there, innermost first, and the names
+/// its query reads beyond its own FROM items. PostgreSQL binds those names
+/// when it analyses the `WITH` query, before the subquery's own FROM items
+/// and anything nested in it exist, so a reader nested below them resolves
+/// each name past the levels in between that answer it too.
+#[derive(Clone, Copy)]
+pub(crate) struct CteEnclosing<'a> {
+    levels: Option<&'a EnclosingLevel<'a>>,
+    references: &'a [(Option<&'a str>, &'a str)],
+}
+
+impl core::fmt::Debug for CteEnclosing<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("CteEnclosing")
+            .field("references", &self.references)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The [`CteEnclosing`] of a correlated `WITH` query `tree` whose `WITH`
+/// clause sits in a subquery inside `levels`.
+fn cte_enclosing<'a>(
+    tree: &'a SetTree<'a>,
+    levels: Option<&'a EnclosingLevel<'a>>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<&'a CteEnclosing<'a>, SqlError> {
+    let select = match tree {
+        SetTree::Select(select) => *select,
+        tree => wrap_set_tree_with(&[], tree, arena)?,
+    };
+    let mut references = ArenaList::new(arena);
+    let mut failed = false;
+    super::subquery::select_outer_columns(select, storage, txid, arena, &mut |qualifier, name| {
+        let known = references
+            .borrowed_slice()
+            .iter()
+            .any(|&(known_qualifier, known_name)| {
+                known_qualifier == qualifier && known_name == name
+            });
+        if !known {
+            failed |= references.push((qualifier, name)).is_err();
+        }
+    })?;
+    if failed {
+        return Err(arena_full());
+    }
+    arena
+        .alloc(CteEnclosing {
+            levels,
+            references: references.as_slice(),
+        })
+        .map(|enclosing| &*enclosing)
+        .map_err(|_| arena_full())
+}
+
+fn cte_shadowing<'a>(
+    enclosing: &'a CteEnclosing<'a>,
+    shadowed: &'a [crate::sql::ast::ShadowedReference<'a>],
+    arena: &'a Arena,
+) -> Result<&'a crate::sql::ast::CteShadowing<'a>, SqlError> {
+    arena
+        .alloc(crate::sql::ast::CteShadowing {
+            enclosing,
+            shadowed,
+        })
+        .map(|shadowing| &*shadowing)
+        .map_err(|_| arena_full())
+}
+
+/// The names of `enclosing`'s query that query levels between its reader,
+/// inside `reader`, and the subquery holding its `WITH` clause answer too,
+/// with how many of those levels answer each: the reader resolves each past
+/// them ([`crate::sql::eval::ShadowedEnclosing`]).
+fn shadowed_references<'a>(
+    enclosing: &CteEnclosing<'a>,
+    reader: Option<&'a EnclosingLevel<'a>>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<&'a [crate::sql::ast::ShadowedReference<'a>], SqlError> {
+    if enclosing.references.is_empty() || same_level(reader, enclosing.levels) {
+        return Ok(&[]);
+    }
+    let counts = arena
+        .alloc_slice_with(enclosing.references.len(), |_| 0u32)
+        .map_err(|_| arena_full())?;
+    let mark = arena.mark();
+    let counted = (|| {
+        let mut level = reader;
+        while !same_level(level, enclosing.levels) {
+            let Some(between) = level else {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a WITH query is read outside the subquery holding it"
+                ));
+            };
+            with_enclosing_lookup(between.parent, None, storage, txid, arena, &mut |outer| {
+                let scope =
+                    super::QueryScope::resolve_schema(storage, between.from, txid, arena, outer)?;
+                let schema = super::materialize::ScopeSchema(&scope);
+                for (count, &(qualifier, name)) in counts.iter_mut().zip(enclosing.references) {
+                    if crate::sql::eval::level_answers(&schema, qualifier, name) {
+                        *count += 1;
+                    }
+                }
+                Ok(())
+            })?;
+            level = between.parent;
+        }
+        Ok(())
+    })();
+    // SAFETY: only the counts, allocated before the mark, leave the scopes.
+    unsafe { arena.rewind_to(mark) };
+    counted?;
+    let mut shadowed = ArenaList::new(arena);
+    for (&levels, &(qualifier, name)) in counts.iter().zip(enclosing.references) {
+        if levels > 0 {
+            shadowed
+                .push(crate::sql::ast::ShadowedReference {
+                    qualifier,
+                    name,
+                    levels,
+                })
+                .map_err(|_| arena_full())?;
+        }
+    }
+    Ok(shadowed.as_slice())
+}
+
+/// Whether `left` and `right` are the same chain of query levels.
+fn same_level<'a>(left: Option<&EnclosingLevel<'a>>, right: Option<&EnclosingLevel<'a>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => core::ptr::eq(left, right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The copy of the correlated `WITH` query `relation` that a reader inside
+/// `reader` reads, when query levels between them answer names its query
+/// reads around it; `None` when none does. The copy resolves those names
+/// past the levels in between. With `own_store` it also runs on its own, as
+/// a query PostgreSQL inlines into each reader does; otherwise it shares the
+/// rows of `relation`'s other readers. An inlined query read below the
+/// subquery holding it is always copied, even with no name in between: as
+/// a derived table there its names would read like the reader's own, and
+/// place an aggregate around the reader at a level they read, where
+/// PostgreSQL analyses the query apart from its readers.
+fn shadowed_reader<'a>(
+    relation: &'a MaterializedCte<'a>,
+    reader: Option<&'a EnclosingLevel<'a>>,
+    own_store: bool,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<Option<&'a MaterializedCte<'a>>, SqlError> {
+    let source = match relation.source {
+        crate::sql::ast::MaterializedCteSource::Deferred(query) => {
+            let Some(crate::sql::ast::CteShadowing { enclosing, .. }) = query.shadowing else {
+                return Ok(None);
+            };
+            let shadowed = shadowed_references(enclosing, reader, storage, txid, arena)?;
+            if shadowed.is_empty() && !(own_store && !same_level(reader, enclosing.levels)) {
+                return Ok(None);
+            }
+            let rows = if own_store {
+                arena.alloc_atomic_usize(0).map_err(|_| arena_full())?
+            } else {
+                query.rows
+            };
+            crate::sql::ast::MaterializedCteSource::Deferred(crate::sql::ast::DeferredCteQuery {
+                rows,
+                shadowing: Some(cte_shadowing(enclosing, shadowed, arena)?),
+                ..query
+            })
+        }
+        crate::sql::ast::MaterializedCteSource::Recursive(query) => {
+            let Some(correlated) = query.plan.correlated else {
+                return Ok(None);
+            };
+            let shadowed = shadowed_references(correlated.enclosing, reader, storage, txid, arena)?;
+            if shadowed.is_empty() {
+                return Ok(None);
+            }
+            crate::sql::ast::MaterializedCteSource::Recursive(RecursiveCteQuery {
+                shadowing: Some(cte_shadowing(correlated.enclosing, shadowed, arena)?),
+                ..query
+            })
+        }
+        _ => return Ok(None),
+    };
+    arena
+        .alloc(MaterializedCte {
+            source,
+            ..*relation
+        })
+        .map(|copy| Some(&*copy))
+        .map_err(|_| arena_full())
+}
+
+impl<'a> InlineCorrelated<'a> {
+    /// The deferred form a reader in `context` reads, if it needs one.
+    fn reader_copy(
+        &self,
+        context: Subst<'_, 'a, '_, '_>,
+        arena: &'a Arena,
+    ) -> Result<Option<&'a MaterializedCte<'a>>, SqlError> {
+        let relation = match self.deferred {
+            DeferredForm::Built(relation) => relation,
+            DeferredForm::Pending {
+                cte,
+                position,
+                volatile,
+                levels,
+                enclosing,
+            } => {
+                let shadowed = shadowed_references(
+                    enclosing,
+                    context.enclosing,
+                    context.storage,
+                    context.txid,
+                    arena,
+                )?;
+                if shadowed.is_empty() {
+                    return Ok(None);
+                }
+                let outer = CteOuter {
+                    levels,
+                    root: context.analysis_outer,
+                    root_levels: false,
+                };
+                materialize_query_cte(
+                    cte,
+                    position,
+                    self.query,
+                    volatile,
+                    context.storage,
+                    context.txid,
+                    arena,
+                    outer,
+                )?
+            }
+        };
+        shadowed_reader(
+            relation,
+            context.enclosing,
+            true,
+            context.storage,
+            context.txid,
+            arena,
+        )
+    }
+}
+
+impl<'c, 'a, 's, 'e> Subst<'c, 'a, 's, 'e> {
+    /// Whether a `WITH` query in scope reads the query levels around the
+    /// subquery holding it, so a reader below needs the levels in between.
+    fn reads_correlated_with(&self) -> bool {
+        !self.deferred_inline.is_empty()
+            || self
+                .materialized
+                .iter()
+                .any(|(_, relation)| relation.correlated_query().is_some())
+    }
+
+    /// The context of a level whose expressions read `from`, when `nested`
+    /// (a `WITH` query below them may read it) or when a correlated `WITH`
+    /// query in scope may be read below it. Otherwise no level is kept.
+    fn reading(
+        self,
+        nested: bool,
+        from: impl FnOnce() -> Result<FromClause<'a>, SqlError>,
+        arena: &'a Arena,
+    ) -> Result<Self, SqlError> {
+        if !nested && !self.reads_correlated_with() {
+            return Ok(self);
+        }
+        let from = arena.alloc(from()?).map_err(|_| arena_full())?;
+        let level = arena
+            .alloc(EnclosingLevel {
+                from,
+                parent: self.enclosing,
+            })
+            .map_err(|_| arena_full())?;
+        Ok(Self {
+            enclosing: Some(level),
+            ..self
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -7021,6 +7595,9 @@ fn reject_recursive_name_collision<'a>(
             recursive_state: None,
             execution: None,
             shallow: false,
+            enclosing: None,
+            deferred_inline: &[],
+            analysis_outer: None,
         },
         arena,
     )?;
@@ -7302,6 +7879,9 @@ fn append_recursive_state<'a>(
             }),
             execution: None,
             shallow: false,
+            enclosing: None,
+            deferred_inline: &[],
+            analysis_outer: None,
         },
         arena,
     )?;
@@ -7407,6 +7987,7 @@ fn describe_dml_materialized<'a>(
 fn describe_recursive_materialized<'a>(
     cte: &'a Cte<'a>,
     outer: Subst<'_, 'a, '_, '_>,
+    root: CteOuter<'_, 'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -7414,16 +7995,8 @@ fn describe_recursive_materialized<'a>(
     let (base_tree, recursive_tree, _) = recursive_parts(cte.query, cte.name)?;
     let base_tree = subst_set_tree(base_tree, outer, arena)?;
     let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
-    let ncols = describe_set_body(
-        storage,
-        base_tree,
-        txid,
-        &mut described,
-        arena,
-        None,
-        crate::sql::exec::DescriptionTarget::Sql,
-        None,
-    )?;
+    let correlated = root.correlated(base_tree, storage, txid, arena)?;
+    let ncols = root.describe(base_tree, correlated, &mut described, storage, txid, arena)?;
     if cte.columns.len() > ncols {
         return Err(sql_err!(
             sqlstate::INVALID_COLUMN_REFERENCE,
@@ -7515,14 +8088,19 @@ fn wrap_set_tree<'a>(tree: &'a SetTree<'a>, arena: &'a Arena) -> Result<&'a Sele
     Ok(&*arena.alloc(sel).map_err(|_| arena_full())?)
 }
 
-fn external_recursive_tree(
-    tree: &SetTree<'_>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a recursive term runs with its statement's and reader's context"
+)]
+fn external_recursive_tree<'a>(
+    tree: &'a SetTree<'a>,
     storage: &Storage,
     txid: u32,
-    arena: &Arena,
-    params: &[Datum<'_>],
+    arena: &'a Arena,
+    params: &[Datum<'a>],
     sequences: Option<&dyn SequenceAccess>,
     sorted: bool,
+    outer: Option<&dyn crate::sql::eval::ColumnLookup<'a>>,
 ) -> Result<Option<crate::sql::external::ExternalRun>, SqlError> {
     let mut sorter = storage.external_sorter()?;
     sorter.reset();
@@ -7557,7 +8135,7 @@ fn external_recursive_tree(
                 })
                 .expect("recursive work table has a block store")
         },
-        None,
+        outer,
     )?;
     storage
         .with_block_store(|blocks| sorter.finish(blocks, &mut compare))
@@ -7833,15 +8411,18 @@ fn plan_recursive<'a>(
     // Column names and types come from the non-recursive term, with the CTE's
     // rename list applied.
     let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
-    let ncols = describe_set_body(
-        storage,
+    let levels = CteOuter {
+        levels: outer.enclosing,
+        ..CteOuter::NONE
+    };
+    let base_correlated = levels.correlated(base_tree, storage, txid, arena)?;
+    let ncols = levels.describe(
         base_tree,
-        txid,
+        base_correlated,
         &mut described,
+        storage,
+        txid,
         arena,
-        None,
-        crate::sql::exec::DescriptionTarget::Sql,
-        None,
     )?;
     if cte.columns.len() > ncols {
         return Err(sql_err!(
@@ -7980,19 +8561,39 @@ fn plan_recursive<'a>(
         recursive_state: None,
         execution: outer.execution,
         shallow: false,
+        enclosing: outer.enclosing,
+        deferred_inline: &[],
+        analysis_outer: None,
     };
     let step_tree = subst_set_tree(recursive_tree, context, arena)?;
     let mut step_desc = [ColDesc::new("", 0, 0); MAX_PROJ];
-    let stepn = describe_set_body(
-        storage,
+    let step_correlated = levels.correlated(step_tree, storage, txid, arena)?;
+    let stepn = levels.describe(
         step_tree,
-        txid,
+        step_correlated,
         &mut step_desc,
+        storage,
+        txid,
         arena,
-        None,
-        crate::sql::exec::DescriptionTarget::Sql,
-        None,
     )?;
+    let correlated = if base_correlated || step_correlated {
+        let terms = arena
+            .alloc(SetTree::Op {
+                syntax: crate::sql::ast::SetOperationSyntax::Explicit,
+                operator: crate::sql::ast::SetOp::Union,
+                all: true,
+                left: base_tree,
+                right: step_tree,
+            })
+            .map_err(|_| arena_full())?;
+        Some(CorrelatedRecursion {
+            terms,
+            build: arena.alloc_atomic_usize(0).map_err(|_| arena_full())?,
+            enclosing: cte_enclosing(terms, outer.enclosing, storage, txid, arena)?,
+        })
+    } else {
+        None
+    };
     let expected_step_columns = ncols + decoration.state_types.len();
     if stepn != expected_step_columns {
         return Err(sql_err!(
@@ -8023,6 +8624,7 @@ fn plan_recursive<'a>(
             block,
             external,
             owner: core::ptr::from_ref(arena) as usize,
+            correlated,
         })
         .map_err(|_| arena_full())?;
     Ok(&*arena
@@ -8034,6 +8636,7 @@ fn plan_recursive<'a>(
             source: crate::sql::ast::MaterializedCteSource::Recursive(RecursiveCteQuery {
                 plan,
                 progress: arena.alloc_atomic_usize(0).map_err(|_| arena_full())?,
+                shadowing: None,
             }),
         })
         .map_err(|_| arena_full())?)
@@ -8057,6 +8660,17 @@ pub(crate) struct RecursivePlan<'a> {
     external: bool,
     /// The statement arena that holds the query's rows.
     owner: usize,
+    /// For a query that reads the levels around the subquery holding it,
+    /// its two terms as one query for the analyses of what it reads, and
+    /// the scope build its progress ran for.
+    correlated: Option<CorrelatedRecursion<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct CorrelatedRecursion<'a> {
+    terms: &'a SetTree<'a>,
+    build: &'a core::sync::atomic::AtomicUsize,
+    enclosing: &'a CteEnclosing<'a>,
 }
 
 /// The rows one step of a recursive query added: the non-recursive term's,
@@ -8093,6 +8707,9 @@ pub(crate) struct RecursiveCteQuery<'a> {
     plan: &'a RecursivePlan<'a>,
     /// Zero before the first read, then the latest [`RecursiveProgress`].
     progress: &'a core::sync::atomic::AtomicUsize,
+    /// Set for a reader that resolves names past query levels between it and
+    /// the level holding the `WITH` clause.
+    shadowing: Option<&'a crate::sql::ast::CteShadowing<'a>>,
 }
 
 impl core::fmt::Debug for RecursiveCteQuery<'_> {
@@ -8109,6 +8726,42 @@ impl core::fmt::Debug for RecursiveCteQuery<'_> {
 impl<'a> RecursiveCteQuery<'a> {
     pub(crate) fn same_query(&self, other: &Self) -> bool {
         core::ptr::eq(self.progress, other.progress)
+    }
+
+    /// The names this reader resolves past query levels between it and the
+    /// level holding the `WITH` clause.
+    pub(crate) fn shadowed(&self) -> &'a [crate::sql::ast::ShadowedReference<'a>] {
+        self.shadowing.map_or(&[], |shadowing| shadowing.shadowed)
+    }
+
+    /// Both terms of a query that reads the levels around the subquery
+    /// holding it, which its readers run with their enclosing row.
+    pub(crate) fn correlated_terms(&self) -> Option<&'a SetTree<'a>> {
+        self.plan.correlated.map(|correlated| correlated.terms)
+    }
+
+    /// Starts a correlated query over for the scope build `build`, as
+    /// PostgreSQL rescans a recursive CTE whose parameters changed.
+    pub(crate) fn restart(&self, build: u64) {
+        let Some(correlated) = self.plan.correlated else {
+            return;
+        };
+        let build = build as usize;
+        if correlated.build.load(core::sync::atomic::Ordering::Relaxed) != build {
+            correlated
+                .build
+                .store(build, core::sync::atomic::Ordering::Relaxed);
+            self.progress
+                .store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The lookup the terms' names read beyond their own FROM items.
+    fn outer<'r>(
+        &self,
+        read: super::DeferredCteRead<'r, 'a>,
+    ) -> Option<&'r dyn crate::sql::eval::ColumnLookup<'a>> {
+        self.plan.correlated.and(read.outer)
     }
 
     fn progress(&self) -> Option<RecursiveProgress<'a>> {
@@ -8264,6 +8917,15 @@ impl<'a> RecursiveCteQuery<'a> {
         let union_node = super::instrument::node(super::instrument::Role::SetOperation(0));
         let _union = union_node.step();
         let previous = self.progress();
+        let mut shadowed = None;
+        let read = super::DeferredCteRead {
+            outer: crate::sql::eval::ShadowedEnclosing::wrap(
+                read.outer,
+                self.shadowed(),
+                &mut shadowed,
+            ),
+            ..read
+        };
         let mark = arena.mark();
         let next = if plan.external {
             self.external_step(previous, arena, read)
@@ -8314,6 +8976,7 @@ impl<'a> RecursiveCteQuery<'a> {
                 arena,
                 read.params,
                 read.sequences,
+                self.outer(read),
             )?
             .0
         } else {
@@ -8347,6 +9010,7 @@ impl<'a> RecursiveCteQuery<'a> {
                 arena,
                 read.params,
                 read.sequences,
+                self.outer(read),
             )?
             .0
         };
@@ -8451,6 +9115,7 @@ impl<'a> RecursiveCteQuery<'a> {
                     read.params,
                     read.sequences,
                     sorted,
+                    self.outer(read),
                 )?
             };
             let base = if plan.decorated {
@@ -8522,6 +9187,7 @@ impl<'a> RecursiveCteQuery<'a> {
                 read.params,
                 read.sequences,
                 sorted,
+                self.outer(read),
             )?
         };
         let candidates = if plan.decorated {
@@ -8617,6 +9283,48 @@ fn contains_projected_row(
     Ok(false)
 }
 
+/// A name repeated in a `WITH` list, reported as PostgreSQL's
+/// `transformWithClause` finds it: the first query whose name a later one
+/// repeats, positioned at that later one.
+pub(crate) fn check_with_names(with: &[Cte<'_>]) -> Result<(), SqlError> {
+    for (index, cte) in with.iter().enumerate() {
+        if let Some(repeated) = with[index + 1..]
+            .iter()
+            .find(|later| later.name == cte.name)
+        {
+            return Err(crate::sql::error_position::at_subject(
+                sql_err!(
+                    sqlstate::DUPLICATE_ALIAS,
+                    "WITH query name \"{}\" specified more than once",
+                    repeated.name
+                ),
+                repeated.name,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A data-modifying `WITH` query's statement with its names bound.
+fn subst_dml<'a>(
+    dml: &'a Stmt<'a>,
+    context: Subst<'_, 'a, '_, '_>,
+    arena: &'a Arena,
+) -> Result<Stmt<'a>, SqlError> {
+    Ok(match dml {
+        Stmt::Insert(insert) => Stmt::Insert(subst_insert(insert, context, arena)?),
+        Stmt::Update(update) => Stmt::Update(subst_update(update, context, arena)?),
+        Stmt::Delete(delete) => Stmt::Delete(subst_delete(delete, context, arena)?),
+        Stmt::Merge(merge) => Stmt::Merge(subst_merge(merge, context, arena)?),
+        _ => {
+            return Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "a data-modifying WITH sub-statement must be INSERT, UPDATE, DELETE or MERGE"
+            ));
+        }
+    })
+}
+
 fn subst_select<'a>(
     select: &'a Select<'a>,
     context: Subst<'_, 'a, '_, '_>,
@@ -8625,7 +9333,10 @@ fn subst_select<'a>(
     if select.with.is_empty() {
         return subst_select_body(select, context, arena);
     }
-    if let Some(execution) = context.execution {
+    // A data-modifying query below the top level fails once analysed, so
+    // nothing in the clause runs.
+    let modifies = select.with.iter().any(|cte| cte.dml.is_some());
+    if let Some(execution) = context.execution.filter(|_| !modifies) {
         return with_exec_context(
             select.with,
             context.storage,
@@ -8641,30 +9352,24 @@ fn subst_select<'a>(
             context.dependencies,
             context.authorization_role,
             None,
+            context.enclosing,
+            context.deferred_inline,
             |name| body_references(select, name),
             |inner| subst_select_body(select, inner, arena),
         );
     }
 
+    let context = Subst {
+        execution: None,
+        ..context
+    };
     let mut resolved = ArenaList::new(arena);
+    let mut deferred = ArenaList::new(arena);
+    for binding in context.deferred_inline {
+        deferred.push(*binding).map_err(|_| arena_full())?;
+    }
     for &index in cte_order(select.with, arena)? {
         let cte = &select.with[index];
-        if select.with[..index]
-            .iter()
-            .any(|prior| prior.name == cte.name)
-        {
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_ALIAS,
-                "WITH query name \"{}\" specified more than once",
-                cte.name
-            ));
-        }
-        if cte.dml.is_some() {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "WITH clause containing a data-modifying statement must be at the top level"
-            ));
-        }
         let mut scoped = ArenaList::new(arena);
         for binding in resolved.as_slice() {
             scoped.push(*binding).map_err(|_| arena_full())?;
@@ -8686,14 +9391,64 @@ fn subst_select<'a>(
                 context.materialized,
                 arena,
             )?,
+            deferred_inline: deferred.as_slice(),
             ..context
         };
+        // PostgreSQL's `analyzeCTE` analyses the statement, then refuses it
+        // below the top level.
+        if let Some(dml) = cte.dml {
+            let expanded = subst_dml(dml, child, arena)?;
+            describe_dml_materialized(cte, &expanded, context.storage, context.txid, arena)?;
+            return Err(crate::sql::error_position::at_subject(
+                sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "WITH clause containing a data-modifying statement must be at the top level"
+                ),
+                cte.name,
+            ));
+        }
         let query = if cte.recursive && select_references(cte.query, cte.name) > 0 {
             let (base, _, _) = recursive_parts(cte.query, cte.name)?;
             subst_select(wrap_set_tree(base, arena)?, child, arena)?
         } else {
             subst_select(cte.query, child, arena)?
         };
+        let outer = CteOuter {
+            levels: context.enclosing,
+            root: context.analysis_outer,
+            root_levels: false,
+        };
+        if modifies || !cte.columns.is_empty() {
+            check_query_columns(cte, query, outer, context.storage, context.txid, arena)?;
+        }
+        // As in an executed statement, a reader below query levels that
+        // answer the names the query reads around it reads its deferred form.
+        if !modifies && context.enclosing.is_some() {
+            let tree = arena
+                .alloc(SetTree::Select(query))
+                .map_err(|_| arena_full())?;
+            if outer.correlated(tree, context.storage, context.txid, arena)? {
+                let pending = DeferredForm::Pending {
+                    cte,
+                    position: index,
+                    volatile: select_contains_volatile(query, context.storage, context.txid),
+                    levels: context.enclosing,
+                    enclosing: cte_enclosing(
+                        tree,
+                        context.enclosing,
+                        context.storage,
+                        context.txid,
+                        arena,
+                    )?,
+                };
+                deferred
+                    .push(InlineCorrelated {
+                        query,
+                        deferred: pending,
+                    })
+                    .map_err(|_| arena_full())?;
+            }
+        }
         resolved
             .push((cte.name, query, cte.columns))
             .map_err(|_| arena_full())?;
@@ -8713,6 +9468,7 @@ fn subst_select<'a>(
         Subst {
             ctes: scoped.as_slice(),
             materialized: materialized_not_shadowed(select.with, context.materialized, arena)?,
+            deferred_inline: deferred.as_slice(),
             ..context
         },
         arena,
@@ -8732,6 +9488,10 @@ fn subst_select_body<'a>(
         Some(f) => Some(subst_from(f, context, arena)?),
         None => None,
     };
+    // The level's own expressions read its FROM items.
+    if let Some(from) = from {
+        context = context.reading(select_contains_with(s), || Ok(from), arena)?;
+    }
     let items = subst_select_items(s.items, context, arena)?;
     let distinct_on = subst_expr_slice(s.distinct_on, context, arena)?;
     let group_by = subst_expr_slice(s.group_by, context, arena)?;
@@ -8985,20 +9745,33 @@ fn subst_update<'a>(
     context: Subst<'_, 'a, '_, '_>,
     arena: &'a Arena,
 ) -> Result<Update<'a>, SqlError> {
+    let table = rewrite_stored_relation_name(statement.table, context, arena)?;
+    let from = match statement.from {
+        Some(from) => Some(
+            &*arena
+                .alloc(subst_from(from, context, arena)?)
+                .map_err(|_| arena_full())?,
+        ),
+        None => None,
+    };
+    let nested = statement
+        .assignments
+        .iter()
+        .any(|(_, value)| expression_contains_with(value))
+        || statement.where_clause.is_some_and(expression_contains_with)
+        || items_contain_with(statement.returning.items);
+    let context = context.reading(
+        nested,
+        || dml_level(super::dml_target_ref(table, statement.alias), from, arena),
+        arena,
+    )?;
     Ok(Update {
         source_position: statement.source_position,
-        table: rewrite_stored_relation_name(statement.table, context, arena)?,
+        table,
         inheritance: statement.inheritance,
         alias: statement.alias,
         assignments: subst_assignments(statement.assignments, context, arena)?,
-        from: match statement.from {
-            Some(from) => Some(
-                &*arena
-                    .alloc(subst_from(from, context, arena)?)
-                    .map_err(|_| arena_full())?,
-            ),
-            None => None,
-        },
+        from,
         where_clause: opt_subst(statement.where_clause, context, arena)?,
         returning: Returning {
             items: subst_select_items(statement.returning.items, context, arena)?,
@@ -9012,18 +9785,27 @@ fn subst_delete<'a>(
     context: Subst<'_, 'a, '_, '_>,
     arena: &'a Arena,
 ) -> Result<Delete<'a>, SqlError> {
+    let table = rewrite_stored_relation_name(statement.table, context, arena)?;
+    let using = match statement.using {
+        Some(using) => Some(
+            &*arena
+                .alloc(subst_from(using, context, arena)?)
+                .map_err(|_| arena_full())?,
+        ),
+        None => None,
+    };
+    let nested = statement.where_clause.is_some_and(expression_contains_with)
+        || items_contain_with(statement.returning.items);
+    let context = context.reading(
+        nested,
+        || dml_level(super::dml_target_ref(table, statement.alias), using, arena),
+        arena,
+    )?;
     Ok(Delete {
-        table: rewrite_stored_relation_name(statement.table, context, arena)?,
+        table,
         inheritance: statement.inheritance,
         alias: statement.alias,
-        using: match statement.using {
-            Some(using) => Some(
-                &*arena
-                    .alloc(subst_from(using, context, arena)?)
-                    .map_err(|_| arena_full())?,
-            ),
-            None => None,
-        },
+        using,
         where_clause: opt_subst(statement.where_clause, context, arena)?,
         returning: Returning {
             items: subst_select_items(statement.returning.items, context, arena)?,
@@ -9032,11 +9814,85 @@ fn subst_delete<'a>(
     })
 }
 
+/// The query level a data-modifying statement's expressions read: its
+/// target, then the items of its FROM or USING list.
+fn dml_level<'a>(
+    target: TableRef<'a>,
+    rest: Option<&'a FromClause<'a>>,
+    arena: &'a Arena,
+) -> Result<FromClause<'a>, SqlError> {
+    let Some(rest) = rest else {
+        return Ok(FromClause {
+            base: target,
+            joins: &[],
+        });
+    };
+    let joins = arena
+        .alloc_slice_with(rest.joins.len() + 1, |index| match index {
+            0 => Join {
+                table: rest.base,
+                kind: JoinKind::Comma,
+                on: None,
+                using: None,
+                natural: false,
+            },
+            index => rest.joins[index - 1],
+        })
+        .map_err(|_| arena_full())?;
+    Ok(FromClause {
+        base: target,
+        joins,
+    })
+}
+
 fn subst_merge<'a>(
     statement: &'a Merge<'a>,
     context: Subst<'_, 'a, '_, '_>,
     arena: &'a Arena,
 ) -> Result<Merge<'a>, SqlError> {
+    let target = rewrite_stored_relation_name(statement.target, context, arena)?;
+    let source = subst_tableref(&statement.source, context, arena)?;
+    let nested = expression_contains_with(statement.on)
+        || items_contain_with(statement.returning.items)
+        || statement.whens.iter().any(|when| {
+            let assignments = match *when {
+                MergeWhen::Matched { action, .. }
+                | MergeWhen::NotMatchedBySource { action, .. } => match action {
+                    MergeTargetAction::Update(assignments) => assignments,
+                    MergeTargetAction::Delete | MergeTargetAction::DoNothing => &[],
+                },
+                MergeWhen::NotMatchedByTarget { .. } => &[],
+            };
+            let values = match *when {
+                MergeWhen::NotMatchedByTarget {
+                    action: MergeSourceAction::Insert { values, .. },
+                    ..
+                } => values,
+                _ => &[],
+            };
+            when.condition().is_some_and(expression_contains_with)
+                || assignments
+                    .iter()
+                    .any(|(_, value)| expression_contains_with(value))
+                || values.iter().any(|value| expression_contains_with(value))
+        });
+    let context = context.reading(
+        nested,
+        || {
+            let source_from = &*arena
+                .alloc(FromClause {
+                    base: source,
+                    joins: &[],
+                })
+                .map_err(|_| arena_full())?;
+            dml_level(
+                super::dml_target_ref(target, statement.target_alias),
+                Some(source_from),
+                arena,
+            )
+        },
+        arena,
+    )?;
     let mut whens: ArenaList<'a, MergeWhen<'a>> = ArenaList::new(arena);
     for when in statement.whens {
         let cond = opt_subst(when.condition(), context, arena)?;
@@ -9084,10 +9940,10 @@ fn subst_merge<'a>(
     }
     Ok(Merge {
         source_position: statement.source_position,
-        target: rewrite_stored_relation_name(statement.target, context, arena)?,
+        target,
         target_inheritance: statement.target_inheritance,
         target_alias: statement.target_alias,
-        source: subst_tableref(&statement.source, context, arena)?,
+        source,
         on: subst_expr(statement.on, context, arena)?,
         whens: whens.as_slice(),
         returning: Returning {
@@ -9175,15 +10031,50 @@ fn subst_from<'a>(
     let base = subst_tableref(&f.base, context, arena)?;
     let mut joins = crate::mem::arena::ArenaList::new(arena);
     for j in f.joins {
-        joins
-            .push(Join {
-                table: subst_tableref(&j.table, context, arena)?,
-                kind: j.kind,
-                on: opt_subst(j.on, context, arena)?,
-                using: j.using,
-                natural: j.natural,
-            })
-            .map_err(|_| arena_full())?;
+        // A `LATERAL` item and a function's arguments read the items before
+        // it; the `ON` condition reads those and the item it joins.
+        // Only a nested `WITH` query reads the levels around it.
+        let table = if (j.table.lateral || j.table.is_function_source())
+            && (table_contains_with(&j.table) || context.reads_correlated_with())
+        {
+            let before = FromClause {
+                base,
+                joins: joins.as_slice(),
+            };
+            subst_tableref(
+                &j.table,
+                context.reading(true, || Ok(before), arena)?,
+                arena,
+            )?
+        } else {
+            subst_tableref(&j.table, context, arena)?
+        };
+        let join = Join {
+            table,
+            kind: j.kind,
+            on: None,
+            using: j.using,
+            natural: j.natural,
+        };
+        let on = match j.on {
+            Some(on) if expression_contains_with(on) || context.reads_correlated_with() => {
+                let mut joined = ArenaList::new(arena);
+                for prior in joins.borrowed_slice().iter().chain([&join]) {
+                    joined.push(*prior).map_err(|_| arena_full())?;
+                }
+                let joined = FromClause {
+                    base,
+                    joins: joined.as_slice(),
+                };
+                Some(subst_expr(
+                    on,
+                    context.reading(true, || Ok(joined), arena)?,
+                    arena,
+                )?)
+            }
+            on => opt_subst(on, context, arena)?,
+        };
+        joins.push(Join { on, ..join }).map_err(|_| arena_full())?;
     }
     Ok(FromClause {
         base,
@@ -9275,6 +10166,15 @@ fn subst_tableref<'a>(
             .iter()
             .find(|(name, _)| *name == t.table)
     {
+        let m = shadowed_reader(
+            m,
+            context.enclosing,
+            false,
+            context.storage,
+            context.txid,
+            arena,
+        )?
+        .unwrap_or(m);
         return Ok(TableRef {
             schema: None,
             table: t.table,
@@ -9304,6 +10204,36 @@ fn subst_tableref<'a>(
     if t.schema.is_none()
         && let Some((_, q, columns)) = context.ctes.iter().find(|(name, _, _)| *name == t.table)
     {
+        // A reader below query levels that answer a name the query reads
+        // around it reads the query's deferred form, run on its own.
+        if let Some(inline) = context
+            .deferred_inline
+            .iter()
+            .find(|inline| core::ptr::eq(inline.query, *q))
+            && let Some(m) = inline.reader_copy(context, arena)?
+        {
+            return Ok(TableRef {
+                schema: None,
+                table: t.table,
+                alias: Some(t.alias.unwrap_or(t.table)),
+                subquery: None,
+                func_args: None,
+                func_argument_names: &[],
+                func_variadic: false,
+                func_source_position: crate::sql::ast::SourcePosition::UNKNOWN,
+                rows_from: None,
+                col_alias: t.col_alias,
+                inheritance: t.inheritance,
+                sample: t.sample,
+                cte: Some(m),
+                with_ordinality: false,
+                lateral: false,
+                authorization_role: None,
+                bound_table: None,
+                view_access: None,
+                join_members: None,
+            });
+        }
         let renames = t.col_alias.or(if columns.is_empty() {
             None
         } else {
@@ -9456,6 +10386,8 @@ fn subst_tableref<'a>(
                 Some(dependencies.view()),
                 authorization_role,
                 None,
+                None,
+                &[],
                 |name| body_references(vsel, name),
                 |inner| subst_select_body(vsel, inner, arena),
             )?

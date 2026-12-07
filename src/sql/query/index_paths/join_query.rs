@@ -1214,6 +1214,10 @@ fn analyze_qual<'a>(
                         && left_collation == right_collation
                     {
                         Shape::Columns(var(one), var(two))
+                    } else if let Some((one, two)) =
+                        coerced_operands(scope, expressions, left, right, left_type, right_type)?
+                    {
+                        Shape::Columns(var(one), var(two))
                     } else {
                         Shape::Other
                     }
@@ -1276,6 +1280,81 @@ fn analyze_qual<'a>(
         forced_null,
         shape,
     }))
+}
+
+/// The operands of a cross-type equality `left = right`, each coerced to the
+/// type PostgreSQL's operator resolution compares them as, when its operator
+/// compares exactly their values cast to that type: `int4 = numeric` is
+/// `numeric = numeric`, `date = timestamp` compares the date as a
+/// timestamp, `varchar = text` is `text = text`. The coerced operands are
+/// expressions the join hashes and merges by. `bpchar` is left out: its
+/// equality ignores trailing blanks, `text`'s does not.
+fn coerced_operands<'a>(
+    scope: &QueryScope<'a>,
+    expressions: &mut Expressions<'_, 'a>,
+    left: &'a Expr<'a>,
+    right: &'a Expr<'a>,
+    left_type: ColType,
+    right_type: ColType,
+) -> Result<Option<(Member, Member)>, SqlError> {
+    let family = |ctype: ColType| match ctype {
+        ColType::Int2
+        | ColType::Int4
+        | ColType::Int8
+        | ColType::Numeric
+        | ColType::Float4
+        | ColType::Float8 => Some(0),
+        ColType::Date | ColType::Timestamp | ColType::Timestamptz => Some(1),
+        ColType::Text | ColType::Varchar => Some(2),
+        _ => None,
+    };
+    if left_type == right_type
+        || family(left_type).is_none()
+        || family(left_type) != family(right_type)
+    {
+        return Ok(None);
+    }
+    let Ok(common) = expressions
+        .storage
+        .select_common_type(&[left_type.oid(), right_type.oid()], expressions.txid)
+    else {
+        return Ok(None);
+    };
+    let Some(common) = ColType::from_oid(common) else {
+        return Ok(None);
+    };
+    if !joinable(common) {
+        return Ok(None);
+    }
+    let arena = expressions.arena;
+    let coerce = |operand: &'a Expr<'a>, ctype: ColType| -> Result<&'a Expr<'a>, SqlError> {
+        if ctype == common {
+            return Ok(operand);
+        }
+        arena
+            .alloc(Expr::Cast {
+                source_position: crate::sql::ast::SourcePosition::UNKNOWN,
+                operand,
+                type_name: common.name(),
+                type_mod: -1,
+                binding: crate::sql::ast::CastBinding::Builtin,
+                context: crate::sql::ast::CastContext::Implicit,
+            })
+            .map(|expression| &*expression)
+            .map_err(|_| crate::sql::eval::arena_full())
+    };
+    let left = coerce(left, left_type)?;
+    let right = coerce(right, right_type)?;
+    let (Some((one, one_type, one_collation)), Some((two, two_type, two_collation))) = (
+        expressions.member(scope, left)?,
+        expressions.member(scope, right)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(
+        (one != two && one_type == two_type && one_collation == two_collation)
+            .then_some((one, two)),
+    )
 }
 
 /// The operands of `left op right` (`<>`, `<`, `<=`, `>`, `>=`) whose sides

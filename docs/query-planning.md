@@ -192,14 +192,18 @@ plan. Covered:
   `a.v < b.id * 2`: `neqjoinsel` over the expression's default distinct
   count, `scalarltjoinsel`), whose outer side keys a `Memoize` (`1001`);
   `extract_restriction_or_clauses` (`883`); cross-type integer and float keys
-  (`882`).
+  (`882`), and other cross-type equalities hashed by their operands cast to
+  the type they compare as (`int` with `numeric`, `date` with `timestamp`,
+  `1127`).
 - `EXISTS`, `NOT EXISTS`, `IN` and `ANY` subqueries pulled up as semi and anti
   joins, unique-ified (`create_unique_path`) or made inner joins
   (`reduce_unique_semijoins`, `847`, `873`).
 - `USING` and `NATURAL` joins (`848`), whose merged column is PostgreSQL's join
-  alias variable (`buildMergedJoinVar`: left column, a right join's right one,
-  a full join's `COALESCE`, `972`); parenthesized and aliased joins read into
-  one search (`884`, `934`, `937`, `946`, `947`, `951`, `975`).
+  alias variable (`buildMergedJoinVar`: an inner join's side that needs no
+  coercion, a left or right join's preserved side, a full join's `COALESCE`,
+  each converted to the merged type, `972`, `1127`); parenthesized and
+  aliased joins, nested at any depth, read into one search (`884`, `934`,
+  `937`, `946`, `947`, `951`, `975`, `1127`).
 - A full join's merged column (or a two-argument `COALESCE` of its compared
   columns in written order) equated with a constant equates each side instead
   (`reconsider_full_join_clause`, `888`, `975`); any other `COALESCE` stays a

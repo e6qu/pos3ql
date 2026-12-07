@@ -1032,6 +1032,11 @@ impl<'a> Split<'_, 'a> {
         let crate::sql::ast::MaterializedCteSource::Deferred(query) = cte.source else {
             return Ok(None);
         };
+        // A correlated query runs with its reader's enclosing row, which a
+        // split reader does not see.
+        if query.correlated {
+            return Ok(None);
+        }
         let readers = crate::sql::query::select_relations(self.root, &mut |reference| {
             usize::from(reference.cte.is_some_and(|other| core::ptr::eq(other, cte)))
         });

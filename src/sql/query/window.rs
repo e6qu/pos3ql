@@ -293,7 +293,7 @@ fn frame_offset_count<'a>(
     params: &[Datum<'a>],
     hooks: &EvalHooks<'_, 'a>,
 ) -> Result<usize, SqlError> {
-    let r = window_row(scope, rows[row_index], offs);
+    let r = window_row(scope, rows[row_index], offs, arena);
     let v = eval_full(e, arena, params, &r, hooks)?;
     let n = match v {
         Datum::Int4(x) => x as i64,
@@ -353,9 +353,9 @@ fn frame_range<'a>(
         ord.iter().try_fold(true, |acc, o| {
             Ok::<bool, SqlError>(
                 acc && {
-                    let ra = window_row(scope, rows[p[a]], offs);
+                    let ra = window_row(scope, rows[p[a]], offs, arena);
                     let va = eval_full(o.expression, arena, params, &ra, hooks)?;
-                    let rb = window_row(scope, rows[p[b]], offs);
+                    let rb = window_row(scope, rows[p[b]], offs, arena);
                     let vb = eval_full(o.expression, arena, params, &rb, hooks)?;
                     match (va.is_null(), vb.is_null()) {
                         (true, true) => true,
@@ -411,10 +411,10 @@ fn frame_range<'a>(
         }
         let o = &ord[0];
         let key_of = |i: usize| -> Result<Datum<'a>, SqlError> {
-            let r = window_row(scope, rows[p[i]], offs);
+            let r = window_row(scope, rows[p[i]], offs, arena);
             eval_full(o.expression, arena, params, &r, hooks)
         };
-        let r = window_row(scope, rows[p[j]], offs);
+        let r = window_row(scope, rows[p[j]], offs, arena);
         let off = eval_full(offset_expr, arena, params, &r, hooks)?;
         if range_offset_negative(&off) {
             return Err(sql_err!(
@@ -683,9 +683,9 @@ fn window_keys_equal<'a>(
     let mark = arena.mark();
     let equal = (|| {
         for expression in expressions {
-            let left_row = window_row(scope, rows[left], offsets);
+            let left_row = window_row(scope, rows[left], offsets, arena);
             let left_value = eval_full(expression, arena, params, &left_row, hooks)?;
-            let right_row = window_row(scope, rows[right], offsets);
+            let right_row = window_row(scope, rows[right], offsets, arena);
             let right_value = eval_full(expression, arena, params, &right_row, hooks)?;
             if !matches!((left_value.is_null(), right_value.is_null()), (true, true))
                 && (left_value.is_null()
@@ -733,9 +733,9 @@ fn peer_bounds<'a>(
         ord.iter().try_fold(true, |acc, o| {
             Ok::<bool, SqlError>(
                 acc && {
-                    let ra = window_row(scope, rows[p[a]], offs);
+                    let ra = window_row(scope, rows[p[a]], offs, arena);
                     let va = eval_full(o.expression, arena, params, &ra, hooks)?;
-                    let rb = window_row(scope, rows[p[b]], offs);
+                    let rb = window_row(scope, rows[p[b]], offs, arena);
                     let vb = eval_full(o.expression, arena, params, &rb, hooks)?;
                     match (va.is_null(), vb.is_null()) {
                         (true, true) => true,
@@ -930,7 +930,7 @@ fn compute_window<'a>(
                 same[j] = spec.order_by.iter().try_fold(true, |acc, o| {
                     Ok::<bool, SqlError>(
                         acc && {
-                            let ra = window_row(scope, rows[p[j - 1]], offs);
+                            let ra = window_row(scope, rows[p[j - 1]], offs, arena);
                             let va = eval_full(
                                 o.expression,
                                 arena,
@@ -938,7 +938,7 @@ fn compute_window<'a>(
                                 &super::Chained { inner: &ra, outer },
                                 hooks,
                             )?;
-                            let rb = window_row(scope, rows[p[j]], offs);
+                            let rb = window_row(scope, rows[p[j]], offs, arena);
                             let vb = eval_full(
                                 o.expression,
                                 arena,
@@ -993,7 +993,7 @@ fn compute_window<'a>(
         } else if is_offset {
             let sign: isize = if *name == "lag" { -1 } else { 1 };
             let offset: isize = if args.len() >= 2 {
-                let r = window_row(scope, rows[p[0]], offs);
+                let r = window_row(scope, rows[p[0]], offs, arena);
                 match eval_full(
                     args[1],
                     arena,
@@ -1011,7 +1011,7 @@ fn compute_window<'a>(
             for j in 0..m {
                 let src = j as isize + sign * offset;
                 out[p[j]] = if src >= 0 && (src as usize) < m {
-                    let r = window_row(scope, rows[p[src as usize]], offs);
+                    let r = window_row(scope, rows[p[src as usize]], offs, arena);
                     eval_full(
                         args[0],
                         arena,
@@ -1020,7 +1020,7 @@ fn compute_window<'a>(
                         hooks,
                     )?
                 } else if args.len() >= 3 {
-                    let r = window_row(scope, rows[p[j]], offs);
+                    let r = window_row(scope, rows[p[j]], offs, arena);
                     eval_full(
                         args[2],
                         arena,
@@ -1075,7 +1075,7 @@ fn compute_window<'a>(
                     (None, _) => Datum::Null,
                     (Some((fs, fe)), "first_value") => match (fs..=fe).find(|&i| !excluded(i)) {
                         Some(i) => {
-                            let r = window_row(scope, rows[p[i]], offs);
+                            let r = window_row(scope, rows[p[i]], offs, arena);
                             eval_full(
                                 args[0],
                                 arena,
@@ -1089,7 +1089,7 @@ fn compute_window<'a>(
                     (Some((fs, fe)), "last_value") => {
                         match (fs..=fe).rev().find(|&i| !excluded(i)) {
                             Some(i) => {
-                                let r = window_row(scope, rows[p[i]], offs);
+                                let r = window_row(scope, rows[p[i]], offs, arena);
                                 eval_full(
                                     args[0],
                                     arena,
@@ -1102,7 +1102,7 @@ fn compute_window<'a>(
                         }
                     }
                     (Some((fs, fe)), _) => {
-                        let r = window_row(scope, rows[p[j]], offs);
+                        let r = window_row(scope, rows[p[j]], offs, arena);
                         let nth = match eval_full(
                             args[1],
                             arena,
@@ -1121,7 +1121,7 @@ fn compute_window<'a>(
                         };
                         match target {
                             Some(i) => {
-                                let r = window_row(scope, rows[p[i]], offs);
+                                let r = window_row(scope, rows[p[i]], offs, arena);
                                 eval_full(
                                     args[0],
                                     arena,
@@ -1150,7 +1150,7 @@ fn compute_window<'a>(
                     let same = spec.order_by.iter().try_fold(true, |acc, o| {
                         Ok::<bool, SqlError>(
                             acc && {
-                                let ra = window_row(scope, rows[p[e]], offs);
+                                let ra = window_row(scope, rows[p[e]], offs, arena);
                                 let va = eval_full(
                                     o.expression,
                                     arena,
@@ -1158,7 +1158,7 @@ fn compute_window<'a>(
                                     &super::Chained { inner: &ra, outer },
                                     hooks,
                                 )?;
-                                let rb = window_row(scope, rows[p[e + 1]], offs);
+                                let rb = window_row(scope, rows[p[e + 1]], offs, arena);
                                 let vb = eval_full(
                                     o.expression,
                                     arena,
@@ -1192,7 +1192,7 @@ fn compute_window<'a>(
             match *name {
                 "ntile" => {
                     let buckets = {
-                        let r = window_row(scope, rows[p[0]], offs);
+                        let r = window_row(scope, rows[p[0]], offs, arena);
                         match eval_full(
                             args[0],
                             arena,
@@ -1219,7 +1219,7 @@ fn compute_window<'a>(
                 }
                 "first_value" => {
                     // Frame start is always the partition start.
-                    let r = window_row(scope, rows[p[0]], offs);
+                    let r = window_row(scope, rows[p[0]], offs, arena);
                     let value = eval_full(
                         args[0],
                         arena,
@@ -1236,7 +1236,7 @@ fn compute_window<'a>(
                     let mut j = 0usize;
                     while j < m {
                         let end = peer_end(j)?;
-                        let r = window_row(scope, rows[p[end]], offs);
+                        let r = window_row(scope, rows[p[end]], offs, arena);
                         let value = eval_full(
                             args[0],
                             arena,
@@ -1254,7 +1254,7 @@ fn compute_window<'a>(
                     // nth_value(expr, n): the nth row of the frame (1-based from
                     // the frame start); NULL until the frame has reached it.
                     let nth = {
-                        let r = window_row(scope, rows[p[0]], offs);
+                        let r = window_row(scope, rows[p[0]], offs, arena);
                         match eval_full(
                             args[1],
                             arena,
@@ -1268,7 +1268,7 @@ fn compute_window<'a>(
                         }
                     };
                     let nth_value = if nth >= 1 && nth <= m {
-                        let r = window_row(scope, rows[p[nth - 1]], offs);
+                        let r = window_row(scope, rows[p[nth - 1]], offs, arena);
                         Some(eval_full(
                             args[0],
                             arena,
@@ -1338,7 +1338,7 @@ fn compute_window<'a>(
                             } else {
                                 let remove_end = start.min(old_end.saturating_add(1));
                                 for index in old_start..remove_end {
-                                    let row = window_row(scope, rows[p[index]], offs);
+                                    let row = window_row(scope, rows[p[index]], offs, arena);
                                     if !moving_state.remove_moving(
                                         node,
                                         arena,
@@ -1357,7 +1357,7 @@ fn compute_window<'a>(
                                         old_end.saturating_add(1)
                                     };
                                     for index in add_start..=end {
-                                        let row = window_row(scope, rows[p[index]], offs);
+                                        let row = window_row(scope, rows[p[index]], offs, arena);
                                         moving_state.update(
                                             node,
                                             arena,
@@ -1370,7 +1370,7 @@ fn compute_window<'a>(
                             }
                         } else {
                             for index in start..=end {
-                                let row = window_row(scope, rows[p[index]], offs);
+                                let row = window_row(scope, rows[p[index]], offs, arena);
                                 moving_state.update(
                                     node,
                                     arena,
@@ -1391,7 +1391,7 @@ fn compute_window<'a>(
                             )?;
                             debug_assert!(selected);
                             for index in start..=end {
-                                let row = window_row(scope, rows[p[index]], offs);
+                                let row = window_row(scope, rows[p[index]], offs, arena);
                                 moving_state.update(
                                     node,
                                     arena,
@@ -1446,7 +1446,7 @@ fn compute_window<'a>(
                         if frame_excludes(frame.exclusion, j, peers, i) {
                             continue;
                         }
-                        let r = window_row(scope, rows[p[i]], offs);
+                        let r = window_row(scope, rows[p[i]], offs, arena);
                         st.update(
                             node,
                             arena,
@@ -1468,7 +1468,7 @@ fn compute_window<'a>(
                 let mut st = AggState::default();
                 st.init(node, storage, txid, aggregate_columns, arena)?;
                 for &ri in p {
-                    let r = window_row(scope, rows[ri], offs);
+                    let r = window_row(scope, rows[ri], offs, arena);
                     st.update(
                         node,
                         arena,
@@ -1491,7 +1491,7 @@ fn compute_window<'a>(
                         let same = spec.order_by.iter().try_fold(true, |acc, o| {
                             Ok::<bool, SqlError>(
                                 acc && {
-                                    let ra = window_row(scope, rows[p[e]], offs);
+                                    let ra = window_row(scope, rows[p[e]], offs, arena);
                                     let va = eval_full(
                                         o.expression,
                                         arena,
@@ -1499,7 +1499,7 @@ fn compute_window<'a>(
                                         &super::Chained { inner: &ra, outer },
                                         hooks,
                                     )?;
-                                    let rb = window_row(scope, rows[p[e + 1]], offs);
+                                    let rb = window_row(scope, rows[p[e + 1]], offs, arena);
                                     let vb = eval_full(
                                         o.expression,
                                         arena,
@@ -1536,7 +1536,7 @@ fn compute_window<'a>(
                     let mut st = AggState::default();
                     st.init(node, storage, txid, aggregate_columns, arena)?;
                     for &ri in &p[..=e] {
-                        let r = window_row(scope, rows[ri], offs);
+                        let r = window_row(scope, rows[ri], offs, arena);
                         st.update(
                             node,
                             arena,
@@ -1612,9 +1612,9 @@ fn cmp_order<'a>(
     let mark = arena.mark();
     let compared = (|| {
         for o in ord {
-            let ra = window_row(scope, rows[a], offs);
+            let ra = window_row(scope, rows[a], offs, arena);
             let va = eval_full(o.expression, arena, params, &ra, hooks)?;
-            let rb = window_row(scope, rows[b], offs);
+            let rb = window_row(scope, rows[b], offs, arena);
             let vb = eval_full(o.expression, arena, params, &rb, hooks)?;
             let c = order_by_key(
                 storage,
@@ -2128,7 +2128,7 @@ fn window_figures<'a>(
                         Ok(rows[row][offs[table] + index])
                     }
                     figures::InputColumn::Expression(expression) => {
-                        let lookup = window_row(scope, rows[row], offs);
+                        let lookup = window_row(scope, rows[row], offs, arena);
                         eval_full(expression, arena, params, &lookup, hooks)
                     }
                     figures::InputColumn::Result(node) => Ok(win_vals[node][row]),
@@ -2391,7 +2391,7 @@ fn finish_deferred_run_row<'a: 'o, 'o>(
     }
     deferred.finish(
         statement,
-        &window_row(scope, flat, offs),
+        &window_row(scope, flat, offs, arena),
         base,
         &window_hooks(hooks, win_ptrs, values),
         arena,
@@ -2682,7 +2682,7 @@ pub(crate) fn project_window_rows<'a>(
         for (w, wval) in win_vals.iter().enumerate().take(win_nodes.len()) {
             wv[w] = wval[i];
         }
-        let jr = window_row(scope, rows[i], offs);
+        let jr = window_row(scope, rows[i], offs, arena);
         // Correlated subqueries in the select list / ORDER BY re-evaluate per
         // output row (their outer references resolve to this window row).
         let _row_binding = super::subquery::bind_correlated_row(base, &jr, outer);
@@ -2815,7 +2815,7 @@ impl<'a> WindowRows<'a> {
         let row = arena
             .alloc_slice_copy(self.rows[index])
             .map_err(|_| arena_full())?;
-        let window_row = window_row(scope, deferred.sources[source], deferred.offs);
+        let window_row = window_row(scope, deferred.sources[source], deferred.offs, arena);
         deferred.items.finish(
             statement,
             &window_row,

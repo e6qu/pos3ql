@@ -1380,6 +1380,7 @@ fn fold_group<'t: 'w, 'w>(
             },
             rowids: &[None; MAX_RETAINED_SOURCES][..scope.n],
             visible: scope.n,
+            arena: work,
         };
         for (state, (_, node)) in states.iter_mut().zip(aggregates) {
             state.update(node, work, params, &row, &hooks)?;

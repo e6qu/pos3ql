@@ -161,6 +161,7 @@ fn relations<'a>(
                 name: definition.columns[index].name.as_str(),
                 type_oid: None,
                 merged: None,
+                type_mod: -1,
             })
             .map_err(|_| arena_full())?;
         if values {
@@ -191,6 +192,7 @@ fn relations<'a>(
                 name: "",
                 type_oid: None,
                 merged: None,
+                type_mod: -1,
             })
             .map_err(|_| arena_full())?;
         // The names live in the definition the guard holds: copy them.

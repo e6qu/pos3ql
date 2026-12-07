@@ -17632,15 +17632,7 @@ impl Engine {
         // Analysis precedes every side effect: a duplicate name or an
         // over-wide output rename list must not let an earlier DML CTE run
         // before the statement fails.
-        for (index, cte) in with.iter().enumerate() {
-            if with[..index].iter().any(|prior| prior.name == cte.name) {
-                return Err(sql_err!(
-                    sqlstate::DUPLICATE_ALIAS,
-                    "WITH query name \"{}\" specified more than once",
-                    cte.name
-                ));
-            }
-        }
+        query::check_with_names(with)?;
         for cte in with {
             if let Some(dml) = cte.dml {
                 rule_rewrite::check_with_query(

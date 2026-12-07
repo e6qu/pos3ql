@@ -68,7 +68,7 @@ pub(crate) fn pull_up_subqueries<'a>(
     // assigns their levels before planning.
     let mut current =
         super::aggregate_levels::assign_aggregate_levels(select, storage, txid, arena)?;
-    current = spell_out_parenthesized_joins(current, storage, txid, arena, outer)?;
+    current = spell_out_parenthesized_joins(current, storage, txid, arena, outer, false)?;
     current = flatten_parenthesized_joins(current, arena)?;
     let mut next = 0usize;
     // A grouped query names a subquery's columns in its ungrouped-column
@@ -266,22 +266,27 @@ fn flatten_parenthesized_joins<'a>(
     flatten_parenthesized_joins(flattened, arena)
 }
 
-/// Spells out each aliased parenthesized join, and each holding `USING` or
-/// `NATURAL` joins, as an unaliased join of `ON` joins whose columns the
-/// query names through its members, as PostgreSQL's planner reads a join's
-/// alias variables (`flatten_join_alias_vars`): a column of the join becomes
-/// its member's column, and a merged column the left member's (inner and
-/// `LEFT` joins), the right one's (`RIGHT`) or their `COALESCE` (`FULL`), as
-/// `buildMergedJoinVar` builds it. Its members then join in the query's join
-/// search. A join whose members' names another FROM item uses, whose merged
-/// columns need a coercion or merge more than two columns, or that the query
-/// reads as a whole row stays as written.
+/// Spells out each aliased parenthesized join, and each holding (at any
+/// depth) `USING` or `NATURAL` joins or an aliased one, as an unaliased join
+/// of `ON` joins whose columns the query names through its members, as
+/// PostgreSQL's planner reads a join's alias variables
+/// (`flatten_join_alias_vars`): a column of the join becomes its member's
+/// column, and a merged column the expression `buildMergedJoinVar` builds:
+/// the member column it reads, coerced to the merged type when it is of
+/// another, or a `FULL` join's `COALESCE` of both sides. Its members then
+/// join in the query's join search; a parenthesized join nested in one is
+/// spelled out first, its enclosing join reading the columns it is spelled
+/// as. A join one of whose members a later FROM item names, that the query
+/// reads as a whole row, or that holds `USING ... AS` stays as written.
+/// With `every`, each parenthesized join is spelled out, as one nested in
+/// another must be.
 fn spell_out_parenthesized_joins<'a>(
     select: &'a Select<'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
     outer: Option<&dyn ColumnLookup<'a>>,
+    every: bool,
 ) -> Result<&'a Select<'a>, SqlError> {
     let mut current = select;
     let mut next = 0usize;
@@ -293,26 +298,22 @@ fn spell_out_parenthesized_joins<'a>(
         let Some(position) = (next..count).find(|&index| {
             let table = item(from, index);
             table.join_members.is_some()
-                && (table.alias.is_some()
+                && (every
+                    || table.alias.is_some()
                     || from
                         .joins
                         .iter()
                         .any(|join| join.using.is_some() || join.natural)
-                    || table
-                        .subquery
-                        .and_then(|body| body.from.as_ref())
-                        .is_some_and(|inner| {
-                            inner
-                                .joins
-                                .iter()
-                                .any(|join| join.using.is_some() || join.natural)
-                        }))
+                    || holds_merging_join(table))
         }) else {
             return Ok(current);
         };
         let mark = arena.mark();
         match spell_out_parenthesized_join(current, position, storage, txid, arena, outer) {
-            Ok(spelled) => current = spelled,
+            Ok(spelled) => {
+                current = spelled;
+                next = position + 1;
+            }
             Err(Stop::Keep) => {
                 // SAFETY: nothing allocated since `mark` is referenced: the
                 // attempt's scopes and partial rewrites are discarded.
@@ -322,6 +323,26 @@ fn spell_out_parenthesized_joins<'a>(
             Err(Stop::Full) => return Err(arena_full()),
         }
     }
+}
+
+/// Whether parenthesized join `table` holds, at any depth, a `USING` or
+/// `NATURAL` join or an aliased parenthesized join.
+fn holds_merging_join(table: &TableRef<'_>) -> bool {
+    table
+        .subquery
+        .and_then(|body| body.from.as_ref())
+        .is_some_and(|inner| {
+            inner
+                .joins
+                .iter()
+                .any(|join| join.using.is_some() || join.natural)
+                || core::iter::once(&inner.base)
+                    .chain(inner.joins.iter().map(|join| &join.table))
+                    .any(|member| {
+                        member.join_members.is_some()
+                            && (member.alias.is_some() || holds_merging_join(member))
+                    })
+        })
 }
 
 /// [`spell_out_parenthesized_joins`] of the join at FROM `position`.
@@ -337,12 +358,10 @@ fn spell_out_parenthesized_join<'a>(
     let from = select.from.as_ref().expect("a FROM item");
     let table = item(from, position);
     let members = table.join_members.ok_or(Stop::Keep)?;
-    let inner_from = table
-        .subquery
-        .and_then(|body| body.from.as_ref())
-        .ok_or(Stop::Keep)?;
-    let inner_items = || {
-        core::iter::once(&inner_from.base).chain(inner_from.joins.iter().map(|join| &join.table))
+    let body = table.subquery.ok_or(Stop::Keep)?;
+    let written_from = body.from.as_ref().ok_or(Stop::Keep)?;
+    let items_of = |from: &'a FromClause<'a>| {
+        core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table))
     };
     if table.lateral
         || select.set_body.is_some()
@@ -352,8 +371,8 @@ fn spell_out_parenthesized_join<'a>(
             .joins
             .iter()
             .any(|join| join.using.is_some_and(|using| using.alias.is_some()))
-        || inner_items().any(|member| member.join_members.is_some() || member.lateral)
-        || inner_from
+        || items_of(written_from).any(|member| member.lateral)
+        || written_from
             .joins
             .iter()
             .any(|join| join.using.is_some_and(|using| using.alias.is_some()))
@@ -361,6 +380,43 @@ fn spell_out_parenthesized_join<'a>(
     {
         return Err(Stop::Keep);
     }
+    // A parenthesized join nested in this one is spelled out first, in the
+    // join's own query (`SELECT * FROM members`): the join's columns are
+    // then that query's spelled-out outputs, over members joined by `ON`.
+    let (inner_from, spelled) =
+        if items_of(written_from).any(|member| member.join_members.is_some()) {
+            let spelled = spell_out_parenthesized_joins(body, storage, txid, arena, None, true)?;
+            let inner_from = spelled.from.as_ref().ok_or(Stop::Keep)?;
+            if core::ptr::eq(spelled, body)
+                || items_of(inner_from).any(|member| {
+                    member.join_members.is_some()
+                        && (member.alias.is_some()
+                            || member
+                                .subquery
+                                .and_then(|nested| nested.from.as_ref())
+                                .is_none_or(|nested| {
+                                    nested
+                                        .joins
+                                        .iter()
+                                        .any(|join| join.using.is_some() || join.natural)
+                                }))
+                })
+                || inner_from
+                    .joins
+                    .iter()
+                    .any(|join| join.using.is_some() || join.natural)
+            {
+                return Err(Stop::Keep);
+            }
+            (inner_from, Some(spelled.items))
+        } else {
+            (written_from, None)
+        };
+    // A nested join spelled out unaliased exposes its own members.
+    let members = match spelled {
+        Some(_) => spelled_members(inner_from, arena)?,
+        None => members,
+    };
     // Unaliased, the members' names must stay unique in the FROM clause. A
     // member named as an earlier item takes a fresh name, which `EXPLAIN`
     // prints as PostgreSQL names the later of two equal names (`nb_1`); a
@@ -429,65 +485,6 @@ fn spell_out_parenthesized_join<'a>(
     super::validate_static_grouping(select, &scope, outer, storage, txid, arena)?;
     let inner =
         QueryScope::resolve_schema_with_join_conditions(storage, inner_from, txid, arena, None)?;
-    let visible = scope.defs.get(position).ok_or(Stop::Keep)?.n_columns;
-    if inner.star_columns() != visible {
-        return Err(Stop::Keep);
-    }
-    let column = |table: usize, column: usize| -> Step<&'a Expr<'a>> {
-        Ok(&*arena
-            .alloc(Expr::Column {
-                qualifier: Some(rename(inner.names[table])),
-                name: inner.defs.column_name(table, column),
-            })
-            .map_err(|_| Stop::full())?)
-    };
-    let mut columns = crate::mem::arena::ArenaList::new(arena);
-    for index in 0..visible {
-        let entry = inner.star_entry(index);
-        let expression = match entry {
-            ResolvedColumn::Table(table, at) => column(table, at)?,
-            ResolvedColumn::Merged(merged) => {
-                let merged = &inner.merged[merged];
-                let &[(left, left_column), (right, right_column)] = merged.parts else {
-                    return Err(Stop::Keep);
-                };
-                if [(left, left_column), (right, right_column)]
-                    .iter()
-                    .any(|&(table, at)| {
-                        inner.output_type(ResolvedColumn::Table(table, at)) != merged.ctype
-                    })
-                {
-                    return Err(Stop::Keep);
-                }
-                match inner_from.joins[right - 1].kind {
-                    JoinKind::Inner | JoinKind::Cross | JoinKind::Left => {
-                        column(left, left_column)?
-                    }
-                    JoinKind::Right => column(right, right_column)?,
-                    JoinKind::Full => scope_coalesce(
-                        arena,
-                        column(left, left_column)?,
-                        column(right, right_column)?,
-                    )?,
-                    _ => return Err(Stop::Keep),
-                }
-            }
-            ResolvedColumn::TableOid(_) => return Err(Stop::Keep),
-        };
-        columns.push(expression).map_err(|_| Stop::full())?;
-    }
-    let columns = columns.as_slice();
-    let rewrite = Rewrite {
-        storage,
-        txid,
-        arena,
-        top: Top::Joined {
-            scope: &scope,
-            position,
-            alias: table.alias,
-            columns,
-        },
-    };
     // The members joined by `ON` conditions: a `USING` or `NATURAL` join's
     // equalities of its merged columns.
     let mut inner_joins = crate::mem::arena::ArenaList::new(arena);
@@ -540,6 +537,64 @@ fn spell_out_parenthesized_join<'a>(
             | Expr::QuantifiedSubquery { .. } => Err(Stop::Keep),
             _ => Ok(None),
         })
+    };
+    // The join's columns, each read through its members.
+    let visible = scope.defs.get(position).ok_or(Stop::Keep)?.n_columns;
+    let mut columns = crate::mem::arena::ArenaList::new(arena);
+    match spelled {
+        Some(items) => {
+            // The join's `*` comes first; an unaliased join's query then
+            // lists its members' rows.
+            if items.len() < visible {
+                return Err(Stop::Keep);
+            }
+            for item in &items[..visible] {
+                let SelectItem::Expr { expression, .. } = item else {
+                    return Err(Stop::Keep);
+                };
+                columns
+                    .push(renamed_condition(expression)?)
+                    .map_err(|_| Stop::full())?;
+            }
+        }
+        None => {
+            if inner.star_columns() != visible {
+                return Err(Stop::Keep);
+            }
+            for index in 0..visible {
+                let entry = inner.star_entry(index);
+                if let ResolvedColumn::Merged(merged) = entry {
+                    // A coercion names its target type, which must be a
+                    // built-in one.
+                    let merged = &inner.merged[merged];
+                    if merged.ctype.oid() >= crate::storage::FIRST_NORMAL_OBJECT_ID
+                        && merged.parts.iter().any(|&(table, at)| {
+                            inner.output_type(ResolvedColumn::Table(table, at)) != merged.ctype
+                        })
+                    {
+                        return Err(Stop::Keep);
+                    }
+                }
+                if matches!(entry, ResolvedColumn::TableOid(_)) {
+                    return Err(Stop::Keep);
+                }
+                columns
+                    .push(renamed_condition(inner.star_expression(entry, arena)?)?)
+                    .map_err(|_| Stop::full())?;
+            }
+        }
+    }
+    let columns = columns.as_slice();
+    let rewrite = Rewrite {
+        storage,
+        txid,
+        arena,
+        top: Top::Joined {
+            scope: &scope,
+            position,
+            alias: table.alias,
+            columns,
+        },
     };
     for (index, join) in inner_from.joins.iter().enumerate() {
         let mut join = *join;
@@ -704,31 +759,39 @@ fn reads_unqualified(expression: &Expr<'_>) -> bool {
     found
 }
 
-/// `COALESCE(left, right)`, a full join's merged column.
-fn scope_coalesce<'a>(
+/// The members of a parenthesized join over `from`, whose joins are `ON`
+/// joins, as the parser lists them: each named item, and the members of
+/// each unaliased parenthesized join.
+fn spelled_members<'a>(
+    from: &'a FromClause<'a>,
     arena: &'a Arena,
-    left: &'a Expr<'a>,
-    right: &'a Expr<'a>,
-) -> Step<&'a Expr<'a>> {
-    let args = arena
-        .alloc_slice_copy(&[left, right])
-        .map_err(|_| Stop::full())?;
-    Ok(&*arena
-        .alloc(Expr::Call {
-            kind: crate::sql::ast::CallKind::SqlSyntax,
-            bound_oid: None,
-            bound_strict: None,
-            source_position: SourcePosition::UNKNOWN,
-            name: "coalesce",
-            args,
-            argument_names: &[],
-            variadic: false,
-            star: false,
-            distinct: false,
-            order_by: &[],
-            over: None,
-            filter: None,
-        })
+) -> Step<&'a [crate::sql::ast::JoinMember<'a>]> {
+    let mut members = crate::mem::arena::ArenaList::new(arena);
+    for table in core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table)) {
+        match (table.alias, table.join_members) {
+            (None, Some(nested)) => {
+                for member in nested {
+                    members.push(*member).map_err(|_| Stop::full())?;
+                }
+            }
+            _ => {
+                if let Some(name) = table
+                    .alias
+                    .or((table.subquery.is_none() && !table.table.is_empty())
+                        .then_some(table.table))
+                {
+                    members
+                        .push(crate::sql::ast::JoinMember {
+                            name,
+                            using_alias: false,
+                        })
+                        .map_err(|_| Stop::full())?;
+                }
+            }
+        }
+    }
+    Ok(arena
+        .alloc_slice_copy(members.as_slice())
         .map_err(|_| Stop::full())?)
 }
 
@@ -1791,9 +1854,16 @@ fn simple_subquery<'a>(
         return None;
     }
     let from = body.from.as_ref()?;
+    // A correlated `WITH` query reads the row around the subquery reading
+    // it, which merging would take away.
     if core::iter::once(&from.base)
         .chain(from.joins.iter().map(|join| &join.table))
-        .any(|table| table.join_members.is_some())
+        .any(|table| {
+            table.join_members.is_some()
+                || table
+                    .cte
+                    .is_some_and(|cte| cte.correlated_query().is_some())
+        })
     {
         return None;
     }
@@ -3058,7 +3128,11 @@ impl<'a> Rewrite<'_, 'a> {
         if let Some(arguments) = table.func_args {
             table.func_args = Some(self.expressions(arguments, None)?);
         }
-        if table.rows_from.is_some() {
+        if table.rows_from.is_some()
+            || table
+                .cte
+                .is_some_and(|cte| cte.correlated_query().is_some())
+        {
             return Err(Stop::Keep);
         }
         if table.lateral
@@ -3242,6 +3316,13 @@ impl<'a> Rewrite<'_, 'a> {
         if table.rows_from.is_some() || (table.lateral && table.subquery.is_some()) {
             // The lateral item's left siblings are only part of the nested
             // scope; binding exactly would need a scope per position.
+            return Err(Stop::Keep);
+        }
+        // A correlated `WITH` query's names are shared by all its readers.
+        if table
+            .cte
+            .is_some_and(|cte| cte.correlated_query().is_some())
+        {
             return Err(Stop::Keep);
         }
         if let Some(arguments) = table.func_args {
@@ -3550,11 +3631,12 @@ fn inlined_sublink_query<'a>(
     if subquery.with.is_empty() {
         return Ok(subquery);
     }
-    let (expanded, planned) = super::cte::expand_ctes_for_plan(subquery, storage, txid, arena)?;
+    let outer = super::ScopeTypes(outer_scope);
+    let (expanded, planned) =
+        super::cte::expand_ctes_for_plan(subquery, storage, txid, arena, Some(&outer))?;
     if !planned.is_empty() {
         return Ok(subquery);
     }
-    let outer = super::ScopeTypes(outer_scope);
     Ok(pull_up_subqueries(
         expanded,
         storage,

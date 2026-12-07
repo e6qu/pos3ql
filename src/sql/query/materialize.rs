@@ -100,21 +100,13 @@ impl<'a> ColumnLookup<'a> for EncodedRawRow<'_, '_, 'a> {
                 self.raw_at + flat_of(t, c),
                 self.arena,
             ),
-            // Merged USING/NATURAL column: the first non-null contributor.
-            ResolvedColumn::Merged(m) => {
-                let mc = &self.scope.merged[m];
-                for &(t, c) in mc.parts {
-                    let v = crate::sql::exec::decode_projected_col_record(
-                        self.bytes,
-                        self.raw_at + flat_of(t, c),
-                        self.arena,
-                    )?;
-                    if !v.is_null() {
-                        return Ok(v);
-                    }
-                }
-                Ok(Datum::Null)
-            }
+            ResolvedColumn::Merged(m) => self.scope.merged_value(m, self.arena, &mut |t, c| {
+                crate::sql::exec::decode_projected_col_record(
+                    self.bytes,
+                    self.raw_at + flat_of(t, c),
+                    self.arena,
+                )
+            }),
             ResolvedColumn::TableOid(t) => self.scope.flat_relation_oid(t),
         }
     }
@@ -435,6 +427,7 @@ pub(super) fn sources_row<'s, 'a>(
     bound: &'s [Option<super::scan::BoundRow<'a>>],
     order: &'s [usize],
     rowids: &'s [Option<u64>],
+    arena: &'a Arena,
 ) -> JoinRow<'s, 'a, 'a> {
     JoinRow {
         scope,
@@ -447,6 +440,7 @@ pub(super) fn sources_row<'s, 'a>(
         },
         rowids: &rowids[..scope.n],
         visible: scope.n,
+        arena,
     }
 }
 
@@ -949,12 +943,13 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
                                 .alloc_slice_with(scope.n, |table| table)
                                 .map_err(|_| arena_full())?;
                             let as_read_row =
-                                sources_row(scope, read, order, rowids).left_of(table);
+                                sources_row(scope, read, order, rowids, arena).left_of(table);
                             let as_read = Chained {
                                 inner: &as_read_row,
                                 outer: self.outer,
                             };
-                            let left = sources_row(scope, bound, order, rowids).left_of(table);
+                            let left =
+                                sources_row(scope, bound, order, rowids, arena).left_of(table);
                             let latest = Chained {
                                 inner: &left,
                                 outer: self.outer,
@@ -996,7 +991,7 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
                         let order = arena
                             .alloc_slice_with(scope.n, |table| table)
                             .map_err(|_| arena_full())?;
-                        let left = sources_row(scope, bound, order, rowids).left_of(table);
+                        let left = sources_row(scope, bound, order, rowids, arena).left_of(table);
                         let chained = Chained {
                             inner: &left,
                             outer: self.outer,
@@ -1090,7 +1085,7 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
             if !left_present || !right_present {
                 continue;
             }
-            let joined = sources_row(scope, bound, order, rowids);
+            let joined = sources_row(scope, bound, order, rowids, arena);
             let passes = super::plan::where_passes(
                 condition,
                 arena,
@@ -1127,9 +1122,9 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
                 }
             }
         }
-        let joined = sources_row(scope, bound, order, rowids);
+        let joined = sources_row(scope, bound, order, rowids, arena);
         if let Some(predicate) = self.statement.where_clause {
-            let read_row = sources_row(scope, read, order, rowids);
+            let read_row = sources_row(scope, read, order, rowids, arena);
             let latest = Chained {
                 inner: &joined,
                 outer: self.outer,

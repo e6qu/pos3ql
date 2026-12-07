@@ -71,6 +71,7 @@ impl<'a> ScanNode<'a> {
     pub(super) fn with_row<'work, R>(
         &'work self,
         scope: &'work QueryScope<'a>,
+        work: &'work Arena,
         each: impl FnOnce(&scan::JoinRow<'_, 'work, '_>) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
         let pending = self.pending.as_ref().expect("prepared statement row");
@@ -90,6 +91,7 @@ impl<'a> ScanNode<'a> {
             },
             rowids: &rowids,
             visible: scope.n,
+            arena: work,
         })
     }
 }
@@ -711,9 +713,9 @@ fn with_row<'work, 'a, R>(
 ) -> Result<R, SqlError> {
     let (node, below) = nodes.split_last().expect("plan node");
     match node {
-        PlanNode::Scan(scan) => scan.with_row(scope, each),
+        PlanNode::Scan(scan) => scan.with_row(scope, work, each),
         PlanNode::Join(join) => join.with_row(scope, work, scope.n, each),
-        PlanNode::Modeled(modeled) => modeled.with_row(scope, each),
+        PlanNode::Modeled(modeled) => modeled.with_row(scope, work, each),
         PlanNode::Sort(sort) if sort.has_current() => sort.with_input_row(scope, work, each),
         PlanNode::Group(_) => Err(sql_err!(
             sqlstate::INTERNAL_ERROR,

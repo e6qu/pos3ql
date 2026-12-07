@@ -353,6 +353,93 @@ fn joined_dml_hashes_its_from_item_as_postgresql() {
 }
 
 #[test]
+fn joined_dml_hashes_expression_keys() {
+    with_engine("joined-dml-hash-expressions", |engine, budget| {
+        for sql in [
+            "CREATE TABLE he (id int, v int, note text)",
+            "CREATE TABLE ke (id bigint, w int, tag text)",
+            "INSERT INTO he SELECT g, g, 'n' || g FROM generate_series(1, 50) g",
+            "INSERT INTO ke SELECT g, g * 10, 't' || g FROM generate_series(0, 40) g",
+            "INSERT INTO ke VALUES (NULL, 1, 'null key')",
+        ] {
+            run_with(engine, budget, sql);
+        }
+        let explain = run_with(
+            engine,
+            budget,
+            "EXPLAIN (COSTS OFF) UPDATE he SET note = ke.tag FROM ke \
+             WHERE he.v::text = ke.id::text AND ke.w > 20",
+        );
+        assert_eq!(
+            data_rows(&explain),
+            [
+                "Update on he",
+                "  ->  Hash Join",
+                "        Hash Cond: ((he.v)::text = (ke.id)::text)",
+                "        ->  Seq Scan on he",
+                "        ->  Hash",
+                "              ->  Seq Scan on ke",
+                "                    Filter: (w > 20)",
+            ]
+        );
+        let before = crate::sql::query::target_hash_builds();
+        let output = run_with(
+            engine,
+            budget,
+            "UPDATE he SET note = ke.tag FROM ke WHERE he.v::text = ke.id::text \
+             AND he.id < 4 RETURNING he.id, he.note, ke.w",
+        );
+        assert_eq!(sorted_rows(&output), ["1|t1|10", "2|t2|20", "3|t3|30"]);
+        let output = run_with(
+            engine,
+            budget,
+            "DELETE FROM he USING ke WHERE he.v::numeric = (ke.id + 0)::numeric \
+             AND ke.tag LIKE 't3%' AND he.id IN (3, 30, 45) RETURNING he.id, ke.tag",
+        );
+        assert_eq!(sorted_rows(&output), ["30|t30", "3|t3"]);
+        // A FROM item read under column aliases evaluates its key by its
+        // columns' own names.
+        let output = run_with(
+            engine,
+            budget,
+            "UPDATE he SET note = x.c FROM ke AS x(a, b, c) \
+             WHERE he.v + 1 = x.a AND he.id = 5 RETURNING he.note",
+        );
+        assert_eq!(data_rows(&output), ["t6"]);
+        // A FROM row whose key fails stays a candidate: its own condition
+        // removes it first, or the condition fails as without the hash.
+        assert_eq!(
+            diagnostics(&run_with(
+                engine,
+                budget,
+                "UPDATE he SET note = 'd' FROM ke \
+                 WHERE ke.id <> 0 AND he.v * 1000 = 120000 / ke.id::int",
+            )),
+            ["UPDATE 10"]
+        );
+        assert_eq!(
+            diagnostics(&run_with(
+                engine,
+                budget,
+                "UPDATE he SET note = 'd' FROM ke WHERE he.v * 1000 = 120000 / ke.id::int",
+            )),
+            ["ERROR 22012 division by zero"]
+        );
+        // So does a target row whose key fails.
+        assert_eq!(
+            diagnostics(&run_with(
+                engine,
+                budget,
+                "UPDATE he SET note = 'e' FROM ke \
+                 WHERE he.id > 45 AND 1000 / (he.v - 48) = ke.id + 0",
+            )),
+            ["ERROR 22012 division by zero"]
+        );
+        assert_eq!(crate::sql::query::target_hash_builds() - before, 6);
+    });
+}
+
+#[test]
 fn explain_analyze_runs_a_rewritten_statement_once_and_plans_each_query() {
     with_engine("explain-analyze-rewritten", |engine, budget| {
         for sql in [

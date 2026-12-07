@@ -361,6 +361,9 @@ pub(super) struct JoinLayout<'a> {
     offsets: &'a [usize],
     width: usize,
     nulls: &'a [&'a [Datum<'a>]],
+    /// The relations whose NULL row raised an error computing an expression
+    /// member; the join fails with it once it null-extends one.
+    null_failing: Relids,
     /// The first error an expression member of several relations raised
     /// while the join compared rows by it; the query fails with it before
     /// another row leaves the join.
@@ -375,6 +378,8 @@ impl<'a> JoinLayout<'a> {
     pub(super) fn new(
         model: &ModeledJoin<'a>,
         scope: &QueryScope<'a>,
+        params: &[Datum<'a>],
+        hooks: &EvalHooks<'_, 'a>,
         arena: &'a Arena,
     ) -> Result<Self, SqlError> {
         let n = scope.n;
@@ -386,15 +391,51 @@ impl<'a> JoinLayout<'a> {
             *offset = width;
             width += scope.stored_width(table);
         }
-        // A row of NULLs per relation: its columns, then a NULL for each
-        // expression member.
+        // A row of NULLs per relation: its columns, then each expression
+        // member over them. An outer join binds it to the side it
+        // null-extends, above which PostgreSQL evaluates an expression of
+        // that side over its NULLs: `coalesce(b, 3)` is 3 there. Copies of
+        // the row carry the values.
+        let mut null_failing = Relids::EMPTY;
+        let flat = arena
+            .alloc_slice_with(width, |_| Datum::Null)
+            .map_err(|_| arena_full())?;
         let mut nulls = [&[][..]; RELATION_NUMBERS];
         for (table, held) in nulls.iter_mut().enumerate().take(n) {
-            *held = arena
+            let row = arena
                 .alloc_slice_with(scope.stored_width(table) + model.expressions.len(), |_| {
                     Datum::Null
                 })
                 .map_err(|_| arena_full())?;
+            let start = scope.stored_width(table);
+            for (id, expression) in model.expressions.iter().enumerate() {
+                if usize::from(expression.rel) != table || expression.reads != Relids::EMPTY {
+                    continue;
+                }
+                let over = JoinRow {
+                    scope,
+                    values: JoinRowValues::Flat {
+                        values: flat,
+                        offsets,
+                    },
+                    rowids: &[],
+                    visible: n,
+                    arena,
+                };
+                match crate::sql::eval::eval_full(
+                    expression.expression,
+                    arena,
+                    params,
+                    &over,
+                    hooks,
+                ) {
+                    Ok(value) => row[start + id] = value,
+                    // PostgreSQL raises it only when it evaluates the
+                    // expression over a NULL-extended row.
+                    Err(_) => null_failing |= Relids::of(table),
+                }
+            }
+            *held = row;
         }
         Ok(Self {
             offsets,
@@ -402,6 +443,7 @@ impl<'a> JoinLayout<'a> {
             nulls: arena
                 .alloc_slice_copy(&nulls[..n])
                 .map_err(|_| arena_full())?,
+            null_failing,
             failed: core::cell::Cell::new(None),
             scratch: core::cell::RefCell::new(
                 arena
@@ -426,6 +468,7 @@ pub(super) struct JoinContext<'r, 'a> {
     offsets: &'a [usize],
     width: usize,
     nulls: &'a [&'a [Datum<'a>]],
+    null_failing: Relids,
     failed: &'r core::cell::Cell<Option<SqlError>>,
     scratch: &'r core::cell::RefCell<&'a mut [Datum<'a>]>,
 }
@@ -471,6 +514,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             offsets: layout.offsets,
             width: layout.width,
             nulls: layout.nulls,
+            null_failing: layout.null_failing,
             failed: &layout.failed,
             scratch: &layout.scratch,
         }
@@ -595,6 +639,24 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                     values: nulls,
                     rowid: None,
                 });
+                if self.null_failing.contains(table as u32) {
+                    self.fail_null_row(table);
+                }
+            }
+        }
+    }
+
+    /// Fails with the error relation `table`'s NULL row raises computing its
+    /// expression members, as PostgreSQL raises it evaluating one over a
+    /// row an outer join null-extended.
+    fn fail_null_row(&self, table: usize) {
+        for expression in self.model.expressions.iter() {
+            if usize::from(expression.rel) != table || expression.reads != Relids::EMPTY {
+                continue;
+            }
+            if let Err(error) = self.evaluate(&[], expression.expression) {
+                self.fail(error);
+                return;
             }
         }
     }
@@ -623,6 +685,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             },
             rowids: &[],
             visible: self.scope.n,
+            arena: self.arena,
         };
         crate::sql::eval::eval_full(expression, self.arena, self.params, &row, self.hooks)
     }
@@ -653,6 +716,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             },
             rowids: &[],
             visible: self.scope.n,
+            arena: self.arena,
         };
         let holds =
             crate::sql::eval::eval_full(expression, self.arena, self.params, &row, self.hooks)
@@ -1127,6 +1191,7 @@ fn run_modeled_sorted<'a>(
             values: JoinRowValues::Flat { values, offsets },
             rowids,
             visible: scope.n,
+            arena,
         })? {
             break;
         }
@@ -1153,7 +1218,7 @@ pub(super) fn run_modeled<'a>(
     while pull.next_row(storage, written, arena, hooks)? {
         let keep = {
             let _block = super::instrument::enter_block(block);
-            visit(&pull.row(written))?
+            visit(&pull.row(written, arena))?
         };
         pull.finish_row();
         if !keep {
@@ -1305,11 +1370,15 @@ impl<'a> OutputRow<'a> {
 
     /// The row last filled, over the plan's relations or, with
     /// parenthesized joins, over `written`.
-    pub(super) fn row<'s>(
+    pub(super) fn row<'s, 'v>(
         &'s self,
         model: &'s ModeledJoin<'a>,
         written: &'s QueryScope<'a>,
-    ) -> JoinRow<'s, 'a, 'a> {
+        arena: &'v Arena,
+    ) -> JoinRow<'s, 'v, 'a>
+    where
+        'a: 'v,
+    {
         match model.nested.as_ref() {
             None => JoinRow {
                 scope: written,
@@ -1319,6 +1388,7 @@ impl<'a> OutputRow<'a> {
                 },
                 rowids: self.rowids,
                 visible: written.n,
+                arena,
             },
             Some(_) => JoinRow {
                 scope: written,
@@ -1328,6 +1398,7 @@ impl<'a> OutputRow<'a> {
                 },
                 rowids: self.written_rowids,
                 visible: written.n,
+                arena,
             },
         }
     }

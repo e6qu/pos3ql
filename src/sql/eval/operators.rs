@@ -1081,12 +1081,29 @@ fn hash_datum(datum: &Datum, hasher: &mut crate::mem::fixed_map::Fnv1aHasher) {
             hasher.write(&[38]);
             crate::sql::full_text::emit_query_hash(text.as_str(), |bytes| hasher.write(bytes));
         }
+        // Equal numerics hash alike at any scale (`hash_numeric`).
+        Datum::Numeric(value) => {
+            hasher.write(&[20]);
+            hasher.write(&crate::sql::query::join_exec::numeric_hash(value).to_le_bytes());
+        }
+        // Intervals compare by their span with 30-day months
+        // (`interval_cmp_value`).
+        Datum::Interval(interval) => {
+            let span = i128::from(interval.micros)
+                + i128::from(interval.days) * 86_400_000_000
+                + i128::from(interval.months) * 30 * 86_400_000_000;
+            hasher.write(&[21]);
+            hasher.write(&span.to_le_bytes());
+        }
+        // `timetz` values are equal when both their time and zone are.
+        Datum::Timetz(micros, offset) => {
+            hasher.write(&[22]);
+            hasher.write(&micros.to_le_bytes());
+            hasher.write(&offset.to_le_bytes());
+        }
         // Subtle-canonical or non-comparable types: one constant per type. Every
         // value collides, so the caller verifies each candidate — correct, just
         // not accelerated for these column types.
-        Datum::Numeric(_) => hasher.write(&[20]),
-        Datum::Interval(_) => hasher.write(&[21]),
-        Datum::Timetz(..) => hasher.write(&[22]),
         Datum::Range { .. } => hasher.write(&[23]),
         Datum::Multirange { .. } => hasher.write(&[24]),
         Datum::Geometry { .. } => hasher.write(&[39]),

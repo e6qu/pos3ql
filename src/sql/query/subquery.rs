@@ -2317,19 +2317,46 @@ fn needs_row_source<'a>(
 struct ScopeChain<'s, 'd> {
     scope: Option<&'s QueryScope<'d>>,
     parent: Option<&'s ScopeChain<'s, 'd>>,
+    /// For a correlated `WITH` query's scope, the names its reader resolves
+    /// past enclosing scopes that answer them too.
+    shadowed: &'d [crate::sql::ast::ShadowedReference<'d>],
 }
 
 impl ScopeChain<'_, '_> {
     /// True if the name resolves at this scope or any enclosing scope.
     fn resolves(&self, qualifier: Option<&str>, name: &str) -> bool {
-        if self
-            .scope
-            .is_some_and(|scope| scope.find_column(qualifier, name).is_ok())
-        {
+        if self.answers(qualifier, name) {
             return true;
         }
-        self.parent
-            .is_some_and(|parent| parent.resolves(qualifier, name))
+        let Some(parent) = self.parent else {
+            return false;
+        };
+        match self
+            .shadowed
+            .iter()
+            .find(|reference| reference.qualifier == qualifier && reference.name == name)
+        {
+            Some(reference) => parent.resolves_past(qualifier, name, reference.levels),
+            None => parent.resolves(qualifier, name),
+        }
+    }
+
+    fn answers(&self, qualifier: Option<&str>, name: &str) -> bool {
+        self.scope
+            .is_some_and(|scope| scope.find_column(qualifier, name).is_ok())
+    }
+
+    /// [`Self::resolves`] past the `levels` innermost scopes answering the
+    /// name.
+    fn resolves_past(&self, qualifier: Option<&str>, name: &str, levels: u32) -> bool {
+        let levels = levels - u32::from(self.answers(qualifier, name));
+        self.parent.is_some_and(|parent| {
+            if levels == 0 {
+                parent.resolves(qualifier, name)
+            } else {
+                parent.resolves_past(qualifier, name, levels)
+            }
+        })
     }
 }
 
@@ -2361,12 +2388,37 @@ pub(crate) fn select_correlated<'a>(
     arena: &'a Arena,
 ) -> Result<bool, SqlError> {
     // Its own `WITH` queries are FROM items of the query: read through their
-    // queries, which may name outer columns themselves.
-    let select = if select.with.is_empty() {
-        select
-    } else {
-        super::expand_ctes(select, storage, txid, arena)?
-    };
+    // queries, which may name outer columns themselves. Each is analysed
+    // before the query's FROM items, so a name its query reads around it is
+    // an outer reference even where a reader's level has a column of that
+    // name.
+    if select.with.is_empty() {
+        return expanded_select_correlated(select, storage, txid, arena);
+    }
+    for cte in select.with {
+        if cte.dml.is_some() {
+            continue;
+        }
+        let body = arena
+            .alloc(SetTree::Select(cte.query))
+            .map_err(|_| arena_full())?;
+        let alone = super::wrap_set_tree_with(select.with, body, arena)?;
+        let alone = super::expand_ctes(alone, storage, txid, arena)?;
+        if expanded_select_correlated(alone, storage, txid, arena)? {
+            return Ok(true);
+        }
+    }
+    let select = super::expand_ctes(select, storage, txid, arena)?;
+    expanded_select_correlated(select, storage, txid, arena)
+}
+
+/// [`select_correlated`] for a query whose `WITH` queries are expanded.
+fn expanded_select_correlated<'a>(
+    select: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<bool, SqlError> {
     let scope = select
         .from
         .as_ref()
@@ -2376,8 +2428,39 @@ pub(crate) fn select_correlated<'a>(
     let chain = ScopeChain {
         scope: scope.as_ref(),
         parent: None,
+        shadowed: &[],
     };
     select_has_outer_ref(select, &chain, storage, txid, arena, &mut |_| true)
+}
+
+/// Visits each column `select` reads from the query levels around it, as
+/// its qualifier and name: what PostgreSQL's analysis binds beyond the
+/// query's own FROM items.
+pub(crate) fn select_outer_columns<'a>(
+    select: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    visit: &mut dyn FnMut(Option<&'a str>, &'a str),
+) -> Result<(), SqlError> {
+    let scope = select
+        .from
+        .as_ref()
+        .map(|from| correlation_schema(storage, txid, from, arena))
+        .transpose()?
+        .flatten();
+    let chain = ScopeChain {
+        scope: scope.as_ref(),
+        parent: None,
+        shadowed: &[],
+    };
+    select_has_outer_ref(select, &chain, storage, txid, arena, &mut |reference| {
+        if let Expr::Column { qualifier, name } = *reference {
+            visit(qualifier, name);
+        }
+        false
+    })?;
+    Ok(())
 }
 
 /// Visits each reference of subquery `node` to a column of the query level
@@ -2397,6 +2480,7 @@ pub(crate) fn subquery_outer_references<'a>(
     let chain = ScopeChain {
         scope: None,
         parent: None,
+        shadowed: &[],
     };
     match node {
         Expr::Subquery(_)
@@ -2543,6 +2627,7 @@ fn select_has_outer_ref<'a>(
             let child = ScopeChain {
                 scope: scope.as_ref(),
                 parent: Some(chain),
+                shadowed: &[],
             };
             if select_has_outer_ref(leaf, &child, storage, txid, arena, outer)? {
                 return Ok(true);
@@ -2634,8 +2719,15 @@ fn table_ref_has_outer_ref<'a>(
             }
         }
     }
-    let Some(select) = table.subquery else {
-        return Ok(false);
+    // A correlated `WITH` query reads the levels around its reader.
+    let select = match (
+        table.subquery,
+        table.cte.and_then(|cte| cte.correlated_query()),
+    ) {
+        (Some(select), _) => select,
+        (None, Some(SetTree::Select(select))) => *select,
+        (None, Some(tree)) => super::wrap_set_tree_with(&[], tree, arena)?,
+        (None, None) => return Ok(false),
     };
     let scope = select
         .from
@@ -2643,9 +2735,17 @@ fn table_ref_has_outer_ref<'a>(
         .map(|from| correlation_schema(storage, txid, from, arena))
         .transpose()?
         .flatten();
+    // Only a `LATERAL` item reads the FROM items beside it; any other reads
+    // the levels around its query.
+    let around = ScopeChain {
+        scope: None,
+        parent: chain.parent,
+        shadowed: chain.shadowed,
+    };
     let child = ScopeChain {
         scope: scope.as_ref(),
-        parent: Some(chain),
+        parent: Some(if table.lateral { chain } else { &around }),
+        shadowed: table.cte.map_or(&[], |cte| cte.shadowed()),
     };
     select_has_outer_ref(select, &child, storage, txid, arena, outer)
 }
@@ -2688,6 +2788,7 @@ fn expr_has_outer_ref<'a>(
             let child = ScopeChain {
                 scope: sscope.as_ref(),
                 parent: Some(chain),
+                shadowed: &[],
             };
             select_has_outer_ref(s, &child, storage, txid, arena, outer)
         }
@@ -2706,6 +2807,7 @@ fn expr_has_outer_ref<'a>(
             let child = ScopeChain {
                 scope: sscope.as_ref(),
                 parent: Some(chain),
+                shadowed: &[],
             };
             Ok(
                 select_has_outer_ref(select, &child, storage, txid, arena, outer)?
@@ -4003,7 +4105,8 @@ pub(crate) fn subquery_expression_type<'a>(
                 return Ok(type_oid);
             }
             // Views in the sub-SELECT's FROM read through their expansion.
-            let select = super::expand_ctes(select, storage, txid, arena)?;
+            let types = super::scope::OuterColumnTypes(outer);
+            let select = super::cte::expand_ctes_in(select, storage, txid, Some(&types), arena)?;
             let Some(SelectItem::Expr { expression, .. }) = select.items.get(usize::from(*index))
             else {
                 return Ok(None);
@@ -4070,7 +4173,8 @@ pub(crate) fn subquery_expression_type<'a>(
             .map(|result| result.map(|result| result.type_oid));
     }
     // Views in the subquery's FROM read through their expansion.
-    let select = super::expand_ctes(select, storage, txid, arena)?;
+    let types = super::scope::OuterColumnTypes(outer);
+    let select = super::cte::expand_ctes_in(select, storage, txid, Some(&types), arena)?;
     let scope = select
         .from
         .as_ref()

@@ -780,6 +780,7 @@ impl<'a> SortState<'a> {
             },
             rowids,
             visible: scope.n,
+            arena: work,
         })
     }
 }

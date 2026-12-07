@@ -31,11 +31,16 @@ const ROSTER_COVERING_PAYLOADS: u32 = 1 << 28;
 /// collation-blind text hash that probes cannot reproduce, so they are
 /// rejected.
 const ROSTER_EXACT_KEY_HASHES: u32 = 1 << 27;
+/// Every numeric, interval and `timetz` key hashes by its value. Generations
+/// written before hash each such key to one per-type constant, so they are
+/// rejected.
+const ROSTER_VALUE_KEY_HASHES: u32 = 1 << 26;
 const ROSTER_COUNT_MASK: u32 = !(ROSTER_CHAINED
     | ROSTER_BLOCK_FILTERS
     | ROSTER_ORDERED_BOUNDS
     | ROSTER_COVERING_PAYLOADS
-    | ROSTER_EXACT_KEY_HASHES);
+    | ROSTER_EXACT_KEY_HASHES
+    | ROSTER_VALUE_KEY_HASHES);
 const ROSTER_HEADER: usize = 4 + 32;
 /// Enough bits for the largest possible data block to retain a useful false
 /// positive rate while still grouping dozens of data blocks under one roster.
@@ -335,6 +340,7 @@ impl ValueIndexWriter {
                 | ROSTER_BLOCK_FILTERS
                 | ROSTER_ORDERED_BOUNDS
                 | ROSTER_EXACT_KEY_HASHES
+                | ROSTER_VALUE_KEY_HASHES
                 | if self.covering == Some(true) {
                     ROSTER_COVERING_PAYLOADS
                 } else {
@@ -387,7 +393,10 @@ fn roster_layout(raw_count: u32) -> Result<(usize, bool), ValueIndexError> {
     if raw_count & ROSTER_CHAINED == 0 {
         return Err(ValueIndexError::Corrupt);
     }
-    let required = ROSTER_BLOCK_FILTERS | ROSTER_ORDERED_BOUNDS | ROSTER_EXACT_KEY_HASHES;
+    let required = ROSTER_BLOCK_FILTERS
+        | ROSTER_ORDERED_BOUNDS
+        | ROSTER_EXACT_KEY_HASHES
+        | ROSTER_VALUE_KEY_HASHES;
     if raw_count & required != required {
         return Err(ValueIndexError::UnsupportedFormat);
     }
@@ -1733,6 +1742,7 @@ mod tests {
                 | ROSTER_BLOCK_FILTERS
                 | ROSTER_ORDERED_BOUNDS
                 | ROSTER_EXACT_KEY_HASHES
+                | ROSTER_VALUE_KEY_HASHES
                 | ROSTER_COVERING_PAYLOADS)
                 .to_le_bytes(),
         );
@@ -1914,6 +1924,10 @@ mod tests {
                 ROSTER_BLOCK_FILTERS | ROSTER_ORDERED_BOUNDS,
                 ROSTER_HEADER + ORDERED_BLOCK_REF_HEADER,
             ),
+            (
+                ROSTER_BLOCK_FILTERS | ROSTER_ORDERED_BOUNDS | ROSTER_EXACT_KEY_HASHES,
+                ROSTER_HEADER + ORDERED_BLOCK_REF_HEADER,
+            ),
         ] {
             let mut roster_bytes = vec![0u8; len];
             roster_bytes[..4].copy_from_slice(&(1 | ROSTER_CHAINED | flags).to_le_bytes());
@@ -1948,7 +1962,8 @@ mod tests {
             &(1 | ROSTER_CHAINED
                 | ROSTER_BLOCK_FILTERS
                 | ROSTER_ORDERED_BOUNDS
-                | ROSTER_EXACT_KEY_HASHES)
+                | ROSTER_EXACT_KEY_HASHES
+                | ROSTER_VALUE_KEY_HASHES)
                 .to_le_bytes(),
         );
         let bounds = ROSTER_HEADER + FILTERED_BLOCK_REF;
@@ -2232,7 +2247,8 @@ mod tests {
             &(ROSTER_CHAINED
                 | ROSTER_BLOCK_FILTERS
                 | ROSTER_ORDERED_BOUNDS
-                | ROSTER_EXACT_KEY_HASHES)
+                | ROSTER_EXACT_KEY_HASHES
+                | ROSTER_VALUE_KEY_HASHES)
                 .to_le_bytes(),
         );
         chained[4..36].copy_from_slice(&base.roster.0);

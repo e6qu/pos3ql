@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 14 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 17 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -417,6 +417,33 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   read, and a recursive one read by a join runs an iteration at a time, so
   rows PostgreSQL never computes are evaluated (and can error); a reader past
   an earlier stop reruns it (`0A000` when volatile).
+- [x] A `WITH` query that reads an enclosing level reads the level
+  PostgreSQL's analysis bound each name to, even from a reader nested below
+  query levels with a column of the same name: `SELECT a, (WITH w AS (SELECT
+  a AS x) SELECT (SELECT x FROM w) FROM u2) FROM t` returns `t.a`, not
+  `u2.a`, materialized, inlined or recursive, qualified or as a whole row,
+  in a select list, `WHERE`, `HAVING`, `ORDER BY`, `ON`, `LATERAL`, a
+  function argument, `UPDATE` or `DELETE`, with the type of the column it
+  reads, and alongside a PL/pgSQL routine's variables (a query with a
+  column list, `WITH w(z) AS (SELECT t.a + k)`, no longer fails with
+  `column "k" does not exist`). Each reader resolves those names past the levels in between, and
+  a subquery reading such a query, or a derived table reading a name its
+  siblings also have, counts as correlated; the query's names never make
+  an aggregate around a nested reader belong to the level they read
+  (`sum((SELECT x FROM w))` stays the subquery's). A materialized or
+  recursive `WITH` query's scalar subquery output keeps the subquery's type
+  (`(SELECT 1)` is an integer, not text), and an ambiguous `ORDER BY` or
+  `GROUP BY` name reports its position (1129).
+- [ ] A correlated `WITH` query PostgreSQL does not inline (`MATERIALIZED`,
+  or volatile) runs once per run of the subquery holding it, shared by all
+  its readers there; pos3ql runs it again for each reader's scope: `SELECT
+  (WITH w AS MATERIALIZED (SELECT a + random() AS x) SELECT (SELECT x FROM
+  w) = (SELECT x FROM w)) FROM t` returns false where PostgreSQL returns
+  true. The restart needs the run of the holding subquery as its identity.
+- [ ] `EXPLAIN` of a subquery's own `WITH` list: when any view exists, the
+  statement's view expansion inlines a nested `MATERIALIZED` query (`Subquery
+  Scan` instead of `CTE Scan` and its `CTE` InitPlan), and a nested recursive
+  query is planned as its non-recursive term alone.
 - [x] Derived tables drop unread outputs (`remove_unused_subquery_outputs`),
   so `SELECT * FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 10 / t.x) s)` no
   longer fails on a zero `x`. A routine body's column names stay read, and
@@ -608,6 +635,13 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   predicate must call only immutable functions, as an index predicate's
   must (`random()` was accepted). A domain over boolean prints without a
   coercion. Fixtures 1123 and 1124.
+- [x] An expression of a relation an outer join null-extends reads that
+  relation's columns as NULL above the join, as PostgreSQL evaluates it
+  there: `mj1 FULL JOIN mj2 ON a = b JOIN mj3 ON c = coalesce(b, 3)` keeps
+  the row `(1, NULL, 3)` the join search's executor dropped, analyzed
+  tables or not. One that fails over the NULLs (`coalesce(b, 0) /
+  coalesce(b, 0)`) fails once a row is null-extended, and only then.
+  Fixture 1130.
 - [ ] An `ALTER TABLE` PostgreSQL does not rewrite (`ADD COLUMN c int DEFAULT
   5`, `DROP COLUMN`, a binary-coercible retype) computes no index key there,
   but pos3ql rewrites the rows itself and rebuilds each value binding, which
@@ -622,6 +656,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   checks wait for Execute (`CREATE TABLE t (a numeric(1001))` fails at Parse
   today). `EXPLAIN`'s statement, `CALL`'s arguments and `LIMIT`/`OFFSET`
   literals are analysed at Parse; fixture 1111.
+- [ ] `pg_get_viewdef` of a query holding a `USING` join whose merged
+  column is not one input's column (a `FULL` join's, or a coerced one)
+  renames every other column named as any `USING` column, as ruleutils'
+  `set_using_names` does: PostgreSQL prints `FULL JOIN t3 t3(a, d_1) USING
+  (a)` where pos3ql prints `FULL JOIN t3 USING (a)`, and a reference to the
+  column as `t3.d_1`.
 - [ ] Literal notices of routine calls: `PERFORM h('')` and `IF h('') = 1`
   raise an argument literal's notice unpositioned (twice for `PERFORM`)
   where PostgreSQL positions it once in the statement's query; a SQL function body's
@@ -1380,12 +1420,65 @@ describes current behavior.
   reclaims each tour's memory (a 150-relation `USING` chain exhausts 32 MiB
   today, `54000`), and equivalence classes past 64 (a chain of more than 64
   left joins) fit.
-- [ ] Parenthesized and `USING` joins: a merged column needing a coercion
-  (`int` with `bigint`) or merging more than two columns, a member named as a
-  later FROM item, a whole-row reference to the join, a `USING` join nested in
-  a parenthesized join inside another, `USING ... AS`, nested aliased joins.
-- [ ] A materialized `WITH` inside a subquery reads enclosing columns
-  (`42P01` today).
+- [x] Parenthesized and `USING` joins (fixture 1127). A merged column reads
+  `buildMergedJoinVar`'s choice, converted to the merged type when the
+  query runs (`date` with `timestamp`, `char` with `text`): an inner join's
+  side that needs no coercion, a `LEFT` or `RIGHT` join's preserved side, or
+  a `FULL` join's `COALESCE`. Its type is `select_common_type`'s (`varchar`
+  `FULL JOIN` `text` is `varchar`), its type modifier the sides' shared one,
+  and a missing `=` (`json`, `point`, `int` with `text`) fails at parse time
+  with its hint. A parenthesized join holding coerced, three-way or nested
+  `USING` joins at any depth is spelled out into the join search, and a
+  cross-type equality (`int` with `numeric`) hashes its operands cast to
+  the type it compares them as: a four-way `FULL` `USING` chain of
+  2,000-row tables runs in 0.14 s (over 60 s before), and a nested coerced
+  join no longer exhausts the statement arena. `pg_get_viewdef` prints a
+  merged column as the column it reads or by its name; a hidden
+  `USING ... AS` alias and a hidden nested member report PostgreSQL's
+  errors. A member named as a later FROM item, a whole-row reference and
+  `USING ... AS` keep the join as a FROM subquery, with the same results.
+- [ ] A FROM subquery the planner keeps (a whole-row reference to a
+  parenthesized join, `USING ... AS` inside an aliased one, `OFFSET 0`)
+  joined to another relation by a cross-type equality runs a nested loop
+  where equal types hash: `(pa JOIN pd USING (a)) j JOIN pc USING (a)` read
+  as `count(j)`, with `int` and `numeric` keys, takes 0.4 s at 2,000 rows
+  each, and `(SELECT a::numeric AS a FROM pa OFFSET 0) j JOIN pc USING (a)`
+  1.6 s.
+- [x] Numeric, interval and `timetz` keys hash by value (scale-free
+  digits, the 30-day-month span, time and zone) where each hashed to one
+  constant: a join by `a::numeric` keys of 2,000-row tables takes 28 ms
+  (8 s before), and 2,000 inserts checked against a unique numeric index
+  0.12 s (1.5 s). Value-index generations written with the old hashes are
+  refused as an unsupported format. A join or joined write by text
+  expression keys (`a::text = b::text`) hashes them under the collation
+  the equality compares by (16 s to 27 ms at 2,000 rows); every collation
+  is deterministic, so equal strings hash alike (fixture 1130).
+- [x] An `UPDATE ... FROM` or `DELETE ... USING` over tables never analyzed
+  hashes its FROM item on expression keys too (`ta.a::text = tb.a::text`,
+  `ta.a + 1 = tb.a`, `lower(ta.s) = lower(tb.s)`), as the SELECT hash plan
+  does: the FROM side is evaluated once per FROM row and the target side
+  once per target row, and the condition still decides each candidate. A
+  key that fails to evaluate leaves its row to the condition, which raises
+  the error only where the join without a hash would. At 2,000 rows each,
+  the text-key `UPDATE` takes 0.18 s (22 s before) and the numeric-key
+  `DELETE` 0.13 s (5.9 s) (fixture 1131).
+- [ ] Tables are counted only by `ANALYZE`, `VACUUM` and index builds:
+  without autovacuum's analyze, `reltuples` stays `-1` and the join search
+  plans no join over such a table, which the general executor runs.
+  PostgreSQL's autovacuum analyzes a table once 50 rows plus 10% of it have
+  changed.
+- [x] A `WITH` query inside a subquery reads the columns of the query levels
+  around it, materialized, inlined or recursive, in a select list, `WHERE`,
+  `EXISTS`, `IN`, `LATERAL`, a nested subquery, `UPDATE` or `DELETE`: it
+  runs again for each outer row, as PostgreSQL's CTE plan takes their values
+  as parameters. A data-modifying `WITH` query below the top level fails with
+  `0A000` at its name after its statement is analysed, and a repeated name is
+  reported at the later one (1128).
+- [ ] A correlated recursive `WITH` query keeps every outer row's run in the
+  statement arena's persistent tail until the statement ends: 5000 outer
+  rows of 40-row recursions fail with `54000` (`query result exceeds the
+  statement arena`). Each restart must reclaim the previous run's rows, as
+  the non-recursive store reuses its own.
 - [ ] `ON CONFLICT` inference proves `OR`, `IN` and non-integer ranges in its
   `WHERE` against a partial unique index's predicate, as
   `predicate_implied_by` does.

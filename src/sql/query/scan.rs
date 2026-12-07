@@ -1410,6 +1410,12 @@ fn pax_column_demand_bounded(
                 }
             }
         }
+        // A correlated `WITH` query runs with its reader's row.
+        if let Some(tree) = table.cte.and_then(|cte| cte.correlated_query())
+            && !collect_set(tree, scope, columns)
+        {
+            return false;
+        }
         table
             .subquery
             .is_none_or(|select| collect_select(select, scope, columns))
@@ -5135,6 +5141,8 @@ pub struct JoinRow<'s, 'v, 'd> {
     /// Names resolve over the first `visible` FROM items. A `LATERAL` item's
     /// body sees only the items to its left, not its own or later columns.
     pub(crate) visible: usize,
+    /// Holds a merged `USING` column's side converted to the merged type.
+    pub(crate) arena: &'v Arena,
 }
 
 impl<'s, 'v> JoinRow<'s, 'v, '_> {
@@ -5265,24 +5273,20 @@ impl<'v> JoinRow<'_, 'v, '_> {
     }
 
     /// The value of one join-tree output column: a merged USING column is its
-    /// first non-null contributor.
-    pub(crate) fn output_value(&self, entry: ResolvedColumn) -> Datum<'v> {
-        let one = |(table, column): (usize, usize)| {
-            self.table_values(table)
+    /// join alias variable's ([`QueryScope::merged_value`]).
+    pub(crate) fn output_value(&self, entry: ResolvedColumn) -> Result<Datum<'v>, SqlError> {
+        let mut one = |table: usize, column: usize| {
+            Ok(self
+                .table_values(table)
                 .and_then(|values| values.get(column))
                 .copied()
-                .unwrap_or(Datum::Null)
+                .unwrap_or(Datum::Null))
         };
         match entry {
-            ResolvedColumn::Table(table, column) => one((table, column)),
-            ResolvedColumn::Merged(merged) => self.scope.merged[merged]
-                .parts
-                .iter()
-                .map(|&part| one(part))
-                .find(|value| !value.is_null())
-                .unwrap_or(Datum::Null),
+            ResolvedColumn::Table(table, column) => one(table, column),
+            ResolvedColumn::Merged(merged) => self.scope.merged_value(merged, self.arena, &mut one),
             // Star expansion and join outputs never hold a system column.
-            ResolvedColumn::TableOid(table) => self.table_oid(table).unwrap_or(Datum::Null),
+            ResolvedColumn::TableOid(table) => Ok(self.table_oid(table).unwrap_or(Datum::Null)),
         }
     }
 }
@@ -5373,7 +5377,7 @@ impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
         qualifier: Option<&str>,
         name: &str,
     ) -> Result<Datum<'v>, SqlError> {
-        let one = |t: usize, c: usize| match self.table_values(t) {
+        let mut one = |t: usize, c: usize| match self.table_values(t) {
             // Empty slice = LEFT-join null row.
             Some([]) => Ok(Datum::Null),
             Some(vals) => Ok(vals[c]),
@@ -5386,17 +5390,7 @@ impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
         match self.visible_column(qualifier, name)? {
             ResolvedColumn::Table(t, c) => one(t, c),
             ResolvedColumn::TableOid(t) => self.table_oid(t),
-            // Merged USING/NATURAL column: the first non-null contributor.
-            ResolvedColumn::Merged(m) => {
-                let mc = &self.scope.merged[m];
-                for &(t, c) in mc.parts {
-                    let v = one(t, c)?;
-                    if !v.is_null() {
-                        return Ok(v);
-                    }
-                }
-                Ok(Datum::Null)
-            }
+            ResolvedColumn::Merged(m) => self.scope.merged_value(m, self.arena, &mut one),
         }
     }
 
@@ -5619,6 +5613,26 @@ impl<'a> ColumnLookup<'a> for Chained<'_, 'a> {
         self.inner
             .outer_aggregate(call)
             .or_else(|| self.outer?.outer_aggregate(call))
+    }
+
+    /// The inner row is one query level: when it answers the name, it is
+    /// one of the levels to pass.
+    fn enclosing_past(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+        levels: u32,
+    ) -> Result<Option<&dyn ColumnLookup<'a>>, SqlError> {
+        let levels = if crate::sql::eval::level_answers(self.inner, qualifier, name) {
+            levels - 1
+        } else {
+            levels
+        };
+        match self.outer {
+            outer if levels == 0 => Ok(outer),
+            Some(outer) => outer.enclosing_past(qualifier, name, levels),
+            None => self.inner.enclosing_past(qualifier, name, levels),
+        }
     }
 
     fn suggest_columns(
@@ -6790,6 +6804,12 @@ pub(super) fn join_key_collation(
 ) -> Option<Collation> {
     let left = scope.defs.get(left_table).expect("resolved").columns[left_column].collation;
     let right = scope.defs.get(right_table).expect("resolved").columns[right_column].collation;
+    collations_combine(left, right)
+}
+
+/// The collation an equality of sides collated `left` and `right` compares
+/// by, `None` when they conflict.
+pub(super) fn collations_combine(left: Collation, right: Collation) -> Option<Collation> {
     match (left, right) {
         _ if left == right => Some(left),
         (Collation::Default, other) | (other, Collation::Default) => Some(other),
@@ -6905,15 +6925,15 @@ pub(super) fn hash_join_keys<'a>(
 /// The equalities between an expression of the probe table and one of the
 /// build table that are not both plain columns (`s1.a = (s2.x + 1)`), as
 /// (probe, build) pairs: PostgreSQL hashes any such equality whose sides
-/// are non-volatile, read only their own relation and compare without a
-/// collation (`check_hashjoinable`).
+/// are non-volatile and read only their own relation (`check_hashjoinable`),
+/// with the collation the equality compares by.
 fn hash_join_expression_keys<'a>(
     columns: &super::CatalogScopeCols<'_, 'a, '_, '_>,
     on: Option<&'a Expr<'a>>,
     where_clause: Option<&'a Expr<'a>>,
     probe_t: usize,
     build_t: usize,
-) -> [Option<(&'a Expr<'a>, &'a Expr<'a>)>; 8] {
+) -> [Option<(&'a Expr<'a>, &'a Expr<'a>, Collation)>; 8] {
     let (scope, storage, txid) = (columns.scope, columns.storage, columns.txid);
     let mut found = [None; 8];
     let mut count = 0;
@@ -6963,14 +6983,31 @@ fn hash_join_expression_keys<'a>(
             let (Some(probe_type), Some(build_type)) = (side_type(probe), side_type(build)) else {
                 continue;
             };
-            if !join_key_types_compatible(probe_type, build_type)
-                || probe_type.is_collatable()
-                || build_type.is_collatable()
-            {
+            // Every collation is deterministic, so equal strings hash alike
+            // under the one the equality compares by; sides whose implicit
+            // collations conflict are left to the full condition, which
+            // reports the conflict.
+            let collation = |side: &Expr<'_>| {
+                scope
+                    .expression_collation(storage, columns.arena, side)
+                    .ok()
+            };
+            if !join_key_types_compatible(probe_type, build_type) {
                 continue;
             }
+            let collation = if probe_type.is_collatable() || build_type.is_collatable() {
+                match (collation(probe), collation(build)) {
+                    (Some(probe), Some(build)) => match collations_combine(probe, build) {
+                        Some(collation) => collation,
+                        None => continue,
+                    },
+                    _ => continue,
+                }
+            } else {
+                Collation::None
+            };
             if count < found.len() {
-                found[count] = Some((probe, build));
+                found[count] = Some((probe, build, collation));
                 count += 1;
             }
         }
@@ -7409,14 +7446,20 @@ impl<'a> HashJoinPlan<'a> {
             capacity: self.build_capacity,
         }
     }
+
+    /// Per key, the (probe, build) expressions it equates when they are not
+    /// both plain columns; its [`HashKeyLayout::keys`] entry is then unused.
+    pub(crate) fn key_expressions(&self) -> &[Option<(&'a Expr<'a>, &'a Expr<'a>)>] {
+        &self.key_expressions[..self.key_count]
+    }
 }
 
 /// Selects the hash implementation only when its fixed build table and
 /// equi-key representation can execute this join exactly and hash joins are
 /// enabled. Every other shape selects the ordinary nested-loop
 /// implementation before execution. `expression_keys` also hashes equalities
-/// of expressions of each side, which the retained join reader and joined
-/// writes do not evaluate. `tree_probe` is the position of a
+/// of expressions of each side, which the retained join reader does not
+/// evaluate. `tree_probe` is the position of a
 /// write's partitioned or inheritance target, which the caller reads member
 /// by member as the probe side; any other tree leaves the join to a nested
 /// loop.
@@ -7581,7 +7624,7 @@ pub(crate) fn select_hash_join_plan<'a>(
             txid,
             arena,
         };
-        for (probe, build) in
+        for (probe, build, collation) in
             hash_join_expression_keys(&columns, on, keyed_where, probe_table, build_table)
                 .into_iter()
                 .flatten()
@@ -7591,6 +7634,7 @@ pub(crate) fn select_hash_join_plan<'a>(
             }
             keys[key_count] = (usize::MAX, usize::MAX);
             key_expressions[key_count] = Some((probe, build));
+            key_collations[key_count] = collation;
             key_count += 1;
         }
     }
@@ -9470,6 +9514,7 @@ fn scan_source_mode<'a>(
             },
             rowids: &bound_rowids[..scope.n],
             visible: scope.n,
+            arena,
         })
     }
 

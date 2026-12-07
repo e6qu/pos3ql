@@ -1465,6 +1465,283 @@ impl<'b, 'a: 'b> ColumnLookup<'b> for EnclosingRow<'_, 'a> {
     }
 }
 
+/// A correlated `WITH` query's reference that the query levels around its
+/// reader do not resolve as PostgreSQL's analysis bound it.
+fn shadowed_reference_unreachable(name: &str) -> SqlError {
+    sql_err!(
+        sqlstate::INTERNAL_ERROR,
+        "a WITH query's reference to \"{}\" cannot reach the query level it reads",
+        name
+    )
+}
+
+/// Whether `level`, one query level's columns, answers `qualifier.name` as
+/// a lookup chained in front of enclosing levels does ([`ColumnLookup::lookup`]
+/// stops there): with a column, a whole row, or an error other than a
+/// missing name.
+pub(crate) fn level_answers(
+    level: &dyn ColumnLookup<'_>,
+    qualifier: Option<&str>,
+    name: &str,
+) -> bool {
+    let saved = crate::sql::error_position::save_pending();
+    let answers = match level.resolve_column_type_unsuggested(qualifier, name) {
+        Ok(_) => true,
+        Err(error)
+            if matches!(
+                error.sqlstate.as_str(),
+                sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE
+            ) =>
+        {
+            level.whole_row_type(qualifier.unwrap_or(name)).is_some()
+        }
+        Err(_) => true,
+    };
+    crate::sql::error_position::restore_pending(saved);
+    answers
+}
+
+/// What a correlated `WITH` query reads beyond its own FROM items when its
+/// reader is nested below query levels that answer some of the names it
+/// reads (`shadowed`): those names resolve past the levels in between,
+/// which PostgreSQL's analysis of the `WITH` query never sees; every other
+/// name resolves in `outer`, the reader's enclosing row.
+pub(crate) struct ShadowedEnclosing<'r, 'a> {
+    outer: &'r dyn ColumnLookup<'a>,
+    shadowed: &'a [crate::sql::ast::ShadowedReference<'a>],
+}
+
+impl<'r, 'a> ShadowedEnclosing<'r, 'a> {
+    /// `outer`, resolving `shadowed` past the levels that answer them.
+    pub(crate) fn wrap(
+        outer: Option<&'r dyn ColumnLookup<'a>>,
+        shadowed: &'a [crate::sql::ast::ShadowedReference<'a>],
+        slot: &'r mut Option<ShadowedEnclosing<'r, 'a>>,
+    ) -> Option<&'r dyn ColumnLookup<'a>> {
+        let outer = outer?;
+        if shadowed.is_empty() {
+            return Some(outer);
+        }
+        Some(&*slot.insert(ShadowedEnclosing { outer, shadowed }))
+    }
+
+    /// The lookup that resolves `qualifier.name`; `None` when no query
+    /// level past those in between remains.
+    fn target(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<Option<&dyn ColumnLookup<'a>>, SqlError> {
+        match self
+            .shadowed
+            .iter()
+            .find(|reference| reference.qualifier == qualifier && reference.name == name)
+        {
+            Some(reference) => self.outer.enclosing_past(qualifier, name, reference.levels),
+            None => Ok(Some(self.outer)),
+        }
+    }
+
+    /// [`Self::target`] for a probe that reports no error.
+    fn quiet_target(&self, qualifier: Option<&str>, name: &str) -> Option<&dyn ColumnLookup<'a>> {
+        self.target(qualifier, name).ok().flatten()
+    }
+}
+
+impl<'a> ColumnLookup<'a> for ShadowedEnclosing<'_, 'a> {
+    fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
+        match self.target(qualifier, name)? {
+            Some(target) => target.lookup(qualifier, name),
+            None => Err(empty_scope_column_error(qualifier, name)),
+        }
+    }
+
+    fn lookup_unsuggested(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<Datum<'a>, SqlError> {
+        match self.target(qualifier, name)? {
+            Some(target) => target.lookup_unsuggested(qualifier, name),
+            None => Err(empty_scope_column_error(qualifier, name)),
+        }
+    }
+
+    fn resolve_column_type(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<ColType, SqlError> {
+        match self.target(qualifier, name)? {
+            Some(target) => target.resolve_column_type(qualifier, name),
+            None => Err(empty_scope_column_error(qualifier, name)),
+        }
+    }
+
+    fn resolve_column_type_unsuggested(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<ColType, SqlError> {
+        match self.target(qualifier, name)? {
+            Some(target) => target.resolve_column_type_unsuggested(qualifier, name),
+            None => Err(empty_scope_column_error(qualifier, name)),
+        }
+    }
+
+    fn enclosing_past(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+        levels: u32,
+    ) -> Result<Option<&dyn ColumnLookup<'a>>, SqlError> {
+        match self.target(qualifier, name)? {
+            Some(target) => target.enclosing_past(qualifier, name, levels),
+            None => Err(shadowed_reference_unreachable(name)),
+        }
+    }
+
+    fn comparison_collations(&self) -> Option<(&ComparisonCollations, ScopeShape)> {
+        self.outer.comparison_collations()
+    }
+
+    fn suggest_columns(
+        &self,
+        suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
+    ) {
+        self.outer.suggest_columns(suggestion);
+    }
+
+    fn procedural_variable(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Option<crate::sql::guc::VariableConflict> {
+        self.outer.procedural_variable(qualifier, name)
+    }
+
+    fn outer_aggregate(&self, call: *const Expr<'_>) -> Option<Datum<'a>> {
+        self.outer.outer_aggregate(call)
+    }
+
+    fn statement_subqueries(&self) -> StatementScope<'_, 'a> {
+        self.outer.statement_subqueries()
+    }
+
+    fn column_type_mod(&self, qualifier: Option<&str>, name: &str) -> i32 {
+        self.quiet_target(qualifier, name)
+            .map_or(-1, |target| target.column_type_mod(qualifier, name))
+    }
+
+    fn is_empty_scope(&self) -> bool {
+        self.outer.is_empty_scope()
+    }
+
+    fn recursive_state(&self, qualifier: &str, index: usize) -> Result<Datum<'a>, SqlError> {
+        self.outer.recursive_state(qualifier, index)
+    }
+
+    fn column_identity(&self, qualifier: Option<&str>, name: &str) -> Option<(u32, u32)> {
+        self.quiet_target(qualifier, name)
+            .and_then(|target| target.column_identity(qualifier, name))
+    }
+
+    fn check_unassigned_row_field(
+        &self,
+        qualifier: &str,
+        name: &str,
+        catalog: Option<&dyn CatalogAccess>,
+        arena: &'a Arena,
+    ) -> Result<(), SqlError> {
+        self.outer
+            .check_unassigned_row_field(qualifier, name, catalog, arena)
+    }
+
+    fn whole_row_fields(
+        &self,
+        table: &str,
+        arena: &'a Arena,
+    ) -> Result<Option<&'a [RecordField<'a>]>, SqlError> {
+        match self.target(None, table)? {
+            Some(target) => target.whole_row_fields(table, arena),
+            None => Err(empty_scope_column_error(None, table)),
+        }
+    }
+
+    fn whole_row_field_metadata(
+        &self,
+        table: &str,
+        index: usize,
+        catalog: Option<&dyn CatalogAccess>,
+    ) -> Option<(StackStr<64>, crate::sql::exec::StaticTypeMeta)> {
+        self.quiet_target(None, table)
+            .and_then(|target| target.whole_row_field_metadata(table, index, catalog))
+    }
+
+    fn whole_row_expansion_fields(
+        &self,
+        table: &str,
+        arena: &'a Arena,
+    ) -> Result<&'a [RecordField<'a>], SqlError> {
+        match self.target(None, table)? {
+            Some(target) => target.whole_row_expansion_fields(table, arena),
+            None => Err(empty_scope_column_error(None, table)),
+        }
+    }
+
+    fn whole_row_present(&self, table: &str) -> Result<bool, SqlError> {
+        match self.target(None, table)? {
+            Some(target) => target.whole_row_present(table),
+            None => Err(empty_scope_column_error(None, table)),
+        }
+    }
+
+    fn col_type(&self, qualifier: Option<&str>, name: &str) -> Option<ColType> {
+        self.quiet_target(qualifier, name)
+            .and_then(|target| target.col_type(qualifier, name))
+    }
+
+    fn column_type_oid(&self, qualifier: Option<&str>, name: &str) -> Option<i32> {
+        self.quiet_target(qualifier, name)
+            .and_then(|target| target.column_type_oid(qualifier, name))
+    }
+
+    fn row_variable(&self, name: &str) -> Option<RowVariable> {
+        self.outer.row_variable(name)
+    }
+
+    fn collation(&self, qualifier: Option<&str>, name: &str) -> crate::sql::ast::Collation {
+        self.quiet_target(qualifier, name)
+            .map_or(crate::sql::ast::Collation::None, |target| {
+                target.collation(qualifier, name)
+            })
+    }
+
+    fn column_user_type(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Option<crate::storage::UserTypeName> {
+        self.quiet_target(qualifier, name)
+            .and_then(|target| target.column_user_type(qualifier, name))
+    }
+
+    fn whole_row_is_scalar(&self, table: &str) -> bool {
+        self.quiet_target(None, table)
+            .is_some_and(|target| target.whole_row_is_scalar(table))
+    }
+
+    fn whole_row_type(&self, table: &str) -> Option<ColType> {
+        self.quiet_target(None, table)
+            .and_then(|target| target.whole_row_type(table))
+    }
+
+    fn whole_row_relation(&self, table: &str) -> Option<(&str, &str)> {
+        self.quiet_target(None, table)
+            .and_then(|target| target.whole_row_relation(table))
+    }
+}
+
 /// The routine variables of an enclosing row, as a `WITH` query sees them: a
 /// `WITH` query reads a routine's variables, as PostgreSQL's parser hook binds
 /// them, but not the columns of the query that reads it. Like
@@ -1609,6 +1886,20 @@ pub trait ColumnLookup<'a> {
     /// an enclosing one, computes for a nested subquery (`Expr::OuterAggregate`).
     fn outer_aggregate(&self, _call: *const Expr<'_>) -> Option<Datum<'a>> {
         None
+    }
+
+    /// The lookup past the `levels` innermost query levels of this one that
+    /// answer `qualifier.name` ([`level_answers`]), where a correlated `WITH`
+    /// query read from below those levels resolves the name
+    /// ([`ShadowedEnclosing`]); `None` when no level remains past them. A
+    /// lookup that cannot tell its query levels apart fails.
+    fn enclosing_past(
+        &self,
+        _qualifier: Option<&str>,
+        name: &str,
+        _levels: u32,
+    ) -> Result<Option<&dyn ColumnLookup<'a>>, SqlError> {
+        Err(shadowed_reference_unreachable(name))
     }
 
     /// The statement's slots for the uncorrelated subqueries nested in the
@@ -2504,6 +2795,15 @@ impl crate::sql::exec::ColTypeResolver for RuntimeColumnTypes<'_, '_> {
 impl<'a, T: ColumnLookup<'a> + ?Sized> ColumnLookup<'a> for &T {
     fn outer_aggregate(&self, call: *const Expr<'_>) -> Option<Datum<'a>> {
         (**self).outer_aggregate(call)
+    }
+
+    fn enclosing_past(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+        levels: u32,
+    ) -> Result<Option<&dyn ColumnLookup<'a>>, SqlError> {
+        (**self).enclosing_past(qualifier, name, levels)
     }
 
     fn suggest_columns(
@@ -4695,6 +4995,15 @@ impl<'a> ColumnLookup<'a> for StatementSubqueryScope<'_, 'a> {
 
     fn outer_aggregate(&self, call: *const Expr<'_>) -> Option<Datum<'a>> {
         self.row.outer_aggregate(call)
+    }
+
+    fn enclosing_past(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+        levels: u32,
+    ) -> Result<Option<&dyn ColumnLookup<'a>>, SqlError> {
+        self.row.enclosing_past(qualifier, name, levels)
     }
 
     fn check_unassigned_row_field(

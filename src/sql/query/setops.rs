@@ -1657,6 +1657,15 @@ fn leaf_col_unknown<'a>(
                     if matches!(expression, Expr::Cast { .. }) {
                         return false;
                     }
+                    // A subquery's output is typed, its untyped literals
+                    // resolved inside it, though catalog-free inference
+                    // cannot see the type.
+                    if matches!(
+                        expression,
+                        Expr::Subquery(_) | Expr::ArraySubquery(_) | Expr::RowSubquery { .. }
+                    ) {
+                        return false;
+                    }
                     // An untyped literal stays unknown whatever the FROM.
                     if matches!(
                         exec::infer_type_pub(expression, None).map(|t| t.0),
@@ -2462,9 +2471,10 @@ pub(crate) fn materialize_set_body<'a>(
     arena: &'a Arena,
     params: &[Datum<'a>],
     sequences: Option<&dyn SequenceAccess>,
+    outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<MaterializedSet<'a>, SqlError> {
     let materialized =
-        materialize_set_body_tied(storage, txid, tree, arena, params, sequences, None)?;
+        materialize_set_body_tied(storage, txid, tree, arena, params, sequences, outer)?;
     // `materialize_set_body_tied` ties all inputs to one lifetime because the
     // row executor may temporarily decode datums borrowed from storage. None
     // of those datums escape: every output row is projected-encoded into

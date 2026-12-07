@@ -289,6 +289,7 @@ impl<'r> Writer<'r> {
                         name,
                         type_oid,
                         merged: None,
+                        type_mod: -1,
                     })
                     .map_err(full)?;
             }
@@ -316,6 +317,7 @@ impl<'r> Writer<'r> {
                     name: target.name,
                     type_oid: context.type_of(target.expression)?,
                     merged: None,
+                    type_mod: -1,
                 })
                 .map_err(full)?;
         }
@@ -520,6 +522,7 @@ impl<'r> Writer<'r> {
                                 crate::sql::ast::CteSearchOrder::BreadthFirst => oid::RECORD,
                             }),
                             merged: None,
+                            type_mod: -1,
                         })
                         .map_err(full)?;
                 }
@@ -539,6 +542,7 @@ impl<'r> Writer<'r> {
                                 name,
                                 type_oid: Some(type_oid),
                                 merged: None,
+                                type_mod: -1,
                             })
                             .map_err(full)?;
                     }
@@ -1470,19 +1474,65 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                         joined.columns.name(usize::from(column)),
                     ))
                 };
+                // A side's type and modifier.
                 let column_type =
                     |(entry, column): (u16, u16)| match entries[usize::from(entry)].columns {
-                        Columns::Derived(columns) => columns[usize::from(column)].type_oid,
-                        Columns::Table(_) => None,
+                        Columns::Derived(columns) => {
+                            let column = &columns[usize::from(column)];
+                            column.type_oid.map(|type_oid| (type_oid, column.type_mod))
+                        }
+                        Columns::Table(table) => {
+                            let meta = &table.columns()[usize::from(column)];
+                            self.writer
+                                .storage
+                                .routine_type_oid(meta.ctype, meta.user_type, self.writer.txid)
+                                .map(|type_oid| (type_oid, meta.type_mod))
+                        }
+                    };
+                // `buildMergedJoinVar`: a side that needs no coercion to the
+                // merged type and modifier is a plain column, printed as
+                // that column; a coerced side or a `COALESCE` prints the
+                // merged name.
+                let (type_oid, type_mod, left_plain, right_plain) =
+                    match (column_type(from_left), column_type(from_right)) {
+                        (Some((left_type, left_mod)), Some((right_type, right_mod))) => {
+                            let Ok(common) = self
+                                .writer
+                                .storage
+                                .select_common_type(&[left_type, right_type], self.writer.txid)
+                            else {
+                                return Ok(None);
+                            };
+                            let common_mod = if left_type == common
+                                && right_type == common
+                                && left_mod == right_mod
+                            {
+                                left_mod
+                            } else {
+                                -1
+                            };
+                            (
+                                Some(common),
+                                common_mod,
+                                left_type == common && left_mod == common_mod,
+                                right_type == common && right_mod == common_mod,
+                            )
+                        }
+                        (left, right) => {
+                            (left.or(right).map(|(type_oid, _)| type_oid), -1, true, true)
+                        }
                     };
                 merged
                     .push(Column {
                         name,
-                        type_oid: column_type(from_left).or(column_type(from_right)),
+                        type_oid,
+                        type_mod,
                         merged: Some(match join.kind {
-                            JoinKind::Right => target(from_right),
-                            JoinKind::Full => (None, name),
-                            _ => target(from_left),
+                            JoinKind::Right if right_plain => target(from_right),
+                            JoinKind::Left if left_plain => target(from_left),
+                            JoinKind::Inner if left_plain => target(from_left),
+                            JoinKind::Inner if right_plain => target(from_right),
+                            _ => (None, name),
                         }),
                     })
                     .map_err(full)?;
@@ -1563,6 +1613,10 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                             Columns::Table(_) => None,
                         },
                         merged: None,
+                        type_mod: match joined.columns {
+                            Columns::Derived(columns) => columns[usize::from(column)].type_mod,
+                            Columns::Table(_) => -1,
+                        },
                     })
                     .map_err(full)?;
             }
@@ -1668,6 +1722,7 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                         name: alloc(column.name.as_str())?,
                         type_oid: Some(column.ctype.oid()),
                         merged: None,
+                        type_mod: -1,
                     })
                     .map_err(full)?;
             }
@@ -1702,6 +1757,7 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                                 storage, column, txid,
                             )?),
                             merged: None,
+                            type_mod: column.type_mod,
                         })
                         .map_err(full)?;
                 }
@@ -1724,6 +1780,7 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                             name: alloc(name.as_str())?,
                             type_oid: types.get(index).map(|column| column.oid()),
                             merged: None,
+                            type_mod: types.get(index).map_or(-1, |column| column.type_mod()),
                         })
                         .map_err(full)?;
                 }
@@ -1773,6 +1830,7 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                             name,
                             type_oid: Some(type_oid),
                             merged: None,
+                            type_mod: -1,
                         })
                         .map_err(full)?;
                 }
@@ -1799,6 +1857,7 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                             name: arena.alloc_str(name).map_err(full)?,
                             type_oid: Some(field_type),
                             merged: None,
+                            type_mod: -1,
                         })
                         .map_err(full)
                 })?;
@@ -1817,6 +1876,7 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                     name: unqualified_name(name),
                     type_oid: Some(type_oid),
                     merged: None,
+                    type_mod: -1,
                 })
                 .map_err(full)?;
         }
@@ -1826,6 +1886,7 @@ impl<'r: 'x, 'x> Builder<'r, 'x> {
                     name: "ordinality",
                     type_oid: Some(oid::INT8),
                     merged: None,
+                    type_mod: -1,
                 })
                 .map_err(full)?;
         }
@@ -1889,6 +1950,7 @@ fn json_table_output_columns<'x>(
                 name,
                 type_oid: Some(type_oid),
                 merged: None,
+                type_mod: -1,
             })
             .map_err(full)?;
     }

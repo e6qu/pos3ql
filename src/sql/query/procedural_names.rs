@@ -1347,7 +1347,13 @@ impl<'a: 's, 's> Check<'a, 's> {
                 }
                 _ => select,
             };
-            let select = super::expand_ctes(select, self.storage, self.txid, self.arena)?;
+            let select = super::cte::expand_ctes_in(
+                select,
+                self.storage,
+                self.txid,
+                Some(self.variables),
+                self.arena,
+            )?;
             let from = select.from.as_ref().expect("expansion keeps FROM");
             let from = super::cte::expand_from_schema(from, self.storage, self.txid, self.arena)?;
             QueryScope::resolve_schema(

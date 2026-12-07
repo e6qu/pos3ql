@@ -1365,10 +1365,6 @@ enum Source<'x> {
     RuleRow,
 }
 
-/// A `USING` column as written, and the input columns (entry, column) it
-/// merges from the left and the right.
-type UsingColumn<'x> = (&'x str, (u16, u16), (u16, u16));
-
 /// A join of two FROM items (PostgreSQL's `JoinExpr` and its range table
 /// entry).
 #[derive(Clone, Copy)]

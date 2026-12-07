@@ -666,6 +666,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   command and snapshot it started with; the server panicked (`one retained
   statement snapshot`), because the wrapper and the prepared statement each
   kept a snapshot for the wait. The prepared statement alone keeps them.
+  Each such execution, `EXPLAIN EXECUTE` and `CREATE TABLE AS EXECUTE`
+  counts its plan in `pg_prepared_statements` once: an attempt a wait ends
+  takes its count back when the statement runs again, so `generic_plans`
+  no longer grows per attempt (fixture 592's `a592` showed 5 for
+  PostgreSQL's 2) and the switch to the generic plan after five custom
+  plans is not reached early. A Bind already counted once.
 - [x] A row that breaks several constraints reports the one PostgreSQL
   reports. `INSERT`, `UPDATE`, `COPY`, `ON CONFLICT DO UPDATE`, `MERGE` and
   replication apply check the domains of the values the statement forms

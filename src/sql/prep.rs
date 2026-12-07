@@ -56,6 +56,8 @@ pub struct SqlPreparedPool {
     /// A rerun of its first statement keeps that output, so it must not
     /// report them again.
     request_notices: bool,
+    /// Some statement's plan counts include the running attempt's.
+    plan_attempt: bool,
     pub(crate) routine_inputs: super::type_input_plans::RoutineInputPlans,
     pub(crate) plan_invalidations:
         std::sync::Arc<super::plan_invalidations::LocalPlanInvalidations>,
@@ -114,6 +116,9 @@ struct Slot {
     prepared_at: i64,
     generic_plans: i64,
     custom_plans: i64,
+    /// The plans of those the running statement attempt counted.
+    attempt_generic_plans: i64,
+    attempt_custom_plans: i64,
     plan: u64,
     /// A Bind without parameters planned the statement's routine inputs.
     planner_ready: bool,
@@ -345,6 +350,8 @@ impl SqlPreparedPool {
                 prepared_at: 0,
                 generic_plans: 0,
                 custom_plans: 0,
+                attempt_generic_plans: 0,
+                attempt_custom_plans: 0,
                 plan: 0,
                 planner_ready: false,
             });
@@ -357,6 +364,7 @@ impl SqlPreparedPool {
             request,
             request_owner: None,
             request_notices: false,
+            plan_attempt: false,
             routine_inputs,
             plan_invalidations: super::plan_invalidations::LocalPlanInvalidations::new(
                 config.routine_input_slots,
@@ -497,6 +505,8 @@ impl SqlPreparedPool {
         slot.prepared_at = crate::sql::datetime::now_micros();
         slot.generic_plans = 0;
         slot.custom_plans = 0;
+        slot.attempt_generic_plans = 0;
+        slot.attempt_custom_plans = 0;
         slot.plan = plan;
         slot.planner_ready = false;
         Ok(index)
@@ -705,6 +715,7 @@ impl SqlPreparedPool {
     }
 
     pub(crate) fn clear_request_type_inputs(&mut self) {
+        self.keep_plan_attempt();
         self.request_notices = false;
         self.request_owner = None;
         self.request.clear();
@@ -848,18 +859,55 @@ impl SqlPreparedPool {
     /// five executions get custom plans, then the generic plan.
     /// PostgreSQL then keeps the generic plan only while its estimated cost
     /// is below the custom plans' average; pos3ql does not compare the two.
+    ///
+    /// The running statement attempt owns the count: an attempt a wait ends
+    /// takes it back when the statement runs again (see
+    /// [`Self::restart_plan_attempt`]), so each execution counts once and
+    /// the choices after it are not skewed.
     pub(crate) fn choose_plan(
         &mut self,
         name: &str,
         mode: crate::sql::guc::PlanCacheMode,
     ) -> PlanChoice {
-        let slot = self
+        let index = self
             .find(name)
             .expect("prepared statement was resolved before execution");
-        self.choose_plan_at(slot, mode)
+        let choice = self.choose_plan_at(index, mode);
+        let slot = &mut self.slots[index];
+        match choice {
+            PlanChoice::Custom => slot.attempt_custom_plans += 1,
+            PlanChoice::Generic => slot.attempt_generic_plans += 1,
+        }
+        self.plan_attempt = true;
+        choice
     }
 
-    /// [`Self::choose_plan`] for the statement a Bind runs.
+    /// Takes back the plans an attempt of the statement about to run counted
+    /// before it waited: the statement runs again from its start and chooses
+    /// them again.
+    pub(crate) fn restart_plan_attempt(&mut self) {
+        if !core::mem::take(&mut self.plan_attempt) {
+            return;
+        }
+        for slot in &mut self.slots {
+            slot.generic_plans -= core::mem::take(&mut slot.attempt_generic_plans);
+            slot.custom_plans -= core::mem::take(&mut slot.attempt_custom_plans);
+        }
+    }
+
+    /// Keeps the plans a finished statement counted.
+    pub(crate) fn keep_plan_attempt(&mut self) {
+        if !core::mem::take(&mut self.plan_attempt) {
+            return;
+        }
+        for slot in &mut self.slots {
+            slot.attempt_generic_plans = 0;
+            slot.attempt_custom_plans = 0;
+        }
+    }
+
+    /// [`Self::choose_plan`] for the statement a Bind runs, which counts
+    /// once: a Bind that waits does not choose again.
     pub(crate) fn choose_plan_at(
         &mut self,
         slot: usize,

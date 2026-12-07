@@ -1128,8 +1128,11 @@ fn after_row_reads_yield_after_storage_waits() {
 
 /// `EXECUTE` of a prepared query or write that waits on a cold read resumes
 /// the prepared statement with the command and snapshot it started with:
-/// the wrapper keeps none of its own. Both protocols, implicit and explicit
-/// transactions; PostgreSQL 18.6 gives the same rows and tags.
+/// the wrapper keeps none of its own. Each execution counts its plan in
+/// `pg_prepared_statements` once, and a statement that finished before the
+/// waiting one in the same request keeps its count. Both protocols, implicit
+/// and explicit transactions; PostgreSQL 18.6 gives the same rows, tags and
+/// counts.
 #[test]
 fn execute_resumes_its_prepared_statement_after_storage_waits() {
     for (extended, explicit) in [(false, false), (true, false), (false, true)] {
@@ -1149,12 +1152,27 @@ fn execute_resumes_its_prepared_statement_after_storage_waits() {
             "PREPARE w(int) AS INSERT INTO hot_log SELECT code FROM cold_items WHERE id <= $1",
             true,
         );
+        cold.writer.success(
+            &mut cold.engine,
+            "PREPARE n AS SELECT count(*) FROM hot_log",
+            true,
+        );
+        // A simple request runs `n` to completion before `a` waits.
+        let (first, first_rows, first_tags): (_, &[&str], &[&str]) = if extended {
+            ("EXECUTE a(1)", &["c1"], &["SELECT 1"])
+        } else {
+            (
+                "EXECUTE n; EXECUTE a(1)",
+                &["0", "c1"],
+                &["SELECT 1", "SELECT 1"],
+            )
+        };
         if explicit {
             cold.writer.success(&mut cold.engine, "BEGIN", true);
         }
-        for (sql, rows, tag) in [
-            ("EXECUTE a(1)", &["c1"][..], "SELECT 1"),
-            ("EXECUTE w(3)", &[][..], "INSERT 0 3"),
+        for (sql, rows, tags) in [
+            (first, first_rows, first_tags),
+            ("EXECUTE w(3)", &[][..], &["INSERT 0 3"][..]),
         ] {
             let waits = cold.run(sql, extended, other_client_progresses_on_reads);
             let output = cold.writer.send.readable().to_vec();
@@ -1165,7 +1183,7 @@ fn execute_resumes_its_prepared_statement_after_storage_waits() {
             );
             assert!(waits > 0, "{context}: {sql} must wait on its cold read");
             assert_eq!(data_rows(&output), rows, "{context}: {sql}");
-            assert_eq!(command_tags(&output), [tag], "{context}: {sql}");
+            assert_eq!(command_tags(&output), tags, "{context}: {sql}");
             cold.sync();
         }
         if explicit {
@@ -1174,6 +1192,15 @@ fn execute_resumes_its_prepared_statement_after_storage_waits() {
         assert_eq!(
             cold.rows("SELECT string_agg(stage, ',' ORDER BY stage) FROM hot_log"),
             ["c1,c2,c3"],
+            "{context}"
+        );
+        let n_plans = if extended { "n:0:0" } else { "n:1:0" };
+        assert_eq!(
+            cold.rows(
+                "SELECT name || ':' || generic_plans || ':' || custom_plans \
+                 FROM pg_prepared_statements ORDER BY name"
+            ),
+            ["a:0:1", n_plans, "w:0:1"],
             "{context}"
         );
         cold.finish();

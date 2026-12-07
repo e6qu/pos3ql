@@ -15122,6 +15122,14 @@ impl Engine {
                     statement.as_ref().expect("parsed query statement");
                 let source = &text[*source_start..*source_end];
                 send_held_command_complete(txn, responder)?;
+                // A statement before this one finished and keeps the plans
+                // it counted; this one, run again after a wait, counts its
+                // plans again.
+                if statement_index == resume_statement {
+                    sqlprep.restart_plan_attempt();
+                } else {
+                    sqlprep.keep_plan_attempt();
+                }
                 if statement_index != resume_statement {
                     txn.enter_statement_timeout(StatementTimeoutEntry::Command {
                         timeout_ms: guc.statement_timeout_ms(),
@@ -15775,6 +15783,8 @@ impl Engine {
         timeout_entry: StatementTimeoutEntry,
     ) -> Result<ExtendedExecutionStatus, WireFull> {
         let _deadline_scope = query::enter_deadline_scope();
+        // An earlier attempt that waited counted plans this run counts again.
+        sqlprep.restart_plan_attempt();
         txn.enter_statement_timeout(timeout_entry);
         if !type_input_plans::has_active_plan() {
             sqlprep

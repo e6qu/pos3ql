@@ -1453,11 +1453,15 @@ describes current behavior.
   expression keys (`a::text = b::text`) hashes them under the collation
   the equality compares by (16 s to 27 ms at 2,000 rows); every collation
   is deterministic, so equal strings hash alike (fixture 1130).
-- [ ] An `UPDATE ... FROM` or `DELETE ... USING` over tables never analyzed
-  hashes its FROM item only on plain column keys: an expression key
-  (`ta.a::text = tb.a::text`) scans the FROM item once per target row,
-  22 s at 2,000 rows each. The target hash plan must take expression keys,
-  as the SELECT hash plan does.
+- [x] An `UPDATE ... FROM` or `DELETE ... USING` over tables never analyzed
+  hashes its FROM item on expression keys too (`ta.a::text = tb.a::text`,
+  `ta.a + 1 = tb.a`, `lower(ta.s) = lower(tb.s)`), as the SELECT hash plan
+  does: the FROM side is evaluated once per FROM row and the target side
+  once per target row, and the condition still decides each candidate. A
+  key that fails to evaluate leaves its row to the condition, which raises
+  the error only where the join without a hash would. At 2,000 rows each,
+  the text-key `UPDATE` takes 0.18 s (22 s before) and the numeric-key
+  `DELETE` 0.13 s (5.9 s) (fixture 1131).
 - [ ] Tables are counted only by `ANALYZE`, `VACUUM` and index builds:
   without autovacuum's analyze, `reltuples` stays `-1` and the join search
   plans no join over such a table, which the general executor runs.

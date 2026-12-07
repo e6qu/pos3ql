@@ -7446,14 +7446,20 @@ impl<'a> HashJoinPlan<'a> {
             capacity: self.build_capacity,
         }
     }
+
+    /// Per key, the (probe, build) expressions it equates when they are not
+    /// both plain columns; its [`HashKeyLayout::keys`] entry is then unused.
+    pub(crate) fn key_expressions(&self) -> &[Option<(&'a Expr<'a>, &'a Expr<'a>)>] {
+        &self.key_expressions[..self.key_count]
+    }
 }
 
 /// Selects the hash implementation only when its fixed build table and
 /// equi-key representation can execute this join exactly and hash joins are
 /// enabled. Every other shape selects the ordinary nested-loop
 /// implementation before execution. `expression_keys` also hashes equalities
-/// of expressions of each side, which the retained join reader and joined
-/// writes do not evaluate. `tree_probe` is the position of a
+/// of expressions of each side, which the retained join reader does not
+/// evaluate. `tree_probe` is the position of a
 /// write's partitioned or inheritance target, which the caller reads member
 /// by member as the probe side; any other tree leaves the join to a nested
 /// loop.

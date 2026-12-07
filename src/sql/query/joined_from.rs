@@ -596,18 +596,60 @@ fn project_items<'a>(
 /// row security or sampling, is hashed once on its join keys. The SELECT
 /// planner's choice decides it, so EXPLAIN and execution agree.
 #[derive(Clone, Copy)]
-pub(crate) struct TargetHashPlan {
+pub(crate) struct TargetHashPlan<'a> {
     slot: usize,
-    /// Equi-key column pairs (target column, FROM item column).
-    keys: [(usize, usize); 8],
+    keys: [TargetHashKey<'a>; 8],
     key_count: usize,
 }
 
-impl TargetHashPlan {
-    /// The equi-key column pairs (target column, FROM item column).
-    pub(crate) fn keys(&self) -> &[(usize, usize)] {
-        &self.keys[..self.key_count]
-    }
+/// One equality a [`TargetHashPlan`] hashes on.
+#[derive(Clone, Copy)]
+enum TargetHashKey<'a> {
+    /// A target column and a FROM item column.
+    Columns { target: usize, source: usize },
+    /// Expressions each reading only its own relation (and parameters),
+    /// non-volatile and without subqueries: `target` over the target row,
+    /// `source` over the FROM item's row alone, named `source_name` and
+    /// read by its columns' own names.
+    Expressions {
+        target: &'a Expr<'a>,
+        source: &'a Expr<'a>,
+        source_name: &'a str,
+    },
+}
+
+/// `expression`, read in `scope`, as the row of its stored relation `table`
+/// alone reads it: each of that relation's columns becomes `name.column`,
+/// by the column's own name where the query reads it under a column alias.
+fn read_by_column_names<'a>(
+    scope: &QueryScope<'_>,
+    table: usize,
+    name: &'a str,
+    expression: &'a Expr<'a>,
+    arena: &'a Arena,
+) -> Result<&'a Expr<'a>, SqlError> {
+    use crate::mem::arena::ArenaFull;
+    let mut rename = |node: &'a Expr<'a>| -> Result<Option<&'a Expr<'a>>, ArenaFull> {
+        let Expr::Column {
+            qualifier,
+            name: read,
+        } = node
+        else {
+            return Ok(None);
+        };
+        match scope.find_column(*qualifier, read) {
+            Ok(super::ResolvedColumn::Table(owner, column)) if owner == table => {
+                let definition = scope.defs.stored(table).expect("a plain FROM table");
+                let actual = arena.alloc_str(definition.columns()[column].name.as_str())?;
+                Ok(Some(&*arena.alloc(Expr::Column {
+                    qualifier: Some(name),
+                    name: actual,
+                })?))
+            }
+            _ => Ok(None),
+        }
+    };
+    crate::sql::ast::rewrite_expression(expression, arena, &mut rename).map_err(|_| arena_full())
 }
 
 /// Selects the hash join of `target` with `from`, when the SELECT planner
@@ -620,7 +662,7 @@ pub(crate) fn target_hash_plan<'a>(
     where_clause: Option<&'a Expr<'a>>,
     txid: u32,
     arena: &'a Arena,
-) -> Result<Option<TargetHashPlan>, SqlError> {
+) -> Result<Option<TargetHashPlan<'a>>, SqlError> {
     if from.base.sample.is_some() || from.base.lateral {
         return Ok(None);
     }
@@ -677,7 +719,7 @@ pub(crate) fn target_hash_plan<'a>(
         where_clause,
         &[0, 1],
         Some(0),
-        false,
+        true,
         txid,
         arena,
     )?
@@ -688,24 +730,71 @@ pub(crate) fn target_hash_plan<'a>(
     if layout.probe_table != 0 || layout.build_table != 1 {
         return Ok(None);
     }
-    // A key column the conditions equate with a constant makes the join
-    // equality implied, as PostgreSQL's equivalence classes do: both sides
-    // are filtered by the constant and the join keeps no hash key.
+    // A key the conditions equate with a constant, or an expression key
+    // they equate with anything else, makes the join equality implied, as
+    // PostgreSQL's equivalence classes do: both sides are filtered by the
+    // constant and the join keeps no hash key.
     let mut conjuncts = [&Expr::Null; super::plan::MAX_CONJUNCTS];
     let mut count = 0;
     if let Some(condition) = where_clause
-        && super::plan::flatten_and(condition, &mut conjuncts, &mut count)
-        && conjuncts[..count].iter().any(|conjunct| {
-            layout.keys.iter().any(|&(target_column, source_column)| {
-                super::scan::fixes_column(&scope, conjunct, (0, target_column))
-                    || super::scan::fixes_column(&scope, conjunct, (1, source_column))
-            })
-        })
+        && !super::plan::flatten_and(condition, &mut conjuncts, &mut count)
     {
-        return Ok(None);
+        count = 0;
     }
-    let mut keys = [(0, 0); 8];
-    keys[..layout.keys.len()].copy_from_slice(layout.keys);
+    let conjuncts = &conjuncts[..count];
+    let equated = |target_side: &Expr<'_>, source_side: &Expr<'_>| {
+        conjuncts.iter().any(|conjunct| {
+            let Expr::Binary {
+                operator: crate::sql::ast::BinaryOp::Eq,
+                left,
+                right,
+                ..
+            } = conjunct
+            else {
+                return false;
+            };
+            let (left, right) = (&**left, &**right);
+            let the_key = (left == target_side && right == source_side)
+                || (left == source_side && right == target_side);
+            !the_key
+                && [target_side, source_side]
+                    .iter()
+                    .any(|&side| left == side || right == side)
+        })
+    };
+    let source_name = arena.alloc_str(scope.names[1]).map_err(|_| arena_full())?;
+    let mut keys = [TargetHashKey::Columns {
+        target: 0,
+        source: 0,
+    }; 8];
+    for (index, (&(target_column, source_column), expressions)) in
+        layout.keys.iter().zip(plan.key_expressions()).enumerate()
+    {
+        keys[index] = match *expressions {
+            None => {
+                if conjuncts.iter().any(|conjunct| {
+                    super::scan::fixes_column(&scope, conjunct, (0, target_column))
+                        || super::scan::fixes_column(&scope, conjunct, (1, source_column))
+                }) {
+                    return Ok(None);
+                }
+                TargetHashKey::Columns {
+                    target: target_column,
+                    source: source_column,
+                }
+            }
+            Some((target_side, source_side)) => {
+                if equated(target_side, source_side) {
+                    return Ok(None);
+                }
+                TargetHashKey::Expressions {
+                    target: target_side,
+                    source: read_by_column_names(&scope, 1, source_name, source_side, arena)?,
+                    source_name,
+                }
+            }
+        };
+    }
     Ok(Some(TargetHashPlan {
         slot,
         keys,
@@ -964,21 +1053,68 @@ pub(crate) fn target_hash_builds() -> u64 {
 /// A built [`TargetHashPlan`]: the FROM item's visible rows in the order its
 /// sequential scan reads them, chained by join-key hash.
 pub(crate) struct TargetHash<'a> {
-    plan: TargetHashPlan,
+    plan: TargetHashPlan<'a>,
     rowids: &'a [u64],
     hashes: &'a [u64],
     /// Bucket heads, then each row's next row in its bucket, both
     /// `u32::MAX`-terminated; each chain lists rows in reverse scan order.
     buckets: &'a [u32],
     next: &'a [u32],
+    /// The rows, in scan order, whose key expression failed to evaluate.
+    /// The hash only narrows the rows the conditions then check, so each is
+    /// a candidate of every keyed target row: the condition raises the
+    /// error when it reaches the row, as the join without a hash does, and
+    /// a row its own conditions remove raises none.
+    unkeyed: &'a [u32],
 }
 
-impl TargetHashPlan {
-    /// Reads the FROM item once, as the hash join's build side.
-    pub(crate) fn build<'a>(
+/// A key tuple's hash, or why it has none.
+enum KeyHash {
+    Hashed(u64),
+    /// A NULL key equals nothing.
+    Null,
+    /// A key expression failed to evaluate.
+    Failed,
+}
+
+/// Hashes the join keys `key` reads, deferring a key expression's error to
+/// the condition that compares it.
+fn key_hash<'a>(
+    storage: &Storage,
+    txid: u32,
+    count: usize,
+    arena: &'a Arena,
+    key: &mut dyn FnMut(usize) -> Result<Datum<'a>, SqlError>,
+) -> Result<KeyHash, SqlError> {
+    let mut keys = [Datum::Null; 8];
+    for (index, slot) in keys[..count].iter_mut().enumerate() {
+        let mark = arena.mark();
+        *slot = match key(index) {
+            Ok(value) => value,
+            Err(_) => {
+                // SAFETY: the failed evaluation left no value behind.
+                unsafe { arena.rewind_to(mark) };
+                return Ok(KeyHash::Failed);
+            }
+        };
+        if slot.is_null() {
+            return Ok(KeyHash::Null);
+        }
+    }
+    let hash_columns: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    crate::sql::eval::hash_key_catalog(storage, txid, &keys[..count], &hash_columns[..count])
+        .map(KeyHash::Hashed)
+}
+
+impl<'a> TargetHashPlan<'a> {
+    /// Reads the FROM item once, as the hash join's build side. A key
+    /// expression reads the FROM row alone, with `params` and `hooks`.
+    pub(crate) fn build(
         self,
         storage: &Storage,
         txid: u32,
+        params: &[Datum<'a>],
+        hooks: &EvalHooks<'_, 'a>,
         arena: &'a Arena,
     ) -> Result<TargetHash<'a>, SqlError> {
         use crate::storage::MAX_COLUMNS;
@@ -1018,11 +1154,13 @@ impl TargetHashPlan {
         let buckets = arena
             .alloc_slice_with(fill.max(1).next_power_of_two(), |_| u32::MAX)
             .map_err(full)?;
+        let unkeyed = arena.alloc_slice_with(fill, |_| 0u32).map_err(full)?;
+        let mut unkeyed_count = 0usize;
         let definition = storage.table_def(slot, txid);
         let mut schema = [crate::sql::types::ColType::Bool; MAX_COLUMNS];
         definition.schema(&mut schema);
         let schema = &schema[..definition.n_columns];
-        let hash_columns: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let table_oid = Some(crate::sql::catalog::user_table_oid(storage, slot) as u32);
         let mask = buckets.len() - 1;
         // As PostgreSQL's hash table, each chain lists later rows first, so
         // a target row joining several FROM rows keeps the last one scanned.
@@ -1033,33 +1171,55 @@ impl TargetHashPlan {
             storage.record_relation_tuple_read(txid, selected, None)?;
             rowids[index] = rowid;
             let mark = arena.mark();
-            let hash = (|| -> Result<Option<u64>, SqlError> {
+            let hash = (|| -> Result<KeyHash, SqlError> {
                 let bytes = storage.row_bytes(slot, rowid, home, arena)?;
                 let mut values = [Datum::Null; MAX_COLUMNS];
                 crate::storage::rowenc::decode(bytes, schema, &mut values)?;
-                let mut keys = [Datum::Null; 8];
-                for (key, &(_, column)) in keys.iter_mut().zip(self.keys()) {
-                    *key = values[column];
-                    if key.is_null() {
-                        return Ok(None);
-                    }
-                }
-                crate::sql::eval::hash_key_catalog(
+                let values = &values[..definition.n_columns];
+                key_hash(
                     storage,
                     txid,
-                    &keys[..self.key_count],
-                    &hash_columns[..self.key_count],
+                    self.key_count,
+                    arena,
+                    &mut |key| match self.keys[key] {
+                        TargetHashKey::Columns { source, .. } => Ok(values[source]),
+                        TargetHashKey::Expressions {
+                            source,
+                            source_name,
+                            ..
+                        } => crate::sql::eval::eval_full(
+                            source,
+                            arena,
+                            params,
+                            &crate::sql::exec::RowCtx {
+                                def: crate::storage::RelationDefinition::from_definition(
+                                    &definition,
+                                ),
+                                values,
+                                alias: Some(source_name),
+                                table_oid,
+                            },
+                            hooks,
+                        ),
+                    },
                 )
-                .map(Some)
             })();
             // SAFETY: only the key hash outlives the decoded row.
             unsafe { arena.rewind_to(mark) };
-            // A NULL key equals nothing, so its row joins no target row.
-            let Some(hash) = hash? else { continue };
-            hashes[index] = hash;
-            let bucket = hash as usize & mask;
-            next[index] = buckets[bucket];
-            buckets[bucket] = index as u32;
+            match hash? {
+                KeyHash::Hashed(hash) => {
+                    hashes[index] = hash;
+                    let bucket = hash as usize & mask;
+                    next[index] = buckets[bucket];
+                    buckets[bucket] = index as u32;
+                }
+                // A NULL key equals nothing, so its row joins no target row.
+                KeyHash::Null => {}
+                KeyHash::Failed => {
+                    unkeyed[unkeyed_count] = index as u32;
+                    unkeyed_count += 1;
+                }
+            }
         }
         Ok(TargetHash {
             plan: self,
@@ -1067,52 +1227,71 @@ impl TargetHashPlan {
             hashes,
             buckets,
             next,
+            unkeyed: &unkeyed[..unkeyed_count],
         })
     }
 }
 
 impl<'a> TargetHash<'a> {
     /// The FROM item's rows whose join keys hash like the target row's,
-    /// later rows first. `target` holds the target's logical columns.
+    /// later rows first; `None` when a key expression of the target row
+    /// fails to evaluate, so the row reads every FROM row and the condition
+    /// raises the error where it reaches it. `target` is the target row;
+    /// its key expressions read it with `params` and `hooks`.
     pub(crate) fn candidates(
         &self,
         storage: &Storage,
         txid: u32,
-        target: &[Datum<'_>],
+        target: &crate::sql::exec::RowCtx<'_, 'a, '_>,
+        params: &[Datum<'a>],
+        hooks: &EvalHooks<'_, 'a>,
         arena: &'a Arena,
-    ) -> Result<&'a [u64], SqlError> {
+    ) -> Result<Option<&'a [u64]>, SqlError> {
         let plan = &self.plan;
-        let mut keys = [Datum::Null; 8];
-        for (key, &(column, _)) in keys.iter_mut().zip(plan.keys()) {
-            *key = target.get(column).copied().unwrap_or(Datum::Null);
-            if key.is_null() {
-                return Ok(&[]);
-            }
-        }
-        let hash_columns: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-        let hash = crate::sql::eval::hash_key_catalog(
+        let hash = match key_hash(
             storage,
             txid,
-            &keys[..plan.key_count],
-            &hash_columns[..plan.key_count],
-        )?;
+            plan.key_count,
+            arena,
+            &mut |key| match plan.keys[key] {
+                TargetHashKey::Columns { target: column, .. } => {
+                    Ok(target.values.get(column).copied().unwrap_or(Datum::Null))
+                }
+                TargetHashKey::Expressions {
+                    target: expression, ..
+                } => crate::sql::eval::eval_full(expression, arena, params, target, hooks),
+            },
+        )? {
+            KeyHash::Hashed(hash) => hash,
+            KeyHash::Null => return Ok(Some(&[])),
+            KeyHash::Failed => return Ok(None),
+        };
         let head = self.buckets[hash as usize & (self.buckets.len() - 1)];
         let chain = || {
             core::iter::successors((head != u32::MAX).then_some(head), |&entry| {
                 let next = self.next[entry as usize];
                 (next != u32::MAX).then_some(next)
             })
-            .map(|entry| entry as usize)
-            .filter(move |&entry| self.hashes[entry] == hash)
+            .filter(move |&entry| self.hashes[entry as usize] == hash)
         };
-        let count = chain().count();
-        let mut entries = chain();
+        // Both lists descend in scan position; merge them, later rows first.
+        let merged = || {
+            let mut chain = chain().peekable();
+            let mut unkeyed = self.unkeyed.iter().rev().copied().peekable();
+            core::iter::from_fn(move || match (chain.peek(), unkeyed.peek()) {
+                (Some(&hashed), Some(&failed)) if failed > hashed => unkeyed.next(),
+                (Some(_), _) => chain.next(),
+                (None, _) => unkeyed.next(),
+            })
+        };
+        let count = merged().count();
+        let mut entries = merged();
         arena
             .alloc_slice_with(count, |_| {
-                self.rowids[entries.next().expect("chain is stable")]
+                self.rowids[entries.next().expect("candidates are stable") as usize]
             })
             .map_err(|_| arena_full())
-            .map(|rowids| &*rowids)
+            .map(|rowids| Some(&*rowids))
     }
 }
 
@@ -1583,27 +1762,7 @@ pub(crate) fn joined_write_join<'a>(
     if base.col_alias.is_some() {
         let source_name = plan.source_name;
         let renamed = |expression: &'a Expr<'a>| {
-            crate::sql::ast::rewrite_expression(
-                expression,
-                arena,
-                &mut |node: &'a Expr<'a>| -> Result<Option<&'a Expr<'a>>, crate::mem::arena::ArenaFull> {
-                    let Expr::Column { qualifier, name } = node else {
-                        return Ok(None);
-                    };
-                    let Ok(super::ResolvedColumn::Table(1, column)) =
-                        scope.find_column(*qualifier, name)
-                    else {
-                        return Ok(None);
-                    };
-                    let definition = scope.defs.stored(1).expect("a plain FROM table");
-                    let actual = arena.alloc_str(definition.columns()[column].name.as_str())?;
-                    Ok(Some(&*arena.alloc(Expr::Column {
-                        qualifier: Some(source_name),
-                        name: actual,
-                    })?))
-                },
-            )
-            .map_err(|_| arena_full())
+            read_by_column_names(&scope, 1, source_name, expression, arena)
         };
         if let Some(condition) = plan.source_row_condition {
             plan.source_row_condition = Some(renamed(condition)?);

@@ -640,7 +640,15 @@ impl<'a, Definition: crate::storage::DefinitionBacking> DmlRequalify<'_, 'a, Def
                 Some(scope) => scope,
                 None => &context,
             };
-            let hashed = target_hash_candidates(hash, storage, txid, context.values, arena)?;
+            let hashed = target_hash_candidates(
+                hash,
+                storage,
+                txid,
+                &context,
+                self.params,
+                self.hooks,
+                arena,
+            )?;
             if retains_joined {
                 return Ok(super::query::joined_from_match(
                     storage,
@@ -99260,7 +99268,7 @@ pub(crate) fn update<'a>(
             txn.txid,
             arena,
         )?
-        .map(|plan| plan.build(storage, txn.txid, arena))
+        .map(|plan| plan.build(storage, txn.txid, params, &hooks, arena))
         .transpose()
     }) {
         Some(Ok(hash)) => hash,
@@ -101064,7 +101072,7 @@ pub(crate) fn delete<'a>(
             txn.txid,
             arena,
         )?
-        .map(|plan| plan.build(storage, txn.txid, arena))
+        .map(|plan| plan.build(storage, txn.txid, params, &hooks, arena))
         .transpose()
     }) {
         Some(Ok(hash)) => hash,
@@ -113367,11 +113375,15 @@ fn target_hash_candidates<'a>(
     hash: Option<&super::query::TargetHash<'a>>,
     storage: &Storage,
     txid: u32,
-    target: &[Datum<'_>],
+    target: &RowCtx<'_, 'a, '_>,
+    params: &[Datum<'a>],
+    hooks: &super::eval::EvalHooks<'_, 'a>,
     arena: &'a Arena,
 ) -> Result<Option<&'a [u64]>, SqlError> {
-    hash.map(|hash| hash.candidates(storage, txid, target, arena))
-        .transpose()
+    Ok(match hash {
+        Some(hash) => hash.candidates(storage, txid, target, params, hooks, arena)?,
+        None => None,
+    })
 }
 
 /// Collects target rows that join at least one row of the extra `from` tables
@@ -113393,7 +113405,7 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
     row_security: Option<super::query::RowSecurityPlan<'a>>,
     scratch: &mut DmlScratch,
     capture: DmlCapture,
-    target_hash: Option<super::query::TargetHashPlan>,
+    target_hash: Option<super::query::TargetHashPlan<'a>>,
 ) -> Result<DmlRowImages<'a>, SqlError> {
     let _snapshot = storage.dml_expression_snapshot(capture.command());
     scratch.clear();
@@ -113416,7 +113428,7 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
         bindings: None,
     };
     let hash = target_hash
-        .map(|plan| plan.build(storage, txid, arena))
+        .map(|plan| plan.build(storage, txid, params, hooks, arena))
         .transpose()?;
     let mut images = DmlRowImages::new(arena);
     let leaves = dml_pruned_leaves(
@@ -113488,7 +113500,9 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                                 hash.as_ref(),
                                 storage,
                                 txid,
-                                context.values,
+                                &context,
+                                params,
+                                hooks,
                                 arena,
                             )?,
                             arena,
@@ -113519,7 +113533,9 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                                 hash.as_ref(),
                                 storage,
                                 txid,
-                                context.values,
+                                &context,
+                                params,
+                                hooks,
                                 arena,
                             )?,
                         )?
@@ -113603,7 +113619,9 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                                     hash.as_ref(),
                                     storage,
                                     txid,
-                                    context.values,
+                                    &context,
+                                    params,
+                                    hooks,
                                     arena,
                                 )?,
                                 arena,
@@ -113629,7 +113647,9 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                                     hash.as_ref(),
                                     storage,
                                     txid,
-                                    context.values,
+                                    &context,
+                                    params,
+                                    hooks,
                                     arena,
                                 )?,
                             )
@@ -114316,7 +114336,7 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
     row_security: Option<super::query::RowSecurityPlan<'a>>,
     scratch: &mut DmlScratch,
     capture: DmlCapture,
-    target_hash: Option<super::query::TargetHashPlan>,
+    target_hash: Option<super::query::TargetHashPlan<'a>>,
     outer: &dyn ColumnLookup<'a>,
 ) -> Result<DmlRowImages<'a>, SqlError> {
     let _snapshot = storage.dml_expression_snapshot(capture.command());
@@ -114346,7 +114366,7 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
         bindings: enclosing.bindings,
     };
     let hash = target_hash
-        .map(|plan| plan.build(storage, txid, arena))
+        .map(|plan| plan.build(storage, txid, params, hooks, arena))
         .transpose()?;
     let mut images = DmlRowImages::new(arena);
     let leaves = dml_pruned_leaves(
@@ -114422,7 +114442,9 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                                 hash.as_ref(),
                                 storage,
                                 txid,
-                                context.values,
+                                &context,
+                                params,
+                                hooks,
                                 arena,
                             )?,
                             arena,
@@ -114453,7 +114475,9 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                                 hash.as_ref(),
                                 storage,
                                 txid,
-                                context.values,
+                                &context,
+                                params,
+                                hooks,
                                 arena,
                             )?,
                         )?
@@ -114539,7 +114563,9 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                                     hash.as_ref(),
                                     storage,
                                     txid,
-                                    context.values,
+                                    &context,
+                                    params,
+                                    hooks,
                                     arena,
                                 )?,
                                 arena,
@@ -114565,7 +114591,9 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                                     hash.as_ref(),
                                     storage,
                                     txid,
-                                    context.values,
+                                    &context,
+                                    params,
+                                    hooks,
                                     arena,
                                 )?,
                             )

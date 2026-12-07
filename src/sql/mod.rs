@@ -20786,7 +20786,7 @@ impl Engine {
                     txn.txid,
                     datetime::now_micros(),
                     arena,
-                    buffers,
+                    crate::storage::CursorScratch::Reader(&mut *buffers),
                     work,
                     params,
                 )

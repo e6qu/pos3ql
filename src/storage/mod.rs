@@ -37921,6 +37921,12 @@ impl Storage {
         self.tables[table_slot].spill_generations().len()
     }
 
+    /// The most immutable row generations a table can hold, which bounds a
+    /// read position opened at any later time.
+    pub(crate) fn spill_generation_capacity(&self, table_slot: usize) -> usize {
+        self.tables[table_slot].spill_generations().capacity()
+    }
+
     /// The merged walk behind the row-state seam: every SST-resident rowid
     /// of `slot`'s spill list not covered by the retained overlay, in ascending
     /// rowid order. The greatest admissible commit LSN wins; equal keys prefer

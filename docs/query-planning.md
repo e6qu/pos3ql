@@ -502,8 +502,15 @@ relations renamed (`u_1`). A `WITH` query PostgreSQL does not inline
 data-modifying) is a `CTE` InitPlan read by `CTE Scan` nodes; a recursive one
 is a `Recursive Union` over a `WorkTable Scan` that runs an iteration at a time
 as readers pull rows. A `WITH` query run once is read lazily when its reader
-is the query's only `FROM` item (`840`). An `INSERT` whose source PostgreSQL
-pulls up runs the source's InitPlans in its `Insert` node (`943`).
+is the query's only `FROM` item (`840`). Its readers share one run that
+pauses between rows: each `UNION ALL` query is a retained reader kept in the
+statement arena, so a reader that stops (a `LIMIT`) leaves the run where it
+is and a later reader continues it, each row's calls running once (`1144`).
+A sort whose output nothing postpones past it, an aggregate without `GROUP
+BY`, a query without `FROM`, and a set operation other than `UNION ALL` run
+whole at the first read, as PostgreSQL's plan computes them. An `INSERT`
+whose source PostgreSQL pulls up runs the source's InitPlans in its `Insert`
+node (`943`).
 
 Conditions run in `order_qual_clauses` order: by per-row cost, stably, a
 routine or user operator costing its declared `COST` times an operator, so

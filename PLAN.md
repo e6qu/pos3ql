@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 11 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 12 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -450,20 +450,44 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   subquery of a view, SQL function or PL/pgSQL statement now resolves its
   argument types against the levels around the subquery (`SELECT (SELECT
   note(a)) FROM t` failed with `column "a" does not exist`) (1134).
-- [ ] A non-recursive `WITH` query PostgreSQL runs once, read past the rows
+- [x] A non-recursive `WITH` query PostgreSQL runs once, read past the rows
   an earlier read of it stopped at (`WITH w AS MATERIALIZED (SELECT note(g)
   AS x FROM generate_series(1, 3) g) SELECT (SELECT x FROM w LIMIT 1) +
-  (SELECT sum(x) FROM w)`), runs again from its first row. A volatile query
-  fails with `FEATURE_NOT_SUPPORTED`; a stable one repeats its rows' side
-  effects (a `STABLE` function's `NOTICE` prints twice for the first row),
-  where PostgreSQL continues the one run. pos3ql runs the query by pushing
-  its rows to a reader (`run_deferred_cte`), so a stopped run cannot
-  continue. The deferred store needs a producer that pauses between rows:
-  the retained reader's statement mode (`open_write_source`,
-  `prepare_statement_row`, `evaluate_statement_item`) pulls a query row by
-  row from a persistent block, but holds only the shapes the pull executor
-  retains (steps 3 and 5 of "Pause and resume the remaining paths"), and a
-  reader inside expression evaluation has no `RowCursorBuffers` to lend it.
+  (SELECT sum(x) FROM w)`), continues its one run: each row's calls,
+  notices, `nextval` values and errors happen once, when the first reader
+  reaches it. The query's shared store holds a producer that pauses between
+  rows: a retained reader in statement mode per `UNION ALL` query (at most
+  eight), each in a block of the statement arena's persistent tail, read in
+  turn as an `Append` reads them. The producer holds leases and read
+  positions, so the arena drops it as a finalizer when it resets, and the
+  run closes it at its end or error. A top-level set operation other than
+  `UNION ALL`, a sort whose output nothing postpones, an aggregate without
+  `GROUP BY`, and a query without `FROM` run whole at the first read, as
+  PostgreSQL's plan computes them. A producer whose readers' read positions
+  do not fit the arena is not opened (1144).
+- [ ] A non-recursive `WITH` query the producer cannot pull still runs again
+  from its first row when read past a stop, and fails with
+  `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:
+  a query reading another `WITH` query (`v AS (SELECT x * 10 AS y FROM
+  w)`), a sort with volatile output (`SELECT note(a) FROM t ORDER BY a`),
+  a grouping, a window function or set-returning output, a nested `WITH`,
+  more than eight `UNION ALL` queries, readers whose read positions do not
+  fit the statement arena, a run under `EXPLAIN ANALYZE` (retained readers
+  count no plan nodes), a correlated query (`SELECT (WITH w AS
+  MATERIALIZED (SELECT note(a * 10 + g) AS x FROM generate_series(1, 3) g)
+  SELECT (SELECT x FROM w LIMIT 1) + (SELECT sum(x) FROM w)) FROM t`), and
+  one inside a routine body, whose names include the routine's variables.
+  Each needs a retained reader of that shape: a deferred store as a retained
+  source, sorts and groupings that hold their input across pauses (step 3 of
+  "Pause and resume the remaining paths"), and the enclosing row and routine
+  variables as reader parameters.
+- [ ] An uncorrelated `EXISTS` subquery in a select list whose condition
+  compares an outer column for equality (`SELECT a, EXISTS (SELECT 1 FROM w
+  WHERE x = a + 1) FROM t`) runs per outer row and stops at its first match,
+  where PostgreSQL turns it into a hashed `ANY` subplan
+  (`convert_EXISTS_to_ANY`) that reads its whole input at its first
+  evaluation, so a volatile `WITH` query behind it computes rows past the
+  match.
 - [x] A recursive `WITH` query, or one with a column list, inside a
   subquery is described with the columns of the query levels around it,
   at any depth, in `LATERAL` items, `EXISTS`, `IN` and `ARRAY` holders, and
@@ -537,8 +561,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL the first reader's rows see the rows inserted before them:
   with `f` counting `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT
   INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` inserts 0, 1, 2
-  and 3 where pos3ql inserts four zeros. The later reader needs the source's
-  rows to stream rather than materialize.
+  and 3 where pos3ql inserts 0, 0, 0 and 3: the aggregate reader is not
+  split (`deferred_source.rs`), so `c` runs whole as the source
+  materializes, before the first row is written. The insert needs to write
+  each row as its reader pulls it from `c`'s paused run: the driven insert
+  (`driven_insert.rs`) reading a deferred `WITH` query and calling user
+  routines between rows.
 - [x] Constant folding of aggregate arguments, filters and orderings, window
   specifications, `FROM` subqueries, `MERGE` into a view, join conditions
   inside a parenthesized join and custom plan parameters: folding raises an
@@ -1459,7 +1487,9 @@ worker instead of the server.
    queries and paged portals resume semi and anti joins on cold reads.
    Merge sorts and semi-join duplicate elimination use statement scratch
    for their ordering keys (`994` covers the first fetch with a small cursor
-   arena). The next step covers remaining sort, group and `LATERAL` shapes.
+   arena). A `WITH` query PostgreSQL runs once pauses between rows on
+   retained readers, so a later reader continues it (`1144`). The next step
+   covers remaining sort, group and `LATERAL` shapes.
 3. [ ] Keep sorts, `HashAggregate` and `LATERAL` bodies as subtrees a
    retained reader can resume. Retained ordered joins keep their input across
    cold waits and use leased sort runs, bounded heaps and incremental batches.

@@ -96155,7 +96155,7 @@ fn open_streamed_source<'a>(
         txid,
         crate::sql::datetime::now_micros(),
         block,
-        buffers,
+        crate::storage::CursorScratch::Reader(&mut *buffers),
         arena,
     )?;
     let prepared = reader.prepares_ahead()
@@ -96164,7 +96164,7 @@ fn open_streamed_source<'a>(
             txid,
             crate::sql::datetime::now_micros(),
             block,
-            buffers,
+            crate::storage::CursorScratch::Reader(&mut *buffers),
             arena,
             params,
         )?;
@@ -96204,7 +96204,7 @@ fn next_streamed_row<'a>(
                 txid,
                 crate::sql::datetime::now_micros(),
                 stream.block,
-                buffers,
+                crate::storage::CursorScratch::Reader(&mut *buffers),
                 arena,
                 params,
             )?

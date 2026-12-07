@@ -140,7 +140,7 @@ impl<'a> DrivenInsert<'a> {
                     txn.txid,
                     datetime::now_micros(),
                     block,
-                    buffers,
+                    crate::storage::CursorScratch::Reader(&mut *buffers),
                     work,
                     params,
                 )? {
@@ -414,7 +414,7 @@ impl Engine {
                             txid,
                             datetime::now_micros(),
                             driven.block,
-                            buffers,
+                            crate::storage::CursorScratch::Reader(&mut *buffers),
                             work,
                             params,
                         )

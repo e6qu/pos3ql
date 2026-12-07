@@ -5457,6 +5457,8 @@ fn materialize_query_cte<'a>(
         tree,
         block,
         volatile,
+        calls_routines: select_calls_user_routines(query, storage, txid),
+        enclosed: outer.root.is_some(),
         correlated,
         rows: arena.alloc_atomic_usize(0).map_err(|_| arena_full())?,
         shadowing,

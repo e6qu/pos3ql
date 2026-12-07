@@ -129,6 +129,7 @@ mod using_join_coercions;
 mod view_column_names;
 mod view_reloptions;
 mod virtual_search_path;
+mod with_runs_continue;
 mod worker_steps;
 mod write_producers;
 mod write_progress;
@@ -39905,12 +39906,26 @@ fn deferred_cte_reads_resume_and_refuse_volatile_reruns() {
         "{}",
         String::from_utf8_lossy(&output)
     );
-    // A volatile query would evaluate its first rows again.
+    // A volatile query continues its one paused run, as PostgreSQL 18 does.
     let output = run_with(
         &mut engine,
         &mut budget,
         "CREATE SEQUENCE lazy_sequence; \
          WITH c AS (SELECT nextval('lazy_sequence') AS v FROM lazy_values) \
+         SELECT (SELECT v FROM c LIMIT 1), (SELECT v FROM c OFFSET 2 LIMIT 1), \
+         currval('lazy_sequence')",
+    );
+    assert_eq!(
+        data_rows(&output),
+        ["1|3|3"],
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    // A sort with volatile output would evaluate its first rows again.
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "WITH c AS (SELECT nextval('lazy_sequence') AS v FROM lazy_values ORDER BY a) \
          SELECT (SELECT v FROM c LIMIT 1), (SELECT v FROM c OFFSET 2 LIMIT 1)",
     );
     assert!(

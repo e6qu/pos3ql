@@ -4,6 +4,8 @@
 //!
 //! Ordinary allocations require Copy because reset does not run destructors.
 //! Scoped owned slices release their values before the arena can reset.
+//! A root arena also keeps finalized values: each is dropped, last kept
+//! first, when the arena resets or drops, before its bytes are reused.
 
 use core::cell::Cell;
 use core::fmt;
@@ -34,6 +36,19 @@ pub struct Arena {
     retained_front: Cell<usize>,
     retention_identity: u64,
     interned: Cell<Option<core::ptr::NonNull<InternedAllocation>>>,
+    /// Created by [`Arena::new`]: it owns its bytes, which only its own
+    /// `reset` or drop reclaims, so it can keep finalized values.
+    root: bool,
+    /// The last finalized value kept, linking to the ones before it.
+    finalizers: Cell<Option<core::ptr::NonNull<Finalizer>>>,
+}
+
+/// A value [`Arena::alloc_finalized`] keeps in a root arena's tail, and how
+/// to drop it in place.
+struct Finalizer {
+    value: *mut u8,
+    drop_value: unsafe fn(*mut u8),
+    previous: Option<core::ptr::NonNull<Finalizer>>,
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +191,8 @@ impl Arena {
             retained_front: Cell::new(0),
             retention_identity: retention_identity(),
             interned: Cell::new(None),
+            root: true,
+            finalizers: Cell::new(None),
         })
     }
 
@@ -221,6 +238,8 @@ impl Arena {
                 retained_front: Cell::new(0),
                 retention_identity: retention_identity(),
                 interned: Cell::new(None),
+                root: false,
+                finalizers: Cell::new(None),
             }),
         };
         self.region_active.set(true);
@@ -257,6 +276,8 @@ impl Arena {
                 retained_front: Cell::new(0),
                 retention_identity: retention_identity(),
                 interned: Cell::new(None),
+                root: false,
+                finalizers: Cell::new(None),
             });
             Ok(&*header)
         }
@@ -289,6 +310,8 @@ impl Arena {
                 retained_front: Cell::new(0),
                 retention_identity: retention_identity(),
                 interned: Cell::new(None),
+                root: false,
+                finalizers: Cell::new(None),
             });
             Ok(&*header)
         }
@@ -564,14 +587,77 @@ impl Arena {
                 retained_front: Cell::new(0),
                 retention_identity: retention_identity(),
                 interned: Cell::new(None),
+                root: false,
+                finalizers: Cell::new(None),
             });
             Ok(&*header)
+        }
+    }
+
+    /// Whether this arena can keep values with destructors
+    /// ([`Self::alloc_finalized`]): only a root arena, whose bytes no parent
+    /// reclaims behind its back.
+    pub(crate) fn keeps_finalized(&self) -> bool {
+        self.root
+    }
+
+    /// Moves `value` into this root arena's persistent tail and keeps it
+    /// until the arena resets or drops, which drop it in place before
+    /// reclaiming its bytes; values are dropped last kept first. The value
+    /// lives as long as the arena borrow, so `reset`, taking `&mut self`,
+    /// runs only once nothing refers to it.
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "each call returns a disjoint tail value; reset() takes &mut self"
+    )]
+    pub(crate) fn alloc_finalized<T>(&self, value: T) -> Result<&mut T, ArenaFull> {
+        assert!(
+            self.root,
+            "arena '{}': finalized values need a root arena",
+            self.what
+        );
+        unsafe fn drop_value<T>(value: *mut u8) {
+            // SAFETY: `value` is the `T` `alloc_finalized` wrote, dropped once.
+            unsafe { core::ptr::drop_in_place(value.cast::<T>()) }
+        }
+        let slot = self.alloc_raw_tail(Layout::new::<T>())?.cast::<T>();
+        let header = self
+            .alloc_raw_tail(Layout::new::<Finalizer>())?
+            .cast::<Finalizer>();
+        // SAFETY: both are fresh, aligned, disjoint tail allocations, live
+        // until `run_finalizers` drops the value and `reset` reclaims them.
+        unsafe {
+            slot.write(value);
+            header.write(Finalizer {
+                value: slot.cast::<u8>(),
+                drop_value: drop_value::<T>,
+                previous: self.finalizers.get(),
+            });
+            self.finalizers
+                .set(Some(core::ptr::NonNull::new_unchecked(header)));
+            Ok(&mut *slot)
+        }
+    }
+
+    /// Drops every finalized value, last kept first.
+    fn run_finalizers(&mut self) {
+        let mut next = self.finalizers.take();
+        while let Some(finalizer) = next {
+            // SAFETY: each header and value lies in this arena's tail, which
+            // is reclaimed only after this loop; `&mut self` proves nothing
+            // refers to them, and taking the list drops each once.
+            unsafe {
+                let finalizer = finalizer.as_ptr().read();
+                next = finalizer.previous;
+                (finalizer.drop_value)(finalizer.value);
+            }
         }
     }
 
     /// Rewinds the arena. Requires `&mut self`, so the borrow checker
     /// guarantees no allocation handed out earlier is still alive.
     pub fn reset(&mut self) {
+        self.run_finalizers();
         self.retained_front.set(0);
         self.recycle_front();
         self.tail_offset.set(self.capacity);
@@ -799,6 +885,7 @@ impl Drop for ArenaRegion<'_> {
 
 impl Drop for Arena {
     fn drop(&mut self) {
+        self.run_finalizers();
         let layout =
             Layout::from_size_align(self.capacity, ARENA_ALIGN).expect("validated at construction");
         unsafe { std::alloc::dealloc(self.base, layout) };
@@ -1766,6 +1853,47 @@ mod tests {
             });
             arena.reset();
         }
+    }
+
+    #[test]
+    fn finalized_values_drop_last_first_at_reset_and_drop_only() {
+        struct Ordered<'a>(u8, &'a core::cell::RefCell<Vec<u8>>);
+        impl Drop for Ordered<'_> {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+        let order = core::cell::RefCell::new(Vec::with_capacity(4));
+        let mut budget = Budget::new(1024);
+        let mut arena = Arena::new(&mut budget, "finalized", 1024).unwrap();
+        assert!(arena.keeps_finalized());
+        crate::mem::guard::forbid_alloc(|| {
+            let mark = arena.mark();
+            arena.alloc_finalized(Ordered(1, &order)).unwrap();
+            let second = arena.alloc_finalized(Ordered(2, &order)).unwrap();
+            second.0 = 3;
+            // SAFETY: front rewinds keep finalized values, which are in the
+            // tail; only the unused front scratch is discarded.
+            unsafe { arena.rewind_to(mark) };
+            arena.alloc_slice_with(64, |_| 9u8).unwrap();
+        });
+        assert!(order.borrow().is_empty());
+        arena.reset();
+        assert_eq!(*order.borrow(), [3, 1]);
+        assert_eq!(arena.used(), 0);
+        arena.alloc_finalized(Ordered(4, &order)).unwrap();
+        drop(arena);
+        assert_eq!(*order.borrow(), [3, 1, 4]);
+    }
+
+    #[test]
+    fn finalized_values_need_a_root_arena_and_report_a_full_tail() {
+        let mut budget = Budget::new(1024);
+        let arena = Arena::new(&mut budget, "finalized", 1024).unwrap();
+        assert!(!arena.alloc_persistent_block(256).unwrap().keeps_finalized());
+        assert!(!arena.alloc_front_block(64).unwrap().keeps_finalized());
+        let full = arena.alloc_finalized([0u8; 2048]).unwrap_err();
+        assert_eq!(full.what, "finalized");
     }
 
     #[test]

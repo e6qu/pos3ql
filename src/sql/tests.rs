@@ -125,6 +125,7 @@ mod type_input_binding;
 mod type_input_positions;
 mod unknown_type_schema;
 mod using_join_coercions;
+mod view_column_names;
 mod view_reloptions;
 mod virtual_search_path;
 mod worker_steps;

@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 18 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 17 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -677,12 +677,23 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   checks wait for Execute (`CREATE TABLE t (a numeric(1001))` fails at Parse
   today). `EXPLAIN`'s statement, `CALL`'s arguments and `LIMIT`/`OFFSET`
   literals are analysed at Parse; fixture 1111.
-- [ ] `pg_get_viewdef` of a query holding a `USING` join whose merged
-  column is not one input's column (a `FULL` join's, or a coerced one)
-  renames every other column named as any `USING` column, as ruleutils'
-  `set_using_names` does: PostgreSQL prints `FULL JOIN t3 t3(a, d_1) USING
-  (a)` where pos3ql prints `FULL JOIN t3 USING (a)`, and a reference to the
-  column as `t3.d_1`.
+- [x] `pg_get_viewdef` and `pg_get_ruledef` name columns as ruleutils'
+  `set_using_names`, `set_relation_column_names` and
+  `set_join_column_names` do, in one pass per query level: a `USING`
+  column's name is pushed down to the columns it merges; when an unaliased
+  join merges a column into a new value (`FULL`, or a coerced input), every
+  other column named as any `USING` column of the level, a rule's `OLD`,
+  `NEW` and target included, gets the first free `_N` suffix (`t3 t3(a_1,
+  d)`, `t3.a_1`); an aliased join numbers repeated names (`j(a, d, d_1)`)
+  and pushes a merged column's alias down (`t1 t1(x, d)`); a relation's
+  alias list prints only when it changes a name, a subquery's repeated
+  names are numbered, and a written `WITH` query or target alias prints. A
+  sort key that would read back as another output column is qualified, and
+  a row passed as `record` prints without a cast. An aliased join's own
+  conditions name its hidden members (`(t1 JOIN t3 ON ((t1.a = t3.a)))
+  j(p, q, a, d)`), and `CREATE VIEW`, `CREATE TABLE AS` and `PREPARE`
+  analyse join conditions before the output list, reporting the same
+  error position as running the query. Fixture 1132.
 - [ ] Literal notices of routine calls: `PERFORM h('')` and `IF h('') = 1`
   raise an argument literal's notice unpositioned (twice for `PERFORM`)
   where PostgreSQL positions it once in the statement's query; a SQL function body's

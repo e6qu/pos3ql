@@ -9876,6 +9876,7 @@ fn write_statistics_keys<const N: usize>(
                 sublinks: None,
                 references: None,
                 folded: false,
+                order_targets: None,
                 bare: None,
             },
             source.as_str(),
@@ -9999,6 +10000,7 @@ fn deparsed_statistics_expression<'a>(
             sublinks: None,
             references: None,
             folded: false,
+            order_targets: None,
             bare: None,
         },
         expression,
@@ -13820,6 +13822,7 @@ fn write_sql_body(
         sublinks: None,
         references: None,
         folded: false,
+        order_targets: None,
         bare: None,
     };
     let dependencies = storage.snapshot_routine_dependencies_for(slot, txid, arena)?;
@@ -14517,6 +14520,7 @@ pub fn trigger_def_text<'a>(
                         sublinks: None,
                         references: None,
                         folded: false,
+                        order_targets: None,
                         bare: None,
                     },
                     when.as_str(),
@@ -14663,6 +14667,7 @@ fn write_routine_arguments(
                 sublinks: None,
                 references: None,
                 folded: false,
+                order_targets: None,
                 bare: None,
             };
             let deparsed = match storage
@@ -17236,6 +17241,7 @@ pub fn constraint_def_text<'a>(
                 sublinks: None,
                 references: None,
                 folded: false,
+                order_targets: None,
                 bare: None,
             };
             match bound_table_expression_display(
@@ -17310,6 +17316,7 @@ pub fn constraint_def_text<'a>(
                 sublinks: None,
                 references: None,
                 folded: false,
+                order_targets: None,
                 bare: None,
                 arena,
                 dependencies: None,
@@ -17419,6 +17426,7 @@ pub fn constraint_def_text<'a>(
                         sublinks: None,
                         references: None,
                         folded: false,
+                        order_targets: None,
                         bare: None,
                     },
                     expression,
@@ -18943,6 +18951,7 @@ pub fn index_def_text<'a>(
                     sublinks: None,
                     references: None,
                     folded: false,
+                    order_targets: None,
                     bare: None,
                 },
                 bound,
@@ -19118,6 +19127,7 @@ pub(crate) fn index_expression_display<'a>(
             sublinks: None,
             references: None,
             folded: false,
+            order_targets: None,
             bare: None,
         },
         expression,
@@ -26063,6 +26073,7 @@ fn pg_attrdef<'a>(
                         sublinks: None,
                         references: None,
                         folded: false,
+                        order_targets: None,
                         bare: None,
                         arena,
                         dependencies: None,

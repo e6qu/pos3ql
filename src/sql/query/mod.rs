@@ -10321,9 +10321,6 @@ pub(crate) fn analyse_select<'a>(
         }
     }
     let scope = QueryScope::resolve_schema(storage, from, txid, arena, outer)?;
-    check_select_types(select, &scope, storage, txid, arena, outer)?;
-    // Unknown literals convert during analysis, before constants fold.
-    check_key_types(select, &scope, arena, storage, txid)?;
     let schema = ScopeSchema(&scope);
     let row = Chained {
         inner: &schema,
@@ -10336,6 +10333,7 @@ pub(crate) fn analyse_select<'a>(
         txid,
         arena,
     };
+    // `transformFromClause` analyses join conditions before the output list.
     for join in from.joins {
         if let Some(condition) = join.on {
             if outer.is_none() {
@@ -10344,6 +10342,9 @@ pub(crate) fn analyse_select<'a>(
             analyse_sublinks(condition, storage, txid, arena, &row)?;
         }
     }
+    check_select_types(select, &scope, storage, txid, arena, outer)?;
+    // Unknown literals convert during analysis, before constants fold.
+    check_key_types(select, &scope, arena, storage, txid)?;
     for expression in level_expressions(select) {
         analyse_sublinks(expression, storage, txid, arena, &row)?;
     }
@@ -12115,6 +12116,18 @@ where
     match &sel.from {
         Some(from) => {
             let scope = QueryScope::resolve_schema(storage, from, txid, arena, None)?;
+            // `transformFromClause` analyses join conditions before the
+            // output list.
+            let catalog = CatalogScopeCols {
+                scope: &scope,
+                outer: None,
+                storage,
+                txid,
+                arena,
+            };
+            for condition in from.joins.iter().filter_map(|join| join.on) {
+                super::exec::infer_type_res(condition, &catalog)?;
+            }
             validate_static_grouping(sel, &scope, None, storage, txid, arena)?;
             describe_select_items(
                 sel.items,

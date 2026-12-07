@@ -1993,6 +1993,7 @@ fn join_quals<'a>(
         sublinks: Some(&registered_sublink),
         references: None,
         folded: true,
+        order_targets: None,
         bare: None,
     };
     quals.hash_cond = deparse_qual(&context, &hash_conds[..hash_count], arena)?;
@@ -2124,6 +2125,7 @@ fn outer_hash_quals<'a>(
         joined,
         pretty: false,
         qualify: true,
+        order_targets: None,
         bare: None,
         domain_value: None,
         sublinks: Some(&registered_sublink),
@@ -2181,6 +2183,7 @@ fn one_time_filter(
         joined: &[],
         pretty: false,
         qualify: false,
+        order_targets: None,
         bare: None,
         domain_value: None,
         sublinks: Some(&registered_sublink),
@@ -2238,6 +2241,7 @@ fn scan_filters<'a>(
                     // A `Subquery Scan` qualifies its filter's columns, as
                     // `VERBOSE` does every scan's (`show_scan_qual`).
                     qualify: verbose || relation.subquery.is_some(),
+                    order_targets: None,
                     bare: None,
                     domain_value: None,
                     sublinks: Some(&registered_sublink),
@@ -2267,6 +2271,7 @@ fn scan_filters<'a>(
                 joined,
                 pretty: false,
                 qualify: true,
+                order_targets: None,
                 bare: Some(exposed),
                 domain_value: None,
                 sublinks: Some(&registered_sublink),
@@ -2277,6 +2282,7 @@ fn scan_filters<'a>(
             };
             filters[index] = deparse_qual(&context, all, arena)?;
             let context = crate::sql::catalog::deparse::Context {
+                order_targets: None,
                 bare: None,
                 ..context
             };
@@ -2519,6 +2525,7 @@ fn outer_join_quals<'a>(
         joined,
         pretty: false,
         qualify: true,
+        order_targets: None,
         bare: None,
         domain_value: None,
         sublinks: Some(&registered_sublink),
@@ -2567,6 +2574,7 @@ fn joined_index_conditions<'a>(
         joined,
         pretty: false,
         qualify: true,
+        order_targets: None,
         bare: None,
         domain_value: None,
         sublinks: Some(&registered_sublink),
@@ -2637,6 +2645,7 @@ fn having_filter<'a>(
         sublinks: Some(&registered_sublink),
         references: None,
         folded: true,
+        order_targets: None,
         bare: None,
     };
     let mut conjuncts = [&Expr::Null; MAX_CONJUNCTS];
@@ -2736,6 +2745,7 @@ fn derived_relation_filter<'a>(
         sublinks: Some(&registered_sublink),
         references: None,
         folded: true,
+        order_targets: None,
         bare: None,
     };
     deparse_qual(&context, &conjuncts[..count], arena)
@@ -2992,6 +3002,7 @@ fn single_relation_quals<'a>(
         folded: true,
         // Its own columns print bare, a pulled-up subquery's relation
         // under its hidden name included.
+        order_targets: None,
         bare: (outer_count != 0 && !verbose)
             .then_some(crate::sql::catalog::deparse::printed_name(exposed)),
     };
@@ -3849,6 +3860,7 @@ fn index_condition<'a>(
     let mut count = 0;
     if let Some(chosen) = index.chosen_parts() {
         let context = crate::sql::catalog::deparse::Context {
+            order_targets: None,
             bare: (!verbose).then_some(crate::sql::catalog::deparse::printed_name(exposed)),
             ..*context
         };
@@ -3893,6 +3905,7 @@ fn index_condition<'a>(
     }
     // `VERBOSE` qualifies the indexed column too.
     let context = crate::sql::catalog::deparse::Context {
+        order_targets: None,
         bare: (!verbose).then_some(exposed),
         ..*context
     };
@@ -9681,6 +9694,7 @@ fn function_call(
         joined,
         pretty: false,
         qualify: true,
+        order_targets: None,
         bare: None,
         domain_value: None,
         sublinks: Some(&registered_sublink),
@@ -10029,6 +10043,7 @@ fn window_definition(
             joined: &[],
             pretty: false,
             qualify: false,
+            order_targets: None,
             bare: None,
             domain_value: None,
             sublinks: Some(&registered_sublink),
@@ -10941,6 +10956,7 @@ fn plan_keys_unscanned(
             joined,
             pretty: false,
             qualify: verbose || relations > 1 || shares_range_table(statement),
+            order_targets: None,
             bare: None,
             domain_value: None,
             sublinks: Some(&registered_sublink),
@@ -12459,6 +12475,7 @@ fn conflict_resolution(
                 joined: &joined,
                 pretty: false,
                 qualify: true,
+                order_targets: None,
                 bare: None,
                 domain_value: None,
                 sublinks: None,
@@ -13090,6 +13107,7 @@ fn plan_write<'a>(
                 joined,
                 pretty: false,
                 qualify: true,
+                order_targets: None,
                 bare: None,
                 domain_value: None,
                 sublinks: Some(&registered_sublink),
@@ -13818,6 +13836,7 @@ fn plan_joined_write<'a, 'e>(
         joined,
         pretty: false,
         qualify: true,
+        order_targets: None,
         bare: None,
         domain_value: None,
         sublinks: Some(&registered_sublink),
@@ -14301,6 +14320,7 @@ fn plan_merge<'a, 'e>(
         joined,
         pretty: false,
         qualify: true,
+        order_targets: None,
         bare: None,
         domain_value: None,
         sublinks: Some(&registered_sublink),

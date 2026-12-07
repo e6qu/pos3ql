@@ -712,7 +712,11 @@ those workflows, not every library feature.
   qualification for views over tables, other views, subqueries, functions,
   joins, set operations, `WITH` queries, `LATERAL` items and `VALUES` lists,
   naming a table read again in a nested query `t_1` and printing the current
-  names of renamed tables, functions, types and enum values; a shape the
+  names of renamed tables, functions, types and enum values. Columns are
+  named as PostgreSQL names them: next to a `FULL JOIN ... USING (a)`,
+  another table's column `a` prints as `t3.a_1` with the alias list `t3
+  t3(a_1, d)`, and an aliased join's repeated names print as `j(a, d,
+  d_1)`; a shape the
   deparser does not cover fails with `0A000` (`deparsing the query of view
   "v" is not supported`). A system view prints PostgreSQL 18.6's own plain
   and pretty text; its pretty text with a wrap column other than 0 or 1

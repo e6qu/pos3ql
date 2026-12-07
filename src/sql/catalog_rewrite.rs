@@ -710,6 +710,7 @@ pub(super) fn rule_definition<'a>(
                     sublinks: None,
                     references: None,
                     folded: false,
+                    order_targets: None,
                     bare: None,
                 },
                 source,

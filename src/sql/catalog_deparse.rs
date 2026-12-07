@@ -124,6 +124,11 @@ pub(crate) struct Context<'s> {
     /// The FROM item whose columns print unqualified while others are
     /// qualified, as PostgreSQL prints a scan's own conditions.
     pub bare: Option<&'s str>,
+    /// A query's output columns by name and value, which a sort key that
+    /// is a column printed under one of those names would be read back as
+    /// (`get_rule_sortgroupclause` and `varInOrderBy`); `None` outside a
+    /// query's sort keys.
+    pub order_targets: Option<&'s [(&'s str, &'s Expr<'s>)]>,
     /// The base type OID of the domain whose constraint is printed, which
     /// `VALUE` has.
     pub domain_value: Option<i32>,
@@ -176,6 +181,29 @@ pub(crate) struct Joined<'s> {
     pub hides: u64,
     /// A `WITH` query a FROM item of this level or an inner one can name.
     pub cte: bool,
+    /// The names its query level gives its columns.
+    pub column_names: ColumnNames<'s>,
+}
+
+/// The names ruleutils' column passes (`set_using_names`,
+/// `set_relation_column_names`, `set_join_column_names`) give a FROM item's
+/// columns: references print these, which differ from the names references
+/// are resolved by where a `USING` join's merged column needs a name of
+/// its own, or where an item's names repeat.
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnNames<'s> {
+    /// Each column's printed name; `None` prints the columns' own names.
+    pub printed: Option<&'s [&'s str]>,
+    /// Whether the item prints its column alias list (`printaliases`).
+    pub listed: bool,
+}
+
+impl ColumnNames<'_> {
+    /// Columns printed under their own names, without an alias list.
+    pub(crate) const OWN: Self = Self {
+        printed: None,
+        listed: false,
+    };
 }
 
 /// The columns of a FROM item.
@@ -247,6 +275,15 @@ impl<'s> Joined<'s> {
             row_type: None,
             hides: 0,
             cte: false,
+            column_names: ColumnNames::OWN,
+        }
+    }
+
+    /// The name a reference to the column at `index` prints.
+    pub(crate) fn printed_column(&self, index: usize) -> &'s str {
+        match self.column_names.printed {
+            Some(names) => names[index],
+            None => self.columns.name(index),
         }
     }
 
@@ -270,6 +307,7 @@ impl<'s> Joined<'s> {
             row_type: None,
             hides: 0,
             cte: false,
+            column_names: ColumnNames::OWN,
         }
     }
 
@@ -285,6 +323,8 @@ impl<'s> Joined<'s> {
 /// A whole-row reference's item.
 #[derive(Clone, Copy)]
 struct RowSource<'j> {
+    /// The name references qualify the item's columns with.
+    name: &'j str,
     printed: &'j str,
     columns: Columns<'j>,
     row_type: Option<i32>,
@@ -500,6 +540,7 @@ pub(crate) fn column_constant<'a>(
         joined: &[],
         pretty: false,
         qualify: false,
+        order_targets: None,
         bare: None,
         domain_value: None,
         folded: false,
@@ -779,6 +820,47 @@ impl Context<'_> {
         found.map(|joined| (joined, type_oid))
     }
 
+    /// A sort key that is a column, qualified when it is printed unqualified
+    /// under the name of an output column of another value, which the key
+    /// would be read back as (`get_variable` under `varInOrderBy`).
+    fn sort_column(&self, expression: &Expr<'_>, output: &mut Output<'_>) -> Result<(), SqlError> {
+        if let (Some(targets), Expr::Column { qualifier, name }) = (self.order_targets, expression)
+            && !self.qualifies()
+            && let Some((source, column)) = self.joined_source(*qualifier, name)
+            && source.columns.merged(column).is_none()
+            && !source.printed.is_empty()
+        {
+            let printed = source.printed_column(column);
+            let other = targets.iter().any(|(target_name, target)| {
+                *target_name == printed
+                    && !matches!(target, Expr::Column { qualifier, name }
+                    if self.joined_source(*qualifier, name).is_some_and(|(found, at)| {
+                        core::ptr::eq(found, source) && at == column
+                    }))
+            });
+            if other {
+                let mut identifier = crate::util::StackStr::<260>::new();
+                write_identifier(&mut identifier, source.printed);
+                let _ = identifier.write_char('.');
+                write_identifier(&mut identifier, printed);
+                return output.push(identifier.as_str());
+            }
+        }
+        self.write(expression, None, output)
+    }
+
+    /// The name a column reference prints (`get_variable`'s column name):
+    /// a merged `USING` column's or a FROM item column's assigned name.
+    fn printed_column<'n>(&'n self, qualifier: Option<&str>, name: &'n str) -> &'n str {
+        match self.joined_source(qualifier, name) {
+            Some((source, column)) => match source.columns.merged(column) {
+                Some((_, merged)) => merged,
+                None => source.printed_column(column),
+            },
+            None => name,
+        }
+    }
+
     fn joined_source(&self, qualifier: Option<&str>, name: &str) -> Option<(&Joined<'_>, usize)> {
         let deepest = self.joined.iter().map(|joined| joined.level).max()?;
         for level in 0..=deepest {
@@ -842,6 +924,7 @@ impl Context<'_> {
             let table = self.table?;
             return (name == table.table_name() && !(bare && table.column_index(name).is_some()))
                 .then(|| RowSource {
+                    name: table.table_name(),
                     printed: table.table_name(),
                     columns: Columns::Table(table),
                     row_type: self.row_type(table),
@@ -861,6 +944,7 @@ impl Context<'_> {
                         && joined.name == name
                 })
                 .map(|joined| RowSource {
+                    name: joined.name,
                     printed: joined.printed,
                     columns: joined.columns,
                     row_type: joined
@@ -1385,7 +1469,8 @@ impl Context<'_> {
             return self.literal(expression, expected.unwrap_or(oid::TEXT), output);
         }
         match (self.type_of(expression)?, expected) {
-            (Some(natural), Some(expected)) if natural != expected => {
+            // A row passed as a `record` is not coerced (`coerce_type`).
+            (Some(natural), Some(expected)) if natural != expected && expected != oid::RECORD => {
                 self.wrapped(expression, None, Parent::Cast, true, output)?;
                 output.push("::")?;
                 self.type_name(expected, output)
@@ -1643,9 +1728,19 @@ impl Context<'_> {
                         }
                         first = false;
                         let row = expansion.expect("counted expansion");
-                        let mut identifier = crate::util::StackStr::<260>::new();
-                        write_identifier(&mut identifier, row.columns.name(column));
-                        output.push(identifier.as_str())?;
+                        if self.joined.is_empty() {
+                            push_identifier(output, row.columns.name(column))?;
+                            continue;
+                        }
+                        // Each column is a reference to the FROM item's column.
+                        self.write(
+                            &Expr::Column {
+                                qualifier: Some(row.name),
+                                name: row.columns.name(column),
+                            },
+                            None,
+                            output,
+                        )?;
                     }
                     if expansion.is_none() {
                         if !first {
@@ -1692,7 +1787,10 @@ impl Context<'_> {
                                 let _ = identifier.write_char('.');
                             }
                         }
-                        write_identifier(&mut identifier, name);
+                        write_identifier(
+                            &mut identifier,
+                            source.map_or(name, |(source, column)| source.printed_column(column)),
+                        );
                     }
                 }
                 output.push(identifier.as_str())
@@ -3231,6 +3329,9 @@ pub(crate) fn rule_action_definition<'a>(
         },
         None => &rows[..count],
     };
+    // A target whose columns the FROM items' `USING` names renamed prints
+    // its name as an alias (`get_rte_alias`), though not its columns.
+    let target_listed = target.is_some() && joined[joined.len() - count + 2].column_names.listed;
     let context = Context {
         storage,
         txid,
@@ -3245,6 +3346,7 @@ pub(crate) fn rule_action_definition<'a>(
         sublinks: None,
         references: None,
         folded: false,
+        order_targets: None,
         bare: None,
     };
     // The target's relation, then its alias after `separator`.
@@ -3257,7 +3359,9 @@ pub(crate) fn rule_action_definition<'a>(
             let _ = relation.write_char('.');
         }
         write_identifier(&mut relation, table.name.as_str());
-        if let Some(alias) = exposed.filter(|alias| *alias != table.name.as_str()) {
+        // A written alias prints even when it repeats the name.
+        let alias = exposed.unwrap_or(table.name.as_str());
+        if exposed.is_some() || target_listed {
             let _ = relation.write_str(separator);
             write_identifier(&mut relation, alias);
         }
@@ -3525,12 +3629,18 @@ fn write_targets(
         let natural = context.type_of(expression)?;
         context.write(expression, natural, output)?;
         match (expression, alias) {
-            (Expr::Column { name, .. }, Some(alias)) if *name == alias => {}
+            // A column printed under another name than its output column's.
+            (Expr::Column { qualifier, name }, alias) => {
+                let output_name = alias.unwrap_or(name);
+                if context.printed_column(*qualifier, name) != output_name {
+                    output.push(" AS ")?;
+                    push_identifier(output, output_name)?;
+                }
+            }
             (_, Some(alias)) => {
                 output.push(" AS ")?;
                 push_identifier(output, alias)?;
             }
-            (Expr::Column { .. }, None) => {}
             (_, None) => {
                 output.push(" AS ")?;
                 push_identifier(output, crate::sql::exec::derived_name(expression))?;

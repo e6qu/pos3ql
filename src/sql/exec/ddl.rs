@@ -1238,6 +1238,7 @@ pub(crate) fn same_check_expression(
             joined: &[],
             pretty: false,
             qualify: false,
+            order_targets: None,
             bare: None,
             domain_value: None,
             folded: false,

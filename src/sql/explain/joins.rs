@@ -1187,6 +1187,7 @@ impl Writer<'_, '_, '_, '_> {
             sublinks: None,
             references: None,
             folded: true,
+            order_targets: None,
             bare: None,
         };
         if qual {

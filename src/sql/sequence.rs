@@ -1543,15 +1543,76 @@ pub(crate) fn statement_effect<'a>(
     })
 }
 
+/// Resolves a `nextval('name')` argument to a live sequence slot. The name
+/// may be schema-qualified (`schema.seq`); resolution otherwise walks the
+/// search path, exactly as relation resolution does.
+fn resolve_sequence(
+    storage: &Storage,
+    txid: u32,
+    name: SequenceReference<'_>,
+) -> Result<usize, SqlError> {
+    let reference = match name {
+        SequenceReference::Name(name) => crate::sql::identifiers::ObjectReference::parse(name)?,
+        SequenceReference::Oid(oid) => crate::sql::identifiers::ObjectReference::Oid(oid),
+    };
+    let slot = match reference {
+        crate::sql::identifiers::ObjectReference::Oid(oid) => {
+            let slot = (0..storage.sequence_count()).find(|slot| {
+                storage.sequence_slot_visible_to(*slot, txid)
+                    && crate::sql::catalog::sequence_oid(storage, *slot) as u32 == oid
+            });
+            if let Some(slot) = slot {
+                return Ok(slot);
+            }
+            if crate::sql::catalog::relation_oid_visibility(storage, txid, oid as i32).is_some() {
+                return Err(sql_err!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "object {} is not a sequence",
+                    oid
+                ));
+            }
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "could not open relation with OID {}",
+                oid
+            ));
+        }
+        crate::sql::identifiers::ObjectReference::Name(parsed) => {
+            parsed.require_database(storage.current_database_name(txid))?;
+            let qualifier = parsed.schema.as_ref().map(crate::storage::SqlName::as_str);
+            if let Some(schema) = qualifier
+                && storage.find_schema_visible(schema, txid).is_some()
+            {
+                storage.require_schema_usage(schema, txid)?;
+            }
+            let base = parsed.name.as_str();
+            let slot = storage.sequence_on_path(qualifier, base, txid);
+            if slot.is_none() && storage.resolve_relation(qualifier, base, txid).is_some() {
+                return Err(sql_err!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"{}\" is not a sequence",
+                    base
+                ));
+            }
+            slot
+        }
+    };
+    if let Some(slot) = slot {
+        storage.require_schema_usage(storage.sequence_for(slot, txid).schema.as_str(), txid)?;
+        return Ok(slot);
+    }
+    Err(sql_err!(
+        sqlstate::UNDEFINED_TABLE,
+        "relation \"{}\" does not exist",
+        name
+    ))
+}
+
 #[derive(Clone, Copy)]
 pub struct SeqEval<'a> {
     storage: &'a Storage,
     session: &'a SeqSession,
     txid: u32,
-    /// A "dry" evaluator resolves names (so errors match) but never advances a
-    /// generator or touches session state. Write validation uses it before
-    /// executing changes; query materialization evaluates live values once.
-    dry: bool,
 }
 
 impl<'a> SeqEval<'a> {
@@ -1560,93 +1621,12 @@ impl<'a> SeqEval<'a> {
             storage,
             session,
             txid,
-            dry: false,
         }
     }
 
-    pub fn dry(storage: &'a Storage, session: &'a SeqSession, txid: u32) -> Self {
-        SeqEval {
-            storage,
-            session,
-            txid,
-            dry: true,
-        }
-    }
-
-    /// Resolves a `nextval('name')` argument to a live sequence slot. The name
-    /// may be schema-qualified (`schema.seq`); resolution otherwise walks the
-    /// search path, exactly as relation resolution does.
     fn resolve(&self, name: SequenceReference<'_>) -> Result<usize, SqlError> {
-        let reference = match name {
-            SequenceReference::Name(name) => crate::sql::identifiers::ObjectReference::parse(name)?,
-            SequenceReference::Oid(oid) => crate::sql::identifiers::ObjectReference::Oid(oid),
-        };
-        let slot = match reference {
-            crate::sql::identifiers::ObjectReference::Oid(oid) => {
-                let slot = (0..self.storage.sequence_count()).find(|slot| {
-                    self.storage.sequence_slot_visible_to(*slot, self.txid)
-                        && crate::sql::catalog::sequence_oid(self.storage, *slot) as u32 == oid
-                });
-                if let Some(slot) = slot {
-                    return Ok(slot);
-                }
-                if crate::sql::catalog::relation_oid_visibility(self.storage, self.txid, oid as i32)
-                    .is_some()
-                {
-                    return Err(sql_err!(
-                        sqlstate::WRONG_OBJECT_TYPE,
-                        "object {} is not a sequence",
-                        oid
-                    ));
-                }
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "could not open relation with OID {}",
-                    oid
-                ));
-            }
-            crate::sql::identifiers::ObjectReference::Name(parsed) => {
-                parsed.require_database(self.storage.current_database_name(self.txid))?;
-                let qualifier = parsed.schema.as_ref().map(crate::storage::SqlName::as_str);
-                if let Some(schema) = qualifier
-                    && self
-                        .storage
-                        .find_schema_visible(schema, self.txid)
-                        .is_some()
-                {
-                    self.storage.require_schema_usage(schema, self.txid)?;
-                }
-                let base = parsed.name.as_str();
-                let slot = self.storage.sequence_on_path(qualifier, base, self.txid);
-                if slot.is_none()
-                    && self
-                        .storage
-                        .resolve_relation(qualifier, base, self.txid)
-                        .is_some()
-                {
-                    return Err(sql_err!(
-                        sqlstate::WRONG_OBJECT_TYPE,
-                        "\"{}\" is not a sequence",
-                        base
-                    ));
-                }
-                slot
-            }
-        };
-        if let Some(slot) = slot {
-            self.storage.require_schema_usage(
-                self.storage.sequence_for(slot, self.txid).schema.as_str(),
-                self.txid,
-            )?;
-            return Ok(slot);
-        }
-        Err(sql_err!(
-            sqlstate::UNDEFINED_TABLE,
-            "relation \"{}\" does not exist",
-            name
-        ))
+        resolve_sequence(self.storage, self.txid, name)
     }
-
     fn require_any(
         &self,
         slot: usize,
@@ -1713,16 +1693,9 @@ pub(crate) fn next_cached(
 }
 
 impl SequenceAccess for SeqEval<'_> {
-    fn has_effects(&self) -> bool {
-        !self.dry
-    }
-
     fn nextval(&self, name: SequenceReference<'_>) -> Result<i64, SqlError> {
         let slot = self.resolve(name)?;
         self.require_any(slot, PrivilegeSet::USAGE, Some(PrivilegeSet::UPDATE))?;
-        if self.dry {
-            return Ok(self.storage.sequence_value_for(slot, self.txid).0);
-        }
         next_cached(self.storage, self.session, slot, self.txid)
     }
 
@@ -1782,11 +1755,6 @@ impl SequenceAccess for SeqEval<'_> {
         let slot = self.resolve(name)?;
         self.require_any(slot, PrivilegeSet::UPDATE, None)?;
         let (source, seq) = self.storage.select_sequence_for_replay(slot, self.txid)?;
-        if self.dry {
-            // Validate the range without moving the generator.
-            self.storage.check_sequence_value(slot, self.txid, value)?;
-            return Ok(value);
-        }
         let result = statement_call(
             self.session,
             SequenceCall {
@@ -1805,6 +1773,58 @@ impl SequenceAccess for SeqEval<'_> {
         self.session
             .record_setval(slot, seq.created_at, value, is_called);
         Ok(result)
+    }
+}
+
+/// The sequence functions of an index key pos3ql computes again where
+/// PostgreSQL formed it once, or not at all (a later pass of a rebuild, a
+/// binding's maintenance, recovery). Each reads its sequence's state and
+/// changes nothing, so the computation has no effect a client could see.
+#[derive(Clone, Copy)]
+pub(crate) struct RecomputedKeySequences<'a> {
+    storage: &'a Storage,
+    txid: u32,
+}
+
+impl<'a> RecomputedKeySequences<'a> {
+    pub(crate) fn new(storage: &'a Storage, txid: u32) -> Self {
+        Self { storage, txid }
+    }
+
+    fn last_value(&self, name: SequenceReference<'_>) -> Result<i64, SqlError> {
+        let slot = resolve_sequence(self.storage, self.txid, name)?;
+        Ok(self.storage.sequence_value_for(slot, self.txid).0)
+    }
+}
+
+impl SequenceAccess for RecomputedKeySequences<'_> {
+    fn has_effects(&self) -> bool {
+        false
+    }
+
+    fn nextval(&self, name: SequenceReference<'_>) -> Result<i64, SqlError> {
+        self.last_value(name)
+    }
+
+    fn currval(&self, name: SequenceReference<'_>) -> Result<i64, SqlError> {
+        self.last_value(name)
+    }
+
+    fn lastval(&self) -> Result<i64, SqlError> {
+        Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "index keys cannot call lastval"
+        ))
+    }
+
+    fn setval(
+        &self,
+        name: SequenceReference<'_>,
+        value: i64,
+        _is_called: bool,
+    ) -> Result<i64, SqlError> {
+        resolve_sequence(self.storage, self.txid, name)?;
+        Ok(value)
     }
 }
 

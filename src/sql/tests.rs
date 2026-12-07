@@ -1556,6 +1556,151 @@ fn alter_without_rewrite_keeps_index_keys_through_recovery() {
     }
 }
 
+/// The columns each row a prepared transaction rewrote (and did not insert)
+/// changes, by name, sorted.
+fn prepared_changed_columns(engine: &Engine, gid: &str) -> Vec<Vec<usize>> {
+    let gid = ast::PreparedTransactionId::parse(gid).unwrap();
+    let prepared = engine.test_prepared_transactions();
+    let slot = prepared.find(gid).unwrap();
+    let mut changed = prepared
+        .slot(slot)
+        .transaction
+        .touched()
+        .iter()
+        .filter_map(|&(table, rowid, _)| {
+            let change = engine
+                .storage
+                .row_state(table as usize, rowid)
+                .unwrap()
+                .unwrap()
+                .pending_last()
+                .unwrap();
+            (!change.changes_existence).then(|| change.changed_columns.iter().collect())
+        })
+        .collect::<Vec<Vec<usize>>>();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
+#[test]
+fn prepared_alter_keeps_index_keys_and_key_calls_through_restart() {
+    for cold in [false, true] {
+        for mode in [
+            crate::config::TransactionMode::Mvcc,
+            crate::config::TransactionMode::Locking,
+        ] {
+            let name = format!("prepared-kept-index-keys-{cold}-{mode:?}");
+            let mut config = test_config(&name);
+            config.transaction_mode = mode;
+            config.max_ddl_per_transaction = 32;
+            config.max_catalog_versions_per_object = 8;
+            config.max_prepared_transactions = 2;
+            config.object_store_on = cold;
+            config.object_store_sim = cold;
+            config.wal_upload = cold;
+            config.wal_upload_sync = cold;
+            config.object_store_bucket = format!("{name}-{}", std::process::id());
+            if cold {
+                crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+            }
+            let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
+            let mut engine = Engine::new(&config, &mut budget).unwrap();
+            let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+            // A key function that calls nextval() shows each computation of
+            // its keys. The transaction forms the keys of the row it inserts
+            // and of the row it updates; its ALTER, which PostgreSQL does not
+            // rewrite, forms none.
+            session.success_script(
+                &mut engine,
+                "CREATE SEQUENCE key_calls; \
+                 CREATE FUNCTION counted_key(v int) RETURNS int LANGUAGE sql IMMUTABLE \
+                   AS $$ SELECT v + 0 * nextval('public.key_calls')::int $$; \
+                 CREATE TABLE prepared_keys (a int, b int, z int); \
+                 INSERT INTO prepared_keys VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3); \
+                 CREATE UNIQUE INDEX prepared_keys_a ON prepared_keys (counted_key(a)); \
+                 CREATE INDEX prepared_keys_b ON prepared_keys (b); \
+                 SELECT setval('key_calls', 100); \
+                 BEGIN; \
+                 INSERT INTO prepared_keys VALUES (4, 40, 4); \
+                 UPDATE prepared_keys SET b = 25 WHERE a = 2; \
+                 ALTER TABLE prepared_keys ADD COLUMN c int DEFAULT 5, DROP COLUMN z",
+                false,
+            );
+            let table = engine
+                .storage
+                .find_table("public", "prepared_keys")
+                .unwrap();
+            // The rewrite keeps a and b; the update changed b.
+            let mut kept_values = crate::storage::ColumnSet::EMPTY;
+            kept_values.insert(0);
+            kept_values.insert(1);
+            let kept = Some(crate::storage::RowRewrite::Rewritten { kept_values });
+            assert_eq!(engine.storage.pending_row_rewrite(table), kept);
+            session.success(&mut engine, "PREPARE TRANSACTION 'kept-keys'", false);
+            assert_eq!(
+                prepared_changed_columns(&engine, "kept-keys"),
+                [vec![1, 2], vec![2]]
+            );
+            let calls = |session: &mut ConfiguredTransactionSession, engine: &mut Engine| {
+                data_rows(&session.success(engine, "SELECT last_value FROM key_calls", false))
+            };
+            assert_eq!(calls(&mut session, &mut engine), ["102"]);
+            engine.commit_wal().unwrap();
+            if cold {
+                assert!(engine.checkpoint().unwrap());
+            }
+            drop(session);
+            drop(engine);
+            if cold {
+                std::fs::remove_dir_all(&config.data_dir).unwrap();
+            }
+            // Recovery computes the keys again without effect, and replays
+            // the rewrite with the columns whose values it kept.
+            let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
+            let mut engine = Engine::new(&config, &mut budget).unwrap();
+            let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+            let table = engine
+                .storage
+                .find_table("public", "prepared_keys")
+                .unwrap();
+            assert_eq!(engine.storage.pending_row_rewrite(table), kept);
+            assert_eq!(
+                prepared_changed_columns(&engine, "kept-keys"),
+                [vec![1, 2], vec![2]]
+            );
+            assert_eq!(calls(&mut session, &mut engine), ["102"]);
+            session.success(&mut engine, "COMMIT PREPARED 'kept-keys'", false);
+            assert_eq!(calls(&mut session, &mut engine), ["102"]);
+            assert_eq!(
+                data_rows(&session.success(
+                    &mut engine,
+                    "SET enable_seqscan = off; \
+                     SELECT a, b, c FROM prepared_keys WHERE b = 25; \
+                     SELECT a FROM prepared_keys WHERE b = 20; \
+                     RESET enable_seqscan; \
+                     SELECT a, b, c FROM prepared_keys ORDER BY a",
+                    false
+                )),
+                ["2|25|5", "1|10|5", "2|25|5", "3|30|5", "4|40|5"]
+            );
+            assert_eq!(
+                error_sqlstates(&session.execute(
+                    &mut engine,
+                    "INSERT INTO prepared_keys (a, b) VALUES (4, 99)",
+                    false
+                )),
+                ["23505"]
+            );
+            drop(session);
+            drop(engine);
+            if cold {
+                crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+            }
+        }
+    }
+}
+
 #[test]
 fn numeric_object_privileges_match_postgresql_before_lookup() {
     for mode in [

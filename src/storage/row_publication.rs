@@ -103,6 +103,10 @@ enum ChangeFootprint {
     /// values the rewrite kept, and those the row's earlier pending version
     /// changed.
     Rewrite,
+    /// A prepared transaction's final image of the row, replayed from its
+    /// journal: the columns whose values its definitions' rewrites did not
+    /// keep, and the kept ones whose values differ from the committed row's.
+    Replayed,
 }
 
 enum PendingPublication {
@@ -153,6 +157,27 @@ impl Storage {
             false,
             false,
             ChangeFootprint::Rewrite,
+        )
+    }
+
+    /// Writes a prepared transaction's final image of the row, replayed from
+    /// its journal. Its bindings keep the row's entries for the columns whose
+    /// values the transaction kept.
+    pub(crate) fn write_replayed_image(
+        &self,
+        target: TableDefinitionTarget,
+        rowid: u64,
+        cid: u32,
+        image: super::row_heap::HeapRowRead,
+    ) -> Result<PendingWriteUndo, SqlError> {
+        self.write_pending_image_inner(
+            target,
+            rowid,
+            cid,
+            Some(image),
+            false,
+            false,
+            ChangeFootprint::Replayed,
         )
     }
 
@@ -382,7 +407,7 @@ impl Storage {
         };
         let rewrite = match footprint {
             ChangeFootprint::Rewrite => Some(self.pending_rewrite(target)?),
-            ChangeFootprint::Compared => None,
+            ChangeFootprint::Compared | ChangeFootprint::Replayed => None,
         };
         let rewritten =
             rewrite
@@ -438,6 +463,30 @@ impl Storage {
                 .and_then(|state| state.pending_last())
                 .filter(|pending| pending.txid == txid);
             rewrite_change_footprint(columns, *kept_values, transition, prior)
+        } else if footprint == ChangeFootprint::Replayed
+            && committed.is_some()
+            && let Some(input) = image
+        {
+            let committed_image = match resident {
+                Some(state) => self.committed_row_home(table, rowid, state)?,
+                None => match spilled {
+                    Some(source) => source.visible_at(u64::MAX)?.map(VisibleRowHome::spilled),
+                    None => None,
+                },
+            }
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "replayed update has no retained row source"
+                )
+            })?;
+            self.replayed_change_footprint(
+                target,
+                rowid,
+                committed_image,
+                input,
+                &schema[..columns],
+            )?
         } else if track_statistics
             && target.pending_revision == 0
             && committed.is_some()
@@ -756,6 +805,62 @@ impl Storage {
     #[cfg(test)]
     pub(super) fn evict_redundant_rows(rows: &mut RowEntries) {
         rows.retain(|_, state| !Self::redundant_spilled_row_state(state));
+    }
+}
+
+impl Storage {
+    /// The columns of `pending`, a transaction's replayed image of a row
+    /// under the definition `target` selects, that differ from the row's
+    /// `committed` image: every column whose values a rewrite among the
+    /// transaction's definitions did not keep, and each kept one whose value
+    /// differs from the committed column it holds.
+    fn replayed_change_footprint(
+        &self,
+        target: TableDefinitionTarget,
+        rowid: u64,
+        committed: VisibleRowHome,
+        pending: &super::row_heap::HeapRowRead,
+        schema: &[ColType],
+    ) -> Result<ColumnSet, SqlError> {
+        let table = target.table();
+        let mut committed_schema = [ColType::Bool; MAX_COLUMNS];
+        let (committed_columns, sources) = {
+            let state = self.tables[table].definition.read();
+            let committed_columns = state.committed().schema(&mut committed_schema);
+            (
+                committed_columns,
+                self.pending_table_defs.kept_value_sources(
+                    &state,
+                    target.transaction(),
+                    schema.len(),
+                )?,
+            )
+        };
+        let mut pending_payloads = [&[][..]; MAX_COLUMNS];
+        let mut pending_nulls = [false; MAX_COLUMNS];
+        rowenc::encoded_columns(pending, schema, &mut pending_payloads, &mut pending_nulls)?;
+        self.with_row_bytes(table, rowid, committed, |committed| {
+            let mut committed_payloads = [&[][..]; MAX_COLUMNS];
+            let mut committed_nulls = [false; MAX_COLUMNS];
+            rowenc::encoded_columns(
+                committed,
+                &committed_schema[..committed_columns],
+                &mut committed_payloads,
+                &mut committed_nulls,
+            )?;
+            let mut changed = ColumnSet::EMPTY;
+            for column in 0..schema.len() {
+                let source = usize::from(sources[column]);
+                if sources[column] == u16::MAX
+                    || source >= committed_columns
+                    || committed_nulls[source] != pending_nulls[column]
+                    || committed_payloads[source] != pending_payloads[column]
+                {
+                    changed.insert(column);
+                }
+            }
+            Ok(changed)
+        })
     }
 }
 

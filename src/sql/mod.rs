@@ -12271,7 +12271,7 @@ impl Engine {
             self.work.reset();
             // VACUUM FULL rebuilds the table's indexes.
             let rebuilt =
-                exec::rebuild_table_index_keys(&self.shared.storage, txid, slot, &self.work)
+                exec::rebuild_table_index_keys(&self.shared.storage, txid, slot, false, &self.work)
                     .and_then(|()| {
                         self.work.reset();
                         self.vacuum_relation_counts(slot, txid, options)
@@ -34816,7 +34816,7 @@ fn finish_transaction_cleanup(
 
 struct PreparedTableRewrite {
     position: crate::storage::CatalogPosition,
-    preserve_rows: bool,
+    rows: crate::storage::RowRewrite,
     column_mapping: [u16; crate::storage::MAX_COLUMNS],
 }
 
@@ -34853,6 +34853,16 @@ fn apply_prepared_table_wal_payload(
                 "prepared table rewrite source identity does not match"
             ));
         }
+        if let crate::storage::RowRewrite::Rewritten { kept_values } = rewrite.rows
+            && kept_values
+                .iter()
+                .any(|column| column >= definition.columns().len())
+        {
+            return Err(sql_err!(
+                sqlstate::DATA_EXCEPTION,
+                "prepared table rewrite keeps a column outside its definition"
+            ));
+        }
         let mut mapping = [None; crate::storage::MAX_COLUMNS];
         for (old, &new) in rewrite.column_mapping.iter().enumerate() {
             if new != u16::MAX {
@@ -34881,15 +34891,7 @@ fn apply_prepared_table_wal_payload(
                 target,
                 definition,
                 &mapping,
-                // A prepared transaction's rewrite computes its bindings'
-                // keys again when it commits.
-                if rewrite.preserve_rows {
-                    crate::storage::RowRewrite::Preserved
-                } else {
-                    crate::storage::RowRewrite::Rewritten {
-                        kept_values: crate::storage::ColumnSet::EMPTY,
-                    }
-                },
+                rewrite.rows,
                 crate::storage::ColumnSet::EMPTY,
             )?;
         return Ok(());
@@ -35183,7 +35185,7 @@ fn replay_transaction_batches(
                         WalOp::BeginTableRewrite {
                             previous_schema,
                             previous_name,
-                            preserve_rows,
+                            rows,
                             column_mapping,
                         } => {
                             if table_rewrite.is_some() {
@@ -35202,7 +35204,7 @@ fn replay_transaction_batches(
                                 })?;
                             table_rewrite = Some(PreparedTableRewrite {
                                 position: storage.table_position(table),
-                                preserve_rows,
+                                rows,
                                 column_mapping,
                             });
                         }
@@ -35734,13 +35736,8 @@ fn replay_transaction_batches(
                             let row_target = storage
                                 .select_table_definition(table_slot, transaction_id)
                                 .0;
-                            prepared.slot_mut(slot).transaction.write_row(
-                                storage,
-                                row_target,
-                                rowid,
-                                command_id,
-                                Some(image),
-                                crate::storage::RowWriteStatistics::Untracked,
+                            prepared.slot_mut(slot).transaction.write_replayed_row(
+                                storage, row_target, rowid, command_id, image,
                             )?;
                         }
                         WalOp::Delete {
@@ -36642,13 +36639,13 @@ fn apply_wal_op(
         WalOp::BeginTableRewrite {
             previous_schema,
             previous_name,
-            preserve_rows,
+            rows,
             column_mapping,
         } => {
             storage.begin_replay_table_rewrite(
                 previous_schema,
                 previous_name,
-                preserve_rows,
+                rows,
                 column_mapping,
             )?;
         }

@@ -12,6 +12,7 @@ use core::cmp::Ordering;
 use crate::mem::arena::Arena;
 use crate::sql::ast::{Collation, Expr};
 use crate::sql::eval::{SqlError, compare_datums_collated, sqlstate};
+use crate::sql::query::index_key_calls::KeyEvaluation;
 use crate::sql::types::Datum;
 use crate::sql_err;
 use crate::storage::{IndexOperatorClass, MAX_INDEX_COLS, SqlName, Storage};
@@ -432,7 +433,13 @@ fn sort_once<'a, B: crate::storage::DefinitionBacking>(
             .with_remaining_region(|region| -> Result<Option<usize>, SqlError> {
                 if let Some(predicate) = key.predicate
                     && !super::index_predicate_matches(
-                        storage, txid, def, values, predicate, region,
+                        storage,
+                        txid,
+                        def,
+                        values,
+                        predicate,
+                        KeyEvaluation::Recomputed,
+                        region,
                     )?
                 {
                     return Ok(None);
@@ -444,6 +451,7 @@ fn sort_once<'a, B: crate::storage::DefinitionBacking>(
                     values,
                     &key.columns[..n_cols],
                     &key.expressions[..n_cols],
+                    KeyEvaluation::Recomputed,
                     region,
                 )?;
                 Ok(Some(crate::sql::exec::projected_row_len(&keys[..n_cols])?))
@@ -481,7 +489,13 @@ fn sort_once<'a, B: crate::storage::DefinitionBacking>(
             .with_remaining_region(|region| -> Result<Option<Entry>, SqlError> {
                 if let Some(predicate) = key.predicate
                     && !super::index_predicate_matches(
-                        storage, txid, def, values, predicate, region,
+                        storage,
+                        txid,
+                        def,
+                        values,
+                        predicate,
+                        KeyEvaluation::Recomputed,
+                        region,
                     )?
                 {
                     return Ok(None);
@@ -493,6 +507,7 @@ fn sort_once<'a, B: crate::storage::DefinitionBacking>(
                     values,
                     &key.columns[..n_cols],
                     &key.expressions[..n_cols],
+                    KeyEvaluation::Recomputed,
                     region,
                 )?;
                 let length = crate::sql::exec::encode_projected_into(
@@ -702,7 +717,13 @@ pub(crate) fn btree_build_layout(
             .with_remaining_region(|region| -> Result<Option<usize>, SqlError> {
                 if let Some(predicate) = key.predicate
                     && !super::index_predicate_matches(
-                        storage, txid, def, values, predicate, region,
+                        storage,
+                        txid,
+                        def,
+                        values,
+                        predicate,
+                        KeyEvaluation::Recomputed,
+                        region,
                     )?
                 {
                     return Ok(None);
@@ -714,6 +735,7 @@ pub(crate) fn btree_build_layout(
                     values,
                     &key.columns[..n_cols],
                     &key.expressions[..n_cols],
+                    KeyEvaluation::Recomputed,
                     region,
                 )?;
                 let mut tuple = [Datum::Null; 2 * MAX_INDEX_COLS];

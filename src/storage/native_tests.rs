@@ -9952,11 +9952,25 @@ fn replay_table_rewrite_marker_must_be_paired_exactly_once() {
     column_mapping[0] = 0;
 
     storage
-        .begin_replay_table_rewrite("public", "t", false, column_mapping)
+        .begin_replay_table_rewrite(
+            "public",
+            "t",
+            crate::storage::RowRewrite::Rewritten {
+                kept_values: crate::storage::ColumnSet::EMPTY,
+            },
+            column_mapping,
+        )
         .unwrap();
     assert_eq!(
         storage
-            .begin_replay_table_rewrite("public", "t", false, column_mapping)
+            .begin_replay_table_rewrite(
+                "public",
+                "t",
+                crate::storage::RowRewrite::Rewritten {
+                    kept_values: crate::storage::ColumnSet::EMPTY,
+                },
+                column_mapping,
+            )
             .unwrap_err()
             .sqlstate,
         sqlstate::INTERNAL_ERROR

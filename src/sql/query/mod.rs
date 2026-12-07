@@ -4170,6 +4170,33 @@ pub(crate) fn statement_needs_engine(statement: &Stmt<'_>) -> bool {
     }
 }
 
+/// Whether `query` calls a function `matches` names, anywhere in it.
+pub(crate) fn query_calls_function(
+    query: &RoutineQuery<'_>,
+    matches: &impl Fn(&str, usize) -> bool,
+) -> bool {
+    match query {
+        RoutineQuery::Select(select) => cte::select_contains_function(select, matches),
+        RoutineQuery::Set(query) => {
+            query
+                .with
+                .iter()
+                .any(|cte| cte::select_contains_function(cte.query, matches))
+                || cte::set_tree_contains_function(query.body, matches)
+                || query
+                    .order_by
+                    .iter()
+                    .any(|order| cte::expression_contains_function(order.expression, matches))
+                || query
+                    .limit
+                    .is_some_and(|expr| cte::expression_contains_function(expr, matches))
+                || query
+                    .offset
+                    .is_some_and(|expr| cte::expression_contains_function(expr, matches))
+        }
+    }
+}
+
 pub(crate) fn routine_program_access(program: &RoutineFunctionProgram<'_>) -> RoutineProgramAccess {
     let needs_sequences = |name: &str, _arguments: usize| {
         matches!(
@@ -4192,26 +4219,7 @@ pub(crate) fn routine_program_access(program: &RoutineFunctionProgram<'_>) -> Ro
         if with.iter().any(|cte| cte.dml.is_some()) {
             return RoutineProgramAccess::Engine;
         }
-        let sequences = match query {
-            RoutineQuery::Select(select) => cte::select_contains_function(select, &needs_sequences),
-            RoutineQuery::Set(query) => {
-                query
-                    .with
-                    .iter()
-                    .any(|cte| cte::select_contains_function(cte.query, &needs_sequences))
-                    || cte::set_tree_contains_function(query.body, &needs_sequences)
-                    || query.order_by.iter().any(|order| {
-                        cte::expression_contains_function(order.expression, &needs_sequences)
-                    })
-                    || query.limit.is_some_and(|expr| {
-                        cte::expression_contains_function(expr, &needs_sequences)
-                    })
-                    || query.offset.is_some_and(|expr| {
-                        cte::expression_contains_function(expr, &needs_sequences)
-                    })
-            }
-        };
-        if sequences {
+        if query_calls_function(query, &needs_sequences) {
             RoutineProgramAccess::Sequences
         } else {
             RoutineProgramAccess::ReadOnly
@@ -6016,18 +6024,27 @@ impl StorageCatalog<'_, '_, '_, '_> {
         };
         let output = frame.run_program(&function_program, || {
             super::sequence::with_statement_context(|context| {
-                if program_access == RoutineProgramAccess::Sequences && context.is_none() {
+                let recomputing = index_key_calls::recomputing_key_now();
+                if program_access == RoutineProgramAccess::Sequences
+                    && context.is_none()
+                    && !recomputing
+                {
                     return Err(sql_err!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
                         "SQL sequence functions require an active statement session"
                     ));
                 }
-                let live_sequences = context.map(|(_, session)| {
+                let recomputed_sequences = recomputing.then(|| {
+                    super::sequence::RecomputedKeySequences::new(self.storage, self.txid)
+                });
+                let live_sequences = context.filter(|_| !recomputing).map(|(_, session)| {
                     super::sequence::SeqEval::new(self.storage, session, self.txid)
                 });
-                let sequences = live_sequences
-                    .as_ref()
-                    .map(|sequences| sequences as &dyn SequenceAccess);
+                let sequences = match (&recomputed_sequences, &live_sequences) {
+                    (Some(sequences), _) => Some(sequences as &dyn SequenceAccess),
+                    (None, Some(sequences)) => Some(sequences as &dyn SequenceAccess),
+                    (None, None) => None,
+                };
                 let mut parameters = [Datum::Null; crate::storage::MAX_ROUTINE_ARGUMENTS];
                 for (slot, argument) in arguments.iter().enumerate() {
                     let encoded = crate::sql::exec::encode_projected_pub(

@@ -17,6 +17,7 @@ use core::cmp::Ordering;
 use crate::mem::arena::Arena;
 use crate::sql::ast::BinaryOp;
 use crate::sql::eval::{SqlError, compare_datums_collated, sqlstate};
+use crate::sql::query::index_key_calls::KeyEvaluation;
 use crate::sql::types::Datum;
 use crate::sql_err;
 use crate::storage::{MAX_INDEX_COLS, Storage};
@@ -45,7 +46,11 @@ struct Strategy {
 
 /// Checks the exclusion constraint at `position` of `def` over `rows`, as
 /// building its index does, raising PostgreSQL's 23P01 for the first row in
-/// scan order that conflicts with another.
+/// scan order that conflicts with another. The first pass over the rows
+/// forms their keys, as the index build does; `check` says whether
+/// PostgreSQL forms them again to check the built index
+/// (`IndexCheckExclusion`), which a rebuild by `CLUSTER` or `VACUUM FULL`
+/// does not.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_exclusion_build<B: crate::storage::DefinitionBacking>(
     storage: &Storage,
@@ -54,6 +59,7 @@ pub(crate) fn check_exclusion_build<B: crate::storage::DefinitionBacking>(
     def: &crate::storage::TableDefinition<B>,
     position: usize,
     rows: &mut BuildRows<'_>,
+    check: KeyEvaluation,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let exclusion = &def.exclusions()[position];
@@ -82,7 +88,13 @@ pub(crate) fn check_exclusion_build<B: crate::storage::DefinitionBacking>(
             .with_remaining_region(|region| -> Result<Option<usize>, SqlError> {
                 if let Some(predicate) = predicate
                     && !super::index_predicate_matches(
-                        storage, txid, def, values, predicate, region,
+                        storage,
+                        txid,
+                        def,
+                        values,
+                        predicate,
+                        KeyEvaluation::Formed,
+                        region,
                     )?
                 {
                     return Ok(None);
@@ -94,6 +106,7 @@ pub(crate) fn check_exclusion_build<B: crate::storage::DefinitionBacking>(
                     values,
                     &scan.columns[..n],
                     &scan.expressions[..n],
+                    KeyEvaluation::Formed,
                     region,
                 )?;
                 Ok(Some(crate::sql::exec::projected_row_len(&keys[..n])?))
@@ -125,7 +138,7 @@ pub(crate) fn check_exclusion_build<B: crate::storage::DefinitionBacking>(
             .with_remaining_region(|region| -> Result<Option<Entry>, SqlError> {
                 if let Some(predicate) = predicate
                     && !super::index_predicate_matches(
-                        storage, txid, def, values, predicate, region,
+                        storage, txid, def, values, predicate, check, region,
                     )?
                 {
                     return Ok(None);
@@ -137,6 +150,7 @@ pub(crate) fn check_exclusion_build<B: crate::storage::DefinitionBacking>(
                     values,
                     &scan.columns[..n],
                     &scan.expressions[..n],
+                    check,
                     region,
                 )?;
                 let length = crate::sql::exec::encode_projected_into(

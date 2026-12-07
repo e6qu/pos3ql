@@ -17792,7 +17792,7 @@ impl LockState {
 #[derive(Clone, Copy)]
 struct ReplayTableRewrite {
     table: usize,
-    preserve_rows: bool,
+    rows: RowRewrite,
     column_mapping: [u16; MAX_COLUMNS],
 }
 
@@ -42309,6 +42309,7 @@ impl Storage {
                     selection.definition(),
                     values,
                     predicate,
+                    crate::sql::query::index_key_calls::KeyEvaluation::Recomputed,
                     arena,
                 )? {
                     return visit(None, values, enforcer);
@@ -42329,6 +42330,8 @@ impl Storage {
                     );
                 }
             }
+            // A binding's keys are those the row's write or the index's
+            // build formed.
             crate::sql::exec::constraints::index_key_values(
                 self,
                 evaluation_txid,
@@ -42336,6 +42339,7 @@ impl Storage {
                 values,
                 &index.columns[..index.n_cols],
                 &expressions[..index.n_cols],
+                crate::sql::query::index_key_calls::KeyEvaluation::Recomputed,
                 arena,
             )?
         } else {
@@ -45438,6 +45442,13 @@ impl Storage {
             .is_some_and(|pending| pending.txid == txid && pending.rewrites_rows)
     }
 
+    /// What the newest pending definition of table `index` did to its rows.
+    #[cfg(test)]
+    pub(crate) fn pending_row_rewrite(&self, index: usize) -> Option<RowRewrite> {
+        self.pending_table_def(index)
+            .map(|pending| pending.row_rewrite)
+    }
+
     fn pending_table_def(&self, index: usize) -> Option<PendingDefinitionRead<'_>> {
         PendingDefinitionRead::current(&self.tables[index].definition, &self.pending_table_defs)
     }
@@ -45545,11 +45556,11 @@ impl Storage {
     }
 
     /// Starts replaying ALTER TABLE's two-record in-place rewrite.
-    pub fn begin_replay_table_rewrite(
+    pub(crate) fn begin_replay_table_rewrite(
         &mut self,
         previous_schema: &str,
         previous_name: &str,
-        preserve_rows: bool,
+        rows: RowRewrite,
         column_mapping: [u16; MAX_COLUMNS],
     ) -> Result<(), SqlError> {
         if self.replay_table_rewrite.is_some() {
@@ -45567,7 +45578,7 @@ impl Storage {
         };
         self.replay_table_rewrite = Some(ReplayTableRewrite {
             table: index,
-            preserve_rows,
+            rows,
             column_mapping,
         });
         Ok(())
@@ -45627,7 +45638,7 @@ impl Storage {
             revision,
             false,
         )?;
-        if !rewrite.preserve_rows {
+        if rewrite.rows.rewrites() {
             self.clear_table_rows(index);
             self.tables[index]
                 .statistics
@@ -48989,15 +49000,6 @@ impl Storage {
             return definition.set_value_with(value, is_called, &mut catalog.values[slot].pending);
         }
         sequence.set_value_with(value, is_called, &mut catalog.values[slot].committed)
-    }
-
-    pub(crate) fn check_sequence_value(
-        &self,
-        slot: usize,
-        txid: u32,
-        value: i64,
-    ) -> Result<(), SqlError> {
-        self.sequence_for(slot, txid).check_setval(value)
     }
 
     pub(crate) fn sequence_value_image_for(

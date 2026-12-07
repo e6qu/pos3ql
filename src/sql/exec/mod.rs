@@ -14,6 +14,7 @@ use crate::pg::{
     pginput::{OldTuple, Tuple, TupleColumn, UpdateIdentity},
     subscription_apply::RelationBinding,
 };
+use crate::sql::query::index_key_calls::KeyEvaluation;
 use crate::sql_err;
 use crate::stack_format;
 use crate::storage::rowenc;
@@ -9260,7 +9261,12 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
                         &mut hit,
                     )?,
                     Some(key) => {
-                        let Some(keys) = key.row_key(storage, txid, def, values, arena)? else {
+                        // PostgreSQL forms an arbiter's key to search it
+                        // (`ExecCheckIndexConstraints`), and again to store
+                        // the row.
+                        let Some(keys) =
+                            key.row_key(storage, txid, def, values, KeyEvaluation::Formed, arena)?
+                        else {
                             return Ok(());
                         };
                         let keys = &keys[..index.n_cols];
@@ -9269,6 +9275,10 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
                         else {
                             return Ok(());
                         };
+                        let decoder = crate::storage::RelationRowDecoder::new(
+                            def,
+                            &storage.table_def(table_index, txid),
+                        )?;
                         constraints::for_each_key_holder(
                             storage,
                             table_index,
@@ -9279,7 +9289,18 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
                             None,
                             txid,
                             arena,
-                            &mut hit,
+                            &mut |holder| {
+                                let mut other = [Datum::Null; MAX_COLUMNS];
+                                decoder.decode(holder.bytes, &mut other)?;
+                                key.form_held_key(
+                                    storage,
+                                    txid,
+                                    def,
+                                    &other[..def.n_columns],
+                                    arena,
+                                )?;
+                                hit(holder)
+                            },
                         )?
                     }
                 }
@@ -9305,12 +9326,18 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
                 let scan = constraints::ExclusionScan::new(exclusion, storage, txid, def, arena)?;
                 if let Some(predicate) = predicate
                     && !constraints::exclusion_predicate_holds(
-                        storage, txid, def, predicate, values, arena,
+                        storage,
+                        txid,
+                        def,
+                        predicate,
+                        values,
+                        KeyEvaluation::Formed,
+                        arena,
                     )?
                 {
                     return Ok(());
                 }
-                let keys = scan.keys(storage, txid, def, values, arena)?;
+                let keys = scan.keys(storage, txid, def, values, KeyEvaluation::Formed, arena)?;
                 let Some(hash) = scan.entry_hash(storage, txid, &keys)? else {
                     return Ok(());
                 };
@@ -66430,7 +66457,7 @@ fn rewrite_sequence_default_references(
             &WalOp::BeginTableRewrite {
                 previous_schema: current.schema.as_str(),
                 previous_name: current.name.as_str(),
-                preserve_rows: true,
+                rows: crate::storage::RowRewrite::Preserved,
                 column_mapping: wal_mapping,
             },
         )?;
@@ -66904,7 +66931,7 @@ fn remove_sequence_column_defaults(
             &WalOp::BeginTableRewrite {
                 previous_schema: current.schema.as_str(),
                 previous_name: current.name.as_str(),
-                preserve_rows: true,
+                rows: crate::storage::RowRewrite::Preserved,
                 column_mapping: wal_mapping,
             },
         )?;
@@ -67108,7 +67135,7 @@ pub(crate) fn drop_dangling_table_expressions(
                     &WalOp::BeginTableRewrite {
                         previous_schema: current.schema.as_str(),
                         previous_name: current.name.as_str(),
-                        preserve_rows: true,
+                        rows: crate::storage::RowRewrite::Preserved,
                         column_mapping: wal_mapping,
                     },
                 )?;
@@ -74842,7 +74869,7 @@ fn rewrite_composite_dependent_tables(
                 &WalOp::BeginTableRewrite {
                     previous_schema: current.schema.as_str(),
                     previous_name: current.name.as_str(),
-                    preserve_rows: true,
+                    rows: crate::storage::RowRewrite::Preserved,
                     column_mapping: wal_mapping,
                 },
             )?;
@@ -77805,6 +77832,7 @@ fn prepare_index_creation(
         IndexRowValidation::Create {
             unique: index.unique,
             selected: index.relation_oid(),
+            concurrent: false,
         },
         arena,
     )?;
@@ -77877,6 +77905,7 @@ pub(super) fn validate_concurrent_index(
         IndexRowValidation::Create {
             unique: index.unique,
             selected: index.relation_oid(),
+            concurrent: true,
         },
         arena,
     )?;
@@ -77943,8 +77972,16 @@ fn journal_index_creation(
 /// byte sources. No row, parsed expression, or arena reference escapes.
 #[derive(Clone, Copy)]
 enum IndexRowValidation {
-    Create { unique: bool, selected: i32 },
-    Reindex { selected: Option<i32> },
+    /// `concurrent` is the validation after a concurrent build.
+    Create {
+        unique: bool,
+        selected: i32,
+        concurrent: bool,
+    },
+    /// `checks` is whether PostgreSQL's rebuild checks the constraints
+    /// again (`REINDEX_REL_CHECK_CONSTRAINTS`): `REINDEX` and a table
+    /// rewrite by `ALTER TABLE` do, `CLUSTER` and `VACUUM FULL` do not.
+    Reindex { selected: Option<i32>, checks: bool },
 }
 
 /// Whether `index` reads a column in `retyped`, the columns of `new_def` an
@@ -78084,8 +78121,13 @@ fn validate_index_rows(
     let _maintenance = MaintenancePath::enter(storage, txid)?;
     // Rebuilding every index builds them one at a time in OID order, as
     // PostgreSQL's `reindex_relation` does, so their keys' routine calls run
-    // index by index; the whole-table pass after reads the kept results.
-    if matches!(validation, IndexRowValidation::Reindex { selected: None }) {
+    // index by index; the whole-table pass after computes them again without
+    // effects.
+    if let IndexRowValidation::Reindex {
+        selected: None,
+        checks,
+    } = validation
+    {
         let mut oids = crate::mem::arena::ArenaList::new(arena);
         for index in storage.indexes_for_slot(table_index, txid) {
             if index.mutable_for(txid).kind.live() {
@@ -78104,6 +78146,7 @@ fn validate_index_rows(
                 txid,
                 IndexRowValidation::Reindex {
                     selected: Some(*oid),
+                    checks,
                 },
                 arena,
             )?;
@@ -78114,22 +78157,42 @@ fn validate_index_rows(
         IndexRowValidation::Create { selected, .. }
         | IndexRowValidation::Reindex {
             selected: Some(selected),
+            ..
         } => Some(selected),
-        IndexRowValidation::Reindex { selected: None } => None,
+        IndexRowValidation::Reindex { selected: None, .. } => None,
     };
-    let statistics = scan_index_rows(storage, table_index, txid, only, arena, &mut |_, _, _| {
-        Ok(())
-    })?;
+    let evaluation = match validation {
+        IndexRowValidation::Create {
+            concurrent: true, ..
+        } => constraints::IndexRowEvaluation::Validation,
+        _ if only.is_some() => constraints::IndexRowEvaluation::Each(KeyEvaluation::Formed),
+        _ => constraints::IndexRowEvaluation::Each(KeyEvaluation::Recomputed),
+    };
+    let statistics = scan_index_rows(
+        storage,
+        table_index,
+        txid,
+        only,
+        evaluation,
+        arena,
+        &mut |_, _, _| Ok(()),
+    )?;
     let keys = match validation {
         IndexRowValidation::Create { unique: false, .. } => return Ok(statistics),
         IndexRowValidation::Create {
             unique: true,
             selected,
+            ..
         }
         | IndexRowValidation::Reindex {
             selected: Some(selected),
+            ..
         } => constraints::BuildKeys::Oid(selected),
-        IndexRowValidation::Reindex { selected: None } => constraints::BuildKeys::All,
+        IndexRowValidation::Reindex { selected: None, .. } => constraints::BuildKeys::All,
+    };
+    let check = match validation {
+        IndexRowValidation::Reindex { checks: false, .. } => KeyEvaluation::Recomputed,
+        _ => KeyEvaluation::Formed,
     };
     let definition = (*storage.table_def(table_index, txid)).clone();
     let mut rows = |ordered: bool, visit: &mut constraints::BuildRowVisit<'_>| {
@@ -78162,6 +78225,7 @@ fn validate_index_rows(
             &definition,
             position,
             &mut rows,
+            check,
             arena,
         )
     };
@@ -78596,12 +78660,14 @@ type IndexRowCheck<'c> = dyn FnMut(u64, &[ColType], &[Datum]) -> Result<(), SqlE
 
 /// Scans the current committed rows and earlier own changes an index build
 /// reads, checking each row's index tuple sizes before `check` sees it, and
-/// counts them. No row, parsed expression, or arena reference escapes.
+/// counts them, evaluating keys and predicates as `evaluation` says. No
+/// row, parsed expression, or arena reference escapes.
 fn scan_index_rows(
     storage: &Storage,
     table_index: usize,
     txid: u32,
     only: Option<i32>,
+    evaluation: constraints::IndexRowEvaluation,
     arena: &Arena,
     check: &mut IndexRowCheck<'_>,
 ) -> Result<crate::storage::TableStatistics, SqlError> {
@@ -78621,6 +78687,7 @@ fn scan_index_rows(
                     values,
                     only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
                     heap,
+                    evaluation,
                     txid,
                     arena,
                 )
@@ -79821,7 +79888,7 @@ fn stage_table_definition(
             &WalOp::BeginTableRewrite {
                 previous_schema: previous.schema.as_str(),
                 previous_name: previous.name.as_str(),
-                preserve_rows: true,
+                rows: crate::storage::RowRewrite::Preserved,
                 column_mapping: wal_mapping,
             },
         )?;
@@ -81514,12 +81581,14 @@ fn materialize_index_definition(
 }
 
 /// Evaluates every index key of `table` over its rows, as the index rebuild
-/// of `CLUSTER` and `VACUUM FULL` does: a key whose expression fails, or a
-/// routine it calls, behaves as in PostgreSQL's rebuild.
+/// of `CLUSTER`, `VACUUM FULL` or a table rewrite does: a key whose
+/// expression fails, or a routine it calls, behaves as in PostgreSQL's
+/// rebuild. `checks` is whether the rebuild checks the constraints again.
 pub(crate) fn rebuild_table_index_keys(
     storage: &Storage,
     txid: u32,
     table: usize,
+    checks: bool,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let _maintenance = MaintenancePath::enter(storage, txid)?;
@@ -81527,7 +81596,10 @@ pub(crate) fn rebuild_table_index_keys(
         storage,
         table,
         txid,
-        IndexRowValidation::Reindex { selected: None },
+        IndexRowValidation::Reindex {
+            selected: None,
+            checks,
+        },
         arena,
     )?;
     measure_index_counts(
@@ -81553,7 +81625,10 @@ fn rebuild_reindex_table_cache(
         storage,
         table,
         txn.txid,
-        IndexRowValidation::Reindex { selected },
+        IndexRowValidation::Reindex {
+            selected,
+            checks: true,
+        },
         arena,
     )?;
     measure_index_counts(
@@ -83035,7 +83110,7 @@ fn cluster_tables(
                 .as_str(),
             )?;
         }
-        if let Err(error) = rebuild_table_index_keys(storage, txn.txid, table, arena) {
+        if let Err(error) = rebuild_table_index_keys(storage, txn.txid, table, false, arena) {
             return sql_fail(error);
         }
         if verbose
@@ -102483,6 +102558,7 @@ fn check_unique_builds<Definition0: crate::storage::DefinitionBacking>(
             def,
             position,
             &mut { rows },
+            KeyEvaluation::Formed,
             arena,
         )
     };
@@ -103112,7 +103188,7 @@ fn rename_attached_index_constraint(
         &WalOp::BeginTableRewrite {
             previous_schema: current.schema.as_str(),
             previous_name: current.name.as_str(),
-            preserve_rows: true,
+            rows: crate::storage::RowRewrite::Preserved,
             column_mapping: wal_mapping,
         },
     )?;
@@ -103385,7 +103461,7 @@ fn drop_dependent_foreign_keys(
             &WalOp::BeginTableRewrite {
                 previous_schema: current.schema.as_str(),
                 previous_name: current.name.as_str(),
-                preserve_rows: true,
+                rows: crate::storage::RowRewrite::Preserved,
                 column_mapping: wal_mapping,
             },
         )?;
@@ -105683,7 +105759,7 @@ fn alter_table_inheritance(
         &WalOp::BeginTableRewrite {
             previous_schema: child_definition.schema.as_str(),
             previous_name: child_definition.name.as_str(),
-            preserve_rows: true,
+            rows: crate::storage::RowRewrite::Preserved,
             column_mapping: wal_mapping,
         },
     ) {
@@ -106260,7 +106336,7 @@ fn alter_partition_attachment(
         &WalOp::BeginTableRewrite {
             previous_schema: child_def.schema.as_str(),
             previous_name: child_def.name.as_str(),
-            preserve_rows: true,
+            rows: crate::storage::RowRewrite::Preserved,
             column_mapping: wal_mapping,
         },
     ) {
@@ -106334,7 +106410,7 @@ fn alter_partition_attachment(
                     &WalOp::BeginTableRewrite {
                         previous_schema: current.schema.as_str(),
                         previous_name: current.name.as_str(),
-                        preserve_rows: true,
+                        rows: crate::storage::RowRewrite::Preserved,
                         column_mapping: wal_mapping,
                     },
                 ) {
@@ -107805,7 +107881,8 @@ fn alter_table_relation(
         // PostgreSQL, which builds every index again; pos3ql keeps the rows,
         // and computes their keys as that rebuild does.
         if pg_rewrite_reason != 0
-            && let Err(error) = rebuild_table_index_keys(storage, txn.txid, table_index, arena)
+            && let Err(error) =
+                rebuild_table_index_keys(storage, txn.txid, table_index, true, arena)
         {
             return sql_fail(error);
         }
@@ -107823,7 +107900,7 @@ fn alter_table_relation(
                 &WalOp::BeginTableRewrite {
                     previous_schema: def.schema.as_str(),
                     previous_name: def.name.as_str(),
-                    preserve_rows: true,
+                    rows: crate::storage::RowRewrite::Preserved,
                     column_mapping: wal_mapping,
                 },
             ) {
@@ -110485,6 +110562,7 @@ fn alter_table_relation(
                 &new_def,
                 position,
                 &mut rows,
+                KeyEvaluation::Formed,
                 arena,
             )
         };
@@ -110552,6 +110630,7 @@ fn alter_table_relation(
                     values,
                     only,
                     constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
+                    constraints::IndexRowEvaluation::Each(KeyEvaluation::Formed),
                     txn.txid,
                     arena,
                 )
@@ -110613,6 +110692,22 @@ fn alter_table_relation(
         Err(error) => return sql_fail(error),
     };
 
+    let row_rewrite = if has_rewrite {
+        // A column keeps its values unless PostgreSQL's rewrite changes them:
+        // the index bindings over kept columns keep their keys.
+        let kept_sources = table_rewrite::kept_columns(storage, txn.txid, &def, statement.actions);
+        let mut kept_values = ColumnSet::EMPTY;
+        for (column, source) in source[..new_def.n_columns].iter().enumerate() {
+            if let ColSource::Keep(original) | ColSource::Cast { orig: original, .. } = *source
+                && kept_sources.contains(original)
+            {
+                kept_values.insert(column);
+            }
+        }
+        crate::storage::RowRewrite::Rewritten { kept_values }
+    } else {
+        crate::storage::RowRewrite::Preserved
+    };
     // Journal the in-place shape change and the re-homed rows. Every fallible
     // content step is already done; only WAL append can fail here, and it does
     // so before any in-memory swap.
@@ -110624,7 +110719,7 @@ fn alter_table_relation(
             &WalOp::BeginTableRewrite {
                 previous_schema: def.schema.as_str(),
                 previous_name: def.name.as_str(),
-                preserve_rows: !has_rewrite,
+                rows: row_rewrite,
                 column_mapping: wal_column_mapping,
             },
         ) {
@@ -110799,22 +110894,6 @@ fn alter_table_relation(
         return sql_fail(error);
     }
 
-    let row_rewrite = if has_rewrite {
-        // A column keeps its values unless PostgreSQL's rewrite changes them:
-        // the index bindings over kept columns keep their keys.
-        let kept_sources = table_rewrite::kept_columns(storage, txn.txid, &def, statement.actions);
-        let mut kept_values = ColumnSet::EMPTY;
-        for (column, source) in source[..new_def.n_columns].iter().enumerate() {
-            if let ColSource::Keep(original) | ColSource::Cast { orig: original, .. } = *source
-                && kept_sources.contains(original)
-            {
-                kept_values.insert(column);
-            }
-        }
-        crate::storage::RowRewrite::Rewritten { kept_values }
-    } else {
-        crate::storage::RowRewrite::Preserved
-    };
     let row_write_target = match txn.write_table_definition(
         storage,
         edit_target,
@@ -111158,7 +111237,7 @@ fn alter_table_relation(
                         &WalOp::BeginTableRewrite {
                             previous_schema: current.schema.as_str(),
                             previous_name: current.name.as_str(),
-                            preserve_rows: true,
+                            rows: crate::storage::RowRewrite::Preserved,
                             column_mapping: wal_mapping,
                         },
                     ) {
@@ -111710,7 +111789,7 @@ fn rewrite_table_metadata(
             &WalOp::BeginTableRewrite {
                 previous_schema: definition.schema.as_str(),
                 previous_name: definition.name.as_str(),
-                preserve_rows: true,
+                rows: crate::storage::RowRewrite::Preserved,
                 column_mapping: wal_mapping,
             },
         )?;

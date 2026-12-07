@@ -617,20 +617,45 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (`VACUUM FULL` after a spill raised `argument of WHERE must be type
   boolean, not type unknown`). A key evaluates its SQL functions directly in
   statements as it does outside them, so it is the same wherever computed.
+- [x] A key that calls `nextval()` through an SQL function advances its
+  sequence as PostgreSQL's does: PostgreSQL forms each index's key once per
+  row it stores or builds (`FormIndexDatum`), and tests a partial index's
+  predicate once per row it reads. pos3ql computes keys again (a unique
+  build's sort, a whole-table pass, uniqueness probes of other rows, value
+  bindings, commits, recovery); there the key's sequence functions read
+  their sequence and change nothing (`nextval` and `currval` return its
+  value, `setval` its argument). Counts match for `CREATE INDEX`,
+  `REINDEX INDEX`, `REINDEX TABLE`, `CONCURRENTLY` builds (whose validation
+  tests again the predicate of each row the build left out and forms no
+  key), `VACUUM FULL`, `CLUSTER`, `SET LOGGED` and `SET UNLOGGED`, `ALTER
+  TABLE` rewrites and the `ALTER`s PostgreSQL does not rewrite (none, also
+  for the rows the transaction inserted before), an exclusion constraint's
+  build and its second check (which `VACUUM FULL` and `CLUSTER` skip),
+  `INSERT`, `UPDATE` and `DELETE`, and `ON CONFLICT` (the arbiter's key,
+  then the key of the row it finds). Restarting a server with such an index
+  no longer fails with `SQL sequence functions require an active statement
+  session`. An SQL function that calls `lastval()` is refused in a key or
+  predicate with `0A000`, as recomputed keys have no session. An `UPDATE`
+  PostgreSQL makes HOT (no indexed column changed, room on the page) forms
+  the row's keys in pos3ql: HOT depends on page placement. Fixture 1138.
+- [x] A prepared transaction's table rewrite records the columns whose
+  values every row kept (WAL record version 39; older records are refused),
+  so `COMMIT PREPARED` after a restart keeps those columns' index keys and
+  computes none, as before the restart.
 - [ ] Index and exclusion keys that call PL/pgSQL or data-modifying SQL
   functions, which PostgreSQL allows: the keys must be computed once, in the
   statement that stores the row, and kept with it (in the row's WAL record,
   memtable entry and checkpoint image) so that checkpoints, spilled-row
   reads, recovery and unique-violation checks read them rather than
-  computing them again. The same holds for an `ALTER TABLE` PostgreSQL does
-  not rewrite after the transaction wrote to the table: pos3ql writes every
-  row again, so it computes again the keys of the rows the transaction
-  inserted (`BEGIN; INSERT ...; ALTER TABLE t ADD COLUMN c int DEFAULT 5`),
-  and, when the transaction's writes probed a unique expression or partial
-  index or an exclusion constraint before any rewrite, that key for each
-  row the transaction had not written; PostgreSQL computes none at the
-  `ALTER`. A rewrite keeps the keys of the rows the transaction updated
-  after an earlier rewrite.
+  computing them again, as such a key's calls show each computation. The
+  same holds for an `ALTER TABLE` PostgreSQL does not rewrite after the
+  transaction wrote to the table: pos3ql writes every row again, so it
+  computes again the keys of the rows the transaction inserted (`BEGIN;
+  INSERT ...; ALTER TABLE t ADD COLUMN c int DEFAULT 5`), and, when the
+  transaction's writes probed a unique expression or partial index or an
+  exclusion constraint before any rewrite, that key for each row the
+  transaction had not written; PostgreSQL computes none at the `ALTER`.
+  Keys over SQL functions show none of these computations (see above).
 - [x] An index key in `CREATE INDEX` is a column, a function call or a
   parenthesized expression, as PostgreSQL's `index_elem` reads it: `(a +
   0)` and `(abs(a)::text)` are syntax errors there (they were accepted).

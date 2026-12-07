@@ -3798,6 +3798,26 @@ impl TxnState {
         self.record_row_write(storage, target, rowid, true, written)
     }
 
+    /// Writes a prepared transaction's final image of the row, replayed from
+    /// its journal.
+    pub(crate) fn write_replayed_row(
+        &mut self,
+        storage: &crate::storage::Storage,
+        target: crate::storage::TableDefinitionTarget,
+        rowid: u64,
+        command: u32,
+        image: crate::storage::HeapRowRead,
+    ) -> Result<crate::storage::PendingWriteUndo, SqlError> {
+        if target.transaction() != self.txid {
+            return Err(sql_err!(
+                crate::sql::eval::sqlstate::SERIALIZATION_FAILURE,
+                "row definition selection belongs to another transaction"
+            ));
+        }
+        let written = storage.write_replayed_image(target, rowid, command, image);
+        self.record_row_write(storage, target, rowid, true, written)
+    }
+
     fn record_row_write(
         &mut self,
         storage: &crate::storage::Storage,

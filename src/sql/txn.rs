@@ -2147,6 +2147,12 @@ impl TxnState {
         });
     }
 
+    /// Whether a statement that waited left its command and snapshot for
+    /// its next run.
+    pub(super) fn has_suspended_statement(&self) -> bool {
+        self.suspended_statement.is_some()
+    }
+
     pub(super) fn resume_statement(&mut self) -> Option<SuspendedStatement> {
         let suspended = self.suspended_statement.take()?;
         self.command_id = suspended.command;

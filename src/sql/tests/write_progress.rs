@@ -1126,6 +1126,68 @@ fn after_row_reads_yield_after_storage_waits() {
     }
 }
 
+/// `EXECUTE` of a prepared query or write that waits on a cold read resumes
+/// the prepared statement with the command and snapshot it started with:
+/// the wrapper keeps none of its own. Both protocols, implicit and explicit
+/// transactions; PostgreSQL 18.6 gives the same rows and tags.
+#[test]
+fn execute_resumes_its_prepared_statement_after_storage_waits() {
+    for (extended, explicit) in [(false, false), (true, false), (false, true)] {
+        let context = format!("extended={extended} explicit={explicit}");
+        let mut cold = cold_table(
+            &format!("execute-waits-{extended}-{explicit}"),
+            crate::config::TransactionMode::Mvcc,
+            "CREATE TABLE hot_log(stage text);",
+        );
+        cold.writer.success(
+            &mut cold.engine,
+            "PREPARE a(int) AS SELECT code FROM cold_items WHERE id = $1",
+            true,
+        );
+        cold.writer.success(
+            &mut cold.engine,
+            "PREPARE w(int) AS INSERT INTO hot_log SELECT code FROM cold_items WHERE id <= $1",
+            true,
+        );
+        if explicit {
+            cold.writer.success(&mut cold.engine, "BEGIN", true);
+        }
+        for (sql, rows, tag) in [
+            ("EXECUTE a(1)", &["c1"][..], "SELECT 1"),
+            ("EXECUTE w(3)", &[][..], "INSERT 0 3"),
+        ] {
+            let waits = cold.run(sql, extended, other_client_progresses_on_reads);
+            let output = cold.writer.send.readable().to_vec();
+            assert!(
+                error_sqlstates(&output).is_empty(),
+                "{context}: {sql}: {}",
+                String::from_utf8_lossy(&output)
+            );
+            assert!(waits > 0, "{context}: {sql} must wait on its cold read");
+            assert_eq!(data_rows(&output), rows, "{context}: {sql}");
+            assert_eq!(command_tags(&output), [tag], "{context}: {sql}");
+            cold.sync();
+        }
+        if explicit {
+            cold.writer.success(&mut cold.engine, "COMMIT", true);
+        }
+        assert_eq!(
+            cold.rows("SELECT string_agg(stage, ',' ORDER BY stage) FROM hot_log"),
+            ["c1,c2,c3"],
+            "{context}"
+        );
+        cold.finish();
+    }
+}
+
+/// Another client reads while the statement waits.
+fn other_client_progresses_on_reads(engine: &mut Engine, other: &mut ConfiguredTransactionSession) {
+    assert_eq!(
+        data_rows(&other.success(engine, "SELECT 40 + 2", true)),
+        ["42"]
+    );
+}
+
 /// An AFTER trigger that runs a utility statement and then waits on a cold
 /// read resumes as the same firing: the utility ran as a nested command, so
 /// the firing still belongs to its statement's command. PostgreSQL 18.6 gives

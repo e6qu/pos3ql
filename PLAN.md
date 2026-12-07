@@ -661,6 +661,11 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   an `AFTER` trigger that runs one and then waits (a cold read, a full
   memtable) resumes instead of raising `40001` (`saved trigger firing
   belongs to another execution`). Fixture 1141.
+- [x] `EXECUTE` of a prepared statement that waits on a cold read (a
+  forced-spill run of fixture 592's `EXECUTE a592(1)`) resumes it with the
+  command and snapshot it started with; the server panicked (`one retained
+  statement snapshot`), because the wrapper and the prepared statement each
+  kept a snapshot for the wait. The prepared statement alone keeps them.
 - [x] A row that breaks several constraints reports the one PostgreSQL
   reports. `INSERT`, `UPDATE`, `COPY`, `ON CONFLICT DO UPDATE`, `MERGE` and
   replication apply check the domains of the values the statement forms

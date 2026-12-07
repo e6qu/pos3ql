@@ -25859,12 +25859,18 @@ impl Engine {
                 | Stmt::Show(_)
                 | Stmt::ShowAll
         );
+        // `EXECUTE` runs its prepared statement as the client's statement:
+        // that statement takes the snapshot, and keeps and resumes its
+        // command and snapshot across a wait, so the wrapper takes no
+        // snapshot and leaves a waiting statement's command to it.
+        let delegates = matches!(statement, Stmt::ExecutePrepared { .. });
         let mut snapshot = match self.begin_command_snapshot(
             txn,
-            takes_snapshot,
-            !matches!(statement, Stmt::Commit | Stmt::Rollback),
+            takes_snapshot && !delegates,
+            !matches!(statement, Stmt::Commit | Stmt::Rollback)
+                && !(delegates && txn.has_suspended_statement()),
             !matches!(statement, Stmt::Checkpoint | Stmt::Vacuum { .. }),
-            reset_workspace,
+            reset_workspace && !delegates,
         ) {
             Ok(lease) => lease,
             Err(error) => return Ok(Err(error)),
@@ -29478,7 +29484,7 @@ impl Engine {
                                             sqlprep,
                                             cursors,
                                             guc,
-                                            exec::PlpgsqlTransactionContext::Atomic,
+                                            routine_transaction_context,
                                             responder,
                                             StatementTimeoutEntry::Nested,
                                         )

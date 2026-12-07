@@ -179,7 +179,7 @@ impl ValueBindingRead {
         let n_columns = definition.schema(&mut schema);
         let created_at = definition.identity().created_at;
         drop(definition);
-        let definition = if enforcer.index_created_at.is_some() {
+        let definition = if enforcer.source != super::BindingSource::Columns {
             let selection = ValueKeyPreparation::capture(storage, table, transaction)?;
             let definition = storage.tables[table].definition.read();
             if !target.matches_definition(storage, &definition) {
@@ -386,7 +386,7 @@ impl PreparedRowKeys {
         let plain = bindings
             .iter()
             .flatten()
-            .all(|binding| binding.index_created_at.is_none());
+            .all(|binding| binding.source == super::BindingSource::Columns);
         let mut schema = [ColType::Bool; MAX_COLUMNS];
         let n_columns = if plain {
             definition.schema(&mut schema)
@@ -429,10 +429,11 @@ impl PreparedRowKeys {
                     for (binding, enforcer) in result.bindings[..count].iter().enumerate() {
                         let enforcer = enforcer.as_ref().expect("selected binding");
                         if !change.moves_binding_entry(enforcer.dependency_mask)
-                            || enforcer
-                                .columns()
-                                .iter()
-                                .any(|&column| values[usize::from(column)].is_null())
+                            || (!enforcer.holds_null_keys
+                                && enforcer
+                                    .columns()
+                                    .iter()
+                                    .any(|&column| values[usize::from(column)].is_null()))
                         {
                             continue;
                         }

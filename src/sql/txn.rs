@@ -1013,7 +1013,8 @@ pub(crate) enum DeferredTriggerKind {
         command: u32,
     },
     /// A key check queued among the row's AFTER triggers. `rowid` names the
-    /// written referencing or keyed row; a referenced-side check carries the
+    /// written referencing or keyed row, and `written` the command whose
+    /// write of it queued the check; a referenced-side check carries the
     /// old key as its OLD image of `effective_table`.
     KeyCheck {
         identity: ConstraintIdentity,
@@ -1022,6 +1023,7 @@ pub(crate) enum DeferredTriggerKind {
         trigger_depth: u16,
         command: u32,
         rowid: u64,
+        written: u32,
     },
     /// An AFTER STATEMENT trigger, queued after the rows of the statement
     /// that changed `effective_table`.
@@ -3051,6 +3053,7 @@ impl TxnState {
         effective_table: u16,
         event: u8,
         rowid: u64,
+        written: u32,
         old: Option<&[u8]>,
     ) -> Result<(), SqlError> {
         let (trigger_depth, command) = self.after_event_owner();
@@ -3061,6 +3064,7 @@ impl TxnState {
             trigger_depth,
             command,
             rowid,
+            written,
         };
         self.pending_row_events
             .push(table, trigger_name, kind, event, old)

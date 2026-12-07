@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 13 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 12 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -557,11 +557,27 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   the pending key index names, and stopping at the first conflict. Other
   indexes are not consulted, and a partition arbitrates on its own clones of
   the inferred keys even when its columns match the parent's.
-- [ ] Probe expression and partial exclusion constraints, and NULL keys of
-  `NULLS NOT DISTINCT` indexes, through a value binding. No binding holds
-  those keys today, so `ON CONFLICT` and the write checks read every row and
-  call the key and predicate functions of rows PostgreSQL's index never
-  returns.
+- [x] Exclusion constraints over expressions or with a predicate, and NULL
+  keys of `NULLS NOT DISTINCT` unique constraints and indexes, are probed
+  through a value binding, as PostgreSQL probes the constraint's index.
+  A table whose only key was an exclusion constraint had no binding at all,
+  so every exclusion check, even on plain columns, read the whole table; and
+  the resident binding of a `NULLS NOT DISTINCT` key dropped committed NULL
+  keys, so a duplicate `(1, NULL)` was accepted. An exclusion binding holds
+  the equality elements of rows its predicate admits; ranges now hash by
+  their bounds (a value index written before is rejected as an unsupported
+  format). A deferred unique or exclusion recheck skips a row version a later
+  command of the transaction replaced, as `unique_key_recheck` does, so the
+  key functions run as often as in PostgreSQL. Inserting 2,000 rows (ms,
+  before → after, PostgreSQL): plain exclusion 918 → 52 (59), expression
+  exclusion 1,017 → 254 (38), partial exclusion 913 → 61 (38), gist
+  `int4range =` with `&&` 31,705 → 148 (234), `UNIQUE NULLS NOT DISTINCT`
+  with NULL keys 831 → 50 (25), partial expression `NULLS NOT DISTINCT`
+  index 1,236 → 413 (24); 4,000 rows with the expression exclusion 3,616 →
+  531 (76). Fixture `1139_binding_probes` compares conflicts and key and
+  predicate call counts with PostgreSQL, for btree and gist exclusions,
+  single and multi-column `NULLS NOT DISTINCT` keys, `ON CONFLICT` arbiters
+  and deferred constraints.
 - [x] An `ALTER TABLE` rewrite computes each row's volatile value once
   (`random()`, `clock_timestamp()`, `gen_random_uuid()` in a default or
   `USING`), also when a PL/pgSQL default or `USING` expression makes the
@@ -1800,12 +1816,12 @@ statistics as machinery. Figures come from the
 - [ ] Planning work: `\dfS+` over 3,400 routines takes 0.5 s against
   PostgreSQL's 0.24 s (release builds, one host, 2026-11-13): resolve each
   call once while planning, and fold a routine's statement once per session.
-- [ ] Exclusion constraints with no `=` element on a plain column, such as
-  `EXCLUDE USING gist (span WITH &&)` or an `=` element on an expression,
-  still compare a written row with every committed row of the table, and a
-  `DEFERRABLE` exclusion constraint does at commit. Narrowing them needs an
-  index that answers overlap and containment, as GiST does in PostgreSQL;
-  a hash names only rows with equal elements. The same holds for a unique
+- [ ] Exclusion constraints with no `=` element, such as
+  `EXCLUDE USING gist (span WITH &&)`, still compare a written row with
+  every committed row of the table, and a `DEFERRABLE` one does at commit;
+  one with an `=` element compares every row sharing it. Narrowing them
+  needs an index that answers overlap and containment, as GiST does in
+  PostgreSQL; a hash names only rows with equal elements. The same holds for a unique
   index position compared by a user-defined operator class, whose equality
   is a SQL function with no hash.
 - [ ] Benchmarks show the chosen plans beat the PostgreSQL-cost choices on

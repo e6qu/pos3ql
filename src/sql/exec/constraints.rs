@@ -916,6 +916,116 @@ pub(crate) fn exclusion_entry_hash<'a>(
     scan.entry_hash(storage, txid, &keys)
 }
 
+/// The equality elements of an exclusion constraint as its own value
+/// binding holds them ([`crate::storage::BindingSource::Exclusion`]): for
+/// each, its table column, or the type its expression computes (whose
+/// column entry is 0); and the columns the elements and predicate read.
+pub(crate) struct ExclusionBindingShape {
+    pub(crate) columns: [u16; crate::storage::MAX_INDEX_COLS],
+    pub(crate) n: usize,
+    /// The key positions an expression computes.
+    pub(crate) expressions: u32,
+    pub(crate) key_types: [ColType; crate::storage::MAX_INDEX_COLS],
+    pub(crate) collations: [crate::sql::ast::Collation; crate::storage::MAX_INDEX_COLS],
+    pub(crate) dependencies: crate::storage::ColumnSet,
+}
+
+/// The binding shape of `exclusion`, a constraint of `def`, or `None`
+/// without an equality element: every row would share one key.
+pub(crate) fn exclusion_binding_shape(
+    storage: &Storage,
+    txid: u32,
+    def: &crate::storage::TableDef,
+    exclusion: &crate::storage::ExclusionConstraint,
+    arena: &Arena,
+) -> Result<Option<ExclusionBindingShape>, SqlError> {
+    let scan = ExclusionScan::new(exclusion, storage, txid, def, arena)?;
+    let mut shape = ExclusionBindingShape {
+        columns: [0; crate::storage::MAX_INDEX_COLS],
+        n: 0,
+        expressions: 0,
+        key_types: [ColType::Bool; crate::storage::MAX_INDEX_COLS],
+        collations: [crate::sql::ast::Collation::None; crate::storage::MAX_INDEX_COLS],
+        dependencies: crate::storage::ColumnSet::EMPTY,
+    };
+    for (position, operator) in exclusion.operators().iter().enumerate() {
+        if operator.binary() != Some(crate::sql::ast::BinaryOp::Eq) {
+            continue;
+        }
+        let at = shape.n;
+        match scan.expressions[position] {
+            None => {
+                let column = scan.columns[position];
+                shape.columns[at] = column;
+                shape.key_types[at] = def.columns()[usize::from(column)].ctype;
+                shape.dependencies.insert(usize::from(column));
+            }
+            Some(expression) => {
+                shape.expressions |= 1 << at;
+                shape.dependencies |= super::check_referenced_columns(expression, def)?;
+                let (type_oid, _) =
+                    super::infer_type_catalog(expression, Some(def), storage, txid, arena)?;
+                shape.key_types[at] = storage
+                    .routine_result_for_oid(type_oid, txid)
+                    .map(|result| result.ctype)
+                    .ok_or_else(|| {
+                        sql_err!(
+                            sqlstate::UNDEFINED_OBJECT,
+                            "exclusion element data type does not exist"
+                        )
+                    })?;
+            }
+        }
+        shape.collations[at] = scan.collations[position];
+        shape.n += 1;
+    }
+    if shape.n == 0 {
+        return Ok(None);
+    }
+    if let Some(predicate) = exclusion_predicate(storage, txid, def, exclusion, arena)? {
+        shape.dependencies |= super::check_referenced_columns(predicate, def)?;
+    }
+    Ok(Some(shape))
+}
+
+/// The key `row` has in the value binding of exclusion constraint
+/// `exclusion` of `def`: its equality elements, whose hash
+/// [`ExclusionScan::entry_hash`] probes, or `None` when the constraint's
+/// predicate excludes the row. PostgreSQL formed these with the row.
+pub(crate) fn exclusion_binding_key<'a>(
+    storage: &Storage,
+    txid: u32,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    exclusion: &crate::storage::ExclusionConstraint,
+    row: &[Datum<'a>],
+    arena: &'a Arena,
+) -> Result<Option<[Datum<'a>; crate::storage::MAX_INDEX_COLS]>, SqlError> {
+    if let Some(predicate) = exclusion_predicate(storage, txid, def, exclusion, arena)?
+        && !exclusion_predicate_holds(
+            storage,
+            txid,
+            def,
+            predicate,
+            row,
+            KeyEvaluation::Recomputed,
+            arena,
+        )?
+    {
+        return Ok(None);
+    }
+    let scan = ExclusionScan::new(exclusion, storage, txid, def, arena)?;
+    let elements = scan.keys(storage, txid, def, row, KeyEvaluation::Recomputed, arena)?;
+    let mut key = [Datum::Null; crate::storage::MAX_INDEX_COLS];
+    let mut n = 0;
+    for (position, operator) in exclusion.operators().iter().enumerate() {
+        if operator.binary() == Some(crate::sql::ast::BinaryOp::Eq) {
+            key[n] = elements[position];
+            n += 1;
+        }
+    }
+    Ok(Some(key))
+}
+
 /// Whether an exclusion constraint's `predicate` selects `row`.
 pub(crate) fn exclusion_predicate_holds(
     storage: &Storage,
@@ -1602,11 +1712,20 @@ thread_local! {
     /// with a written row.
     pub(crate) static KEY_CANDIDATES_COMPARED: core::cell::Cell<u64> =
         const { core::cell::Cell::new(0) };
+    /// Key checks that read the whole table because no value binding named
+    /// the rows that may hold the key.
+    pub(crate) static KEY_TABLE_WALKS: core::cell::Cell<u64> =
+        const { core::cell::Cell::new(0) };
 }
 
 fn count_key_candidate() {
     #[cfg(test)]
     KEY_CANDIDATES_COMPARED.with(|compared| compared.set(compared.get() + 1));
+}
+
+fn count_key_table_walk() {
+    #[cfg(test)]
+    KEY_TABLE_WALKS.with(|walks| walks.set(walks.get() + 1));
 }
 
 /// `row`'s entry under unique index `index` of `def`, as the index's value
@@ -2077,8 +2196,9 @@ pub(crate) fn for_each_key_holder(
     // A rewrite made every row this transaction's own: the pending pass
     // reads them all.
     if !(pending_definition && storage.pending_table_rows_rewritten(table_index, txid)) {
-        // A binding omits NULL keys and holds the committed table shape.
-        let binding = if pending_definition || has_null {
+        // A binding holds the committed table shape, and keys with a NULL
+        // element only when a `NULLS NOT DISTINCT` key it serves needs them.
+        let binding = if pending_definition {
             None
         } else {
             match probe {
@@ -2088,6 +2208,11 @@ pub(crate) fn for_each_key_holder(
                     storage.value_binding_for_index(table_index, key.index.created_at)
                 }
             }
+            .filter(|&binding| {
+                !has_null
+                    || (nulls_not_distinct
+                        && storage.value_binding_holds_null_keys(table_index, binding))
+            })
         };
         let mut flow = ControlFlow::Continue(());
         let served = match binding {
@@ -2131,6 +2256,7 @@ pub(crate) fn for_each_key_holder(
             None => false,
         };
         if !served {
+            count_key_table_walk();
             storage.validation_read().for_each_row_state(
                 storage,
                 table_index,
@@ -2593,6 +2719,12 @@ fn check_row_keys(
                 return Ok(());
             }
             let identity = transaction.constraint_identity(constraint_table as u32, name);
+            // The recheck is of the row version this command wrote.
+            let written = storage
+                .row_state(table_index, rowid)?
+                .and_then(|state| state.pending_last())
+                .filter(|pending| pending.txid == transaction.txid)
+                .map_or(transaction.command_id(), |pending| pending.cid);
             return transaction.pend_key_check_event(
                 table_index as u16,
                 key_recheck_trigger_name(def, name)?,
@@ -2605,6 +2737,7 @@ fn check_row_keys(
                     crate::sql::ast::TriggerEvents::INSERT
                 },
                 rowid,
+                written,
                 None,
             );
         }
@@ -4018,13 +4151,26 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
     };
     let pending_seen =
         |change: crate::storage::PendingChange| change.txid == txid && change.cid < own_snapshot;
-    let binding = match scan.exclusion.equality_columns(def.columns()) {
-        Some((columns, n)) if !storage.has_pending_table_def(table_index, txid) => {
-            let physical =
-                super::remap_columns(&storage.table_def(table_index, txid), def, &columns[..n])?;
-            storage.value_binding_for_columns(table_index, &physical[..n])
+    // A binding holds the committed table shape.
+    let binding = if storage.has_pending_table_def(table_index, txid) {
+        None
+    } else {
+        match scan.exclusion.binding_columns(def.columns()) {
+            Some((columns, n)) => {
+                let physical = super::remap_columns(
+                    &storage.table_def(table_index, txid),
+                    def,
+                    &columns[..n],
+                )?;
+                storage.value_binding_for_columns(table_index, &physical[..n])
+            }
+            None => scan.exclusion.index_identity.and_then(|identity| {
+                storage.value_binding_for_source(
+                    table_index,
+                    crate::storage::BindingSource::Exclusion(identity),
+                )
+            }),
         }
-        _ => None,
     };
     let mut flow = ControlFlow::Continue(());
     let served = match binding {
@@ -4047,6 +4193,7 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
         None => false,
     };
     if !served {
+        count_key_table_walk();
         let mut others = |rowid, state: crate::storage::RowRead<'_>| {
             if state.pending_last().is_some_and(pending_seen) {
                 return Ok(ControlFlow::Continue(()));
@@ -4141,6 +4288,7 @@ fn check_or_defer_fk_child(
                 constraint_table as u16,
                 event,
                 rowid,
+                transaction.command_id(),
                 None,
             )?;
             continue;
@@ -4588,6 +4736,7 @@ fn fire_key_check_event(
         check,
         effective_table,
         rowid,
+        written,
         ..
     } = event.kind
     else {
@@ -4612,6 +4761,10 @@ fn fire_key_check_event(
                 storage,
                 current,
                 rowid,
+                // PostgreSQL's recheck of a unique or exclusion key skips a
+                // row version a later write replaced (`unique_key_recheck`):
+                // that write checked its own key.
+                (check == crate::sql::txn::KeyCheck::Unique).then_some(written),
                 txn.txid,
                 txn.isolation,
                 read,
@@ -4659,10 +4812,15 @@ fn fire_key_check_event(
 /// A deleted row has discharged its obligation. This row scope is essential
 /// for NOT VALID constraints, whose pre-existing rows are not retroactively
 /// subject to ordinary DML enforcement.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an obligation check names its row version, transaction and read"
+)]
 pub(crate) fn validate_constraint_obligation(
     storage: &Storage,
     constraint: crate::sql::txn::ConstraintIdentity,
     rowid: u64,
+    written: Option<u32>,
     txid: u32,
     isolation: crate::sql::ast::TransactionIsolation,
     current: ValidationRead,
@@ -4709,6 +4867,13 @@ pub(crate) fn validate_constraint_obligation(
         let Some(state) = storage.row_state(row_table, rowid)? else {
             return Ok(());
         };
+        if let Some(written) = written
+            && state
+                .pending_last()
+                .is_some_and(|pending| pending.txid == txid && pending.cid > written)
+        {
+            return Ok(());
+        }
         let Some(home) = storage.visible_row_home(row_table, rowid, state, txid)? else {
             return Ok(());
         };
@@ -5516,6 +5681,7 @@ pub(crate) fn apply_fk_parent_actions(
                 parent_index as u16,
                 event,
                 0,
+                txn.command_id(),
                 Some(encoded),
             )?;
         }

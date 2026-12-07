@@ -904,10 +904,10 @@ pub fn compare_datums_with_catalog(
 /// values hash equal — so the index never misses a true collision; unequal
 /// values that happen to share a hash are only false positives, re-verified by
 /// the caller against the actual row. Types whose canonical form is subtle
-/// (numeric, interval, timetz, ranges, arrays, non-jsonb json) hash to a
-/// per-type constant: correct, but every value collides and is verified by the
-/// caller; the common key types (integers, text,
-/// char, uuid, dates/times, bytea, bit, jsonb, float) hash precisely. Writes are
+/// (arrays, composites, multiranges, non-jsonb json) hash to a per-type
+/// constant: correct, but every value collides and is verified by the
+/// caller; the common key types (integers, text, char, uuid, dates/times,
+/// bytea, bit, jsonb, float, numeric, interval, ranges) hash precisely. Writes are
 /// little-endian so the hash is identical across platforms (the simulator
 /// replays bit-for-bit).
 pub fn hash_key(values: &[Datum], columns: &[u16]) -> u64 {
@@ -1104,7 +1104,14 @@ fn hash_datum(datum: &Datum, hasher: &mut crate::mem::fixed_map::Fnv1aHasher) {
         // Subtle-canonical or non-comparable types: one constant per type. Every
         // value collides, so the caller verifies each candidate — correct, just
         // not accelerated for these column types.
-        Datum::Range { .. } => hasher.write(&[23]),
+        // A stored range that does not parse hashes to the type's constant;
+        // comparing it with a candidate reports the fault.
+        Datum::Range { text, kind } => {
+            hasher.write(&[23]);
+            if let Ok(key) = crate::sql::range::range_hash_key(text, *kind) {
+                hasher.write(&key);
+            }
+        }
         Datum::Multirange { .. } => hasher.write(&[24]),
         Datum::Geometry { .. } => hasher.write(&[39]),
         Datum::Array { .. } => hasher.write(&[25]),
@@ -3514,10 +3521,51 @@ mod hash_tests {
                 Datum::TsQuery(crate::sql::full_text::restore_query("'a'")),
                 Datum::TsQuery(crate::sql::full_text::restore_query("'a':*AB")),
             ),
+            (
+                Datum::Range {
+                    text: "[1.0,2)",
+                    kind: crate::sql::types::RangeKind::Num,
+                },
+                Datum::Range {
+                    text: "[1,2.00)",
+                    kind: crate::sql::types::RangeKind::Num,
+                },
+            ),
+            (
+                Datum::Range {
+                    text: "[\"2024-01-01 00:00:00+00\",)",
+                    kind: crate::sql::types::RangeKind::Tstz,
+                },
+                Datum::Range {
+                    text: "[\"2024-01-01 02:00:00+02\",)",
+                    kind: crate::sql::types::RangeKind::Tstz,
+                },
+            ),
         ] {
             assert!(compare_datums(&a, &b).unwrap().is_eq(), "{a:?} == {b:?}");
             assert_eq!(h(a), h(b));
         }
+        // Ranges hash by their bounds.
+        let range = |text, kind| Datum::Range { text, kind };
+        for kind in [
+            crate::sql::types::RangeKind::Int4,
+            crate::sql::types::RangeKind::Int8,
+        ] {
+            assert_eq!(h(range("[1,5)", kind)), h(range("[1,5)", kind)));
+            assert_ne!(h(range("[1,5)", kind)), h(range("[1,6)", kind)));
+            assert_ne!(h(range("[1,5)", kind)), h(range("[1,)", kind)));
+            assert_ne!(h(range("[1,5)", kind)), h(range("empty", kind)));
+        }
+        assert_ne!(
+            h(range(
+                "[2024-01-01,2024-01-05)",
+                crate::sql::types::RangeKind::Date
+            )),
+            h(range(
+                "[2024-01-01,2024-01-06)",
+                crate::sql::types::RangeKind::Date
+            ))
+        );
     }
 
     #[test]

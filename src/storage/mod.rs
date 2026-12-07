@@ -2253,6 +2253,21 @@ impl ExclusionConstraint {
         (n != 0).then_some((equality, n))
     }
 
+    /// The plain columns whose shared value binding names the rows holding
+    /// a row's equality elements: every equality element is a column
+    /// compared under its own collation, and no predicate selects the rows.
+    /// A constraint with another equality element has a binding of its own
+    /// ([`BindingSource::Exclusion`]).
+    pub(crate) fn binding_columns(
+        &self,
+        columns: &[ColumnMeta],
+    ) -> Option<([u16; MAX_INDEX_COLS], usize)> {
+        if self.predicate.is_some() {
+            return None;
+        }
+        self.equality_columns(columns)
+    }
+
     /// The table columns that are elements themselves (`conkey` entries
     /// other than 0).
     pub fn element_columns(&self) -> impl Iterator<Item = u16> + Clone + '_ {
@@ -5733,10 +5748,12 @@ impl SelectedValueIndex {
 pub(crate) struct EnforcerMetadata {
     columns: [u16; MAX_INDEX_COLS],
     n_cols: usize,
-    /// A partial or expression index owns a distinct physical binding. Full
-    /// plain-column indexes keep sharing the column tuple represented by
-    /// `None`.
-    index_created_at: Option<u64>,
+    /// Whose keys the binding holds.
+    source: BindingSource,
+    /// Whether it holds keys with a NULL element: a `NULLS NOT DISTINCT`
+    /// key it serves finds rows by them. Other keys never match a NULL, so
+    /// their bindings omit such keys from the resident map.
+    holds_null_keys: bool,
     key_types: [ColType; MAX_INDEX_COLS],
     collations: [Collation; MAX_INDEX_COLS],
     /// Whether immutable generations use PostgreSQL key order. Non-orderable
@@ -5794,6 +5811,32 @@ impl EnforcerMetadata {
         renumbered.include_mask = renumber_set(self.include_mask)?;
         renumbered.dependency_mask = renumber_set(self.dependency_mask)?;
         Some(renumbered)
+    }
+}
+
+/// Whose keys a value binding holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BindingSource {
+    /// Plain table columns, shared by every key over the same columns.
+    Columns,
+    /// A named index with its own keys: a partial or expression index, or
+    /// one with its own collations or access method.
+    Index(u64),
+    /// The equality elements of an exclusion constraint whose elements
+    /// compute expressions or whose predicate selects its rows, identified
+    /// by its index's relation identity.
+    Exclusion(RelationIdentity),
+}
+
+impl BindingSource {
+    /// The identity durable images record: the index's or the exclusion
+    /// index's creation stamp, which one sequence allocates for both.
+    pub(crate) fn created_at(self) -> Option<u64> {
+        match self {
+            Self::Columns => None,
+            Self::Index(created_at) => Some(created_at),
+            Self::Exclusion(identity) => Some(identity.created_at()),
+        }
     }
 }
 
@@ -42219,7 +42262,7 @@ impl Storage {
                 values,
                 |key, _, enforcer| {
                     let Some(key) = key else { return Ok(()) };
-                    if key.iter().any(Datum::is_null) {
+                    if !enforcer.holds_null_keys && key.iter().any(Datum::is_null) {
                         return Ok(());
                     }
                     let compact =
@@ -42292,7 +42335,30 @@ impl Storage {
         visit: impl FnOnce(Option<&[Datum]>, &[Datum], &Enforcer) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
         let index;
-        let key = if let Some(created_at) = enforcer.index_created_at {
+        let key = if let BindingSource::Exclusion(identity) = enforcer.source {
+            let definition = selection.definition();
+            let exclusion = definition
+                .exclusions()
+                .iter()
+                .find(|exclusion| exclusion.index_identity == Some(identity))
+                .ok_or_else(|| {
+                    sql_err!(
+                        sqlstate::SERIALIZATION_FAILURE,
+                        "exclusion constraint changed while its keys were being prepared"
+                    )
+                })?;
+            match crate::sql::exec::constraints::exclusion_binding_key(
+                self,
+                evaluation_txid,
+                definition,
+                exclusion,
+                values,
+                arena,
+            )? {
+                Some(key) => key,
+                None => return visit(None, values, enforcer),
+            }
+        } else if let BindingSource::Index(created_at) = enforcer.source {
             index = selection.index(self, created_at)?;
             if let Some(source) = index.predicate {
                 let predicate = crate::sql::exec::expression_bindings::bound_index_expression(
@@ -42388,7 +42454,7 @@ impl Storage {
         let publication = self.tables[table_index].publication_read();
         publication.enforcers.iter().position(|enforcer| {
             enforcer.as_ref().is_some_and(|enforcer| {
-                enforcer.index_created_at.is_none() && enforcer.columns() == columns
+                enforcer.source == BindingSource::Columns && enforcer.columns() == columns
             })
         })
     }
@@ -42416,7 +42482,7 @@ impl Storage {
                     .zip(publication.enforcer_state.iter())
                     .position(|(enforcer, state)| {
                         enforcer.as_ref().is_some_and(|enforcer| {
-                            enforcer.index_created_at.is_none()
+                            enforcer.source == BindingSource::Columns
                                 && enforcer.columns() == columns
                                 && state.durable.is_some()
                         })
@@ -42541,7 +42607,7 @@ impl Storage {
         let table = &self.tables[table_index];
         (0..table.enforcer_count()).any(|index| {
             let enforcer = table.enforcer(index).expect("enforcer present");
-            enforcer.index_created_at.is_none()
+            enforcer.source == BindingSource::Columns
                 && enforcer.columns() == columns
                 && enforcer.cache.read().is_complete()
         })
@@ -42551,7 +42617,7 @@ impl Storage {
         let table = &self.tables[table_index];
         (0..table.enforcer_count()).any(|index| {
             let enforcer = table.enforcer(index).expect("enforcer present");
-            enforcer.index_created_at.is_none()
+            enforcer.source == BindingSource::Columns
                 && enforcer.columns() == columns
                 && (enforcer.cache.read().is_complete_at(self.commit_snapshot())
                     || enforcer
@@ -42565,7 +42631,7 @@ impl Storage {
         let table = &self.tables[table_index];
         (0..table.enforcer_count()).any(|index| {
             let enforcer = table.enforcer(index).expect("enforcer present");
-            enforcer.index_created_at.is_none()
+            enforcer.source == BindingSource::Columns
                 && enforcer.columns() == columns
                 && enforcer
                     .state
@@ -42579,12 +42645,29 @@ impl Storage {
         table_index: usize,
         created_at: u64,
     ) -> Option<usize> {
+        self.value_binding_for_source(table_index, BindingSource::Index(created_at))
+    }
+
+    /// The value binding of `table_index` holding `source`'s keys.
+    pub(crate) fn value_binding_for_source(
+        &self,
+        table_index: usize,
+        source: BindingSource,
+    ) -> Option<usize> {
         let table = &self.tables[table_index];
         (0..table.enforcer_count()).find(|binding| {
             table
                 .enforcer(*binding)
-                .is_some_and(|enforcer| enforcer.index_created_at == Some(created_at))
+                .is_some_and(|enforcer| enforcer.source == source)
         })
+    }
+
+    /// Whether binding `binding` of `table_index` holds keys with a NULL
+    /// element, so a `NULLS NOT DISTINCT` key can be probed through it.
+    pub(crate) fn value_binding_holds_null_keys(&self, table_index: usize, binding: usize) -> bool {
+        self.tables[table_index]
+            .enforcer(binding)
+            .is_some_and(|enforcer| enforcer.holds_null_keys)
     }
 
     fn brin_geometry(&self, index_slot: usize, txid: u32) -> Result<(u64, u64, u32), SqlError> {
@@ -42925,7 +43008,9 @@ impl Storage {
         use crate::sql::types::{GinOperatorClass, GistOperatorClass, SpGistOperatorClass};
         use crate::store::{NavigationKind, NavigationSpec};
         let enforcer = self.tables[table_index].enforcer(binding)?;
-        let created_at = enforcer.index_created_at?;
+        let BindingSource::Index(created_at) = enforcer.source else {
+            return None;
+        };
         let index = self
             .index_catalog()
             .iter()
@@ -43078,7 +43163,7 @@ impl Storage {
         binding: usize,
     ) -> Option<u64> {
         self.tables[table_index]
-            .read_enforcer(binding, |enforcer, _, _| enforcer.index_created_at)
+            .read_enforcer(binding, |enforcer, _, _| enforcer.source.created_at())
             .expect("binding")
     }
 
@@ -43174,7 +43259,7 @@ impl Storage {
         let table = &self.tables[table_index];
         let Some(binding) = (0..table.enforcer_count()).find(|binding| {
             let enforcer = table.enforcer(*binding).expect("enforcer");
-            enforcer.index_created_at.is_none() && enforcer.columns() == columns
+            enforcer.source == BindingSource::Columns && enforcer.columns() == columns
         }) else {
             return Ok(false);
         };
@@ -43697,11 +43782,11 @@ impl Storage {
     }
 
     pub(crate) fn value_binding_is_committed(&self, table_index: usize, binding: usize) -> bool {
-        let (evaluation_txid, index_created_at, key, n_cols) = self.tables[table_index]
+        let (evaluation_txid, source, key, n_cols) = self.tables[table_index]
             .read_enforcer(binding, |enforcer, _, evaluation_txid| {
                 (
                     evaluation_txid,
-                    enforcer.index_created_at,
+                    enforcer.source,
                     enforcer.columns,
                     enforcer.n_cols,
                 )
@@ -43713,7 +43798,14 @@ impl Storage {
             return false;
         }
         let table = &self.tables[table_index];
-        if let Some(created_at) = index_created_at {
+        if let BindingSource::Exclusion(identity) = source {
+            return table
+                .definition()
+                .exclusions()
+                .iter()
+                .any(|exclusion| exclusion.index_identity == Some(identity));
+        }
+        if let BindingSource::Index(created_at) = source {
             let (schema, name) = {
                 let definition = table.definition();
                 (definition.schema, definition.name)
@@ -43738,6 +43830,11 @@ impl Storage {
                 .uniques()
                 .iter()
                 .any(|unique| unique.columns() == columns)
+            || definition.exclusions().iter().any(|exclusion| {
+                exclusion
+                    .binding_columns(definition.columns())
+                    .is_some_and(|(equality, n)| equality[..n] == *columns)
+            })
             || self.index_catalog().iter().any(|index| {
                 index.ddl_state == CatalogDdlState::Present
                     && index.database == table.database()
@@ -43770,7 +43867,7 @@ impl Storage {
         let Some(binding) = publication.enforcers.iter().position(|enforcer| {
             enforcer.as_ref().is_some_and(|enforcer| {
                 enforcer.columns() == columns
-                    && enforcer.index_created_at == index_created_at
+                    && enforcer.source.created_at() == index_created_at
                     && enforcer.include_mask == include_mask
             })
         }) else {
@@ -44502,7 +44599,8 @@ impl Storage {
                 .columns()
                 .iter()
                 .any(|column| column.unique)
-                || definition.committed().n_uniques != 0;
+                || definition.committed().n_uniques != 0
+                || !definition.committed().exclusions().is_empty();
             let has_indexes = indexes.iter().any(|index| {
                 matches!(index.relation, IndexRelationSource::Table)
                     && txid.map_or(index.ddl_state == CatalogDdlState::Present, |owner| {
@@ -44597,7 +44695,8 @@ impl Storage {
         struct WantedBinding {
             columns: [u16; MAX_INDEX_COLS],
             n_columns: usize,
-            index_created_at: Option<u64>,
+            source: BindingSource,
+            holds_null_keys: bool,
             key_types: [ColType; MAX_INDEX_COLS],
             collations: [Collation; MAX_INDEX_COLS],
             ordered: bool,
@@ -44610,7 +44709,8 @@ impl Storage {
         impl WantedBinding {
             fn matches(&self, enforcer: &EnforcerMetadata) -> bool {
                 enforcer.n_cols == self.n_columns
-                    && enforcer.index_created_at == self.index_created_at
+                    && enforcer.source == self.source
+                    && enforcer.holds_null_keys == self.holds_null_keys
                     && enforcer.include_mask == self.include_mask
                     && enforcer.dependency_mask == self.dependency_mask
                     && enforcer.ordered == self.ordered
@@ -44622,7 +44722,8 @@ impl Storage {
         const EMPTY_BINDING: WantedBinding = WantedBinding {
             columns: [0; MAX_INDEX_COLS],
             n_columns: 0,
-            index_created_at: None,
+            source: BindingSource::Columns,
+            holds_null_keys: false,
             key_types: [ColType::Bool; MAX_INDEX_COLS],
             collations: [Collation::None; MAX_INDEX_COLS],
             ordered: true,
@@ -44685,6 +44786,7 @@ impl Storage {
                 let cols = uk.columns();
                 want[n_want].columns[..cols.len()].copy_from_slice(cols);
                 want[n_want].n_columns = cols.len();
+                want[n_want].holds_null_keys = uk.kind.nulls_not_distinct();
                 for (position, column) in cols.iter().enumerate() {
                     want[n_want].key_types[position] = def.columns[*column as usize].ctype;
                     want[n_want].collations[position] = def.columns[*column as usize].collation;
@@ -44695,11 +44797,48 @@ impl Storage {
             // An exclusion constraint's index names the committed rows that
             // share a written row's equality elements.
             for exclusion in def.exclusions() {
-                let Some((columns, n)) = exclusion.equality_columns(def.columns()) else {
+                let Some((columns, n)) = exclusion.binding_columns(def.columns()) else {
+                    let Some(identity) = exclusion.index_identity else {
+                        continue;
+                    };
+                    let arena = self
+                        .index_arena
+                        .local()
+                        .lock()
+                        .expect("index expression arena lock poisoned");
+                    let mark = arena.mark();
+                    let shape = crate::sql::exec::constraints::exclusion_binding_shape(
+                        self,
+                        txid.unwrap_or(0),
+                        def,
+                        exclusion,
+                        &arena,
+                    );
+                    // SAFETY: the shape holds no parser node or value
+                    // allocated above this mark.
+                    unsafe { arena.rewind_to(mark) };
+                    drop(arena);
+                    let Some(shape) = shape? else {
+                        continue;
+                    };
+                    if n_want == want.len() {
+                        return Err(too_many());
+                    }
+                    let wanted = &mut want[n_want];
+                    wanted.columns = shape.columns;
+                    wanted.n_columns = shape.n;
+                    wanted.source = BindingSource::Exclusion(identity);
+                    wanted.key_types = shape.key_types;
+                    wanted.collations = shape.collations;
+                    // Probes compare equality only.
+                    wanted.ordered = false;
+                    wanted.dependency_mask = shape.dependencies;
+                    wanted.expressions = shape.expressions;
+                    n_want += 1;
                     continue;
                 };
                 if want[..n_want].iter().any(|cached| {
-                    cached.index_created_at.is_none()
+                    cached.source == BindingSource::Columns
                         && cached.columns[..cached.n_columns] == columns[..n]
                 }) {
                     continue;
@@ -44772,12 +44911,13 @@ impl Storage {
             include_mask = include_mask.difference(key_mask);
             if !special
                 && let Some(cached) = want[..n_want].iter_mut().find(|cached| {
-                    cached.index_created_at.is_none()
+                    cached.source == BindingSource::Columns
                         && &cached.columns[..cached.n_columns] == columns
                 })
             {
                 cached.include_mask |= include_mask;
                 cached.dependency_mask |= include_mask;
+                cached.holds_null_keys |= index.nulls_not_distinct;
                 continue;
             }
             if n_want == want.len() {
@@ -44785,7 +44925,12 @@ impl Storage {
             }
             want[n_want].columns[..columns.len()].copy_from_slice(columns);
             want[n_want].n_columns = columns.len();
-            want[n_want].index_created_at = special.then_some(index.created_at);
+            want[n_want].source = if special {
+                BindingSource::Index(index.created_at)
+            } else {
+                BindingSource::Columns
+            };
+            want[n_want].holds_null_keys = index.nulls_not_distinct;
             want[n_want].ordered = !matches!(
                 index.method,
                 crate::sql::ast::IndexAccessMethod::Gist
@@ -44894,9 +45039,10 @@ impl Storage {
         }
         let reused = |wanted: &WantedBinding| match &rows {
             key_preparation::EnforcerRows::ReusePrepared => true,
-            key_preparation::EnforcerRows::RebuildIndex(created_at) => wanted
-                .index_created_at
-                .is_some_and(|index| index != *created_at),
+            key_preparation::EnforcerRows::RebuildIndex(created_at) => {
+                !matches!(wanted.source, BindingSource::Index(index) if index == *created_at)
+                    && wanted.source != BindingSource::Columns
+            }
             key_preparation::EnforcerRows::ReuseKept { kept_values, .. } => {
                 wanted.dependency_mask.is_subset_of(*kept_values)
             }
@@ -45017,7 +45163,8 @@ impl Storage {
                 metadata: EnforcerMetadata {
                     columns: wanted.columns,
                     n_cols: wanted.n_columns,
-                    index_created_at: wanted.index_created_at,
+                    source: wanted.source,
+                    holds_null_keys: wanted.holds_null_keys,
                     key_types: wanted.key_types,
                     collations: wanted.collations,
                     ordered: wanted.ordered,

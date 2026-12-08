@@ -1192,7 +1192,9 @@ pub(crate) fn walk_children<'a>(
             }
             Ok(())
         }
-        Expr::InSubquery { operand, .. } | Expr::QuantifiedSubquery { operand, .. } => f(operand),
+        Expr::InSubquery { operand, .. }
+        | Expr::QuantifiedSubquery { operand, .. }
+        | Expr::HashedExists { any: operand, .. } => f(operand),
         // A quantified comparison's array side may be a collected subquery.
         Expr::AnyAll { operand, array, .. } => {
             f(operand)?;
@@ -1219,7 +1221,26 @@ pub(crate) fn walk_children<'a>(
             Ok(())
         }
         Expr::Field { base, .. } | Expr::RecordFieldIndex { base, .. } => f(base),
-        _ => Ok(()),
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::NumericLit(_)
+        | Expr::Str(_)
+        | Expr::BitLit(_)
+        | Expr::Column { .. }
+        | Expr::RoutineParam { .. }
+        | Expr::Param(_)
+        | Expr::OuterAggregate { .. }
+        | Expr::BoundLiteral { .. }
+        | Expr::DefaultMarker
+        | Expr::Subquery(_)
+        | Expr::RowSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ArraySubquery(_)
+        | Expr::WholeRow(_)
+        | Expr::SchemaColumn { .. }
+        | Expr::RecursiveState { .. } => Ok(()),
     }
 }
 
@@ -2096,6 +2117,19 @@ fn subquery_exists<'a>(
     binding: Option<&SubqueryBinding<'a>>,
 ) -> Result<bool, SqlError> {
     let select = super::pullup::pull_up_subqueries(select, storage, txid, arena, outer)?;
+    // `simplify_EXISTS_query`: grouping without aggregates, `DISTINCT`,
+    // ordering and a positive constant `LIMIT` cannot change whether a row
+    // comes back, so the plan drops them and stops at the first row.
+    let select = if select.groups_rows()
+        || select.distinct
+        || !select.distinct_on.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+    {
+        super::simplified_exists(select, storage, txid, arena)?.unwrap_or(select)
+    } else {
+        select
+    };
     // A binding describes the query as written; one rewritten for this row
     // is analysed again.
     let binding = binding.filter(|binding| core::ptr::eq(binding.select, select));
@@ -2118,6 +2152,19 @@ fn subquery_exists<'a>(
             needs_row_source(select, storage, txid, arena)?
         }
     };
+    // Constant bounds are counted while scanning; other bounds run in the
+    // general executor, as does an aggregate, which reads all its input
+    // before its one row.
+    let constant_bound = |bound: Option<&Expr<'_>>| match bound {
+        None | Some(Expr::Null) => Some(None),
+        Some(Expr::Int(count)) if *count >= 0 => Some(Some(*count)),
+        Some(_) => None,
+    };
+    let bounds = constant_bound(select.limit).zip(constant_bound(select.offset));
+    let row_source = row_source
+        || bounds.is_none()
+        || (select.from.is_none() && (select.limit.is_some() || select.offset.is_some()))
+        || select_aggregates(select, storage, txid, arena);
     if row_source {
         // Grouped/DISTINCT EXISTS: the row-source executor already handles
         // grouping, HAVING, and DISTINCT — existence is whether it emits. It
@@ -2248,6 +2295,12 @@ fn subquery_exists<'a>(
         outer,
     )?;
     let mut found = false;
+    let (limit, offset) = bounds.expect("other bounds run in the general executor");
+    // `LIMIT 0` returns no row: the scan never starts.
+    if limit == Some(0) {
+        return Ok(false);
+    }
+    let mut skipped = offset.unwrap_or(0);
     let pax_columns = match select.where_clause {
         Some(predicate) => pax_column_demand(&scope, from, &[predicate]),
         None => pax_column_demand(&scope, from, &[]),
@@ -2264,6 +2317,11 @@ fn subquery_exists<'a>(
         outer,
         pax_columns,
         &mut |_| {
+            // `OFFSET` rows are read and passed over.
+            if skipped > 0 {
+                skipped -= 1;
+                return Ok(true);
+            }
             found = true;
             Ok(false) // stop at the first row
         },
@@ -2310,6 +2368,33 @@ fn needs_row_source<'a>(
     // that rewritten query.
     Ok(!select_correlated(select, storage, txid, arena)?
         && super::local_minmax_subquery(storage, txid, select, arena)?.is_some())
+}
+
+/// Whether the select list or ordering of `select` calls an aggregate of
+/// its own level; one whose calls do not resolve counts.
+fn select_aggregates(select: &Select<'_>, storage: &Storage, txid: u32, arena: &Arena) -> bool {
+    let columns = crate::sql::exec::CatalogCols {
+        remote_ctid: false,
+        definition: None,
+        alias: None,
+        output_aliases: &[],
+        storage,
+        txid,
+        arena,
+    };
+    select
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
+                Some(*expression)
+            }
+            _ => None,
+        })
+        .chain(select.order_by.iter().map(|order| order.expression))
+        .any(|expression| {
+            super::expr_has_aggregate(expression, storage, txid, &columns).unwrap_or(true)
+        })
 }
 
 /// A chain of query scopes from innermost outward, used to decide whether a
@@ -3676,9 +3761,9 @@ pub(crate) fn type_witness(ct: ColType) -> Result<Datum<'static>, SqlError> {
         | ColType::Refcursor
         | ColType::Varchar
         | ColType::Bpchar
-        | ColType::Name
-        | ColType::Bytea
-        | ColType::Numeric => Datum::Text(""),
+        | ColType::Name => Datum::Text(""),
+        ColType::Bytea => Datum::Bytea(&[]),
+        ColType::Numeric => Datum::Numeric(crate::sql::numeric::Numeric::ZERO),
         ColType::Range(kind) => Datum::Range {
             text: "empty",
             kind,

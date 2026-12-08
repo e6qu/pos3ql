@@ -115,7 +115,17 @@ pub(crate) fn pull_up_subqueries<'a>(
             Err(Stop::Full) => return Err(arena_full()),
         }
     }
-    Ok(current)
+    let mark = arena.mark();
+    match super::exists_any::convert_exists_sublinks(current, storage, txid, arena, outer) {
+        Ok(rewritten) => Ok(rewritten),
+        Err(error) if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED => Err(error),
+        // As above, an analysis error leaves the subqueries as written.
+        Err(_) => {
+            // SAFETY: as above, the failed attempt's allocations are unused.
+            unsafe { arena.rewind_to(mark) };
+            Ok(current)
+        }
+    }
 }
 
 /// Merges each unaliased parenthesized join into the FROM clause where its

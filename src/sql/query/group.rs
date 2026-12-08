@@ -3165,6 +3165,7 @@ pub(super) fn ungrouped_column<'e, 'a>(
         | Expr::RowSubquery { .. }
         | Expr::Exists(_)
         | Expr::ArraySubquery(_) => None,
+        Expr::HashedExists { any, .. } => ungrouped_column(any, group_by, scope, agg_nodes),
         Expr::Unary { operand, .. }
         | Expr::Cast { operand, .. }
         | Expr::BoundDefault {

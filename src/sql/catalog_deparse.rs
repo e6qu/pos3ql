@@ -2532,6 +2532,20 @@ impl Context<'_> {
                 };
                 self.quantified_subplan(operand, symbol, *all, plan, output)
             }
+            // An `EXISTS` the plan runs as a hashed `ANY` subplan prints as
+            // that subplan's test; elsewhere it is the `EXISTS` written.
+            Expr::HashedExists { exists, any } => {
+                if let Expr::InSubquery { select, .. } = any
+                    && self
+                        .sublinks
+                        .and_then(|names| names(core::ptr::from_ref(*select).cast()))
+                        .is_some()
+                {
+                    self.bare(any, output)
+                } else {
+                    self.bare(&Expr::Exists(exists), output)
+                }
+            }
             // `get_sublink_expr`: a sublink parenthesizes itself.
             Expr::Exists(select) => {
                 output.push("(EXISTS (")?;

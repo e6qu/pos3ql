@@ -349,6 +349,7 @@ impl<'a> Analyzer<'_, '_, 'a> {
             (expression.is_constant(false) && !expression.calls_routine())
                 || matches!(expression, Expr::Param(_))
                 || outer(expression)
+                || self.outer_reference(expression)
         };
         let (expression, value, on_left) = if constant(right) && self.estimated_expression(left) {
             (left, right, true)
@@ -380,6 +381,7 @@ impl<'a> Analyzer<'_, '_, 'a> {
         // A strict operator's NULL operand matches no row.
         let null = !matches!(value, Expr::Param(_))
             && !outer(value)
+            && !self.outer_reference(value)
             && matches!(
                 crate::sql::eval::eval(
                     value,
@@ -451,10 +453,52 @@ impl<'a> Analyzer<'_, '_, 'a> {
 
     /// A column of an enclosing query (a correlated subquery's or a
     /// `LATERAL` subquery's outer reference): a parameter its plan reads,
-    /// of unknown value at planning (`PARAM_EXEC`).
+    /// of unknown value at planning (`PARAM_EXEC`); or an expression of
+    /// such columns calling nothing volatile, which reads no column of the
+    /// relation and so is a pseudoconstant (`a + 1` in `x = a + 1`).
     fn outer_reference(&self, expression: &Expr<'_>) -> bool {
-        matches!(expression, Expr::Column { qualifier, name }
-            if self.scope.probe_column(*qualifier, name).is_none())
+        match expression {
+            Expr::Column { qualifier, name } => {
+                return self.scope.probe_column(*qualifier, name).is_none();
+            }
+            // An enclosing query's aggregate is its parameter too.
+            Expr::OuterAggregate { .. } => return true,
+            _ => {}
+        }
+        let (mut outer, mut own) = (false, false);
+        self.read_levels(expression, &mut outer, &mut own);
+        outer
+            && !own
+            && !expression.contains_subquery()
+            && !crate::sql::query::expression_contains_volatile(
+                expression,
+                self.planner.storage,
+                self.planner.txid,
+                false,
+            )
+    }
+
+    /// Notes whether `expression` reads the enclosing queries' values
+    /// (`outer`) and this relation's (`own`); a whole row or a schema
+    /// qualified column counts as the relation's.
+    fn read_levels(&self, expression: &Expr<'_>, outer: &mut bool, own: &mut bool) {
+        match expression {
+            Expr::Column { qualifier, name } => {
+                if self.scope.probe_column(*qualifier, name).is_some() {
+                    *own = true;
+                } else {
+                    *outer = true;
+                }
+            }
+            Expr::OuterAggregate { .. } => *outer = true,
+            Expr::WholeRow(_) | Expr::SchemaColumn { .. } => *own = true,
+            _ => {
+                let _ = crate::sql::query::walk_children(expression, &mut |child| {
+                    self.read_levels(child, outer, own);
+                    Ok(())
+                });
+            }
+        }
     }
 
     /// Whether `expression` is an uncorrelated scalar subquery, which

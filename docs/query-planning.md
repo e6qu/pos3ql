@@ -512,6 +512,25 @@ whole at the first read, as PostgreSQL's plan computes them. An `INSERT`
 whose source PostgreSQL pulls up runs the source's InitPlans in its `Insert`
 node (`943`).
 
+A correlated `EXISTS` subplan whose condition compares the enclosing row's
+values for equality with its own (`EXISTS (SELECT 1 FROM w WHERE x = a +
+1)`) is planned twice, as `convert_EXISTS_to_ANY` does: per row, stopping at
+the first match, and as a hashed `ANY` subplan (`a + 1 = ANY (SELECT x FROM
+w)`) that reads its whole input at its first evaluation. The equalities must
+hash and their enclosing side read nothing of the subquery; the rest of the
+condition must read nothing around the subquery and call nothing volatile;
+`OFFSET`, aggregates, set operations and a `LIMIT` other than a positive
+constant keep the per-row plan, and a top-level `EXISTS` or `NOT EXISTS`
+condition over plain tables is a semi or anti join instead. The hashed plan runs when its startup cost
+plus its per-call cost times the evaluations expected (the host node's rows,
+twice them for a condition) is no greater than the per-row plan's, and its
+rows fit in `hash_mem`. Execution and `EXPLAIN` share the choice, so a
+volatile `WITH` query behind a hashed subplan computes every row
+(`1147`). In a correlated subplan over one stored table, the conjuncts that
+read only the enclosing row gate the scan from a `Result` with a `One-Time
+Filter`, as PostgreSQL's pseudoconstant quals do, and its scan is costed
+without them.
+
 Conditions run in `order_qual_clauses` order: by per-row cost, stably, a
 routine or user operator costing its declared `COST` times an operator, so
 `f(id) AND id < 4` runs `id < 4` first. Under row security each policy

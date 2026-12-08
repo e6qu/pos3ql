@@ -77,7 +77,8 @@ pub(crate) mod partition_prune;
 mod scan;
 pub(crate) use plan::{
     MAX_CONJUNCTS, flatten_and, order_qual, plan_time_bool, qual_cost, record_subplan_cost,
-    reset_subplan_costs, subplan_qual_cost,
+    reset_subplan_costs, restore_subplan_costs, rewind_subplan_costs, subplan_costs_mark,
+    subplan_qual_cost, take_subplan_costs,
 };
 pub(crate) use scan::Chained;
 #[cfg(test)]
@@ -162,11 +163,13 @@ pub(crate) use cte::{
     PlannedCte, PlannedCteQuery, expand_ctes_for_plan, expand_dml_ctes_for_plan, wrap_set_tree_with,
 };
 pub(crate) use cte::{expand_dml_views, expand_set_tree_views, expand_views};
+mod exists_any;
 pub(crate) mod instrument;
 mod outer_joins;
 pub(crate) mod postgres_memory;
 pub(crate) mod postgres_values;
 mod pullup;
+pub(crate) use exists_any::{ExistsAny, costing, exists_as_any, simplified_exists, while_costing};
 mod query_runs;
 pub(crate) mod transition_memory;
 use cte::expand_set_tree_exec;
@@ -13706,6 +13709,10 @@ fn rewrite_grouped_expr<'a>(
             operand: rewrite(operand)?,
             select,
             negated: *negated,
+        }),
+        Expr::HashedExists { exists, any } => alloc(Expr::HashedExists {
+            exists,
+            any: rewrite(any)?,
         }),
         Expr::QuantifiedSubquery {
             operand,

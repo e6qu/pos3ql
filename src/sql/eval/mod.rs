@@ -6303,6 +6303,7 @@ fn fold<'a>(
         | Expr::Subquery(_)
         | Expr::RowSubquery { .. }
         | Expr::Exists(_)
+        | Expr::HashedExists { .. }
         | Expr::ArraySubquery(_) => Ok((expression, None)),
         // Boolean connectives short-circuit like PostgreSQL's folding: a FALSE
         // (AND) / TRUE (OR) operand settles the result and drops the sibling,
@@ -10380,6 +10381,12 @@ fn eval_full_inner<'a>(
                 })?;
             eval_subquery_list(expression, list, arena, params, row, hooks)
         }
+        // The hashed set holds no row with a NULL compared value, and a
+        // NULL operand matches none: what `IN` leaves unknown is no match.
+        Expr::HashedExists { any, .. } => Ok(match eval_full(any, arena, params, row, hooks)? {
+            Datum::Null => Datum::Bool(false),
+            value => value,
+        }),
         Expr::Exists(_) => {
             // EXISTS results are pre-evaluated (uncorrelated) or evaluated per
             // outer row (correlated) and stored as a boolean scalar keyed by

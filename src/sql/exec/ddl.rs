@@ -1788,6 +1788,7 @@ fn validate_check_refs<Definition0: crate::storage::DefinitionBacking>(
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. }
         | Expr::Exists(_)
+        | Expr::HashedExists { .. }
         | Expr::ArraySubquery(_) => {
             return Err(crate::sql::error_position::at_node(
                 sql_err!(

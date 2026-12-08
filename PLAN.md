@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 12 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 13 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -486,13 +486,30 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   source, sorts and groupings that hold their input across pauses (step 3 of
   "Pause and resume the remaining paths"), and the enclosing row and routine
   variables as reader parameters.
-- [ ] An uncorrelated `EXISTS` subquery in a select list whose condition
-  compares an outer column for equality (`SELECT a, EXISTS (SELECT 1 FROM w
-  WHERE x = a + 1) FROM t`) runs per outer row and stops at its first match,
-  where PostgreSQL turns it into a hashed `ANY` subplan
-  (`convert_EXISTS_to_ANY`) that reads its whole input at its first
-  evaluation, so a volatile `WITH` query behind it computes rows past the
-  match.
+- [x] A correlated `EXISTS` subplan comparing the enclosing row's values for
+  equality (`SELECT a, EXISTS (SELECT 1 FROM w WHERE x = a + 1) FROM t`)
+  runs as PostgreSQL's hashed `ANY` subplan (`convert_EXISTS_to_ANY`) when
+  that costs less, reading its whole input at its first evaluation, in
+  execution and `EXPLAIN` (`1147`). `EXISTS` subqueries also honour a
+  constant `OFFSET`, stop at `LIMIT 0`, and run aggregates whole; a stored
+  table's scan in a correlated subplan is gated by a `One-Time Filter` of
+  the conjuncts that read only the enclosing row; and `1 IN (SELECT
+  1::numeric)` no longer fails with `operator does not exist: integer =
+  text`.
+- [ ] A conjunct of a correlated subquery that reads only the enclosing
+  query's values (`EXISTS (SELECT 1 FROM w WHERE x = a AND b = 10)`) gates
+  only a stored table's scan with a `Result` and `One-Time Filter`; over a
+  `WITH` query, function or subquery scan it stays in the scan's `Filter`,
+  so `EXPLAIN` differs and the scan's cost, which decides between the
+  per-row and hashed `EXISTS` plans, charges it per row. Execution also runs
+  the scan when the test is false, where PostgreSQL skips it. Needs gating
+  `Result` nodes for those scans and in the executor.
+- [ ] A subquery over a set operation materializes every branch before it is
+  read (`run_set_subquery`), where PostgreSQL's `Append` stops at the first
+  row an `EXISTS` needs: `EXISTS (SELECT 1 FROM w WHERE x = a UNION ALL
+  SELECT 2)` computes every row of a volatile `WITH` query `w`, where
+  PostgreSQL computes rows up to the first match. Needs the retained
+  `UNION ALL` readers of top-level queries in subqueries.
 - [x] A recursive `WITH` query, or one with a column list, inside a
   subquery is described with the columns of the query levels around it,
   at any depth, in `LATERAL` items, `EXISTS`, `IN` and `ARRAY` holders, and

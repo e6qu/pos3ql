@@ -2780,6 +2780,7 @@ fn node_properties(
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. }
         | Expr::Exists(_)
+        | Expr::HashedExists { .. }
         | Expr::ArraySubquery(_) => Properties {
             subplan: true,
             constant: false,

@@ -616,7 +616,7 @@ pub(crate) fn locked_row_where_passes<'a>(
 /// query over ordinary relations without grouping, aggregates, window
 /// functions, set operations, `OFFSET` or a non-constant `LIMIT`, whose
 /// `WHERE` calls no volatile function.
-fn semi_join_exists(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
+pub(super) fn semi_join_exists(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
     let Some(from) = select.from.as_ref() else {
         return false;
     };

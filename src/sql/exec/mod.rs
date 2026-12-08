@@ -83525,6 +83525,7 @@ fn copy_predicate_node<Definition0: crate::storage::DefinitionBacking>(
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. }
         | Expr::Exists(_)
+        | Expr::HashedExists { .. }
         | Expr::ArraySubquery(_) => Err(crate::sql::error_position::at_node(
             sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

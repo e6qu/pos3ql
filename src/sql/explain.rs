@@ -13,6 +13,7 @@ use crate::sql::ast::{
     BinaryOp, ExplainFormat, ExplainOptions, ExplainSerialize, Expr, Select, SelectItem, SetOp,
     SetQuery, SetTree, Stmt,
 };
+use crate::sql::catalog::deparse::SublinkPlan;
 use crate::sql::eval::{ColumnLookup, SqlError, arena_full, sqlstate};
 use crate::sql::guc::PlannerSettings;
 use crate::sql::query::index_paths::clamp_row_est;
@@ -939,8 +940,112 @@ thread_local! {
 /// Forgets the subplans of the statement explained before.
 fn reset_subplans() {
     SUBPLANS.with(|subplans| subplans.borrow_mut().1 = 0);
+    CTE_ROWS.with(|held| held.borrow_mut().1 = 0);
     query::reset_subplan_costs();
 }
+
+thread_local! {
+    /// The `WITH` queries the statement being explained runs once, by name,
+    /// and the rows their plans estimate, latest last.
+    static CTE_ROWS: core::cell::RefCell<([(StackStr<64>, f64); MAX_SUBPLANS], usize)> =
+        const { core::cell::RefCell::new(([(StackStr::new(), 0.0); MAX_SUBPLANS], 0)) };
+}
+
+/// The rows the plan of the `WITH` query `cte` named `name` estimates,
+/// which a `CTE Scan` reads (`set_cte_pathlist`): the explained statement's
+/// planned query, or one bound to run when first read, planned here
+/// without numbering its subplans.
+fn cte_rows(
+    storage: &Storage,
+    txid: u32,
+    cte: &crate::sql::ast::MaterializedCte<'_>,
+    name: &str,
+    arena: &Arena,
+) -> Result<Option<f64>, SqlError> {
+    if let crate::sql::ast::MaterializedCteSource::Deferred(query) = cte.source {
+        let crate::sql::ast::SetTree::Select(select) = query.tree else {
+            return Ok(None);
+        };
+        // A query reading names around its statement has no plan of its
+        // own here.
+        if query.correlated
+            || (query.enclosed && query::select_correlated(select, storage, txid, arena)?)
+        {
+            return Ok(None);
+        }
+        let subplans = SUBPLANS.with(|subplans| subplans.borrow().1);
+        let costs = query::subplan_costs_mark();
+        let planned = plan_select(storage, txid, select, None, BlockId::ROOT, arena);
+        SUBPLANS.with(|held| held.borrow_mut().1 = subplans);
+        query::rewind_subplan_costs(costs);
+        return Ok(Some(planned?.nodes[0].rows));
+    }
+    Ok(CTE_ROWS.with(|held| {
+        let held = held.borrow();
+        held.0[..held.1]
+            .iter()
+            .rev()
+            .find(|(held, _)| held.as_str() == name)
+            .map(|&(_, rows)| rows)
+    }))
+}
+
+/// `cost_ctescan` of a scan of `tuples` rows of a `WITH` query, the one
+/// relation of `scope`, filtered by `condition`: its rows and total cost.
+/// Its columns have no statistics, so an equality keeps one row of each
+/// distinct value, as many as its rows up to `DEFAULT_NUM_DISTINCT`.
+fn cte_scan_costs(
+    tuples: f64,
+    scope: &QueryScope<'_>,
+    condition: Option<&Expr<'_>>,
+    columns: &dyn crate::sql::exec::ColTypeResolver,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> (f64, f64) {
+    let distinct = if tuples < 200.0 {
+        clamp_row_est(tuples)
+    } else {
+        200.0
+    };
+    let mut conjuncts = [&Expr::Null; MAX_CONJUNCTS];
+    let mut count = 0;
+    let mut selectivity = 1.0;
+    let mut per_tuple = 2.0 * CPU_TUPLE_COST;
+    if let Some(condition) = condition
+        && query::flatten_and(condition, &mut conjuncts, &mut count)
+    {
+        for conjunct in &conjuncts[..count] {
+            per_tuple +=
+                query::qual_cost(conjunct, columns, storage, txid, arena) * CPU_OPERATOR_COST / 2.0;
+            let own_column = |side: &Expr<'_>| {
+                matches!(side, Expr::Column { qualifier, name }
+                    if scope.find_column(*qualifier, name).is_ok())
+            };
+            selectivity *= match conjunct {
+                Expr::Binary {
+                    operator,
+                    left,
+                    right,
+                    ..
+                } if own_column(left) || own_column(right) => match operator {
+                    BinaryOp::Eq => 1.0 / distinct,
+                    BinaryOp::NotEq => 1.0 - 1.0 / distinct,
+                    BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                        DEFAULT_INEQ_SEL
+                    }
+                    _ => DEFAULT_UNK_SEL,
+                },
+                _ => DEFAULT_UNK_SEL,
+            };
+        }
+    }
+    (clamp_row_est(tuples * selectivity), per_tuple * tuples)
+}
+
+/// `DEFAULT_INEQ_SEL` and `DEFAULT_UNK_SEL` (`selfuncs.h`).
+const DEFAULT_INEQ_SEL: f64 = 0.3333333333333333;
+const DEFAULT_UNK_SEL: f64 = 0.005;
 
 /// What a condition reading the sublink `node`, planned as `plan` with top
 /// node `top`, costs per `cost_subplan`, as startup and per-row cost: its
@@ -1105,6 +1210,7 @@ fn sublink_query<'e>(expression: &'e Expr<'e>) -> Option<&'e Select<'e>> {
         | Expr::ArraySubquery(select)
         | Expr::InSubquery { select, .. }
         | Expr::QuantifiedSubquery { select, .. } => Some(select),
+        Expr::HashedExists { any, .. } => sublink_query(any),
         _ => None,
     }
 }
@@ -1140,6 +1246,7 @@ fn visit_sublinks<'e>(expression: &'e Expr<'e>, visit: &mut dyn FnMut(&'e Expr<'
             | Expr::InSubquery { .. }
             | Expr::QuantifiedSubquery { .. }
             | Expr::Exists(_)
+            | Expr::HashedExists { .. }
             | Expr::ArraySubquery(_)
     ) {
         visit(expression);
@@ -1156,12 +1263,15 @@ fn visit_sublinks<'e>(expression: &'e Expr<'e>, visit: &mut dyn FnMut(&'e Expr<'
     });
 }
 
-/// `condition` split into its pseudoconstant conjuncts, which read no
-/// column, call no volatile function and read only subplans run once, and
-/// which PostgreSQL checks once, and the rest.
+/// `condition`, of a query level whose FROM items are `scope`, split into
+/// its pseudoconstant conjuncts, which read no column of the level (only
+/// enclosing queries' values, a correlated subplan's parameters), call no
+/// volatile function and read only subplans run once, and which
+/// PostgreSQL checks once, and the rest.
 fn split_gating<'e>(
     storage: &Storage,
     txid: u32,
+    scope: Option<&QueryScope<'_>>,
     condition: Option<&'e Expr<'e>>,
     arena: &'e Arena,
 ) -> Result<(Option<&'e Expr<'e>>, Option<&'e Expr<'e>>), SqlError> {
@@ -1175,8 +1285,7 @@ fn split_gating<'e>(
     }
     let (mut gating, mut rest) = (None, None);
     for conjunct in &conjuncts[..count] {
-        let mut columns = false;
-        conjunct.for_each_column_reference(&mut |_, _| columns = true);
+        let columns = reads_level(conjunct, scope);
         let pseudoconstant = if conjunct.contains_subquery() {
             sublinks_registered(conjunct, false)
         } else {
@@ -1189,6 +1298,26 @@ fn split_gating<'e>(
         }
     }
     Ok((gating, rest))
+}
+
+/// Whether `expression` reads a column of the query level whose FROM items
+/// are `scope`; without `scope`, whether it reads any column. A whole row
+/// or schema-qualified column counts as the level's.
+fn reads_level(expression: &Expr<'_>, scope: Option<&QueryScope<'_>>) -> bool {
+    match expression {
+        Expr::Column { qualifier, name } => {
+            scope.is_none_or(|scope| scope.probe_column(*qualifier, name).is_some())
+        }
+        Expr::WholeRow(_) | Expr::SchemaColumn { .. } => true,
+        _ => {
+            let mut found = false;
+            let _ = query::walk_children(expression, &mut |child| {
+                found |= reads_level(child, scope);
+                Ok(())
+            });
+            found
+        }
+    }
 }
 
 /// Whether the planner folds the qualification `condition` to false or
@@ -1215,12 +1344,13 @@ fn qual_false(condition: &Expr<'_>, arena: &Arena) -> bool {
 const MAX_CONJUNCTS: usize = 32;
 
 /// `condition`'s AND conjuncts, or None when there are more than
-/// [`MAX_CONJUNCTS`].
+/// [`MAX_CONJUNCTS`]. A row equality is its fields' equalities, as
+/// PostgreSQL's parser builds it (`make_row_comparison_op`).
 fn split_conjuncts<'e>(
     condition: &'e Expr<'e>,
     out: &mut [&'e Expr<'e>; MAX_CONJUNCTS],
     count: &mut usize,
-    arena: &Arena,
+    arena: &'e Arena,
 ) -> Option<()> {
     match condition {
         Expr::Binary {
@@ -1231,6 +1361,28 @@ fn split_conjuncts<'e>(
         } => {
             split_conjuncts(left, out, count, arena)?;
             split_conjuncts(right, out, count, arena)
+        }
+        Expr::Binary {
+            operator: BinaryOp::Eq,
+            left: left @ Expr::Call { args: lefts, .. },
+            right: right @ Expr::Call { args: rights, .. },
+            source_position,
+        } if left.is_row_constructor()
+            && right.is_row_constructor()
+            && lefts.len() == rights.len() =>
+        {
+            for (left, right) in lefts.iter().zip(rights.iter()) {
+                let field = arena
+                    .alloc(Expr::Binary {
+                        source_position: *source_position,
+                        operator: BinaryOp::Eq,
+                        left,
+                        right,
+                    })
+                    .ok()?;
+                split_conjuncts(field, out, count, arena)?;
+            }
+            Some(())
         }
         // The planner drops a conjunct it folded to true.
         Expr::Bool(true) => Some(()),
@@ -2272,14 +2424,22 @@ fn one_time_filter(
         }
     }
     let count = kept;
+    // A correlated subplan's test names the enclosing queries' columns.
+    let outer_relations = ScanOuterRelations::new(storage, txid, arena)?;
+    let mut joined = crate::mem::arena::ArenaList::new(arena);
+    for at in 0..outer_relations.count {
+        if let Some(relation) = outer_relations.joined(at) {
+            joined.push(relation).map_err(|_| arena_full())?;
+        }
+    }
     let context = crate::sql::catalog::deparse::Context {
         storage,
         txid,
         table: None,
         parameters: &[],
-        joined: &[],
+        joined: joined.as_slice(),
         pretty: false,
-        qualify: false,
+        qualify: outer_relations.count != 0,
         order_targets: None,
         bare: None,
         domain_value: None,
@@ -4642,7 +4802,7 @@ fn grouped_scan_path<'a>(
         storage,
         scope,
         txid,
-        split_gating(storage, txid, statement.where_clause, arena)?.1,
+        split_gating(storage, txid, Some(scope), statement.where_clause, arena)?.1,
         needed,
         &[],
         arena,
@@ -4976,7 +5136,7 @@ fn grouping_sets_scan_path<'a>(
                 + query::index_paths::column_width(storage, txid, scope.slots[0], column);
         }
     }
-    let condition = split_gating(storage, txid, statement.where_clause, arena)?.1;
+    let condition = split_gating(storage, txid, Some(scope), statement.where_clause, arena)?.1;
     // Each set's groups (`estimate_num_groups`), and the relation's
     // cheapest path, from the grouping of its columns.
     let mut scan = None;
@@ -6591,112 +6751,263 @@ fn plan_sublinks<'a>(
     };
     let mut planned = crate::mem::arena::ArenaList::new(arena);
     for &(node, origin) in found {
+        // `make_subplan` plans a correlated `EXISTS` it can run as a hashed
+        // `ANY` both ways, the per-row plan first, and numbers both.
+        let (exists, hashed) = match node {
+            Expr::Exists(select) => (Some(*select), None),
+            Expr::HashedExists { exists, any } => (Some(*exists), Some(*any)),
+            _ => (None, None),
+        };
+        if let Some(exists) = exists {
+            let per_row = plan_sublink(
+                storage,
+                txid,
+                node,
+                exists,
+                scope.as_ref(),
+                outer,
+                block,
+                arena,
+            )?;
+            let (sublink, per_row_cost) = per_row.finish(node, exists, origin, false)?;
+            let alternative = match hashed {
+                Some(any) => Some(query::ExistsAny {
+                    any,
+                    test_cost: 0.0,
+                }),
+                None if per_row.correlated => {
+                    query::exists_as_any(exists, scope.as_ref(), outer, storage, txid, arena)?
+                }
+                None => None,
+            };
+            let mut chosen = sublink;
+            if let Some(found) = alternative {
+                let Expr::InSubquery { select, .. } = found.any else {
+                    unreachable!("an EXISTS runs hashed as an IN");
+                };
+                let plan = plan_sublink(
+                    storage,
+                    txid,
+                    found.any,
+                    select,
+                    scope.as_ref(),
+                    outer,
+                    block,
+                    arena,
+                )?;
+                // `subpath_is_hashable`: the rows fit in `hash_mem` with a
+                // heap tuple header each.
+                let top = &plan.nodes[0];
+                let entry = f64::from(top.width.next_multiple_of(8)) + 24.0;
+                let hashable = top.rows * entry <= crate::sql::guc::hash_memory_bytes();
+                if hashed.is_some() {
+                    if !hashable {
+                        return Err(sql_err!(
+                            sqlstate::INTERNAL_ERROR,
+                            "a hashed EXISTS subquery does not fit in hash_mem"
+                        ));
+                    }
+                    chosen = plan.finish(found.any, select, origin, true)?.0;
+                } else if hashable {
+                    let number = reserve_subplan()?;
+                    if query::costing() {
+                        let (startup, per_tuple) =
+                            subplan_cost(found.any, SublinkPlan::HashedSubPlan(number), false, top);
+                        record_exists_cost(ExistsCost {
+                            exists: core::ptr::from_ref(exists) as usize,
+                            number: sublink.number,
+                            origin,
+                            per_row: per_row_cost,
+                            hashed: (
+                                startup,
+                                per_tuple + found.test_cost * CPU_OPERATOR_COST / 2.0,
+                            ),
+                        });
+                    }
+                }
+            }
+            planned.push(chosen).map_err(|_| arena_full())?;
+            continue;
+        }
         let Some(select) = sublink_query(node) else {
             continue;
         };
-        let correlated = query::subquery_node_correlated(node, storage, txid, arena)?;
-        let mut pushed = 0;
-        if correlated && let Some(scope) = scope.as_ref() {
-            for table in 0..scope.n {
-                if !push_scope_relation(storage, txid, scope, table) {
-                    pop_outer(pushed);
-                    return Err(sql_err!(
-                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                        "EXPLAIN reads at most {} relations around a subquery",
-                        OuterRelation::CAPACITY
-                    ));
-                }
-                pushed += 1;
+        let plan = plan_sublink(
+            storage,
+            txid,
+            node,
+            select,
+            scope.as_ref(),
+            outer,
+            block,
+            arena,
+        )?;
+        let (sublink, _) = plan.finish(node, select, origin, false)?;
+        planned.push(sublink).map_err(|_| arena_full())?;
+    }
+    Ok(planned.into_mut_slice().map_err(|_| arena_full())?)
+}
+
+/// A subquery of a query level planned before it is numbered.
+struct PlannedSublink<'a> {
+    nodes: &'a [PlanNode],
+    correlated: bool,
+}
+
+impl<'a> PlannedSublink<'a> {
+    /// Numbers the planned subquery `node` (of query `select`) and records
+    /// what reading it costs. `hashed` marks the hashed `ANY` form of an
+    /// `EXISTS`, which reads its whole input once.
+    fn finish(
+        &self,
+        node: &Expr<'_>,
+        select: &Select<'_>,
+        origin: SublinkOrigin,
+        hashed: bool,
+    ) -> Result<(Sublink<'a>, (f64, f64)), SqlError> {
+        let compared = if hashed {
+            Compared::Hashed
+        } else {
+            Compared::of(node)
+        };
+        let registered = register_subplan(select, self.correlated, compared)?;
+        let (startup, per_tuple) = subplan_cost(node, registered, self.correlated, &self.nodes[0]);
+        query::record_subplan_cost(core::ptr::from_ref(select).cast(), startup, per_tuple)?;
+        let number = match registered {
+            SublinkPlan::InitPlan(number)
+            | SublinkPlan::SubPlan(number)
+            | SublinkPlan::HashedSubPlan(number) => number,
+        };
+        let sublink = Sublink {
+            kind: if self.correlated || compared != Compared::No {
+                SubplanKind::SubPlan
+            } else {
+                SubplanKind::InitPlan
+            },
+            number,
+            origin,
+            nodes: self.nodes,
+            cte: None,
+            exists: matches!(node, Expr::Exists(_) | Expr::HashedExists { .. }) && !hashed,
+        };
+        Ok((sublink, (startup, per_tuple)))
+    }
+}
+
+/// Plans the subquery `node` (of query `select`) of a query level whose
+/// FROM items are `scope`, as `make_subplan` does: an `EXISTS` without
+/// the parts `simplify_EXISTS_query` drops.
+#[allow(clippy::too_many_arguments)]
+fn plan_sublink<'a>(
+    storage: &Storage,
+    txid: u32,
+    node: &Expr<'_>,
+    select: &Select<'_>,
+    scope: Option<&QueryScope<'_>>,
+    outer: Option<&dyn ColumnLookup<'_>>,
+    block: BlockId,
+    arena: &'a Arena,
+) -> Result<PlannedSublink<'a>, SqlError> {
+    let exists = matches!(node, Expr::Exists(_) | Expr::HashedExists { .. });
+    let correlated = if exists {
+        query::select_correlated(select, storage, txid, arena)?
+    } else {
+        query::subquery_node_correlated(node, storage, txid, arena)?
+    };
+    let mut pushed = 0;
+    if correlated && let Some(scope) = scope {
+        for table in 0..scope.n {
+            if !push_scope_relation(storage, txid, scope, table) {
+                pop_outer(pushed);
+                return Err(sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "EXPLAIN reads at most {} relations around a subquery",
+                    OuterRelation::CAPACITY
+                ));
             }
+            pushed += 1;
         }
-        // Its conditions may name any of them.
-        let prior_outer = JOIN_OUTER_RELATIONS.with(|join| join.replace(pushed));
-        SUBLINK_DEPTH.with(|depth| depth.set(depth.get() + 1));
-        let inner = plan_select(
+    }
+    let simplified = if exists {
+        query::simplified_exists(select, storage, txid, arena)?
+    } else {
+        None
+    };
+    // Its conditions may name any of them.
+    let prior_outer = JOIN_OUTER_RELATIONS.with(|join| join.replace(pushed));
+    SUBLINK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let inner = match simplified {
+        Some(simplified) => plan_select(
+            storage,
+            txid,
+            simplified,
+            outer,
+            block.child(Segment::Sublink(select.instrument_identity())),
+            arena,
+        ),
+        None => plan_select(
             storage,
             txid,
             select,
             outer,
             block.child(Segment::Sublink(select.instrument_identity())),
             arena,
-        );
-        SUBLINK_DEPTH.with(|depth| depth.set(depth.get() - 1));
-        JOIN_OUTER_RELATIONS.with(|join| join.set(prior_outer));
-        pop_outer(pushed);
-        let Plan { nodes, count, .. } = inner?;
-        // `simplify_EXISTS_query` drops an `EXISTS` subquery's output.
-        if matches!(node, Expr::Exists(_)) {
-            nodes[0].width = 0;
-        }
-        let compared = Compared::of(node);
-        // PostgreSQL rescans an uncorrelated subquery it compares row by
-        // row from a materialized copy, unless `enable_material` is off or
-        // its top node already keeps its output (`ExecMaterializesOutput`).
-        let materializes = matches!(
-            nodes[0].name.as_str(),
-            "Materialize"
-                | "Function Scan"
-                | "Table Function Scan"
-                | "CTE Scan"
-                | "WorkTable Scan"
-                | "Sort"
-        );
-        let nodes: &'a [PlanNode] = if !correlated
-            && compared == Compared::Scanned
-            && crate::sql::guc::planner_methods().material
-            && !materializes
-        {
-            arena
-                .alloc_slice_with(count + 1, |index| match index {
-                    0 => PlanNode {
-                        name: StackStr::from_str("Materialize"),
-                        startup_cost: nodes[0].startup_cost,
-                        total_cost: material_costs(
-                            nodes[0].startup_cost,
-                            nodes[0].total_cost,
-                            nodes[0].rows,
-                            nodes[0].width,
-                        )
-                        .1,
-                        rows: nodes[0].rows,
-                        width: nodes[0].width,
-                        output: nodes[0].output,
-                        output_unprintable: nodes[0].output_unprintable,
-                        ..PlanNode::EMPTY
-                    },
-                    _ => PlanNode {
-                        depth: nodes[index - 1].depth + 1,
-                        ..nodes[index - 1]
-                    },
-                })
-                .map_err(|_| arena_full())?
-        } else {
-            &nodes[..count]
-        };
-        let registered = register_subplan(select, correlated, compared)?;
-        let (startup, per_tuple) = subplan_cost(node, registered, correlated, &nodes[0]);
-        query::record_subplan_cost(core::ptr::from_ref(select).cast(), startup, per_tuple)?;
-        let number = match registered {
-            crate::sql::catalog::deparse::SublinkPlan::InitPlan(number)
-            | crate::sql::catalog::deparse::SublinkPlan::SubPlan(number)
-            | crate::sql::catalog::deparse::SublinkPlan::HashedSubPlan(number) => number,
-        };
-        planned
-            .push(Sublink {
-                kind: if correlated || compared != Compared::No {
-                    SubplanKind::SubPlan
-                } else {
-                    SubplanKind::InitPlan
-                },
-                number,
-                origin,
-                nodes,
-                cte: None,
-                exists: matches!(node, Expr::Exists(_)),
-            })
-            .map_err(|_| arena_full())?;
+        ),
+    };
+    SUBLINK_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    JOIN_OUTER_RELATIONS.with(|join| join.set(prior_outer));
+    pop_outer(pushed);
+    let Plan { nodes, count, .. } = inner?;
+    // An `EXISTS` reads no output.
+    if exists {
+        nodes[0].width = 0;
     }
-    Ok(planned.into_mut_slice().map_err(|_| arena_full())?)
+    let compared = Compared::of(node);
+    // PostgreSQL rescans an uncorrelated subquery it compares row by
+    // row from a materialized copy, unless `enable_material` is off or
+    // its top node already keeps its output (`ExecMaterializesOutput`).
+    let materializes = matches!(
+        nodes[0].name.as_str(),
+        "Materialize"
+            | "Function Scan"
+            | "Table Function Scan"
+            | "CTE Scan"
+            | "WorkTable Scan"
+            | "Sort"
+    );
+    let nodes: &'a [PlanNode] = if !correlated
+        && compared == Compared::Scanned
+        && crate::sql::guc::planner_methods().material
+        && !materializes
+    {
+        arena
+            .alloc_slice_with(count + 1, |index| match index {
+                0 => PlanNode {
+                    name: StackStr::from_str("Materialize"),
+                    startup_cost: nodes[0].startup_cost,
+                    total_cost: material_costs(
+                        nodes[0].startup_cost,
+                        nodes[0].total_cost,
+                        nodes[0].rows,
+                        nodes[0].width,
+                    )
+                    .1,
+                    rows: nodes[0].rows,
+                    width: nodes[0].width,
+                    output: nodes[0].output,
+                    output_unprintable: nodes[0].output_unprintable,
+                    ..PlanNode::EMPTY
+                },
+                _ => PlanNode {
+                    depth: nodes[index - 1].depth + 1,
+                    ..nodes[index - 1]
+                },
+            })
+            .map_err(|_| arena_full())?
+    } else {
+        &nodes[..count]
+    };
+    Ok(PlannedSublink { nodes, correlated })
 }
 
 /// Plans each `WITH` query of the statement PostgreSQL runs once as an
@@ -6734,6 +7045,14 @@ fn plan_ctes<'a>(
             }
         };
         let number = reserve_subplan()?;
+        CTE_ROWS.with(|held| {
+            let mut held = held.borrow_mut();
+            let count = held.1;
+            if count < MAX_SUBPLANS {
+                held.0[count] = (StackStr::from_str(cte.name), plan.nodes[0].rows);
+                held.1 = count + 1;
+            }
+        });
         planned
             .push(Sublink {
                 kind: SubplanKind::InitPlan,
@@ -6830,20 +7149,15 @@ fn plan_recursive_union<'a>(
     Ok(plan)
 }
 
-/// `plan` with each subplan under the node that runs it: an InitPlan under
-/// the query's top node, before its inputs, and a SubPlan after the inputs
-/// of the node evaluating the expression that reads it.
-fn attach_subplans<'a>(
-    plan: Plan<'a>,
+/// The position in `nodes`, the plan of a query level of `relations` FROM
+/// items, of the node that evaluates `sublink`: the node whose condition
+/// prints its reference, or for an InitPlan the top node.
+fn sublink_host(
+    nodes: &[PlanNode],
     relations: usize,
     block: BlockId,
-    sublinks: &[Sublink<'a>],
-    arena: &'a Arena,
-) -> Result<Plan<'a>, SqlError> {
-    if sublinks.is_empty() {
-        return Ok(plan);
-    }
-    let nodes = &plan.nodes[..plan.count];
+    sublink: &Sublink<'_>,
+) -> usize {
     let find = |role: Role| {
         nodes
             .iter()
@@ -6867,19 +7181,147 @@ fn attach_subplans<'a>(
             })
         })
     };
-    let host = |sublink: &Sublink<'_>| -> usize {
-        let at = match (sublink.kind, sublink.origin) {
-            (SubplanKind::SubPlan, _) if let Some(at) = referenced(sublink.number) => Some(at),
-            (SubplanKind::InitPlan, _) => None,
-            (SubplanKind::SubPlan, SublinkOrigin::Having) => find(Role::Aggregate),
-            (SubplanKind::SubPlan, SublinkOrigin::Items) => find(Role::SortedProjection)
-                .or_else(|| find(Role::Aggregate))
-                .or_else(|| find(Role::Result))
-                .or_else(scan),
-            (SubplanKind::SubPlan, SublinkOrigin::Where) => scan(),
-        };
-        at.unwrap_or(0)
+    let at = match (sublink.kind, sublink.origin) {
+        (SubplanKind::SubPlan, _) if let Some(at) = referenced(sublink.number) => Some(at),
+        (SubplanKind::InitPlan, _) => None,
+        (SubplanKind::SubPlan, SublinkOrigin::Having) => find(Role::Aggregate),
+        (SubplanKind::SubPlan, SublinkOrigin::Items) => find(Role::SortedProjection)
+            .or_else(|| find(Role::Aggregate))
+            .or_else(|| find(Role::Result))
+            .or_else(scan),
+        (SubplanKind::SubPlan, SublinkOrigin::Where) => scan(),
     };
+    at.unwrap_or(0)
+}
+
+/// A correlated `EXISTS` whose query level's planning costed both its
+/// plans (`cost_subplan`), as startup and per-call cost each.
+#[derive(Clone, Copy)]
+struct ExistsCost {
+    /// The address of the `EXISTS` query.
+    exists: usize,
+    /// The number of its per-row SubPlan.
+    number: u16,
+    origin: SublinkOrigin,
+    per_row: (f64, f64),
+    hashed: (f64, f64),
+}
+
+thread_local! {
+    /// The `EXISTS` alternatives costed while a query level is planned to
+    /// choose among them.
+    static EXISTS_COSTS: core::cell::RefCell<([Option<ExistsCost>; MAX_SUBPLANS], usize)> =
+        const { core::cell::RefCell::new(([None; MAX_SUBPLANS], 0)) };
+}
+
+/// Keeps `cost` for [`hashed_exists`]; past `MAX_SUBPLANS` of them the
+/// statement has more subplans than EXPLAIN numbers.
+fn record_exists_cost(cost: ExistsCost) {
+    EXISTS_COSTS.with(|costs| {
+        let mut costs = costs.borrow_mut();
+        let count = costs.1;
+        if count < MAX_SUBPLANS {
+            costs.0[count] = Some(cost);
+            costs.1 = count + 1;
+        }
+    });
+}
+
+/// The `EXISTS` subqueries of the query level `select`, its FROM
+/// subqueries pulled up and its subqueries as written, that PostgreSQL
+/// runs as hashed `ANY` subplans, by the address of their query:
+/// `fix_alternative_subplan` keeps the plan whose startup cost plus its
+/// per-call cost times the evaluations its node expects (its rows for an
+/// output expression, twice them for a condition) is lowest, the hashed
+/// one on a tie. Planning the level here numbers nothing.
+pub(crate) fn hashed_exists<'a>(
+    storage: &Storage,
+    txid: u32,
+    select: &'a Select<'a>,
+    outer: Option<&dyn ColumnLookup<'a>>,
+    arena: &'a Arena,
+) -> Result<&'a [usize], SqlError> {
+    // The level is planned with numbers of its own; the statement being
+    // explained, if any, keeps its numbering.
+    let subplans = SUBPLANS.with(|subplans| {
+        let mut subplans = subplans.borrow_mut();
+        let held = *subplans;
+        subplans.1 = 0;
+        held
+    });
+    let costs = query::take_subplan_costs();
+    let recorded = EXISTS_COSTS.with(|costs| core::mem::replace(&mut costs.borrow_mut().1, 0));
+    let planned = query::while_costing(|| -> Result<_, SqlError> {
+        let scope = select
+            .from
+            .as_ref()
+            .map(|from| QueryScope::resolve_schema(storage, from, txid, arena, outer))
+            .transpose()?;
+        let outer_types = outer.map(query::OuterColumnTypes);
+        let scope_types = scope.as_ref().map(query::ScopeTypes);
+        let enclosed = scope_types.as_ref().map(|types| query::Chained {
+            inner: types,
+            outer: outer_types
+                .as_ref()
+                .map(|types| types as &dyn ColumnLookup<'_>),
+        });
+        let enclosing = match enclosed.as_ref() {
+            Some(enclosed) => Some(enclosed as &dyn ColumnLookup<'_>),
+            None => outer,
+        };
+        let sublinks = plan_sublinks(storage, txid, select, enclosing, BlockId::ROOT, arena)?;
+        let plan = plan_pulled_select(storage, txid, select, select, outer, BlockId::ROOT, arena)?;
+        Ok((sublinks, plan))
+    });
+    SUBPLANS.with(|held| *held.borrow_mut() = subplans);
+    query::restore_subplan_costs(costs);
+    let found = EXISTS_COSTS.with(|costs| {
+        let mut costs = costs.borrow_mut();
+        let found = costs.0;
+        let count = core::mem::replace(&mut costs.1, recorded);
+        (found, count)
+    });
+    let (sublinks, plan) = planned?;
+    let relations = select.from.as_ref().map_or(0, |from| from.joins.len() + 1);
+    let nodes = &plan.nodes[..plan.count];
+    let mut hashed = crate::mem::arena::ArenaList::new(arena);
+    for cost in found.0[..found.1].iter().flatten() {
+        let Some(sublink) = sublinks
+            .iter()
+            .find(|sublink| sublink.number == cost.number)
+        else {
+            continue;
+        };
+        let host = &nodes[sublink_host(nodes, relations, BlockId::ROOT, sublink)];
+        // `NUM_EXEC_TLIST` and `NUM_EXEC_QUAL`.
+        let executions = match cost.origin {
+            SublinkOrigin::Items => host.rows,
+            SublinkOrigin::Where | SublinkOrigin::Having => host.rows * 2.0,
+        };
+        if cost.hashed.0 + executions * cost.hashed.1
+            <= cost.per_row.0 + executions * cost.per_row.1
+        {
+            hashed.push(cost.exists).map_err(|_| arena_full())?;
+        }
+    }
+    Ok(hashed.into_mut_slice().map_err(|_| arena_full())?)
+}
+
+/// `plan` with each subplan under the node that runs it: an InitPlan under
+/// the query's top node, before its inputs, and a SubPlan after the inputs
+/// of the node evaluating the expression that reads it.
+fn attach_subplans<'a>(
+    plan: Plan<'a>,
+    relations: usize,
+    block: BlockId,
+    sublinks: &[Sublink<'a>],
+    arena: &'a Arena,
+) -> Result<Plan<'a>, SqlError> {
+    if sublinks.is_empty() {
+        return Ok(plan);
+    }
+    let nodes = &plan.nodes[..plan.count];
+    let host = |sublink: &Sublink<'_>| sublink_host(nodes, relations, block, sublink);
     let total = sublinks
         .iter()
         .fold(plan.count, |total, sublink| total + sublink.nodes.len());
@@ -7103,7 +7545,7 @@ fn plan_pulled_select<'a>(
     // `ORDER BY` items first), then any sort its `ORDER BY` needs.
     // A pseudoconstant condition gates the scan; PostgreSQL then plans the
     // `DISTINCT` over a relation it may prove empty, outside the model.
-    let gated = split_gating(storage, txid, statement.where_clause, arena)?
+    let gated = split_gating(storage, txid, scope.as_ref(), statement.where_clause, arena)?
         .0
         .is_some();
     let distinct_grouping = match (scope.as_ref(), statement.from.as_ref()) {
@@ -7616,7 +8058,7 @@ fn plan_pulled_select<'a>(
                 storage,
                 scope,
                 txid,
-                split_gating(storage, txid, statement.where_clause, arena)?.1,
+                split_gating(storage, txid, Some(scope), statement.where_clause, arena)?.1,
                 query::streaming_pax_columns_ordered(
                     scope,
                     from,
@@ -8772,7 +9214,8 @@ fn plan_pulled_select<'a>(
             // Conjuncts that read only subplans run once gate the scan
             // from a `Result` above it, as PostgreSQL's pseudoconstant
             // quals do.
-            let (gating, scanned) = split_gating(storage, txid, statement.where_clause, arena)?;
+            let (gating, scanned) =
+                split_gating(storage, txid, Some(scope), statement.where_clause, arena)?;
             // A condition folded to false or NULL leaves only its `Result`.
             if let Some(gating) = gating.filter(|_| !constant_false) {
                 let filter = one_time_filter(storage, txid, Some(gating), arena)?;
@@ -9341,7 +9784,7 @@ fn plan_pulled_select<'a>(
                 core::iter::once(&from.base)
                     .chain(from.joins.iter().map(|join| &join.table))
                     .nth(table)
-            }) && source.cte.is_some()
+            }) && let Some(cte) = source.cte
             {
                 scan.name = StackStr::from_str("CTE Scan");
                 scan.relation = StackStr::from_str(source.table);
@@ -9350,6 +9793,22 @@ fn plan_pulled_select<'a>(
                 } else {
                     StackStr::from_str(scope.names[table])
                 };
+                if n == 1
+                    && let Some(tuples) = cte_rows(storage, txid, cte, source.table, arena)?
+                {
+                    let (rows, total) = cte_scan_costs(
+                        tuples,
+                        scope,
+                        statement.where_clause,
+                        columns,
+                        storage,
+                        txid,
+                        arena,
+                    );
+                    scan.startup_cost = 0.0;
+                    scan.total_cost = total;
+                    scan.rows = rows;
+                }
             }
             let position_role = u16::try_from(table).map_err(|_| arena_full())?;
             scan.key = key(Role::Scan(position_role));
@@ -14649,7 +15108,7 @@ fn plan_joined_write<'a, 'e>(
 fn merge_conjuncts<'l, 'e: 'l>(
     condition: Option<&'e Expr<'e>>,
     list: &mut crate::mem::arena::ArenaList<'l, &'e Expr<'e>>,
-    arena: &Arena,
+    arena: &'e Arena,
 ) -> Result<(), SqlError> {
     let Some(condition) = condition else {
         return Ok(());

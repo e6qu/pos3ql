@@ -17038,6 +17038,15 @@ pub(crate) fn builtin_binary_operator_row(oid: i32) -> Option<(&'static str, i32
     (row.2 == b'b').then_some((row.1, row.5, row.6, row.8))
 }
 
+/// Whether the built-in `=` between types `left` and `right` can hash
+/// (`oprcanhash`); `None` when there is no such operator.
+pub(crate) fn builtin_equality_hashes(left: i32, right: i32) -> Option<bool> {
+    super::catalog_operator_rows::OPERATOR_ROWS
+        .iter()
+        .find(|row| row.2 == b'b' && row.1 == "=" && row.5 == left && row.6 == right)
+        .map(|row| row.4)
+}
+
 /// The built-in binary operator `name(left, right)`.
 pub(crate) fn builtin_binary_operator(name: &str, left: i32, right: i32) -> Option<i32> {
     super::catalog_operator_rows::OPERATOR_ROWS

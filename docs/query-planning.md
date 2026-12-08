@@ -421,7 +421,10 @@ Values are charged at PostgreSQL's sizes, including `jsonb`
 `jsonpath`; `pg_column_size` reports the same (`919`). A value with no size
 here fails with `0A000`. `jsonb` orders as `compareJsonbContainers` does.
 With an object store attached, a sort past its memory runs in the external
-sorter.
+sorter. A retained reader's sort (a result stream, paged portal or driven
+write) keeps its rows in leases up to `work_mem`, then writes them as
+external runs and reads the merged run back one row per call, pausing on
+uncached blocks ([architecture](architecture.md#retained-plan-tree)).
 
 A `HashAggregate` runs as `nodeAgg.c` does (`926`): past the memory or group
 limit it spills new groups to a power of two of partitions, estimated by a
@@ -506,9 +509,10 @@ is the query's only `FROM` item (`840`). Its readers share one run that
 pauses between rows: each `UNION ALL` query is a retained reader kept in the
 statement arena, so a reader that stops (a `LIMIT`) leaves the run where it
 is and a later reader continues it, each row's calls running once (`1144`).
-A sort whose output nothing postpones past it, an aggregate without `GROUP
-BY`, a query without `FROM`, and a set operation other than `UNION ALL` run
-whole at the first read, as PostgreSQL's plan computes them. An `INSERT`
+A sort reads its whole input at the first read and runs the output it
+postpones past it as each row is first read (`1149`). An aggregate without
+`GROUP BY`, a query without `FROM`, and a set operation other than `UNION
+ALL` run whole at the first read, as PostgreSQL's plan computes them. An `INSERT`
 whose source PostgreSQL pulls up runs the source's InitPlans in its `Insert`
 node (`943`).
 

@@ -469,8 +469,7 @@ Every other large result spools, decided before any of its rows reach the
 client; `pos3ql_result_stream_spooled_total` counts those by reason (`shape`,
 `capacity`, `effects`). A spooled result yields on cold storage only until its
 first byte reaches the client, then reads synchronously. That covers shapes
-no retained tree reads yet, sorted results in object-store mode, row locking,
-row security, a result that started an effect before it overflowed, and a
+no retained tree reads yet, row locking, row security, a result that started an effect before it overflowed, and a
 `FETCH` from a scrollable cursor that saves its history. A statement that does
 not stream restarts from its start after each cold read.
 
@@ -505,8 +504,9 @@ PostgreSQL's Material node does.
 
 **Example:** `SELECT id, payload FROM orders` sent by a client on a slow link
 delivers rows as the client reads them; while it waits for the client or a
-cold block of `orders`, other connections run. In object-store mode `SELECT
-... FROM orders ORDER BY id` sorts first, so its output queues in the spool.
+cold block of `orders`, other connections run. `SELECT ... FROM orders ORDER
+BY id` reads and sorts all of `orders` before its first row, then delivers
+the sorted rows the same way.
 
 #### What pauses today
 
@@ -629,18 +629,36 @@ row in its first scan, which keeps each row's verdict in a bit of the
 statement arena's persistent tail for the later scans, so `SELECT max(h) FROM
 s WHERE f() GROUP BY g` calls `f` once per row of `s`, as PostgreSQL does.
 
-**Sorts (local mode).** At its first row a sort reads and filters its whole
-input and saves each row's sort keys, the output items that run before the
-sort and, when a volatile item runs after it, the row's input columns, in two
-`plan_build_bytes` leases. It orders them with an in-place heap sort (equal
-keys keep input order); a volatile item runs as its row is returned, so
-`nextval` numbers rows in output order. Sort keys, the filter and items run
-before the sort must be non-volatile and call no SQL-language routine; with
-`LIMIT` or `OFFSET` those items must be columns or constants. `DISTINCT ON`
-sorts by `ORDER BY`, then its remaining expressions ascending, and returns the
-first row of each run. In object-store mode the general executor sorts in
-external runs on the block grid and the result spools; the choice never
-depends on input size.
+**Sorts.** At its first row a sort reads and filters its whole input and
+saves each row's sort keys, the output items that run before the sort and,
+when a volatile item runs after it, the row's input columns, in two
+`plan_build_bytes` leases, ordered as PostgreSQL's in-memory tuplesort
+orders them; a volatile item runs as its row is returned, so `nextval`
+numbers rows in output order. Sort keys, the filter and items run before the
+sort must be non-volatile and call no SQL-language routine; with `LIMIT` or
+`OFFSET` those items must be columns or constants. `DISTINCT ON` sorts by
+`ORDER BY`, then its remaining expressions ascending, and returns the first
+row of each run.
+
+In object-store mode, when the saved rows would pass `work_mem` or the leases
+cannot hold the next one, the sort writes them as an external run on the
+block grid, as the general executor's sorts do, and empties its leases. Its
+runs' handles (about 14 KiB, in one lease) are all it keeps between rows of
+its input, so a cold read or lock wait during the fill resumes with them.
+When the input ends it merges the runs into one, then reads that run one row
+per call through a 256 KiB block buffer it leases, keeping the run position
+and the last row between calls: a block that is not cached pauses the reader
+like any other read. Writing a run and merging runs read earlier runs'
+blocks synchronously, as the general executor's sorts do, since an attempt
+that paused there would write its runs again. The runs' files belong to the statement, result stream
+or cursor that owns the reader and are released when it ends; the sort's
+leases are released when the reader is dropped, after its last row, an
+error, a cancel or a closed portal. A sort whose single row, or whose block
+buffer, does not fit `plan_build_bytes` fails with `54000` naming it. So
+`SET work_mem = '64kB'` and `SELECT ... FROM orders ORDER BY payload` over
+1 GiB of rows streams the sorted rows to a slow client with about 64 KiB of
+rows plus the 256 KiB buffer resident, where the general executor would
+spool the whole result.
 
 **`UNION ALL`.** Eligible streams and declared cursors read up to eight
 branches in order, as PostgreSQL's Append node does. Each branch runs its
@@ -732,7 +750,7 @@ statement arena and cannot pause after its first byte.
 | Retained hash join (two tables, every join type) | Build rows, entries and bucket heads; a match flag per entry when the build side is preserved | `plan_build_bytes` / `plan_build_leases`; exhaustion is `54000` naming them |
 | Grouping and plain `DISTINCT` | Each group's key, states and held values; or every input row's keys and columns, then each group's results | `plan_build_bytes` |
 | Hash aggregate (general executor: a one-table hashed `DISTINCT`, and the order of hashed groupings) | PostgreSQL's `simplehash` buckets, each group's row of the current batch, spilled rows in 8 kB tape blocks a read batch frees for reuse | `plan_build_bytes`; exhaustion is `54000` naming it |
-| Sort (local mode, also `DISTINCT ON`) | Sort keys, saved output and input columns of every row | `plan_build_bytes` |
+| Sort (also `DISTINCT ON`) | Sort keys, saved output and input columns of every row; in object-store mode past `work_mem`, external run handles, then a block buffer, the run position and the last row | `plan_build_bytes`; runs in object storage, owned by the statement, stream or cursor |
 | `UNION ALL` | Each query's plan and the current query | Stream allocation |
 | Uncorrelated subqueries | Each value, or a list's encoded rows or external run | Stream allocation or persistent tail |
 

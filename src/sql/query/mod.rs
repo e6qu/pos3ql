@@ -1718,11 +1718,12 @@ fn pulled_query_bytes<'a>(
 /// Opens the producer of a deferred query whose every `UNION ALL` query a
 /// retained reader runs row by row, each in a block of `arena`'s persistent
 /// tail. `None` when one does not: a correlated query, one analysed with
-/// names around its statement, a sort or grouping, which reads its whole
-/// input first, another shape the readers do not run, readers whose read
-/// positions the arena cannot hold, or a run `EXPLAIN ANALYZE` counts. The
-/// query then pushes its rows, and a read past a stop that would repeat its
-/// calls fails.
+/// names around its statement, a grouping, another shape the readers do not
+/// run, readers whose read positions the arena cannot hold, or a run
+/// `EXPLAIN ANALYZE` counts. The query then pushes its rows, and a read past
+/// a stop that would repeat its calls fails. A sort reads its whole input at
+/// the first pull, as PostgreSQL's does, and runs the output it postpones
+/// as each row is pulled.
 fn open_deferred_producer<'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
     arena: &'a Arena,
@@ -1782,7 +1783,7 @@ fn open_deferred_producer<'a>(
         // SAFETY: planning keeps nothing the reader holds in `arena`.
         unsafe { arena.rewind_to(mark) };
         match opened? {
-            Some(reader) if !reader.sorts_or_groups() => readers[index] = Some((reader, block)),
+            Some(reader) if !reader.groups() => readers[index] = Some((reader, block)),
             _ => return Ok(None),
         }
     }

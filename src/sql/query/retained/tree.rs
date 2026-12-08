@@ -665,7 +665,7 @@ fn advance<'a>(
                         pull.subqueries,
                     )
                 })
-                .and_then(|row| sort.push_encoded(row));
+                .and_then(|row| sort.push_encoded(pull.storage, pull.txid, row));
                 // SAFETY: the encoded row was copied into the sort's lease.
                 unsafe { work.rewind_to(mark) };
                 pushed?;

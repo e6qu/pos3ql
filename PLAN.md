@@ -461,9 +461,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   turn as an `Append` reads them. The producer holds leases and read
   positions, so the arena drops it as a finalizer when it resets, and the
   run closes it at its end or error. A top-level set operation other than
-  `UNION ALL`, a sort whose output nothing postpones, an aggregate without
-  `GROUP BY`, and a query without `FROM` run whole at the first read, as
-  PostgreSQL's plan computes them. A producer whose readers' read positions
+  `UNION ALL`, an aggregate without `GROUP BY`, and a query without `FROM`
+  run whole at the first read, as PostgreSQL's plan computes them; a sort
+  reads its input whole at the first read and runs its postponed output as
+  each row is first read (1149). A producer whose readers' read positions
   do not fit the arena is not opened (1144). A query reading another
   `WITH` query (`v AS (SELECT x * 10 AS y FROM w)`) pulls that query's rows
   through its store as a retained source, so both run once and their calls
@@ -474,7 +475,6 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:
-  a sort with volatile output (`SELECT note(a) FROM t ORDER BY a`),
   a grouping, a window function or set-returning output, a nested `WITH`,
   more than eight `UNION ALL` queries, readers whose read positions do not
   fit the statement arena, a run under `EXPLAIN ANALYZE` (retained readers
@@ -483,9 +483,11 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   SELECT (SELECT x FROM w LIMIT 1) + (SELECT sum(x) FROM w)) FROM t`), and
   one inside a routine body, whose names include the routine's variables.
   Each needs a retained reader of that shape: a deferred store as a retained
-  source, sorts and groupings that hold their input across pauses (step 3 of
-  "Pause and resume the remaining paths"), and the enclosing row and routine
-  variables as reader parameters.
+  source, groupings that hold their input across pauses (step 3 of "Pause
+  and resume the remaining paths"), and the enclosing row and routine
+  variables as reader parameters. A sorted query is pulled: its sort reads
+  the whole input at the first read and its output after the sort runs as
+  each row is first read, with or without object storage (1149).
 - [x] A correlated `EXISTS` subplan comparing the enclosing row's values for
   equality (`SELECT a, EXISTS (SELECT 1 FROM w WHERE x = a + 1) FROM t`)
   runs as PostgreSQL's hashed `ANY` subplan (`convert_EXISTS_to_ANY`) when
@@ -612,12 +614,11 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL's is 3), as each expansion of the `WITH` list builds its own
   store; and a reader that reaches the query through a join, a `FROM` subquery
   or an inlined `WITH` query (`v AS (SELECT a * 10 + c AS n FROM w)` read
-  once), a call in an appended branch's expressions, a sorted reader while
-  object storage is on (the retained sort holds its rows in memory, where the
-  general executor sorts in external runs), a routine body's statement, or
-  `EXPLAIN ANALYZE` materializes the source first. Each needs the driven
-  insert's retained reader to read a deferred store through that shape, and
-  the stores to outlive one expansion of the list.
+  once), a call in an appended branch's expressions, a routine body's
+  statement, or `EXPLAIN ANALYZE` materializes the source first. Each needs
+  the driven insert's retained reader to read a deferred store through that
+  shape, and the stores to outlive one expansion of the list. A sorted reader
+  runs on the retained sort with object storage on too (1149).
 - [x] Constant folding of aggregate arguments, filters and orderings, window
   specifications, `FROM` subqueries, `MERGE` into a view, join conditions
   inside a parenthesized join and custom plan parameters: folding raises an
@@ -1561,9 +1562,13 @@ worker instead of the server.
    Modeled sequential `LATERAL` scans retain their qualification and constant
    bounds for each outer row. Grouped joins with a defined output order retain
    count, integer and Boolean transition states. Early input release in
-   incremental and top-N sorts, sorts that outgrow the leases, hash
-   aggregation with variable transition states, `GROUP BY` state that streams
-   instead of materializing, and other `LATERAL` plans remain open.
+   incremental and top-N sorts, hash aggregation with variable transition
+   states, `GROUP BY` state that streams instead of materializing, and other
+   `LATERAL` plans remain open. In object-store mode a retained sort past
+   `work_mem` or its leases writes external runs, keeps only their handles
+   across pauses, and reads the merged run back one row per call through a
+   leased block buffer, pausing on cold blocks (1149); its run writes and
+   merges still read earlier runs synchronously.
 4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
    `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
    cursor when its nodes cannot run backward (`995`). The fixture loads the
@@ -1582,8 +1587,7 @@ worker instead of the server.
   once per first call of a SQL-language routine (work grows with the square of
   those calls): retain `DISTINCT` over routine output, grouping sets,
   groupings whose keys or inputs call routines, correlated subqueries,
-  object-store sorts, sorts over non-volatile routine output, and index-probed
-  joins.
+  sorts over non-volatile routine output, and index-probed joins.
 - [ ] A write whose scan runs a volatile built-in pauses instead of reading
   its rows synchronously.
 - [ ] Reads after an `AFTER` event's first effect pause (a trigger body that
@@ -1608,11 +1612,11 @@ worker instead of the server.
   cursors fetch through their branches and can rewind across them;
   set-returning functions with non-constant arguments, user-defined ones and
   column definition lists (`jsonb_to_recordset(...) AS t(a int)`).
-- [ ] Object-store sorts stream through a run reader per stream (today a
-  large ordered `SELECT` there spools, and a paged portal over one buffers in
-  `portal_result_bytes`). Declared cursors use the retained sort and read the
-  retained shapes as they fetch instead of running the query at the first
-  read; a declared cursor over a `WITH` query runs it as it fetches.
+- [ ] Declared cursors use the retained sort and read the retained shapes as
+  they fetch instead of running the query at the first read; a declared
+  cursor over a `WITH` query runs it as it fetches. (Result streams and paged
+  portals over an object-store sort already read its merged run one row per
+  call.)
 - [ ] Retained position checkpoints bound a scrollable cursor's reread when it
   moves back (today it rereads from the first row).
 - [ ] In object-store mode a join or grouping opens as a stream before it

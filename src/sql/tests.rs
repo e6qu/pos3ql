@@ -39890,7 +39890,7 @@ fn recursive_cte_retains_its_declared_collation() {
 }
 
 #[test]
-fn deferred_cte_reads_resume_and_refuse_volatile_reruns() {
+fn deferred_cte_reads_resume_and_continue_volatile_runs() {
     let (mut engine, mut budget) = test_engine();
     // A later reader past an earlier one's stop reruns a stable query.
     let output = run_with(
@@ -39922,15 +39922,18 @@ fn deferred_cte_reads_resume_and_refuse_volatile_reruns() {
         "{}",
         String::from_utf8_lossy(&output)
     );
-    // A sort with volatile output would evaluate its first rows again.
+    // A sort runs its volatile output as each sorted row is first read, so
+    // the later reader continues the same run, as PostgreSQL 18 does.
     let output = run_with(
         &mut engine,
         &mut budget,
         "WITH c AS (SELECT nextval('lazy_sequence') AS v FROM lazy_values ORDER BY a) \
-         SELECT (SELECT v FROM c LIMIT 1), (SELECT v FROM c OFFSET 2 LIMIT 1)",
+         SELECT (SELECT v FROM c LIMIT 1), (SELECT v FROM c OFFSET 2 LIMIT 1); \
+         SELECT currval('lazy_sequence')",
     );
-    assert!(
-        String::from_utf8_lossy(&output).contains("0A000"),
+    assert_eq!(
+        data_rows(&output),
+        ["4|6", "6"],
         "{}",
         String::from_utf8_lossy(&output)
     );

@@ -18,9 +18,8 @@ CREATE FUNCTION fp() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOT
 CREATE FUNCTION fk(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOTICE 'fk(%) sees % rows, sum %', x, (SELECT count(*) FROM t2), (SELECT sum(n) FROM t2); RETURN x; END $$;
 CREATE FUNCTION cnt() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOTICE 'cnt sees %', (SELECT count(*) FROM t2); RETURN (SELECT count(*) FROM t2); END $$;
 CREATE FUNCTION boom(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF $1 > 2 THEN RAISE EXCEPTION 'boom %', $1; END IF; RETURN $1; END $$;
--- A row reader, then an aggregate that reads the rows it computed. (A
--- sorted later reader is covered by the library tests: with object storage
--- on, a retained reader does not sort, and the source still materializes.)
+-- A row reader, then an aggregate that reads the rows it computed. (1149
+-- covers sorted later readers.)
 WITH c AS (SELECT f() AS n FROM s) INSERT INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c;
 SELECT n FROM t ORDER BY n;
 TRUNCATE t;

@@ -219,6 +219,32 @@ impl ExternalRunReader {
         Some(row.len())
     }
 
+    /// Reads the next row of a run whose position and decoded data block
+    /// the caller keeps between calls, as a retained sort does across
+    /// pauses; this reader lends only its index, decompression and row
+    /// scratch. `data` holds at least one block's payload. A wait leaves
+    /// `cursor` where the next call resumes.
+    pub(crate) fn next_kept(
+        &mut self,
+        store: &mut dyn BlockStore,
+        cursor: &mut SstCursor,
+        data: &mut [u8],
+    ) -> Result<Option<&[u8]>, SqlError> {
+        let MergeReader {
+            index,
+            bounce,
+            current,
+            ..
+        } = &mut self.reader;
+        match cursor
+            .next_copy(store, index, data, bounce, current)
+            .map_err(run_error)?
+        {
+            Some((_, length)) => Ok(Some(&current[ORDINAL_BYTES..length])),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn advance(&mut self, store: &mut dyn BlockStore) -> Result<(), SqlError> {
         if let Some(prefixed) = self.reader.row() {
             let row = &prefixed[ORDINAL_BYTES..];
@@ -247,6 +273,16 @@ impl ExactScratch {
             order: vec![0u32; ROWS_PER_CHUNK].into_boxed_slice(),
         }
     }
+}
+
+/// The runs a sorter wrote for one input that a caller fills across pauses,
+/// as a retained sort does: the sorter is a worker's scratch, so between
+/// calls the caller keeps these and gives them to the sorter it leases next.
+#[derive(Clone, Copy)]
+pub(crate) struct SpilledRuns {
+    levels: [[Option<ExternalRun>; MERGE_FAN_IN]; MERGE_LEVELS],
+    level_counts: [usize; MERGE_LEVELS],
+    next_ordinal: u64,
 }
 
 pub(crate) struct ExternalSorter {
@@ -368,6 +404,29 @@ impl ExternalSorter {
             reader.cursor = None;
             reader.current_len = 0;
         }
+    }
+
+    /// Continues an input whose earlier rows `runs` hold; called after
+    /// [`Self::reset`]. Rows keep their input order among equal keys.
+    pub(crate) fn resume(&mut self, runs: &SpilledRuns) {
+        self.levels = runs.levels;
+        self.level_counts = runs.level_counts;
+        self.next_ordinal = runs.next_ordinal;
+    }
+
+    /// Writes the buffered rows as a run and returns every run of the input
+    /// so far, for a later [`Self::resume`] and [`Self::finish`].
+    pub(crate) fn suspend(
+        &mut self,
+        store: &mut dyn BlockStore,
+        compare: &mut impl FnMut(&[u8], &[u8]) -> Result<Ordering, SqlError>,
+    ) -> Result<SpilledRuns, SqlError> {
+        self.flush_chunk(store, compare, false)?;
+        Ok(SpilledRuns {
+            levels: self.levels,
+            level_counts: self.level_counts,
+            next_ordinal: self.next_ordinal,
+        })
     }
 
     /// Sizes the space `EXPLAIN ANALYZE` reports for this input as

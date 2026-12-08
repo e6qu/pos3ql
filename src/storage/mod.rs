@@ -24444,6 +24444,13 @@ impl Storage {
         self.spill_roots.test_external_run_files()
     }
 
+    /// How many live statements, result streams and cursors keep external
+    /// runs from cleanup.
+    #[cfg(test)]
+    pub(crate) fn test_run_owners(&self) -> usize {
+        self.spill_roots.test_run_owners()
+    }
+
     /// Starts a cleanup pass: blocks runs write from now on land in a new
     /// generation, and generations no live owner started in are forgotten.
     pub(crate) fn advance_run_file_generation(&self) {
@@ -37914,6 +37921,26 @@ impl Storage {
             .lock()
             .expect("block store lock poisoned");
         Some(operation(&mut *blocks))
+    }
+
+    /// Runs `operation` as [`Self::with_block_store`] does, with the calling
+    /// thread's object reads synchronous: work that writes new state on every
+    /// attempt, such as merging sort runs into a new run, would otherwise
+    /// start new reads each time it resumes instead of finishing.
+    pub(crate) fn with_synchronous_block_store<R>(
+        &self,
+        operation: impl FnOnce(&mut dyn crate::store::BlockStore) -> R,
+    ) -> Option<R> {
+        let reader = self.spill.as_ref()?;
+        let mut blocks = reader
+            .blocks
+            .as_ref()?
+            .lock()
+            .expect("block store lock poisoned");
+        blocks.base_mut().enter_atomic_reads();
+        let result = operation(&mut *blocks);
+        blocks.base_mut().leave_atomic_reads();
+        Some(result)
     }
 
     /// Number of immutable row generations currently backing a table.

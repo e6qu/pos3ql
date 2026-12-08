@@ -92,13 +92,12 @@ fn later_readers_continue_the_run_an_earlier_reader_stopped() {
     });
 }
 
-/// A sort runs its volatile output as each sorted row is read, which no
-/// paused reader holds yet: a later reader past an earlier stop would run
-/// the calls again, which is refused rather than repeated. A sort with only
-/// stable output computes it all at the first read, as PostgreSQL's plan
-/// does below the sort.
+/// A sort runs its volatile output as each sorted row is first read, and a
+/// later reader past an earlier stop continues the same run, as PostgreSQL
+/// 18 does. A sort with only stable output computes it all at the first
+/// read, as PostgreSQL's plan does below the sort.
 #[test]
-fn a_rerun_that_would_repeat_routine_calls_is_refused() {
+fn a_sorted_run_continues_past_an_earlier_stop() {
     with_engine("with-runs-refused", |engine, budget| {
         for sql in [
             "CREATE TABLE t (a int)",
@@ -115,12 +114,13 @@ fn a_rerun_that_would_repeat_routine_calls_is_refused() {
             "WITH w AS MATERIALIZED (SELECT note(a) AS x FROM t ORDER BY a DESC) \
              SELECT (SELECT x FROM w LIMIT 1), (SELECT sum(x) FROM w)",
         );
+        assert_eq!(data_rows(&output), ["3|6"]);
         assert_eq!(
             reports(&output),
             [
                 "NOTICE 00000 note 3",
-                "ERROR 0A000 WITH query \"w\" calls a volatile function and is read \
-                 past the rows an earlier read of it stopped at"
+                "NOTICE 00000 note 2",
+                "NOTICE 00000 note 1"
             ],
             "{}",
             String::from_utf8_lossy(&output)

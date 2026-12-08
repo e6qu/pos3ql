@@ -1511,6 +1511,18 @@ impl SpillRootRegistry {
         ExternalRunFiles(Arc::clone(self))
     }
 
+    /// How many live owners keep external runs from cleanup.
+    #[cfg(test)]
+    pub(super) fn test_run_owners(&self) -> usize {
+        let state = self.roots.lock().expect("retained file root lock poisoned");
+        state
+            .statements
+            .iter()
+            .flatten()
+            .filter(|owner| owner.run_generation.is_some())
+            .count()
+    }
+
     /// Starts a cleanup pass's run file generation, forgetting generations
     /// no live owner started in.
     pub(super) fn advance_run_generation(&self) {

@@ -1583,7 +1583,7 @@ fn retained_join_scope<'a>(
     if !scope_expressions_retained(statement, &columns, &catalog, aggregates.is_some())?
         || aggregates.is_none()
             && sort::sorts(statement)
-            && !sort::sort_admitted(statement, &columns, &catalog, true)?
+            && !sort::sort_admitted(statement, &columns, &catalog)?
     {
         return Ok(None);
     }
@@ -1632,9 +1632,7 @@ fn retained_join_scope<'a>(
     if let Some(pulled) = modeled? {
         return Ok(pulled.then_some((scope, JoinReader::Modeled, statement, aggregates)));
     }
-    if aggregates.is_some_and(|group| group.needs_hash_order)
-        || aggregates.is_none() && sort::sorts(statement) && storage.spill_attached()
-    {
+    if aggregates.is_some_and(|group| group.needs_hash_order) {
         return Ok(None);
     }
     let Some(shape) = join::join_shape(storage, txid, from, statement.where_clause, &scope, arena)?
@@ -3115,8 +3113,7 @@ impl<'a> RetainedSelect<'a> {
                     return Ok(None);
                 }
             }
-            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog, false)?
-            {
+            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog)? {
                 return Ok(None);
             }
         }
@@ -3372,10 +3369,10 @@ impl<'a> RetainedSelect<'a> {
         Ok(reader)
     }
 
-    /// Whether the reader sorts or groups its input itself, which reads the
-    /// whole input before its first row.
-    pub(crate) fn sorts_or_groups(&self) -> bool {
-        self.plan.sort().is_some() || self.plan.group().is_some()
+    /// Whether the reader groups its input itself, which reads the whole
+    /// input before its first group.
+    pub(crate) fn groups(&self) -> bool {
+        self.plan.group().is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3726,7 +3723,7 @@ impl<'a> RetainedSelect<'a> {
         };
         if self_sorts
             && aggregates.is_none()
-            && !sort::sort_admitted(statement, &columns, &catalog, false)?
+            && !sort::sort_admitted(statement, &columns, &catalog)?
         {
             return Ok(None);
         }

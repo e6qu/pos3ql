@@ -8,11 +8,24 @@
 //! returned, over the row's saved input columns, so `nextval` numbers rows in
 //! sorted order. A storage wait during the fill keeps the rows saved so far
 //! and the input position.
+//!
+//! With object storage attached, rows that outgrow the leases are written as
+//! external runs on the block grid (`crate::sql::external`), as the general
+//! executor's sorts are. Between calls the sort keeps only the runs'
+//! handles; once its input ends it merges them into one run, which it reads
+//! one row per call through a block buffer and position of its own, so a
+//! cold block read pauses the reader instead of blocking. Writing and
+//! merging runs read earlier runs synchronously. The runs' files
+//! belong to the statement, result stream or cursor that owns the reader and
+//! are released with it; the sort's leases are released when it drops, on
+//! success, error or cancellation alike.
 
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::Collation;
+use crate::sql::external::{ExternalRun, SpilledRuns};
 use crate::sql::pg_qsort::{pg_incremental_sort, pg_tuplesort};
+use crate::store::{MAX_PAYLOAD, SstCursor};
 
 #[derive(Clone, Copy)]
 pub(super) struct SortKey<'a> {
@@ -47,9 +60,27 @@ pub(super) struct SortState<'a> {
     tuples: Option<&'a super::instrument::SortTuples>,
     presorted: &'a [u8],
     bound: Option<usize>,
+    /// The runs written while the input is read, once rows outgrew the
+    /// leases with object storage attached.
+    spilled: Option<MutableSlice<SpilledRuns>>,
+    /// After the input ended: the sorted rows in one external run.
+    merged: Option<MergedRun>,
     filled: bool,
     next: usize,
     current: Option<usize>,
+}
+
+/// A spilled sort's merged run and the position its reader keeps between
+/// calls. The last row read is copied to the start of the sort's `bytes`.
+struct MergedRun {
+    /// `None` for an input without rows.
+    run: Option<ExternalRun>,
+    /// `None` once the run ended.
+    cursor: Option<SstCursor>,
+    /// The decoded data block the cursor reads, leased at the first read.
+    block: Option<MutableSlice<u8>>,
+    /// The length of the last row read; `None` before the first.
+    row: Option<usize>,
 }
 
 fn sort_full(error: LeaseError) -> SqlError {
@@ -59,6 +90,64 @@ fn sort_full(error: LeaseError) -> SqlError {
         error
     )
     .plan_build_exhausted()
+}
+
+fn detached() -> SqlError {
+    sql_err!(
+        sqlstate::INTERNAL_ERROR,
+        "a spilled retained sort has no object storage"
+    )
+}
+
+/// Orders two encoded rows by key `column`.
+fn compare_column(
+    storage: &Storage,
+    txid: u32,
+    key: SortKey<'_>,
+    column: usize,
+    left: &[u8],
+    right: &[u8],
+) -> Result<core::cmp::Ordering, SqlError> {
+    let left_value = crate::sql::exec::ProjectedValue::column(left, column);
+    let right_value = crate::sql::exec::ProjectedValue::column(right, column);
+    Ok(match (left_value.is_null(), right_value.is_null()) {
+        (true, true) => core::cmp::Ordering::Equal,
+        (true, false) if key.nulls_first => core::cmp::Ordering::Less,
+        (true, false) => core::cmp::Ordering::Greater,
+        (false, true) if key.nulls_first => core::cmp::Ordering::Greater,
+        (false, true) => core::cmp::Ordering::Less,
+        (false, false) => {
+            let compared = super::materialize::compare_materialized_key(
+                storage,
+                txid,
+                key.collation,
+                left_value,
+                right_value,
+            )?;
+            if key.descending {
+                compared.reverse()
+            } else {
+                compared
+            }
+        }
+    })
+}
+
+/// Orders two encoded rows by every key, as the in-memory sort does.
+fn compare_rows(
+    storage: &Storage,
+    txid: u32,
+    keys: &[SortKey<'_>],
+    left: &[u8],
+    right: &[u8],
+) -> Result<core::cmp::Ordering, SqlError> {
+    for (column, key) in keys.iter().enumerate() {
+        let ordering = compare_column(storage, txid, *key, column, left, right)?;
+        if !ordering.is_eq() {
+            return Ok(ordering);
+        }
+    }
+    Ok(core::cmp::Ordering::Equal)
 }
 
 fn item_width(item: &SelectItem<'_>, scope: &QueryScope<'_>) -> Result<usize, SqlError> {
@@ -152,19 +241,14 @@ fn postponed_item(
 /// Decides whether a retained reader can sort this statement itself, before
 /// it runs: keys and filter that are non-volatile and need no routine
 /// hand-off, and output items that either run before the sort the same way
-/// or run after it (see [`postponed_item`]).
+/// or run after it (see [`postponed_item`]). Object storage does not matter:
+/// rows that outgrow the leases there move to external runs.
 pub(super) fn sort_admitted(
     statement: &Select<'_>,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
-    allow_saved_files: bool,
 ) -> Result<bool, SqlError> {
-    let storage = columns.storage;
-    if !sorts(statement)
-        || storage.spill_attached() && !allow_saved_files
-        || statement.with_ties
-        || !statement.locking.is_empty()
-    {
+    if !sorts(statement) || statement.with_ties || !statement.locking.is_empty() {
         return Ok(false);
     }
     let mut safe_casts = true;
@@ -368,6 +452,8 @@ impl<'a> SortState<'a> {
             tuples,
             presorted: &[],
             bound: None,
+            spilled: None,
+            merged: None,
             filled: false,
             next: 0,
             current: None,
@@ -410,15 +496,50 @@ impl<'a> SortState<'a> {
     }
 
     fn current(&self) -> Result<&[u8], SqlError> {
-        let index = self.current.ok_or_else(|| {
-            sql_err!(sqlstate::INTERNAL_ERROR, "retained sort has no current row")
-        })?;
+        let missing = || sql_err!(sqlstate::INTERNAL_ERROR, "retained sort has no current row");
+        let index = self.current.ok_or_else(missing)?;
+        if let Some(merged) = &self.merged {
+            let length = merged.row.ok_or_else(missing)?;
+            return Ok(&self.bytes.as_slice()[..length]);
+        }
         Ok(self.entry(index))
     }
 
     /// Appends one input row, encoded as its keys, saved item values and,
-    /// when items run after the sort, its input columns.
-    pub(super) fn push_encoded(&mut self, row: &[u8]) -> Result<(), SqlError> {
+    /// when items run after the sort, its input columns. With object storage
+    /// attached, the rows saved before are first written as a run when
+    /// keeping this one too would pass `work_mem`, as PostgreSQL's sort
+    /// starts writing tapes there, or the leases cannot hold it.
+    pub(super) fn push_encoded(
+        &mut self,
+        storage: &Storage,
+        txid: u32,
+        row: &[u8],
+    ) -> Result<(), SqlError> {
+        let spills = storage.spill_attached();
+        if spills && !self.entries.is_empty() {
+            let held = self.bytes.len()
+                + row.len()
+                + (self.entries.len() + 1) * core::mem::size_of::<(u32, u32)>();
+            let allowed = usize::try_from(crate::sql::guc::work_mem_kilobytes())
+                .unwrap_or(0)
+                .saturating_mul(1024);
+            if held > allowed {
+                self.spill(storage, txid)?;
+            }
+        }
+        match self.buffer(row) {
+            Err(full) if spills && !self.entries.is_empty() && full.is_plan_build_exhausted() => {
+                self.spill(storage, txid)?;
+                self.buffer(row)
+            }
+            buffered => buffered,
+        }
+    }
+
+    /// Saves `row` in the leases; when they cannot hold it, nothing is
+    /// appended and the error names `plan_build_bytes`.
+    fn buffer(&mut self, row: &[u8]) -> Result<(), SqlError> {
         let start = self.bytes.len();
         let end = start + row.len();
         let (Ok(start32), Ok(length32), Ok(_)) = (
@@ -445,12 +566,107 @@ impl<'a> SortState<'a> {
         // Reserve the record before copying bytes. A failed reservation leaves
         // the current input row intact and nothing half appended to the sort.
         self.entries.push((start32, length32)).map_err(sort_full)?;
-        self.bytes.extend_from_slice(row).map_err(sort_full)?;
+        if let Err(error) = self.bytes.extend_from_slice(row) {
+            self.entries.pop();
+            return Err(sort_full(error));
+        }
         Ok(())
     }
 
-    /// Orders the rows and merges any runs in leases separate from the input.
+    /// Writes the saved rows as a run beside the runs written before and
+    /// empties the leases. A failure keeps the saved rows and the earlier
+    /// runs as they were.
+    fn spill(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        let runs = self.write_runs(storage, txid, |sorter, store, mut compare| {
+            sorter.suspend(store, &mut compare)
+        })?;
+        match &mut self.spilled {
+            Some(spilled) => spilled.as_mut_slice()[0] = runs,
+            None => {
+                let mut spilled = storage.plan_build().lease(1).map_err(sort_full)?;
+                spilled.push(runs).map_err(sort_full)?;
+                self.spilled = Some(spilled);
+            }
+        }
+        self.entries.truncate(0);
+        self.bytes.truncate(0);
+        Ok(())
+    }
+
+    /// Gives a leased sorter the runs written so far and the saved rows, in
+    /// input order, then runs `then` on it.
+    fn write_runs<R>(
+        &self,
+        storage: &Storage,
+        txid: u32,
+        then: impl FnOnce(
+            &mut crate::sql::external::ExternalSorter,
+            &mut dyn crate::store::BlockStore,
+            &mut dyn FnMut(&[u8], &[u8]) -> Result<core::cmp::Ordering, SqlError>,
+        ) -> Result<R, SqlError>,
+    ) -> Result<R, SqlError> {
+        let mut sorter = storage.external_sorter()?;
+        sorter.reset();
+        if let Some(spilled) = &self.spilled {
+            sorter.resume(&spilled.as_slice()[0]);
+        }
+        let keys = self.keys;
+        let mut compare =
+            |left: &[u8], right: &[u8]| compare_rows(storage, txid, keys, left, right);
+        let bytes = self.bytes.as_slice();
+        // A run written on one attempt would be written again on the next,
+        // and a merge's reads of it would start over, so the runs are
+        // written and merged with synchronous reads.
+        storage
+            .with_synchronous_block_store(|store| {
+                for &(start, length) in self.entries.as_slice() {
+                    let row = &bytes[start as usize..(start + length) as usize];
+                    sorter.push_encoded(storage, store, row, &mut compare)?;
+                }
+                then(&mut sorter, store, &mut compare)
+            })
+            .ok_or_else(detached)?
+    }
+
+    /// Merges the runs and the saved rows into one run, read from its
+    /// start, and returns the leases that held rows. A failure keeps the
+    /// input as it was, so the merge runs again on resume.
+    fn finish_spilled(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        let run = self.write_runs(storage, txid, |sorter, store, mut compare| {
+            sorter.finish(store, &mut compare)
+        })?;
+        self.merged = Some(MergedRun {
+            run,
+            cursor: run.map(ExternalRun::cursor),
+            block: None,
+            row: None,
+        });
+        self.spilled = None;
+        self.entries.clear();
+        self.bytes.clear();
+        self.order.clear();
+        self.filled = true;
+        self.next = 0;
+        Ok(())
+    }
+
+    /// Orders the rows once the input ended: in the leases, or by merging
+    /// external runs when rows were spilled already or, with object storage
+    /// attached, the leases cannot hold the order.
     pub(super) fn finish_fill(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        if self.spilled.is_some() {
+            return self.finish_spilled(storage, txid);
+        }
+        match self.finish_in_memory(storage, txid) {
+            Err(error) if error.is_plan_build_exhausted() && storage.spill_attached() => {
+                self.finish_spilled(storage, txid)
+            }
+            finished => finished,
+        }
+    }
+
+    /// Orders the rows and merges any runs in leases separate from the input.
+    fn finish_in_memory(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
         if self.entries.len() > u32::MAX as usize {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -470,33 +686,14 @@ impl<'a> SortState<'a> {
         let entries = self.entries.as_slice();
         let row = |(start, length): (u32, u32)| &bytes[start as usize..(start + length) as usize];
         let compare_key = |left: u32, right: u32, column: usize| {
-            let left_row = row(entries[left as usize]);
-            let right_row = row(entries[right as usize]);
-            let key = keys[column];
-            let left_value = crate::sql::exec::ProjectedValue::column(left_row, column);
-            let right_value = crate::sql::exec::ProjectedValue::column(right_row, column);
-            let ordering = match (left_value.is_null(), right_value.is_null()) {
-                (true, true) => core::cmp::Ordering::Equal,
-                (true, false) if key.nulls_first => core::cmp::Ordering::Less,
-                (true, false) => core::cmp::Ordering::Greater,
-                (false, true) if key.nulls_first => core::cmp::Ordering::Greater,
-                (false, true) => core::cmp::Ordering::Less,
-                (false, false) => {
-                    let compared = super::materialize::compare_materialized_key(
-                        storage,
-                        txid,
-                        key.collation,
-                        left_value,
-                        right_value,
-                    )?;
-                    if key.descending {
-                        compared.reverse()
-                    } else {
-                        compared
-                    }
-                }
-            };
-            Ok(ordering)
+            compare_column(
+                storage,
+                txid,
+                keys[column],
+                column,
+                row(entries[left as usize]),
+                row(entries[right as usize]),
+            )
         };
         let mut compare = |left, right| {
             for column in 0..keys.len() {
@@ -561,6 +758,9 @@ impl<'a> SortState<'a> {
     /// `DISTINCT ON`, a row whose expressions equal its predecessor's is
     /// skipped.
     pub(super) fn advance(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+        if self.merged.is_some() {
+            return self.advance_merged(storage, txid);
+        }
         while self.next < self.order.len() {
             let index = self.next;
             let duplicate =
@@ -576,10 +776,76 @@ impl<'a> SortState<'a> {
         Ok(false)
     }
 
+    /// Reads the merged run's next row to the start of `bytes`, past rows
+    /// that repeat the last one's `DISTINCT ON` values. A wait keeps the run
+    /// position and the last row, so the same call resumes.
+    fn advance_merged(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+        loop {
+            let merged = self.merged.as_mut().expect("merged sort");
+            let Some(cursor) = merged.cursor.as_mut() else {
+                self.current = None;
+                return Ok(false);
+            };
+            if merged.block.is_none() {
+                let mut block = storage
+                    .plan_build()
+                    .lease::<u8>(MAX_PAYLOAD)
+                    .map_err(sort_full)?;
+                while block.len() < MAX_PAYLOAD {
+                    block.push_reserved(0).map_err(sort_full)?;
+                }
+                merged.block = Some(block);
+            }
+            let block = merged.block.as_mut().expect("leased block").as_mut_slice();
+            let kept = merged.row.unwrap_or(0);
+            let mut reader = storage.external_run_reader()?;
+            let read = storage
+                .with_block_store(|store| reader.next_kept(store, cursor, block))
+                .ok_or_else(detached)??;
+            let Some(row) = read else {
+                drop(reader);
+                merged.cursor = None;
+                self.current = None;
+                return Ok(false);
+            };
+            // The new row follows the last one until they are compared.
+            self.bytes.truncate(kept);
+            self.bytes
+                .reserve_exact(kept + row.len())
+                .map_err(sort_full)?;
+            self.bytes.extend_from_slice(row).map_err(sort_full)?;
+            drop(reader);
+            let bytes = self.bytes.as_slice();
+            if self.unique > 0
+                && merged.row.is_some()
+                && self.equal_distinct(storage, txid, &bytes[..kept], &bytes[kept..])?
+            {
+                self.bytes.truncate(kept);
+                continue;
+            }
+            let length = self.bytes.len() - kept;
+            self.bytes.as_mut_slice().copy_within(kept.., 0);
+            self.bytes.truncate(length);
+            self.merged.as_mut().expect("merged sort").row = Some(length);
+            self.current = Some(0);
+            return Ok(true);
+        }
+    }
+
     /// Whether sorted row `index` repeats its predecessor's `DISTINCT ON`
     /// values; NULLs are not distinct from each other.
     fn same_distinct(&self, storage: &Storage, txid: u32, index: usize) -> Result<bool, SqlError> {
-        let (previous, row) = (self.entry(index - 1), self.entry(index));
+        self.equal_distinct(storage, txid, self.entry(index - 1), self.entry(index))
+    }
+
+    /// Whether `row` repeats `previous`'s `DISTINCT ON` values.
+    fn equal_distinct(
+        &self,
+        storage: &Storage,
+        txid: u32,
+        previous: &[u8],
+        row: &[u8],
+    ) -> Result<bool, SqlError> {
         let first = self.keys.len() - self.unique;
         for (column, key) in self.keys.iter().enumerate().skip(first) {
             let left = crate::sql::exec::ProjectedValue::column(previous, column);
@@ -704,6 +970,10 @@ impl<'a> SortState<'a> {
     pub(super) fn rewind(&mut self) {
         self.next = 0;
         self.current = None;
+        if let Some(merged) = &mut self.merged {
+            merged.cursor = merged.run.map(ExternalRun::cursor);
+            merged.row = None;
+        }
     }
 
     /// The current row's saved values of item `index`, detached into

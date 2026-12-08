@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 13 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 14 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |

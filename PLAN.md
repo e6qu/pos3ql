@@ -613,20 +613,45 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   out(int)` and `DROP FUNCTION out(int)` are syntax errors while `CALL
   left()`, `CREATE FUNCTION public.select(int)` and `DROP FUNCTION out` are
   not (1148).
-- [ ] A write's `WITH` query read row by row in some shapes still runs whole
-  before the first row is written: a data-modifying `WITH` query and the main
-  statement that both read `c` each run their own run of it (`WITH c AS
-  (SELECT k, cnt() AS n FROM s), w AS (INSERT INTO t SELECT k, n FROM c
-  RETURNING n) INSERT INTO log SELECT n FROM w UNION ALL SELECT sum(n) FROM c`
-  runs `c`'s calls again for the main statement, whose sum is 9 where
-  PostgreSQL's is 3), as each expansion of the `WITH` list builds its own
-  store; and a reader that reaches the query through a join, a `FROM` subquery
-  or an inlined `WITH` query (`v AS (SELECT a * 10 + c AS n FROM w)` read
-  once), a call in an appended branch's expressions, a routine body's
-  statement, or `EXPLAIN ANALYZE` materializes the source first. Each needs
-  the driven insert's retained reader to read a deferred store through that
-  shape, and the stores to outlive one expansion of the list. A sorted reader
-  runs on the retained sort with object storage on too (1149).
+- [x] A data-modifying `WITH` query and the main statement of a driven
+  `INSERT` that both read `c` share one run of it, as PostgreSQL's CTE
+  Scans share one tuplestore (`WITH c AS (SELECT k, cnt() AS n FROM s), w
+  AS (INSERT INTO t SELECT k, n FROM c RETURNING n) INSERT INTO log SELECT
+  n FROM w UNION ALL SELECT sum(n) FROM c` summed 9 where PostgreSQL sums
+  3, as each expansion of the `WITH` list built its own store; a `nextval`
+  query numbered its rows twice). The ordinary queries before the first
+  data-modifying one that a data-modifying query reads, directly or through
+  another query, are materialized once in the statement arena's persistent
+  tail and kept with the statement's invocation log, so every attempt and
+  every step of the data-modifying queries reads the same store; the store
+  is created there first, so a read through any other memory fails instead
+  of keeping a second one. A query appended to a driven write reads a
+  data-modifying query row by row, so the main statement that reads `c`
+  first computes its rows before the write's (pos3ql ran the write whole
+  first), and a `FROM` subquery that is not pulled up (`SELECT n FROM
+  (SELECT n FROM c LIMIT 2) x`) is read in place, so the rows after its
+  `LIMIT` stay unrun (1151).
+- [ ] A write's `WITH` query still runs whole, or runs again, before the
+  first row is written in these shapes: a join that does not hash the
+  query (`SELECT c.n * 10 + s.k FROM c, s`, a nested loop with `c` outer),
+  which needs the retained join reader to take a deferred store as a leaf
+  and rescan it; a call in an appended query's expressions (`SELECT n FROM
+  c UNION ALL SELECT sum(n) + lcnt() FROM c`), which evaluates below the
+  statement driver where no call can hand off, so the appended row's output
+  must move up to the driver's call log; a routine body's statement, whose
+  scoped arena does not keep runs paused between rows; `EXPLAIN ANALYZE`,
+  as retained readers count no plan nodes; a main statement the engine does
+  not drive (a `SELECT`, `UPDATE`, `DELETE` or `MERGE`, or an `INSERT`
+  whose source the retained reader does not read), whose general executor
+  expands the list into memory each attempt reclaims, so its stores cannot
+  be the ones the data-modifying queries keep; and an ordinary query after
+  the first data-modifying or recursive one. A sorted reader runs on the
+  retained sort with object storage on too (1149).
+- [ ] `EXPLAIN` of an `INSERT ... SELECT` over a `UNION ALL` omits
+  PostgreSQL's `Subquery Scan on "*SELECT*"` above the `Append`, and its
+  `Subquery Scan on "*SELECT* n"` above a query whose output is coerced to
+  the union's type (`SELECT n FROM c UNION ALL SELECT sum(n) FROM c`, a
+  `bigint` and a `numeric`) or that joins.
 - [x] Constant folding of aggregate arguments, filters and orderings, window
   specifications, `FROM` subqueries, `MERGE` into a view, join conditions
   inside a parenthesized join and custom plan parameters: folding raises an

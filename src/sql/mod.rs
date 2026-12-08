@@ -301,6 +301,10 @@ use types::{ColDesc, ColType, Datum};
 use driven_insert as driven;
 pub(crate) use driven_insert::{DrivenInsert, KeptDriven};
 
+/// The persistent block a statement's shared `WITH` queries are
+/// materialized in.
+const SHARED_CTE_BLOCK: usize = 256 << 10;
+
 /// A statement's `WITH` list and its bound data-modifying queries.
 type StatementWith<'a> = (
     &'a [ast::Cte<'a>],
@@ -18054,6 +18058,7 @@ impl Engine {
                 params,
                 read,
                 progress,
+                invocations,
                 arena,
                 txn,
                 guc,
@@ -18144,6 +18149,7 @@ impl Engine {
         params: &'a [Datum<'a>],
         read: usize,
         progress: &exec::RowProgress,
+        invocations: &query::RoutineInvocationState,
         arena: &Arena,
         txn: &mut TxnState,
         guc: &GucState,
@@ -18163,6 +18169,12 @@ impl Engine {
         let (with, params): (&'static [ast::Cte<'static>], &'static [Datum<'static>]) =
             unsafe { core::mem::transmute((with, params)) };
         self.shared.storage.set_read_snapshot(txn.command_id());
+        // The queries the statement shares with its main statement are read
+        // from their one store.
+        let shared_ctes = invocations
+            .shared_ctes()
+            .filter(|shared| !shared.is_empty());
+        let scope = query::enter_shared_ctes(shared_ctes);
         let mut earlier = ArenaList::new(block);
         for prior in 0..index {
             if with[prior].dml.is_none() {
@@ -18179,17 +18191,20 @@ impl Engine {
                 .map_err(|_| query::arena_full_pub())?;
         }
         let (dml, _) = self.analyze_dml_cte(with, index, earlier.as_slice(), txn, block, params)?;
-        // Ordinary queries before it that its source reads more than once
-        // keep their stores in the statement arena, as the main write's do.
+        drop(scope);
+        // Ordinary queries before it that its source reads more than once,
+        // or that the statement shares, keep their stores in the statement
+        // arena, as the main write's do.
         let shared = statement_arena.keeps_finalized()
             && !query::instrument::active()
-            && query::write_shares_query_with_calls(
-                &with[..index],
-                dml,
-                &self.shared.storage,
-                txn.txid,
-                statement_arena,
-            )?;
+            && (shared_ctes.is_some()
+                || query::write_shares_query_with_calls(
+                    &with[..index],
+                    dml,
+                    &self.shared.storage,
+                    txn.txid,
+                    statement_arena,
+                )?);
         let (work, buffers) = self.work.cursor_parts();
         DrivenInsert::open(
             &self.shared.storage,
@@ -23924,6 +23939,46 @@ impl Engine {
             }
             _ => false,
         };
+        // A query that a data-modifying query and the main statement both
+        // read keeps one store for both, materialized once for the
+        // statement's attempts and its data-modifying queries' steps, as
+        // PostgreSQL's `CTE Scan`s share one tuplestore.
+        let shared_ctes = match with {
+            Some((ctes, _)) if arena.keeps_finalized() && !query::instrument::active() => {
+                match writes.shared_ctes() {
+                    Some(kept) => kept,
+                    None => {
+                        let materialized =
+                            query::writes_read_shared_query(ctes, arena).and_then(|read| {
+                                if !read {
+                                    return Ok(&[][..]);
+                                }
+                                let block = arena
+                                    .alloc_persistent_block(SHARED_CTE_BLOCK)
+                                    .map_err(|_| query::arena_full_pub())?;
+                                query::materialize_shared_ctes(
+                                    ctes,
+                                    statement,
+                                    &self.shared.storage,
+                                    txn.txid,
+                                    block,
+                                    arena,
+                                    params,
+                                )
+                            });
+                        match materialized {
+                            Ok(materialized) => {
+                                writes.keep_shared_ctes(materialized);
+                                materialized
+                            }
+                            Err(error) => return Ok(Some(Err(error))),
+                        }
+                    }
+                }
+            }
+            _ => &[],
+        };
+        let shared = shared || !shared_ctes.is_empty();
         let driven = match with {
             Some((ctes, _)) => shared || insert_reads_write_query(ctes, statement),
             // A user routine's results stay in the statement arena's
@@ -23939,12 +23994,17 @@ impl Engine {
         if !driven {
             return Ok(None);
         }
+        // The general executor's main statement reads its own stores, so the
+        // data-modifying queries do too.
+        let undriven = || writes.keep_shared_ctes(&[]);
         let mark = arena.mark();
         let Some(block) = DrivenInsert::block(arena, driven::DrivenBlock::Front) else {
+            undriven();
             return Ok(None);
         };
         let expanded = match with {
             Some((ctes, dml_mats)) => {
+                let _shared = query::enter_shared_ctes(Some(shared_ctes));
                 match query::expand_dml_ctes(
                     statement,
                     ctes,
@@ -23980,6 +24040,7 @@ impl Engine {
         let mut driven = match opened {
             Ok(Some(driven)) => driven,
             Ok(None) => {
+                undriven();
                 // SAFETY: a rejected source owns nothing in the block.
                 unsafe { arena.rewind_to(mark) };
                 return Ok(None);

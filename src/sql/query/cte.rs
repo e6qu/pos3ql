@@ -5074,6 +5074,171 @@ fn expand_view_returning<'a>(
         .map_err(|_| arena_full())
 }
 
+/// One ordinary `WITH` query of a statement, materialized once for every
+/// expansion of the statement's `WITH` list (see [`materialize_shared_ctes`]).
+#[derive(Clone, Copy)]
+pub(crate) struct SharedCte<'a> {
+    /// The address of the query's `Cte` in the statement's list.
+    cte: usize,
+    relation: &'a MaterializedCte<'a>,
+}
+
+std::thread_local! {
+    /// The shared queries of the statement whose `WITH` list is being
+    /// expanded, as a slice's address and length; zero outside a scope.
+    static SHARED_CTES: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+/// Restores the shared queries of the enclosing scope when dropped.
+pub(crate) struct SharedCtesScope((usize, usize));
+
+impl Drop for SharedCtesScope {
+    fn drop(&mut self) {
+        SHARED_CTES.with(|shared| shared.set(self.0));
+    }
+}
+
+/// Until the returned scope drops, expansions of the statement's `WITH`
+/// list read `shared` instead of materializing those queries themselves;
+/// with `None`, each expansion materializes its own.
+pub(crate) fn enter_shared_ctes(shared: Option<&[SharedCte<'_>]>) -> SharedCtesScope {
+    let entered = shared.map_or((0, 0), |shared| (shared.as_ptr() as usize, shared.len()));
+    SharedCtesScope(SHARED_CTES.with(|current| current.replace(entered)))
+}
+
+/// The shared materialization of `cte`, when the running expansion's
+/// statement shares one.
+fn shared_cte<'a>(cte: &Cte<'a>) -> Option<&'a MaterializedCte<'a>> {
+    let (address, length) = SHARED_CTES.with(core::cell::Cell::get);
+    if address == 0 {
+        return None;
+    }
+    // SAFETY: the scope's queries live in the statement arena's persistent
+    // tail, which outlives every expansion of the statement's list.
+    let shared = unsafe { core::slice::from_raw_parts(address as *const SharedCte<'a>, length) };
+    let key = core::ptr::from_ref(cte) as usize;
+    shared
+        .iter()
+        .find(|entry| entry.cte == key)
+        .map(|entry| entry.relation)
+}
+
+/// Whether a data-modifying query reads each query of `with`, directly or
+/// through the ordinary queries it reads. A query is read only by those
+/// after it, so the list is walked back from its end.
+fn read_by_writes<'b>(with: &[Cte<'_>], arena: &'b Arena) -> Result<&'b mut [bool], SqlError> {
+    let read = arena
+        .alloc_slice_with(with.len(), |_| false)
+        .map_err(|_| arena_full())?;
+    for index in (0..with.len()).rev() {
+        read[index] = with[index].dml.is_some()
+            || with[index + 1..]
+                .iter()
+                .zip(read[index + 1..].iter())
+                .any(|(reader, &marked)| marked && cte_references(reader, with[index].name) > 0);
+    }
+    Ok(read)
+}
+
+/// Whether an ordinary query before the first data-modifying or recursive
+/// one of `with` is read by a data-modifying query, so
+/// [`materialize_shared_ctes`] may share it.
+pub(crate) fn writes_read_shared_query(with: &[Cte<'_>], arena: &Arena) -> Result<bool, SqlError> {
+    let mark = arena.mark();
+    let read = read_by_writes(with, arena).map(|read| {
+        with.iter()
+            .zip(read.iter())
+            .take_while(|(cte, _)| cte.dml.is_none() && !cte.recursive)
+            .any(|(_, &read)| read)
+    });
+    // SAFETY: the flags allocated after `mark` are not read past here.
+    unsafe { arena.rewind_to(mark) };
+    read
+}
+
+/// Materializes, once for the statement, the ordinary `WITH` queries before
+/// its first data-modifying or recursive one that PostgreSQL runs once and
+/// that a data-modifying query reads, directly or through the ordinary
+/// queries it reads: the data-modifying query and the main statement then
+/// read one store, as PostgreSQL's `CTE Scan`s of the statement share one
+/// tuplestore, and its rows are computed once, when a reader first reads
+/// them. Whether a query runs once counts its readers across the whole
+/// statement. `block` must outlive every expansion of the list: a block of
+/// the persistent tail of `statement_arena`, which holds the stores, so a
+/// read through any other arena fails instead of keeping a store there.
+pub(crate) fn materialize_shared_ctes<'a>(
+    with: &'a [Cte<'a>],
+    statement: &Stmt<'_>,
+    storage: &Storage,
+    txid: u32,
+    block: &'a Arena,
+    statement_arena: &'a Arena,
+    params: &[Datum<'a>],
+) -> Result<&'a [SharedCte<'a>], SqlError> {
+    // A query reads only those before it, unless the list is recursive.
+    let ordinary = with
+        .iter()
+        .position(|cte| cte.dml.is_some() || cte.recursive)
+        .unwrap_or(with.len());
+    let (prefix, later) = with.split_at(ordinary);
+    let read_by_writes = read_by_writes(with, block)?;
+    let root_references = |name: &str| {
+        statement_references(statement, name)
+            + later
+                .iter()
+                .map(|reader| cte_references(reader, name))
+                .sum::<usize>()
+    };
+    with_exec_context(
+        prefix,
+        storage,
+        txid,
+        block,
+        ExecutionSubst::materializing(params),
+        &[],
+        &[],
+        &[],
+        &[],
+        0,
+        None,
+        None,
+        ViewReader::Session,
+        None,
+        None,
+        &[],
+        None,
+        root_references,
+        |context| {
+            let mut shared = ArenaList::new(block);
+            for (cte, _) in prefix
+                .iter()
+                .zip(read_by_writes.iter())
+                .filter(|(_, read)| **read)
+            {
+                let Some(&(_, relation)) = context
+                    .materialized
+                    .iter()
+                    .find(|(name, _)| *name == cte.name)
+                else {
+                    continue;
+                };
+                let crate::sql::ast::MaterializedCteSource::Deferred(query) = relation.source
+                else {
+                    continue;
+                };
+                super::prepare_deferred_cte_store(query, statement_arena)?;
+                shared
+                    .push(SharedCte {
+                        cte: core::ptr::from_ref(cte) as usize,
+                        relation,
+                    })
+                    .map_err(|_| arena_full())?;
+            }
+            Ok(&*shared.into_mut_slice().map_err(|_| arena_full())?)
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn with_exec_context<'a, 's, 'e, R>(
     with: &'a [Cte<'a>],
@@ -5212,6 +5377,17 @@ fn with_exec_context<'a, 's, 'e, R>(
             )?;
             materialized
                 .push((cte.name, recursive))
+                .map_err(|_| arena_full())?;
+        } else if let Some(relation) = (levels.is_none() && holder.is_none() && enclosing.is_none())
+            .then(|| shared_cte(cte))
+            .flatten()
+        {
+            // The statement materialized it once for all its readers.
+            if references > 0 && execution.refuses_evaluate_once() {
+                return Err(execution.refuse());
+            }
+            materialized
+                .push((cte.name, relation))
                 .map_err(|_| arena_full())?;
         } else {
             let query = subst_select(cte.query, context, arena)?;
@@ -7277,11 +7453,11 @@ pub(super) fn from_contains_function(
         table
             .subquery
             .is_some_and(|query| select_contains_function(query, matches))
-            // A WITH query not yet read runs, with its calls, where this
-            // query first reads it.
+            // A WITH query whose rows did not all run yet runs, with its
+            // calls, where this query reads past its stored rows.
             || table.cte.is_some_and(|cte| match cte.source {
                 crate::sql::ast::MaterializedCteSource::Deferred(deferred) => {
-                    deferred.rows.load(core::sync::atomic::Ordering::Relaxed) == 0
+                    !super::deferred_cte_finished(deferred)
                         && set_tree_contains_function(deferred.tree, matches)
                 }
                 _ => false,

@@ -1920,6 +1920,32 @@ fn appended_leaves<'a>(
         .map_err(|_| arena_full())
 }
 
+/// The query of `statement`'s only `FROM` item, a subquery that is not a
+/// set operation or a literal list, as the one query a reader appends;
+/// `None` for any other statement.
+fn derived_leaf<'a>(
+    statement: &'a Select<'a>,
+    arena: &'a Arena,
+) -> Result<Option<&'a [&'a Select<'a>]>, SqlError> {
+    let Some(from) = statement.from.as_ref() else {
+        return Ok(None);
+    };
+    let Some(query) = from.base.subquery.filter(|query| {
+        from.joins.is_empty()
+            && !from.base.lateral
+            && query.set_body.is_none()
+            && query.with.is_empty()
+            && query.locking.is_empty()
+            && literal_source(query).is_none()
+    }) else {
+        return Ok(None);
+    };
+    arena
+        .alloc_slice_copy(&[query])
+        .map(|leaves| Some(&*leaves))
+        .map_err(|_| arena_full())
+}
+
 /// Whether one appended query runs in place: its expressions are
 /// non-volatile and call no routine body, since they run below the
 /// statement driver, where no call can hand off.
@@ -3502,6 +3528,18 @@ impl<'a> RetainedSelect<'a> {
         } else {
             None
         };
+        // Its `FROM` subquery that is not pulled up (one with a `LIMIT`) is
+        // read in place as one appended query, as PostgreSQL's Subquery
+        // Scan pulls its plan, so the `WITH` queries it reads run as its
+        // rows are written.
+        let appended = match appended {
+            None if deferred_arena.is_some()
+                && (statement_use == StatementUse::Driven || mode == RetainedMode::Branch) =>
+            {
+                derived_leaf(statement, arena)?
+            }
+            appended => appended,
+        };
         if appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES) {
             return Ok(None);
         }
@@ -3511,16 +3549,21 @@ impl<'a> RetainedSelect<'a> {
         let generated = from
             .filter(|from| from.joins.is_empty() && from.base.is_function_source())
             .and_then(|from| retained_function_source(&from.base, storage, txid, arena));
-        // A data-modifying `WITH` query a statement reads as it runs.
+        // A data-modifying `WITH` query a statement, or a query a driven
+        // write appends, reads as it runs: a row the query has not returned
+        // yet stops the read with the query's next step pending.
         let produced = from
             .filter(|from| {
                 from.joins.is_empty()
                     && from.base.sample.is_none()
-                    && mode == RetainedMode::Statement
-                    && !matches!(
-                        statement_use,
-                        StatementUse::WriteSource | StatementUse::Pulled
-                    )
+                    && match mode {
+                        RetainedMode::Statement => !matches!(
+                            statement_use,
+                            StatementUse::WriteSource | StatementUse::Pulled
+                        ),
+                        RetainedMode::Branch => statement_use == StatementUse::Driven,
+                        RetainedMode::Cursor => false,
+                    }
             })
             .and_then(|from| from.base.cte)
             .and_then(|cte| match cte.source {
@@ -3968,7 +4011,13 @@ impl<'a> RetainedSelect<'a> {
                     responder.as_deref_mut(),
                     RetainedMode::Branch,
                     RetainedUse::Stream,
-                    StatementUse::Handoff,
+                    // A driven write's queries read its data-modifying
+                    // queries as it does.
+                    if statement_use == StatementUse::Driven {
+                        StatementUse::Driven
+                    } else {
+                        StatementUse::Handoff
+                    },
                     deferred_arena,
                 )?
                 else {

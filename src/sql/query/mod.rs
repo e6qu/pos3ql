@@ -162,6 +162,9 @@ pub(crate) use cte::expand_from_schema;
 pub(crate) use cte::{
     PlannedCte, PlannedCteQuery, expand_ctes_for_plan, expand_dml_ctes_for_plan, wrap_set_tree_with,
 };
+pub(crate) use cte::{
+    SharedCte, enter_shared_ctes, materialize_shared_ctes, writes_read_shared_query,
+};
 pub(crate) use cte::{expand_dml_views, expand_set_tree_views, expand_views};
 mod exists_any;
 pub(crate) mod instrument;
@@ -2106,6 +2109,28 @@ fn deferred_cte_dry_run(read: DeferredCteRead<'_, '_>) -> bool {
         .is_some_and(|sequences| !sequences.has_effects())
 }
 
+/// Whether a run of a deferred query reached its end, so its store holds
+/// every row and reading it runs none of its calls.
+pub(crate) fn deferred_cte_finished(deferred: super::ast::DeferredCteQuery<'_>) -> bool {
+    let saved = deferred.rows.load(core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: a saved address names the persistent store `deferred_cte_store`
+    // allocated, which lives until its arena resets.
+    saved != 0
+        && DeferredCteStoreRef(saved as *mut DeferredCteStore<'_>)
+            .get()
+            .done
+}
+
+/// Creates the store of a deferred query in `arena` before any reader
+/// reads it, so a reader through another arena fails instead of keeping
+/// its own store.
+pub(crate) fn prepare_deferred_cte_store<'a>(
+    deferred: super::ast::DeferredCteQuery<'a>,
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    deferred_cte_store(deferred, arena).map(|_| ())
+}
+
 fn deferred_cte_store<'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
     arena: &'a Arena,
@@ -2966,6 +2991,10 @@ pub(crate) struct RoutineInvocationState {
     /// The statement reads data-modifying `WITH` queries, so any attempt may
     /// still restart after its main query has produced rows.
     reads_writes: Cell<bool>,
+    /// The ordinary `WITH` queries the statement materialized once for its
+    /// data-modifying queries and main statement to share, as a slice of
+    /// [`SharedCte`] in the statement arena's persistent tail.
+    shared_ctes: Cell<Option<(usize, usize)>>,
     inputs: input_progress::RoutineInputs,
     /// Where each uncorrelated subquery the statement keeps the value of
     /// (PostgreSQL's initPlan) first ran, keyed by its expression's identity
@@ -3691,6 +3720,7 @@ impl RoutineInvocationState {
             produced: Cell::new(false),
             writes_root: Cell::new(0),
             reads_writes: Cell::new(false),
+            shared_ctes: Cell::new(None),
             inputs: input_progress::RoutineInputs::new(),
             initplans: RefCell::new(crate::mem::arena::RetainedList::new()),
             initplan_counts: RefCell::new(crate::mem::arena::RetainedList::new()),
@@ -3740,6 +3770,25 @@ impl RoutineInvocationState {
             // A child state lives only inside the call on its root that made it.
             unsafe { &*(root as *const Self) }
         }
+    }
+
+    /// The ordinary `WITH` queries the statement shares between its
+    /// data-modifying queries and its main statement, once materialized:
+    /// none when its main statement is not driven.
+    pub(crate) fn shared_ctes<'a>(&self) -> Option<&'a [SharedCte<'a>]> {
+        let (address, length) = self.write_table().shared_ctes.get()?;
+        // SAFETY: `keep_shared_ctes` took a slice of the statement arena's
+        // persistent tail, which outlives the statement's invocation log.
+        Some(unsafe { core::slice::from_raw_parts(address as *const SharedCte<'a>, length) })
+    }
+
+    /// Keeps the statement's shared `WITH` queries for its later attempts and
+    /// its data-modifying queries' steps. `shared` must live in the statement
+    /// arena's persistent tail.
+    pub(crate) fn keep_shared_ctes(&self, shared: &[SharedCte<'_>]) {
+        self.write_table()
+            .shared_ctes
+            .set(Some((shared.as_ptr() as usize, shared.len())));
     }
 
     /// The invocation log of one run of a pending write query. Its calls

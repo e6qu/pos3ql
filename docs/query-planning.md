@@ -509,6 +509,11 @@ is the query's only `FROM` item (`840`). Its readers share one run that
 pauses between rows: each `UNION ALL` query is a retained reader kept in the
 statement arena, so a reader that stops (a `LIMIT`) leaves the run where it
 is and a later reader continues it, each row's calls running once (`1144`).
+A data-modifying `WITH` query of a top-level `INSERT` whose main query the
+engine reads row by row shares that run with the main query: the queries it
+reads are materialized once in the statement arena for every attempt of the
+statement, so a row computed for one reader is the row the other reads, and
+a `FROM` subquery with a `LIMIT` is read in place (`1151`).
 A sort reads its whole input at the first read and runs the output it
 postpones past it as each row is first read (`1149`). An aggregate without
 `GROUP BY`, a query without `FROM`, and a set operation other than `UNION

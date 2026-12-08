@@ -644,21 +644,26 @@ In object-store mode, when the saved rows would pass `work_mem` or the leases
 cannot hold the next one, the sort writes them as an external run on the
 block grid, as the general executor's sorts do, and empties its leases. Its
 runs' handles (about 14 KiB, in one lease) are all it keeps between rows of
-its input, so a cold read or lock wait during the fill resumes with them.
-When the input ends it merges the runs into one, then reads that run one row
-per call through a 256 KiB block buffer it leases, keeping the run position
-and the last row between calls: a block that is not cached pauses the reader
-like any other read. Writing a run and merging runs read earlier runs'
-blocks synchronously, as the general executor's sorts do, since an attempt
-that paused there would write its runs again. The runs' files belong to the statement, result stream
-or cursor that owns the reader and are released when it ends; the sort's
+its input, so a cold read or lock wait during the fill resumes with them;
+writing a run reads no block. When the input ends it merges the runs eight
+at a time until at most eight sorted sequences remain, then returns the merge
+of those one row per call. Each merge input leases 512 KiB: the decoded block
+it reads and its current row. A block that is not cached pauses the reader
+like any other read, and every merge keeps its position: each input's run
+cursor, block and row stay in the leases, and an intermediate merge ends the
+output run it was writing at the pause, continuing into a new run of the
+same sequence on the next call. So no run is written twice and no read
+starts over. The runs' files belong to the statement, result stream or
+cursor that owns the reader and are released when it ends; the sort's
 leases are released when the reader is dropped, after its last row, an
-error, a cancel or a closed portal. A sort whose single row, or whose block
-buffer, does not fit `plan_build_bytes` fails with `54000` naming it. So
+error, a cancel or a closed portal. A sort whose single row, or whose merge
+inputs, do not fit `plan_build_bytes` fails with `54000` naming it. So
 `SET work_mem = '64kB'` and `SELECT ... FROM orders ORDER BY payload` over
 1 GiB of rows streams the sorted rows to a slow client with about 64 KiB of
-rows plus the 256 KiB buffer resident, where the general executor would
-spool the whole result.
+rows plus at most eight 512 KiB merge inputs resident, where the general
+executor would spool the whole result. The general executor's sorts write
+and merge their runs inside an attempt that a cold block restarts, with the
+statement's repeated downloads read synchronously.
 
 **`UNION ALL`.** Eligible streams and declared cursors read up to eight
 branches in order, as PostgreSQL's Append node does. Each branch runs its
@@ -750,7 +755,7 @@ statement arena and cannot pause after its first byte.
 | Retained hash join (two tables, every join type) | Build rows, entries and bucket heads; a match flag per entry when the build side is preserved | `plan_build_bytes` / `plan_build_leases`; exhaustion is `54000` naming them |
 | Grouping and plain `DISTINCT` | Each group's key, states and held values; or every input row's keys and columns, then each group's results | `plan_build_bytes` |
 | Hash aggregate (general executor: a one-table hashed `DISTINCT`, and the order of hashed groupings) | PostgreSQL's `simplehash` buckets, each group's row of the current batch, spilled rows in 8 kB tape blocks a read batch frees for reuse | `plan_build_bytes`; exhaustion is `54000` naming it |
-| Sort (also `DISTINCT ON`) | Sort keys, saved output and input columns of every row; in object-store mode past `work_mem`, external run handles, then a block buffer, the run position and the last row | `plan_build_bytes`; runs in object storage, owned by the statement, stream or cursor |
+| Sort (also `DISTINCT ON`) | Sort keys, saved output and input columns of every row; in object-store mode past `work_mem`, external run handles, then per merge input a block, its run cursor and current row, and the last row returned | `plan_build_bytes`; runs in object storage, owned by the statement, stream or cursor |
 | `UNION ALL` | Each query's plan and the current query | Stream allocation |
 | Uncorrelated subqueries | Each value, or a list's encoded rows or external run | Stream allocation or persistent tail |
 

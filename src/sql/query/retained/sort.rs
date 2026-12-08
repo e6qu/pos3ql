@@ -9,21 +9,24 @@
 //! sorted order. A storage wait during the fill keeps the rows saved so far
 //! and the input position.
 //!
-//! With object storage attached, rows that outgrow the leases are written as
-//! external runs on the block grid (`crate::sql::external`), as the general
-//! executor's sorts are. Between calls the sort keeps only the runs'
-//! handles; once its input ends it merges them into one run, which it reads
-//! one row per call through a block buffer and position of its own, so a
-//! cold block read pauses the reader instead of blocking. Writing and
-//! merging runs read earlier runs synchronously. The runs' files
-//! belong to the statement, result stream or cursor that owns the reader and
-//! are released with it; the sort's leases are released when it drops, on
-//! success, error or cancellation alike.
+//! With object storage attached, rows that outgrow `work_mem` or the leases
+//! are written as sorted external runs on the block grid
+//! (`crate::sql::external`), as the general executor's sorts are; writing
+//! reads no block. Once the input ends, the sort merges its runs eight at a
+//! time until eight remain, then returns the merge of those one row per
+//! call. Every merge keeps its position in the sort's leases: each input's
+//! cursor, decoded data block and current row, and the segments of output
+//! it wrote. A cold block pauses the reader; the merge then ends the
+//! output segment it was writing and the next call continues from the same
+//! rows with a new segment, so no run is written twice and no read starts
+//! over. The runs' files belong to the statement, result stream or cursor
+//! that owns the reader and are released with it; the sort's leases are
+//! released when it drops, on success, error or cancellation alike.
 
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::Collation;
-use crate::sql::external::{ExternalRun, SpilledRuns};
+use crate::sql::external::{ExternalRun, ORDINAL_BYTES};
 use crate::sql::pg_qsort::{pg_incremental_sort, pg_tuplesort};
 use crate::store::{MAX_PAYLOAD, SstCursor};
 
@@ -60,28 +63,80 @@ pub(super) struct SortState<'a> {
     tuples: Option<&'a super::instrument::SortTuples>,
     presorted: &'a [u8],
     bound: Option<usize>,
-    /// The runs written while the input is read, once rows outgrew the
-    /// leases with object storage attached.
-    spilled: Option<MutableSlice<SpilledRuns>>,
-    /// After the input ended: the sorted rows in one external run.
-    merged: Option<MergedRun>,
+    /// The external runs, once rows outgrew the leases with object storage
+    /// attached.
+    spill: Option<Spill>,
     filled: bool,
     next: usize,
     current: Option<usize>,
 }
 
-/// A spilled sort's merged run and the position its reader keeps between
-/// calls. The last row read is copied to the start of the sort's `bytes`.
-struct MergedRun {
-    /// `None` for an input without rows.
-    run: Option<ExternalRun>,
-    /// `None` once the run ended.
-    cursor: Option<SstCursor>,
-    /// The decoded data block the cursor reads, leased at the first read.
-    block: Option<MutableSlice<u8>>,
-    /// The length of the last row read; `None` before the first.
+/// How many sorted sequences one merge reads.
+const MERGE_FAN_IN: usize = 8;
+
+/// A spilled sort's external runs and the merge that reads them.
+struct Spill {
+    /// The ordinal of the next row written, so equal keys keep input order.
+    ordinal: u64,
+    /// Sorted sequences in the order written, each one or more segments
+    /// read in turn: a run of saved rows, or a merge's output that pauses
+    /// split.
+    segments: MutableSlice<Segment>,
+    sequences: usize,
+    /// The id the next sequence's segments carry.
+    next_sequence: u32,
+    merge: Option<Merge>,
+}
+
+#[derive(Clone, Copy)]
+struct Segment {
+    run: ExternalRun,
+    sequence: u32,
+}
+
+/// A merge of the first `count` sequences, its position kept across calls.
+/// A merge of the last sequences returns its rows; an earlier one writes
+/// them as a new sequence at the end.
+struct Merge {
+    returns: bool,
+    count: usize,
+    inputs: [MergeInput; MERGE_FAN_IN],
+    /// Per input, its decoded data block, then its current row.
+    buffers: [Option<MutableSlice<u8>>; MERGE_FAN_IN],
+    /// The id of the sequence an earlier merge writes.
+    output: u32,
+    /// The input whose row the reader returned last, to be read past next.
+    returned: Option<usize>,
+    /// The length of the row returned last, at the start of the sort's
+    /// `bytes`; `None` before the first.
     row: Option<usize>,
 }
+
+#[derive(Clone, Copy)]
+struct MergeInput {
+    /// The sequence's segments not yet opened, by index.
+    next: usize,
+    end: usize,
+    /// The segment being read.
+    cursor: Option<SstCursor>,
+    state: InputState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputState {
+    /// Its next row is to be read.
+    Needs,
+    /// Its current row has this length, ordinal included.
+    Row(usize),
+    Done,
+}
+
+const NO_INPUT: MergeInput = MergeInput {
+    next: 0,
+    end: 0,
+    cursor: None,
+    state: InputState::Done,
+};
 
 fn sort_full(error: LeaseError) -> SqlError {
     sql_err!(
@@ -148,6 +203,101 @@ fn compare_rows(
         }
     }
     Ok(core::cmp::Ordering::Equal)
+}
+
+/// Points `inputs` at the first sequences of `segments`, one each, before
+/// their first rows.
+fn start_inputs(segments: &[Segment], inputs: &mut [MergeInput]) {
+    let mut at = 0;
+    for input in inputs {
+        let sequence = segments[at].sequence;
+        let end = segments[at..]
+            .iter()
+            .position(|segment| segment.sequence != sequence)
+            .map_or(segments.len(), |length| at + length);
+        *input = MergeInput {
+            next: at,
+            end,
+            cursor: None,
+            state: InputState::Needs,
+        };
+        at = end;
+    }
+}
+
+/// Reads a row for each input that needs one and chooses the input whose
+/// row comes first, equal keys by input order; `None` once every input
+/// ended. A wait leaves the inputs read so far with their rows, and the
+/// waiting one where its next call resumes.
+fn next_input(
+    storage: &Storage,
+    txid: u32,
+    keys: &[SortKey<'_>],
+    segments: &[Segment],
+    merge: &mut Merge,
+    reader: &mut crate::sql::external::ExternalRunReader,
+    store: &mut dyn crate::store::BlockStore,
+) -> Result<Option<usize>, SqlError> {
+    for (input, buffer) in merge.inputs[..merge.count]
+        .iter_mut()
+        .zip(&mut merge.buffers)
+    {
+        let buffer = buffer.as_mut().expect("input buffer").as_mut_slice();
+        let (data, row) = buffer.split_at_mut(MAX_PAYLOAD);
+        while input.state == InputState::Needs {
+            let cursor = match &mut input.cursor {
+                Some(cursor) => cursor,
+                None if input.next == input.end => {
+                    input.state = InputState::Done;
+                    break;
+                }
+                None => {
+                    let segment = segments[input.next];
+                    input.next += 1;
+                    input.cursor.insert(segment.run.cursor())
+                }
+            };
+            match reader.next_prefixed(store, cursor, data)? {
+                Some(read) => {
+                    row[..read.len()].copy_from_slice(read);
+                    input.state = InputState::Row(read.len());
+                }
+                None => input.cursor = None,
+            }
+        }
+    }
+    let mut best: Option<(usize, &[u8])> = None;
+    for (index, input) in merge.inputs[..merge.count].iter().enumerate() {
+        let InputState::Row(length) = input.state else {
+            continue;
+        };
+        let row = &merge.buffers[index]
+            .as_ref()
+            .expect("input buffer")
+            .as_slice()[MAX_PAYLOAD..MAX_PAYLOAD + length];
+        best = match best {
+            None => Some((index, row)),
+            Some((current, current_row)) => {
+                let ordinal = |row: &[u8]| {
+                    u64::from_le_bytes(row[..ORDINAL_BYTES].try_into().expect("ordinal"))
+                };
+                let order = compare_rows(
+                    storage,
+                    txid,
+                    keys,
+                    &row[ORDINAL_BYTES..],
+                    &current_row[ORDINAL_BYTES..],
+                )?
+                .then_with(|| ordinal(row).cmp(&ordinal(current_row)));
+                Some(if order.is_lt() {
+                    (index, row)
+                } else {
+                    (current, current_row)
+                })
+            }
+        };
+    }
+    Ok(best.map(|(index, _)| index))
 }
 
 fn item_width(item: &SelectItem<'_>, scope: &QueryScope<'_>) -> Result<usize, SqlError> {
@@ -452,8 +602,7 @@ impl<'a> SortState<'a> {
             tuples,
             presorted: &[],
             bound: None,
-            spilled: None,
-            merged: None,
+            spill: None,
             filled: false,
             next: 0,
             current: None,
@@ -498,8 +647,8 @@ impl<'a> SortState<'a> {
     fn current(&self) -> Result<&[u8], SqlError> {
         let missing = || sql_err!(sqlstate::INTERNAL_ERROR, "retained sort has no current row");
         let index = self.current.ok_or_else(missing)?;
-        if let Some(merged) = &self.merged {
-            let length = merged.row.ok_or_else(missing)?;
+        if let Some(merge) = self.spill.as_ref().and_then(|spill| spill.merge.as_ref()) {
+            let length = merge.row.ok_or_else(missing)?;
             return Ok(&self.bytes.as_slice()[..length]);
         }
         Ok(self.entry(index))
@@ -525,12 +674,12 @@ impl<'a> SortState<'a> {
                 .unwrap_or(0)
                 .saturating_mul(1024);
             if held > allowed {
-                self.spill(storage, txid)?;
+                self.spill_rows(storage, txid)?;
             }
         }
         match self.buffer(row) {
             Err(full) if spills && !self.entries.is_empty() && full.is_plan_build_exhausted() => {
-                self.spill(storage, txid)?;
+                self.spill_rows(storage, txid)?;
                 self.buffer(row)
             }
             buffered => buffered,
@@ -573,96 +722,189 @@ impl<'a> SortState<'a> {
         Ok(())
     }
 
-    /// Writes the saved rows as a run beside the runs written before and
-    /// empties the leases. A failure keeps the saved rows and the earlier
-    /// runs as they were.
-    fn spill(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
-        let runs = self.write_runs(storage, txid, |sorter, store, mut compare| {
-            sorter.suspend(store, &mut compare)
-        })?;
-        match &mut self.spilled {
-            Some(spilled) => spilled.as_mut_slice()[0] = runs,
-            None => {
-                let mut spilled = storage.plan_build().lease(1).map_err(sort_full)?;
-                spilled.push(runs).map_err(sort_full)?;
-                self.spilled = Some(spilled);
-            }
+    /// Writes the saved rows as sorted runs after the runs written before and
+    /// empties the leases. Writing reads no block, so it never pauses.
+    fn spill_rows(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        if self.spill.is_none() {
+            self.spill = Some(Spill {
+                ordinal: 0,
+                segments: storage.plan_build().lease(16).map_err(sort_full)?,
+                sequences: 0,
+                next_sequence: 0,
+                merge: None,
+            });
         }
-        self.entries.truncate(0);
-        self.bytes.truncate(0);
+        let Self {
+            keys,
+            entries,
+            bytes,
+            spill,
+            ..
+        } = self;
+        let spill = spill.as_mut().expect("spill state");
+        let keys = *keys;
+        let mut compare =
+            |left: &[u8], right: &[u8]| compare_rows(storage, txid, keys, left, right);
+        let saved = bytes.as_slice();
+        let rows = entries
+            .as_slice()
+            .iter()
+            .map(|&(start, length)| &saved[start as usize..(start + length) as usize]);
+        let mut sorter = storage.external_sorter()?;
+        sorter.reset();
+        let Spill {
+            ordinal,
+            segments,
+            sequences,
+            next_sequence,
+            ..
+        } = spill;
+        *ordinal = storage
+            .with_block_store(|store| {
+                sorter.write_unmerged_runs(store, &mut compare, *ordinal, rows, &mut |run| {
+                    segments
+                        .push(Segment {
+                            run,
+                            sequence: *next_sequence,
+                        })
+                        .map_err(sort_full)?;
+                    *next_sequence += 1;
+                    *sequences += 1;
+                    Ok(())
+                })
+            })
+            .ok_or_else(detached)??;
+        drop(sorter);
+        entries.truncate(0);
+        bytes.truncate(0);
         Ok(())
     }
 
-    /// Gives a leased sorter the runs written so far and the saved rows, in
-    /// input order, then runs `then` on it.
-    fn write_runs<R>(
-        &self,
-        storage: &Storage,
-        txid: u32,
-        then: impl FnOnce(
-            &mut crate::sql::external::ExternalSorter,
-            &mut dyn crate::store::BlockStore,
-            &mut dyn FnMut(&[u8], &[u8]) -> Result<core::cmp::Ordering, SqlError>,
-        ) -> Result<R, SqlError>,
-    ) -> Result<R, SqlError> {
-        let mut sorter = storage.external_sorter()?;
-        sorter.reset();
-        if let Some(spilled) = &self.spilled {
-            sorter.resume(&spilled.as_slice()[0]);
-        }
-        let keys = self.keys;
-        let mut compare =
-            |left: &[u8], right: &[u8]| compare_rows(storage, txid, keys, left, right);
-        let bytes = self.bytes.as_slice();
-        // A run written on one attempt would be written again on the next,
-        // and a merge's reads of it would start over, so the runs are
-        // written and merged with synchronous reads.
-        storage
-            .with_synchronous_block_store(|store| {
-                for &(start, length) in self.entries.as_slice() {
-                    let row = &bytes[start as usize..(start + length) as usize];
-                    sorter.push_encoded(storage, store, row, &mut compare)?;
+    /// Merges the runs until at most [`MERGE_FAN_IN`] sequences remain, then
+    /// starts the merge that returns their rows. A wait keeps every merge's
+    /// position; the next call continues it.
+    fn merge_spilled(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        loop {
+            let spill = self.spill.as_mut().expect("spill state");
+            if spill.merge.is_none() {
+                let returns = spill.sequences <= MERGE_FAN_IN;
+                let count = spill.sequences.min(MERGE_FAN_IN);
+                let mut merge = Merge {
+                    returns,
+                    count,
+                    inputs: [NO_INPUT; MERGE_FAN_IN],
+                    buffers: Default::default(),
+                    output: spill.next_sequence,
+                    returned: None,
+                    row: None,
+                };
+                if !returns {
+                    spill.next_sequence += 1;
                 }
-                then(&mut sorter, store, &mut compare)
-            })
-            .ok_or_else(detached)?
+                start_inputs(spill.segments.as_slice(), &mut merge.inputs[..count]);
+                for buffer in &mut merge.buffers[..count] {
+                    let mut leased = storage
+                        .plan_build()
+                        .lease::<u8>(2 * MAX_PAYLOAD)
+                        .map_err(sort_full)?;
+                    while leased.len() < 2 * MAX_PAYLOAD {
+                        leased.push_reserved(0).map_err(sort_full)?;
+                    }
+                    *buffer = Some(leased);
+                }
+                spill.merge = Some(merge);
+            }
+            if spill.merge.as_ref().is_some_and(|merge| merge.returns) {
+                return Ok(());
+            }
+            self.write_merge(storage, txid)?;
+        }
     }
 
-    /// Merges the runs and the saved rows into one run, read from its
-    /// start, and returns the leases that held rows. A failure keeps the
-    /// input as it was, so the merge runs again on resume.
-    fn finish_spilled(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
-        let run = self.write_runs(storage, txid, |sorter, store, mut compare| {
-            sorter.finish(store, &mut compare)
-        })?;
-        self.merged = Some(MergedRun {
-            run,
-            cursor: run.map(ExternalRun::cursor),
-            block: None,
-            row: None,
-        });
-        self.spilled = None;
-        self.entries.clear();
-        self.bytes.clear();
-        self.order.clear();
+    /// Writes an earlier merge's rows as a new sequence, one segment per
+    /// call, then drops the sequences it read.
+    fn write_merge(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        let keys = self.keys;
+        let spill = self.spill.as_mut().expect("spill state");
+        let merge = spill.merge.as_mut().expect("merge state");
+        let mut sorter = storage.external_sorter()?;
+        let mut reader = storage.external_run_reader()?;
+        let written = storage
+            .with_block_store(|store| {
+                sorter.begin_segment();
+                let mut merged = || -> Result<(), SqlError> {
+                    while let Some(best) = next_input(
+                        storage,
+                        txid,
+                        keys,
+                        spill.segments.as_slice(),
+                        merge,
+                        &mut reader,
+                        store,
+                    )? {
+                        let InputState::Row(length) = merge.inputs[best].state else {
+                            unreachable!("the chosen input has a row");
+                        };
+                        let buffer = merge.buffers[best].as_ref().expect("input buffer");
+                        sorter.append_segment(
+                            store,
+                            &buffer.as_slice()[MAX_PAYLOAD..MAX_PAYLOAD + length],
+                        )?;
+                        merge.inputs[best].state = InputState::Needs;
+                    }
+                    Ok(())
+                };
+                // A wait ends the segment where the rows written so far stop.
+                let merged = merged();
+                let segment = sorter.finish_segment(store)?;
+                Ok::<_, SqlError>((merged, segment))
+            })
+            .ok_or_else(detached)??;
+        drop((sorter, reader));
+        let (merged, segment) = written;
+        if let Some(run) = segment {
+            spill
+                .segments
+                .push(Segment {
+                    run,
+                    sequence: merge.output,
+                })
+                .map_err(sort_full)?;
+        }
+        merged?;
+        // The merge read its inputs' segments, which come first.
+        let read = merge.inputs[merge.count - 1].end;
+        let segments = spill.segments.as_mut_slice();
+        let kept = segments.len() - read;
+        segments.copy_within(read.., 0);
+        spill.segments.truncate(kept);
+        spill.sequences = spill.sequences + 1 - merge.count;
+        spill.merge = None;
+        Ok(())
+    }
+
+    /// Orders the rows once the input ended: in the leases, or, once rows
+    /// were spilled or with object storage attached when the leases cannot
+    /// hold the order, by merging external runs.
+    pub(super) fn finish_fill(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        if self.spill.is_none() {
+            match self.finish_in_memory(storage, txid) {
+                Err(error) if error.is_plan_build_exhausted() && storage.spill_attached() => {
+                    self.order.clear();
+                }
+                finished => return finished,
+            }
+        }
+        if !self.entries.is_empty() {
+            self.spill_rows(storage, txid)?;
+            self.entries.clear();
+            self.bytes.clear();
+            self.order.clear();
+        }
+        self.merge_spilled(storage, txid)?;
         self.filled = true;
         self.next = 0;
         Ok(())
-    }
-
-    /// Orders the rows once the input ended: in the leases, or by merging
-    /// external runs when rows were spilled already or, with object storage
-    /// attached, the leases cannot hold the order.
-    pub(super) fn finish_fill(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
-        if self.spilled.is_some() {
-            return self.finish_spilled(storage, txid);
-        }
-        match self.finish_in_memory(storage, txid) {
-            Err(error) if error.is_plan_build_exhausted() && storage.spill_attached() => {
-                self.finish_spilled(storage, txid)
-            }
-            finished => finished,
-        }
     }
 
     /// Orders the rows and merges any runs in leases separate from the input.
@@ -758,8 +1000,8 @@ impl<'a> SortState<'a> {
     /// `DISTINCT ON`, a row whose expressions equal its predecessor's is
     /// skipped.
     pub(super) fn advance(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
-        if self.merged.is_some() {
-            return self.advance_merged(storage, txid);
+        if self.spill.is_some() {
+            return self.advance_spilled(storage, txid);
         }
         while self.next < self.order.len() {
             let index = self.next;
@@ -776,60 +1018,77 @@ impl<'a> SortState<'a> {
         Ok(false)
     }
 
-    /// Reads the merged run's next row to the start of `bytes`, past rows
-    /// that repeat the last one's `DISTINCT ON` values. A wait keeps the run
-    /// position and the last row, so the same call resumes.
-    fn advance_merged(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+    /// Reads the last merge's next row to the start of `bytes`, past rows
+    /// that repeat the last one's `DISTINCT ON` values. A wait keeps every
+    /// input's position and the last row, so the same call resumes.
+    fn advance_spilled(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
         loop {
-            let merged = self.merged.as_mut().expect("merged sort");
-            let Some(cursor) = merged.cursor.as_mut() else {
-                self.current = None;
-                return Ok(false);
-            };
-            if merged.block.is_none() {
-                let mut block = storage
-                    .plan_build()
-                    .lease::<u8>(MAX_PAYLOAD)
-                    .map_err(sort_full)?;
-                while block.len() < MAX_PAYLOAD {
-                    block.push_reserved(0).map_err(sort_full)?;
-                }
-                merged.block = Some(block);
+            let keys = self.keys;
+            let spill = self.spill.as_mut().expect("spill state");
+            let merge = spill.merge.as_mut().expect("merge state");
+            if let Some(returned) = merge.returned.take() {
+                merge.inputs[returned].state = InputState::Needs;
             }
-            let block = merged.block.as_mut().expect("leased block").as_mut_slice();
-            let kept = merged.row.unwrap_or(0);
             let mut reader = storage.external_run_reader()?;
-            let read = storage
-                .with_block_store(|store| reader.next_kept(store, cursor, block))
+            let best = storage
+                .with_block_store(|store| {
+                    next_input(
+                        storage,
+                        txid,
+                        keys,
+                        spill.segments.as_slice(),
+                        merge,
+                        &mut reader,
+                        store,
+                    )
+                })
                 .ok_or_else(detached)??;
-            let Some(row) = read else {
-                drop(reader);
-                merged.cursor = None;
+            drop(reader);
+            let Some(best) = best else {
                 self.current = None;
                 return Ok(false);
             };
+            let InputState::Row(length) = merge.inputs[best].state else {
+                unreachable!("the chosen input has a row");
+            };
+            let row = &merge.buffers[best]
+                .as_ref()
+                .expect("input buffer")
+                .as_slice()[MAX_PAYLOAD + ORDINAL_BYTES..MAX_PAYLOAD + length];
+            let kept = merge.row.unwrap_or(0);
+            let first = merge.row.is_none();
             // The new row follows the last one until they are compared.
             self.bytes.truncate(kept);
             self.bytes
                 .reserve_exact(kept + row.len())
                 .map_err(sort_full)?;
             self.bytes.extend_from_slice(row).map_err(sort_full)?;
-            drop(reader);
             let bytes = self.bytes.as_slice();
             if self.unique > 0
-                && merged.row.is_some()
+                && !first
                 && self.equal_distinct(storage, txid, &bytes[..kept], &bytes[kept..])?
             {
                 self.bytes.truncate(kept);
+                let merge = self.merge_mut();
+                merge.inputs[best].state = InputState::Needs;
                 continue;
             }
             let length = self.bytes.len() - kept;
             self.bytes.as_mut_slice().copy_within(kept.., 0);
             self.bytes.truncate(length);
-            self.merged.as_mut().expect("merged sort").row = Some(length);
+            let merge = self.merge_mut();
+            merge.row = Some(length);
+            merge.returned = Some(best);
             self.current = Some(0);
             return Ok(true);
         }
+    }
+
+    fn merge_mut(&mut self) -> &mut Merge {
+        self.spill
+            .as_mut()
+            .and_then(|spill| spill.merge.as_mut())
+            .expect("merge state")
     }
 
     /// Whether sorted row `index` repeats its predecessor's `DISTINCT ON`
@@ -970,9 +1229,12 @@ impl<'a> SortState<'a> {
     pub(super) fn rewind(&mut self) {
         self.next = 0;
         self.current = None;
-        if let Some(merged) = &mut self.merged {
-            merged.cursor = merged.run.map(ExternalRun::cursor);
-            merged.row = None;
+        if let Some(spill) = &mut self.spill
+            && let Some(merge) = &mut spill.merge
+        {
+            start_inputs(spill.segments.as_slice(), &mut merge.inputs[..merge.count]);
+            merge.returned = None;
+            merge.row = None;
         }
     }
 

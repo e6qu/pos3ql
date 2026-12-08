@@ -176,21 +176,30 @@ enum ColdRequest {
     /// synchronously.
     PagedListCleanup,
     /// A simple Query sorting the cold table by its key, descending, with
-    /// object storage on and too little `plan_build_bytes` for its rows: the
-    /// retained sort writes them as external runs, merges them once its
-    /// input ends, and reads the merged run one row per call, yielding on
-    /// each uncached block.
+    /// object storage on and `work_mem` at 64 kB: the retained sort writes
+    /// its rows as external runs and merges them once its input ends, one
+    /// row per call, yielding on each uncached block.
     SpilledSortQuery,
     /// The same sort read by a paged portal.
     PagedSpilledSort,
     /// A paged portal of `DISTINCT ON` over the same spilled sort.
     PagedSpilledDistinctOn,
+    /// A paged portal of the same sort whose rows also carry their code
+    /// three times: over eight runs, so earlier merges write their output as
+    /// runs, pausing on cold blocks and continuing where they stopped.
+    PagedSpilledMerges,
 }
 
-/// The `plan_build_bytes` the spilled sorts run with: the 320 rows of
-/// about 1 KiB each outgrow its leases, which still hold the merged run's
-/// block buffer.
-const SPILLED_SORT_PLAN_BUILD: usize = 512 << 10;
+/// The `plan_build_bytes` the spilled sorts run with: eight merge inputs of
+/// 512 KiB each, the run handles and the rows below `work_mem`.
+const SPILLED_SORT_PLAN_BUILD: usize = 5 << 20;
+
+/// Sets `work_mem` for the spilled sorts, ahead of their request.
+fn spilled_sort_work_mem() -> Vec<u8> {
+    let mut wire = parse_and_bind("SET work_mem = '64kB'");
+    wire.extend_from_slice(&message(b'E', b"\0\0\0\0\0"));
+    wire
+}
 
 #[test]
 fn result_streams_yield_on_cold_reads_after_delivered_rows() {
@@ -235,6 +244,14 @@ fn spilled_sorts_stream_their_runs_and_yield_on_cold_blocks() {
     cold_result_stream(
         "result-stream-cold-paged-spilled-distinct-on",
         ColdRequest::PagedSpilledDistinctOn,
+    );
+}
+
+#[test]
+fn spilled_sorts_resume_merges_that_write_runs_on_cold_blocks() {
+    cold_result_stream(
+        "result-stream-cold-paged-spilled-merges",
+        ColdRequest::PagedSpilledMerges,
     );
 }
 
@@ -652,7 +669,10 @@ fn spilled_sorts_release_their_runs_and_leases_when_abandoned() {
     };
     assert!(leases_free(&engine));
 
-    let mut first = parse_and_bind("SELECT id, code FROM cold_orders ORDER BY id DESC");
+    let mut first = spilled_sort_work_mem();
+    first.extend(parse_and_bind(
+        "SELECT id, code FROM cold_orders ORDER BY id DESC",
+    ));
     first.extend_from_slice(&message(b'E', b"\0\0\0\0\x32"));
     first.extend_from_slice(&message(b'H', b""));
     let (page, _) = drive_until(&mut engine, &mut conn, &mut client, &first, b's', &objects);
@@ -668,7 +688,7 @@ fn spilled_sorts_release_their_runs_and_leases_when_abandoned() {
         .collect();
     assert_eq!(ids, (271..=320).rev().collect::<Vec<_>>());
     assert!(objects.uploads.load(std::sync::atomic::Ordering::Relaxed) > 0);
-    // The suspended portal keeps its sort's block buffer and its runs.
+    // The suspended portal keeps its sort's merge inputs and its runs.
     assert!(!leases_free(&engine));
     assert_eq!(engine.storage.test_run_owners(), owners + 1);
 
@@ -720,11 +740,11 @@ fn spilled_sorts_release_their_runs_and_leases_when_abandoned() {
 }
 
 /// A write driven by a sorted `WITH` reader whose sort spills past
-/// `work_mem`, with less `plan_build_bytes` than the block buffer that reads
-/// its merged run back: the statement fails with `54000` naming the pool,
-/// writes nothing, and returns the sort's leases and runs.
+/// `work_mem`, with less `plan_build_bytes` than the merge inputs that read
+/// its runs back: the statement fails with `54000` naming the pool, writes
+/// nothing, and returns the sort's leases and runs.
 #[test]
-fn spilled_sorts_name_plan_build_bytes_when_their_block_buffer_does_not_fit() {
+fn spilled_sorts_name_plan_build_bytes_when_their_merge_inputs_do_not_fit() {
     const PLAN_BUILD: usize = 128 << 10;
     let name = "result-stream-spilled-sort-exhausted";
     let mut config = test_config(name);
@@ -799,12 +819,14 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::PagedListCleanup
             | ColdRequest::PagedSpilledSort
             | ColdRequest::PagedSpilledDistinctOn
+            | ColdRequest::PagedSpilledMerges
     );
     let spilled_sort = matches!(
         request,
         ColdRequest::SpilledSortQuery
             | ColdRequest::PagedSpilledSort
             | ColdRequest::PagedSpilledDistinctOn
+            | ColdRequest::PagedSpilledMerges
     );
     let mut config = test_config(name);
     config.object_store_on = true;
@@ -992,16 +1014,33 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                  WHERE id >= (SELECT min(id) FROM cold_orders) AND EXISTS (SELECT 1)",
                 50,
             ),
-            ColdRequest::SpilledSortQuery => {
-                query("SELECT id, code FROM cold_orders ORDER BY id DESC")
-            }
-            ColdRequest::PagedSpilledSort => {
-                paged_request("SELECT id, code FROM cold_orders ORDER BY id DESC", 50)
-            }
-            ColdRequest::PagedSpilledDistinctOn => paged_request(
-                "SELECT DISTINCT ON (id) id, code FROM cold_orders ORDER BY id DESC, code",
-                50,
+            ColdRequest::SpilledSortQuery => query(
+                "SET work_mem = '64kB'; SELECT id, code FROM cold_orders ORDER BY id DESC",
             ),
+            ColdRequest::PagedSpilledSort => {
+                let mut wire = spilled_sort_work_mem();
+                wire.extend(paged_request(
+                    "SELECT id, code FROM cold_orders ORDER BY id DESC",
+                    50,
+                ));
+                wire
+            }
+            ColdRequest::PagedSpilledDistinctOn => {
+                let mut wire = spilled_sort_work_mem();
+                wire.extend(paged_request(
+                    "SELECT DISTINCT ON (id) id, code FROM cold_orders ORDER BY id DESC, code",
+                    50,
+                ));
+                wire
+            }
+            ColdRequest::PagedSpilledMerges => {
+                let mut wire = spilled_sort_work_mem();
+                wire.extend(paged_request(
+                    "SELECT id, code, repeat(code, 3) FROM cold_orders ORDER BY id DESC",
+                    50,
+                ));
+                wire
+            }
             ColdRequest::PagedListCleanup => paged_request(
                 "SELECT id, code FROM cold_orders \
                  WHERE id <> ALL (SELECT id + 1000 FROM cold_orders WHERE id <= 4)",
@@ -1090,6 +1129,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                 | ColdRequest::SpilledSortQuery
                 | ColdRequest::PagedSpilledSort
                 | ColdRequest::PagedSpilledDistinctOn
+                | ColdRequest::PagedSpilledMerges
         );
         if conn.parked_wait() == Some(StatementWait::ObjectIo)
             && conn.result_stream_active()
@@ -1183,7 +1223,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::Subquery
         | ColdRequest::PagedListCleanup
         | ColdRequest::PagedSpilledSort
-        | ColdRequest::PagedSpilledDistinctOn => {
+        | ColdRequest::PagedSpilledDistinctOn
+        | ColdRequest::PagedSpilledMerges => {
             // Each full page suspends; the unlimited Execute returns the rest.
             assert_eq!(kinds.iter().filter(|kind| **kind == b's').count(), 3);
             assert_eq!(response[kinds.len() - 2].1, b"SELECT 170\0");
@@ -1258,12 +1299,16 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             ColdRequest::OrderedSemiJoin
             | ColdRequest::SpilledSortQuery
             | ColdRequest::PagedSpilledSort
-            | ColdRequest::PagedSpilledDistinctOn => expected.len() - 1 - index,
+            | ColdRequest::PagedSpilledDistinctOn
+            | ColdRequest::PagedSpilledMerges => expected.len() - 1 - index,
             ColdRequest::PagedTopN => expected.len() - 5 - index,
             _ => index,
         };
         assert_eq!(values[0], (index + 1).to_string().as_bytes());
         assert_eq!(checksum(values[1]), expected[index]);
+        if request == ColdRequest::PagedSpilledMerges {
+            assert_eq!(values[2], values[1].repeat(3));
+        }
         if matches!(
             request,
             ColdRequest::Grouped | ColdRequest::GroupedQuery | ColdRequest::GroupedJoin

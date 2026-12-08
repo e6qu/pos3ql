@@ -1678,6 +1678,144 @@ fn reads_whole_at_first_row(tree: &super::ast::SetTree<'_>, storage: &Storage, t
                 .any(|expression| expression_contains_volatile(expression, storage, txid, false)))
 }
 
+/// Whether a deferred query that groups one table, by `GROUP BY` or a plain
+/// `DISTINCT`, makes every call at its first row: PostgreSQL's plan hashes
+/// the grouping (`HashAggregate`), which reads its whole input, filter,
+/// grouping keys and aggregate arguments included, before it returns a
+/// group, and nothing it runs per group (`HAVING`, the output list outside
+/// keys and aggregates) calls a volatile function or a user routine; or a
+/// `DISTINCT` whose keys call a volatile function, which no index orders.
+/// Such a query is computed whole at the first read, as that plan computes
+/// it.
+fn hashed_grouping_reads_whole<'a>(
+    tree: &'a super::ast::SetTree<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<bool, SqlError> {
+    let super::ast::SetTree::Select(select) = tree else {
+        return Ok(false);
+    };
+    let distinct = select.distinct && select.distinct_on.is_empty();
+    if select.set_body.is_some()
+        || !select.with.is_empty()
+        || !select.locking.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || !select.windows.is_empty()
+        || !select.grouping_sets.is_empty()
+        || !select.distinct_on.is_empty()
+        || select.group_by.is_empty() == !distinct
+        || select
+            .from
+            .as_ref()
+            .is_none_or(|from| !from.joins.is_empty())
+        || has_set_returning_items(select.items, storage, txid)
+    {
+        return Ok(false);
+    }
+    // A plain `DISTINCT` groups by its output list, every item a key. A key
+    // that calls a volatile function has no index order to stream, so
+    // PostgreSQL hashes or sorts it, either way computing every key before
+    // its first row.
+    if distinct
+        && select.items.iter().any(|item| {
+            matches!(item, SelectItem::Expr { expression, .. }
+                if expression_contains_volatile(expression, storage, txid, false))
+        })
+    {
+        return Ok(true);
+    }
+    if !distinct {
+        let mut keys = [None; MAX_PROJ];
+        if select.group_by.len() > keys.len() {
+            return Ok(false);
+        }
+        for (key, group) in keys.iter_mut().zip(select.group_by) {
+            *key = Some(match group {
+                Expr::Int(position) => match usize::try_from(*position)
+                    .ok()
+                    .and_then(|position| position.checked_sub(1))
+                    .and_then(|index| select.items.get(index))
+                {
+                    Some(SelectItem::Expr { expression, .. }) => *expression,
+                    _ => return Ok(false),
+                },
+                key => *key,
+            });
+        }
+        let keys = &keys[..select.group_by.len()];
+        for item in select.items {
+            let SelectItem::Expr { expression, .. } = item else {
+                return Ok(false);
+            };
+            if calls_per_group(expression, keys, storage, txid) {
+                return Ok(false);
+            }
+        }
+        if select
+            .having
+            .is_some_and(|having| calls_per_group(having, keys, storage, txid))
+        {
+            return Ok(false);
+        }
+    }
+    let mark = arena.mark();
+    let hashed = group::plans_hashed_grouping(storage, txid, select, distinct, arena);
+    // SAFETY: the planner's answer is a boolean; nothing keeps its scratch.
+    unsafe { arena.rewind_to(mark) };
+    hashed
+}
+
+/// Whether `expression`, run once per group, calls a volatile function or a
+/// user routine outside the grouping `keys` and its aggregates' arguments,
+/// which the grouping computed from its input.
+fn calls_per_group(
+    expression: &Expr<'_>,
+    keys: &[Option<&Expr<'_>>],
+    storage: &Storage,
+    txid: u32,
+) -> bool {
+    if keys.iter().flatten().any(|key| **key == *expression) {
+        return false;
+    }
+    if let Expr::Call {
+        name,
+        args,
+        over: None,
+        ..
+    } = expression
+        && (expression.is_aggregate()
+            || storage.has_aggregate_routine_candidate(name, args.len(), txid))
+    {
+        return false;
+    }
+    match expression {
+        Expr::Call { name, args, .. }
+            if crate::sql::ast::is_volatile_function(name)
+                || storage.has_volatile_function_routine_candidate(name, args.len(), txid)
+                || storage.has_non_aggregate_routine_candidate(name, args.len(), txid) =>
+        {
+            return true;
+        }
+        // A subquery runs per group with calls of its own.
+        Expr::Subquery(_)
+        | Expr::Exists(_)
+        | Expr::ArraySubquery(_)
+        | Expr::RowSubquery { .. }
+        | Expr::InSubquery { .. }
+        | Expr::QuantifiedSubquery { .. } => return true,
+        _ => {}
+    }
+    let mut found = false;
+    walk_children(expression, &mut |child| {
+        found = found || calls_per_group(child, keys, storage, txid);
+        Ok(())
+    })
+    .expect("expression visitor cannot fail");
+    found
+}
+
 /// The bytes a pulled reader of `select` holds: each scanned table's read
 /// position (one record per resident row and saved generation), a join
 /// plan's records, and its fixed headroom; `None` when its shape is not one
@@ -1883,6 +2021,8 @@ fn deferred_run<'a>(
     let repeats_calls = deferred.volatile || deferred.calls_routines;
     let run = if runs_whole(deferred.tree)
         || (repeats_calls && reads_whole_at_first_row(deferred.tree, read.storage, read.txid))
+        || (repeats_calls
+            && hashed_grouping_reads_whole(deferred.tree, read.storage, read.txid, arena)?)
     {
         DeferredRun::Whole
     } else {

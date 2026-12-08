@@ -423,8 +423,8 @@ here fails with `0A000`. `jsonb` orders as `compareJsonbContainers` does.
 With an object store attached, a sort past its memory runs in the external
 sorter. A retained reader's sort (a result stream, paged portal or driven
 write) keeps its rows in leases up to `work_mem`, then writes them as
-external runs and reads the merged run back one row per call, pausing on
-uncached blocks ([architecture](architecture.md#retained-plan-tree)).
+external runs and merges them back one row per call, pausing on uncached
+blocks and continuing each merge where it stopped ([architecture](architecture.md#retained-plan-tree)).
 
 A `HashAggregate` runs as `nodeAgg.c` does (`926`): past the memory or group
 limit it spills new groups to a power of two of partitions, estimated by a
@@ -512,7 +512,13 @@ is and a later reader continues it, each row's calls running once (`1144`).
 A sort reads its whole input at the first read and runs the output it
 postpones past it as each row is first read (`1149`). An aggregate without
 `GROUP BY`, a query without `FROM`, and a set operation other than `UNION
-ALL` run whole at the first read, as PostgreSQL's plan computes them. An `INSERT`
+ALL` run whole at the first read, as PostgreSQL's plan computes them. So does
+a `GROUP BY` or plain `DISTINCT` of one table that PostgreSQL hashes when
+nothing it runs per group calls a volatile function or user routine, and a
+plain `DISTINCT` whose keys call a volatile function: a `HashAggregate`
+evaluates its filter, keys and aggregate arguments for every row before its
+first group (`1150`). Other groupings of a `WITH` query whose calls would run
+again past a stop fail with `0A000`. An `INSERT`
 whose source PostgreSQL pulls up runs the source's InitPlans in its `Insert`
 node (`943`).
 

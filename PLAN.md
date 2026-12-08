@@ -475,7 +475,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:
-  a grouping, a window function or set-returning output, a nested `WITH`,
+  a grouping PostgreSQL does not hash (`GroupAggregate`, grouping sets, a
+  join), or one whose `HAVING` or output list calls such a function once per
+  group (`WITH w AS (SELECT k, note(sum(v)) AS t FROM s GROUP BY k)`), a
+  window function or set-returning output, a nested `WITH`,
   more than eight `UNION ALL` queries, readers whose read positions do not
   fit the statement arena, a run under `EXPLAIN ANALYZE` (retained readers
   count no plan nodes), a correlated query (`SELECT (WITH w AS
@@ -487,7 +490,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   and resume the remaining paths"), and the enclosing row and routine
   variables as reader parameters. A sorted query is pulled: its sort reads
   the whole input at the first read and its output after the sort runs as
-  each row is first read, with or without object storage (1149).
+  each row is first read, with or without object storage (1149). A `GROUP
+  BY` or plain `DISTINCT` over one table that PostgreSQL hashes runs whole
+  at the first read, as `HashAggregate` reads its whole input, filter and
+  aggregate arguments included, before its first group; so does a plain
+  `DISTINCT` whose keys call a volatile function, which PostgreSQL hashes
+  or sorts (1150).
 - [x] A correlated `EXISTS` subplan comparing the enclosing row's values for
   equality (`SELECT a, EXISTS (SELECT 1 FROM w WHERE x = a + 1) FROM t`)
   runs as PostgreSQL's hashed `ANY` subplan (`convert_EXISTS_to_ANY`) when
@@ -1566,9 +1574,11 @@ worker instead of the server.
    states, `GROUP BY` state that streams instead of materializing, and other
    `LATERAL` plans remain open. In object-store mode a retained sort past
    `work_mem` or its leases writes external runs, keeps only their handles
-   across pauses, and reads the merged run back one row per call through a
-   leased block buffer, pausing on cold blocks (1149); its run writes and
-   merges still read earlier runs synchronously.
+   across pauses, and merges them eight at a time, returning the last merge
+   one row per call. Each merge keeps its run cursors, blocks, current rows
+   and the output it wrote in the sort's leases, so a cold block pauses the
+   reader and the next call continues without writing a run twice or
+   starting a read over (1149); writing a run reads no block.
 4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
    `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
    cursor when its nodes cannot run backward (`995`). The fixture loads the

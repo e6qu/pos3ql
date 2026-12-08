@@ -1578,6 +1578,37 @@ impl Context<'_> {
         self.constant(value, target, output)
     }
 
+    /// [`Self::constant`] of a type with a modifier, which
+    /// `get_const_expr` labels with it (`1.50::numeric(4,2)`).
+    fn constant_mod(
+        &self,
+        value: &str,
+        type_oid: i32,
+        type_mod: i32,
+        output: &mut Output<'_>,
+    ) -> Result<(), SqlError> {
+        if type_mod < 0 {
+            return self.constant(value, type_oid, output);
+        }
+        if type_oid == oid::NUMERIC
+            && value.starts_with(|first: char| first.is_ascii_digit())
+            && value.contains(['.', 'e', 'E'])
+        {
+            output.push(value)?;
+        } else {
+            output.push("'")?;
+            for (index, part) in value.split('\'').enumerate() {
+                if index != 0 {
+                    output.push("''")?;
+                }
+                output.push(part)?;
+            }
+            output.push("'")?;
+        }
+        output.push("::")?;
+        self.type_name_mod(type_oid, type_mod, output)
+    }
+
     /// `get_const_expr`: integer and decimal constants are bare, booleans are
     /// keywords and everything else is a labeled string.
     fn constant(
@@ -1666,16 +1697,17 @@ impl Context<'_> {
             Expr::BoundLiteral {
                 value: crate::sql::ast::BoundLiteralValue::Folded(encoded),
                 type_oid,
+                type_mod,
                 ..
             } if self.folded => {
                 let mut values = [crate::sql::types::Datum::Null];
                 crate::sql::exec::decode_projected_row_into(encoded, output.arena, &mut values)?;
                 if matches!(values[0], crate::sql::types::Datum::Null) {
                     output.push("NULL::")?;
-                    return self.type_name(*type_oid, output);
+                    return self.type_name_mod(*type_oid, *type_mod, output);
                 }
                 let text = crate::sql::eval::datum_to_text(values[0], output.arena)?;
-                self.constant(text, *type_oid, output)
+                self.constant_mod(text, *type_oid, *type_mod, output)
             }
             Expr::BoundLiteral { source, .. } => self.bare(source, output),
             Expr::BoundDefault { expression, .. } => self.bare(expression, output),

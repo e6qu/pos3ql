@@ -49,9 +49,9 @@ mod hashagg;
 mod setops;
 mod simplehash;
 pub(crate) use cte::{CteEnclosing, RecursiveChunk, RecursiveCteQuery};
-pub(crate) use setops::describe_set_body;
 pub use setops::set_query;
 pub(crate) use setops::set_query_into_rows;
+pub(crate) use setops::{SetTreeTypes, describe_set_body, set_tree_types};
 
 pub(crate) mod generator;
 pub(crate) mod join_exec;

@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 14 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 13 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -647,11 +647,24 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   be the ones the data-modifying queries keep; and an ordinary query after
   the first data-modifying or recursive one. A sorted reader runs on the
   retained sort with object storage on too (1149).
-- [ ] `EXPLAIN` of an `INSERT ... SELECT` over a `UNION ALL` omits
-  PostgreSQL's `Subquery Scan on "*SELECT*"` above the `Append`, and its
-  `Subquery Scan on "*SELECT* n"` above a query whose output is coerced to
-  the union's type (`SELECT n FROM c UNION ALL SELECT sum(n) FROM c`, a
-  `bigint` and a `numeric`) or that joins.
+- [x] `EXPLAIN` shows a set operation's subquery scans where PostgreSQL's
+  planner keeps them, in every form (`VERBOSE` output lists, `COSTS OFF`,
+  `ANALYZE`, `JSON`): an input whose output the operation coerces to its
+  column types keeps its `Subquery Scan on "*SELECT* n"`, numbered after a
+  rule action's `OLD` and `NEW` and across a recursive union's terms; a
+  `UNION ALL` input of other column types sits under a `Result`; nodes
+  above read the coerced columns (`(("*SELECT* 1".k)::bigint)`); an untyped
+  literal input takes the column's type. An `INSERT ... SELECT` reads a
+  simple `UNION ALL` (every input of the result's types, no `ORDER BY` or
+  `LIMIT`) as an `Append` under a `Result` computing the target list, and
+  any other set operation, or a derived table whose top node cannot
+  project, through `Subquery Scan on "*SELECT*"` (or the table's alias),
+  removed where the target list is that output as is. `CREATE TABLE AS`,
+  views, updatable views and rule actions follow the same rules. A
+  flattened `UNION ALL`'s inputs that stay subqueries name their relations
+  after the others'. Each input's and recursive term's constants are folded,
+  and a folded constant keeps its type modifier (`1.50::numeric(4,2)`)
+  (1152).
 - [x] Constant folding of aggregate arguments, filters and orderings, window
   specifications, `FROM` subqueries, `MERGE` into a view, join conditions
   inside a parenthesized join and custom plan parameters: folding raises an

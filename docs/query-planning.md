@@ -589,6 +589,13 @@ a condition folded to false, and an `IN` list of constants as one array.
 - `VERBOSE` prints target lists as `show_plan_tlist` does; a node whose list
   the deparser does not cover prints no `Output:` line. A constant `OFFSET 0` or `LIMIT NULL` adds no `Limit`, and a
   trivial `Subquery Scan` is removed.
+- A set operation keeps a `Subquery Scan on "*SELECT* n"` only above an
+  input whose columns it converts to its own types: `SELECT k FROM s UNION
+  ALL SELECT b FROM s` with `k` an `integer` and `b` a `bigint` scans
+  `"*SELECT* 1"` and reads `(("*SELECT* 1".k)::bigint)` above it. An
+  `INSERT ... SELECT` over a set operation shows `Subquery Scan on
+  "*SELECT*"`, or a `Result` above a `UNION ALL` of matching types, where
+  its target list converts, reorders or adds default columns (`1152`).
 - Error and notice positions follow PostgreSQL's parser for syntax errors,
   unknown names, failed constant input and the cases in `812`, `814`,
   `830`-`832`, `860`, `861`.

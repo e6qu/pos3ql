@@ -45,11 +45,14 @@ fn select_plan_capacity(statement: &Select<'_>) -> usize {
     })
 }
 
+/// A set operation's plan: each input's, with the `*SELECT* n` scan that
+/// may coerce it, and each operation's nodes, with the `Result` that may
+/// coerce them.
 fn set_tree_plan_capacity(tree: &SetTree<'_>) -> usize {
     match tree {
-        SetTree::Select(select) => select_plan_capacity(select),
+        SetTree::Select(select) => select_plan_capacity(select) + 1,
         SetTree::Op { left, right, .. } => {
-            1 + set_tree_plan_capacity(left) + set_tree_plan_capacity(right)
+            3 + set_tree_plan_capacity(left) + set_tree_plan_capacity(right)
         }
     }
 }
@@ -111,6 +114,14 @@ struct PlanNode {
     /// A node that forwards every row of its child unchanged and uses the
     /// child's row counts.
     passthrough: bool,
+    /// The output's entries read the node's input's, printed as a node
+    /// reading them prints them (`get_variable`): a node above reading
+    /// them adds no parentheses.
+    output_read: bool,
+    /// The length of the relation's name before its set operation's numeric
+    /// suffix made it unique (0 without one), which the statement's naming
+    /// starts from again.
+    rtable_base: u8,
     /// For the `Append` of a partitioned table's members, how many members
     /// executor startup pruned (`Subplans Removed`).
     subplans_removed: Option<u32>,
@@ -327,13 +338,20 @@ impl PlanNode {
     /// Names the relation `old` of this node's query block `new` in its
     /// conditions, keys and target list.
     /// [`substituted_columns`] over every text the node prints.
-    fn substitute_columns(&mut self, qualifier: &str, columns: &[&str], entries: &[&str]) {
+    fn substitute_columns(
+        &mut self,
+        qualifier: &str,
+        columns: &[&str],
+        entries: &[&str],
+        read: bool,
+    ) {
         for (_, qual) in self.quals.iter_mut().chain(self.verbose_quals.iter_mut()) {
-            *qual = substituted_columns(qual, qualifier, columns, entries);
+            *qual = substituted_columns(qual, qualifier, columns, entries, read);
         }
-        self.output = substituted_columns(&self.output, qualifier, columns, entries);
-        self.keys.plain = substituted_columns(&self.keys.plain, qualifier, columns, entries);
-        self.keys.verbose = substituted_columns(&self.keys.verbose, qualifier, columns, entries);
+        self.output = substituted_columns(&self.output, qualifier, columns, entries, read);
+        self.keys.plain = substituted_columns(&self.keys.plain, qualifier, columns, entries, read);
+        self.keys.verbose =
+            substituted_columns(&self.keys.verbose, qualifier, columns, entries, read);
     }
 
     fn requalify(&mut self, old: &str, new: &str) {
@@ -484,6 +502,8 @@ impl PlanNode {
         remote_sql: StackStr::new(),
         batch_size: None,
         passthrough: false,
+        output_read: false,
+        rtable_base: 0,
         subplans_removed: None,
         target_member: false,
         inner_unique: false,
@@ -6305,6 +6325,8 @@ fn scan_node<'a>(
         remote_sql: StackStr::new(),
         batch_size: None,
         passthrough: false,
+        output_read: false,
+        rtable_base: 0,
         subplans_removed: None,
         target_member: false,
         inner_unique: false,
@@ -6328,6 +6350,18 @@ pub(super) fn plan_select<'a>(
     arena: &'a Arena,
 ) -> Result<Plan<'a>, SqlError> {
     if statement.with.is_empty() {
+        if let Some(body) = statement.set_body {
+            let set_query = SetQuery {
+                with: &[],
+                body,
+                order_by: statement.order_by,
+                limit: statement.limit,
+                offset: statement.offset,
+                with_ties: statement.with_ties,
+                locking: statement.locking,
+            };
+            return plan_set_query(storage, txid, &set_query, outer, block, arena);
+        }
         return plan_select_with_ctes(storage, txid, statement, &[], outer, block, arena);
     }
     // A query's own `WITH` list follows the statement's rule
@@ -7092,30 +7126,50 @@ fn plan_recursive_union<'a>(
             u16::try_from(position).map_err(|_| arena_full())?,
         ));
         *slot = Some(match term {
-            SetTree::Select(select) => plan_derived(
-                storage,
-                txid,
-                select,
-                outer,
-                term_block.child(Segment::Branch(0)),
-                arena,
-            )?,
-            SetTree::Op { .. } => plan_set_query(
-                storage,
-                txid,
-                &SetQuery {
-                    with: &[],
-                    body: term,
-                    order_by: &[],
-                    limit: None,
-                    offset: None,
-                    with_ties: false,
-                    locking: &[],
-                },
-                outer,
-                term_block,
-                arena,
-            )?,
+            SetTree::Select(select) => {
+                // Each term is a query of its own, folded as the planner
+                // preprocesses it.
+                let select = match outer {
+                    Some(outer) => {
+                        query::fold_select_constants_nested(select, arena, storage, txid, outer)?
+                    }
+                    None => query::fold_select_constants(select, arena, storage, txid)?,
+                };
+                plan_derived(
+                    storage,
+                    txid,
+                    select,
+                    outer,
+                    term_block.child(Segment::Branch(0)),
+                    arena,
+                )?
+            }
+            SetTree::Op { .. } => {
+                // The union's inputs are numbered across both terms.
+                let earlier = if position == 0 {
+                    0
+                } else {
+                    set_input_count(left)
+                };
+                SET_INPUT_OFFSET.with(|offset| offset.set(earlier));
+                RECURSIVE_TERM.with(|term| term.set(true));
+                plan_set_query(
+                    storage,
+                    txid,
+                    &SetQuery {
+                        with: &[],
+                        body: term,
+                        order_by: &[],
+                        limit: None,
+                        offset: None,
+                        with_ties: false,
+                        locking: &[],
+                    },
+                    outer,
+                    term_block,
+                    arena,
+                )?
+            }
         });
     }
     let [Some(base), Some(recursive)] = terms else {
@@ -10548,6 +10602,58 @@ fn widened(output: StackStr<256>) -> targets::Output {
 }
 
 thread_local! {
+    /// The range table entries ahead of the inputs of the set operation
+    /// planned next, which the parser numbers the inputs' `*SELECT* n`
+    /// names after: a rule action's `OLD` and `NEW`, or the inputs of a
+    /// recursive union's earlier terms. The set operation takes it.
+    static SET_INPUT_OFFSET: core::cell::Cell<u16> = const { core::cell::Cell::new(0) };
+    /// Whether the set operation planned next is a recursive union's term,
+    /// which PostgreSQL plans as part of the union instead of flattening it
+    /// (`flatten_simple_union_all`). The set operation takes it.
+    static RECURSIVE_TERM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether a set operation whose column types are `types` is a `UNION ALL`
+/// of inputs of its own column types only (`is_simple_union_all_recurse`),
+/// which PostgreSQL flattens into an append relation.
+pub(super) fn simple_union_tree(tree: &SetTree<'_>, types: &query::SetTreeTypes<'_>) -> bool {
+    fn union_all(tree: &SetTree<'_>) -> bool {
+        match tree {
+            SetTree::Select(_)
+            | SetTree::Op {
+                syntax: crate::sql::ast::SetOperationSyntax::Values,
+                ..
+            } => true,
+            SetTree::Op {
+                operator: SetOp::Union,
+                all: true,
+                left,
+                right,
+                ..
+            } => union_all(left) && union_all(right),
+            SetTree::Op { .. } => false,
+        }
+    }
+    // A lone `VALUES` list is no set operation.
+    let SetTree::Op {
+        syntax: crate::sql::ast::SetOperationSyntax::Explicit,
+        ..
+    } = tree
+    else {
+        return false;
+    };
+    let result = types.operation(0);
+    union_all(tree)
+        && (0..types.input_count).all(|input| {
+            types
+                .input(input)
+                .iter()
+                .zip(result)
+                .all(|(own, result)| own.is_none_or(|own| own == *result))
+        })
+}
+
+thread_local! {
     /// How many query blocks deep the block being planned is nested in a
     /// derived table or a set operation, whose range table entries join
     /// the statement's.
@@ -11725,6 +11831,9 @@ fn with_derived_plan<'a>(
         }
     }
     let substitute = entry_count == columns.len() && entry_count <= entries.len();
+    let entries_read = derived.nodes[..derived.count]
+        .first()
+        .is_some_and(|top| top.output_read);
     let read = |node: &PlanNode| -> PlanNode {
         let mut node = *node;
         if substitute {
@@ -11732,6 +11841,7 @@ fn with_derived_plan<'a>(
                 crate::sql::catalog::deparse::printed_name(name),
                 columns,
                 &entries[..entry_count],
+                entries_read,
             );
         }
         node
@@ -11801,12 +11911,14 @@ fn output_entries(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// `text` with each column of `qualifier` among `columns` replaced by its
-/// entry of `entries`: a column bare, any other expression in parentheses.
+/// entry of `entries`: a column bare, any other expression in parentheses
+/// unless the entries are `read` already.
 fn substituted_columns<const N: usize>(
     text: &StackStr<N>,
     qualifier: &str,
     columns: &[&str],
     entries: &[&str],
+    read: bool,
 ) -> StackStr<N> {
     let source = text.as_str();
     let mut out = StackStr::<N>::new();
@@ -11851,7 +11963,7 @@ fn substituted_columns<const N: usize>(
                         && entry
                             .bytes()
                             .all(|byte| identifier(byte) || byte == b'.' || byte == b'"');
-                    if plain {
+                    if plain || read {
                         let _ = out.write_str(entry);
                     } else {
                         let _ = write!(out, "({entry})");
@@ -12550,6 +12662,8 @@ fn physical_scan_node(
         remote_sql: StackStr::new(),
         batch_size: None,
         passthrough: false,
+        output_read: false,
+        rtable_base: 0,
         subplans_removed: None,
         target_member: false,
         inner_unique: false,
@@ -12560,10 +12674,28 @@ fn physical_scan_node(
     }
 }
 
-/// Pushes the plan of `tree` at `depth`. Its set operations are numbered in
-/// pre-order from `numbers.0` and its leaves left to right from `numbers.1`,
-/// as execution numbers them. With `flatten`, a `UNION ALL` joins the
-/// `Append` it is an input of.
+/// How [`push_set_tree`] numbers and types the set-operation tree it plans.
+struct SetPlanning<'t> {
+    /// The next set operation in pre-order and the next branch, as
+    /// execution numbers them; a `VALUES` list is neither.
+    numbers: (u16, u16),
+    /// The next input, a `VALUES` list counted.
+    input: usize,
+    types: &'t query::SetTreeTypes<'t>,
+    /// The range table entries ahead of the inputs (a rule action's `OLD`
+    /// and `NEW`), after which the parser names input `n` `*SELECT* n`.
+    entries: u16,
+    /// Each input's plan nodes, from its first to past its last.
+    inputs: &'t mut [(usize, usize)],
+}
+
+/// Pushes the plan of `tree` at `depth`. Its set operations and inputs are
+/// numbered from `planning`. With `flatten`, a `UNION ALL` of the same
+/// column types as the operation reading it joins that operation's
+/// `Append`, as PostgreSQL's `plan_union_children` flattens one. `read`
+/// holds the column types of the operation reading `tree`, which coerces
+/// any other. Returns the top node with its output as that operation
+/// reads it.
 #[allow(clippy::too_many_arguments)]
 fn push_set_tree(
     plan: &mut Plan<'_>,
@@ -12574,56 +12706,134 @@ fn push_set_tree(
     arena: &Arena,
     depth: u8,
     block: BlockId,
-    numbers: &mut (u16, u16),
+    planning: &mut SetPlanning<'_>,
     flatten: bool,
+    read: Option<&[i32]>,
 ) -> Result<PlanNode, SqlError> {
     match tree {
         SetTree::Op {
             syntax: crate::sql::ast::SetOperationSyntax::Values,
             ..
         } => {
-            let node = values_scan(plan, tree, depth);
+            let input = planning.input;
+            planning.input += 1;
+            let coerced = coerces(planning.types.input(input), read);
+            let first = plan.count;
+            if coerced {
+                plan.push(PlanNode::EMPTY)?;
+            }
+            let node = values_scan(plan, tree, depth.saturating_add(u8::from(coerced)));
             plan.push(node)?;
-            Ok(node)
+            planning.inputs[input] = (first, plan.count);
+            match read.filter(|_| coerced) {
+                Some(read) => {
+                    let (scan, as_read) =
+                        input_scan(storage, txid, planning, input, &[], &node, depth, read)?;
+                    plan.nodes[first] = scan;
+                    Ok(as_read)
+                }
+                None => Ok(node),
+            }
         }
         SetTree::Select(select) => {
-            let branch = block.child(Segment::Branch(numbers.1));
-            numbers.1 = numbers.1.saturating_add(1);
+            let input = planning.input;
+            planning.input += 1;
+            let branch = block.child(Segment::Branch(planning.numbers.1));
+            planning.numbers.1 = planning.numbers.1.saturating_add(1);
+            // The parser's `*SELECT* n` subquery scan of the input stays
+            // where it coerces a column to the operation's type
+            // (`generate_setop_tlist`); setrefs removes any other.
+            let coerced = coerces(planning.types.input(input), read);
+            let first = plan.count;
+            if coerced {
+                plan.push(PlanNode::EMPTY)?;
+            }
+            let leaf_depth = depth.saturating_add(u8::from(coerced));
             // A set operation's leaves are subqueries of its statement.
             // The leaf's planning memory (its join search and plan) is
             // dropped once its nodes are copied into `plan`, allocated
             // before it, so a statement of many leaves holds one leaf's
             // planning at a time.
             let mark = arena.mark();
-            let leaf =
-                in_nested_block(|| plan_select(storage, txid, select, outer, branch, arena))?;
+            let typed = typed_literals(
+                storage,
+                txid,
+                select,
+                planning.types.input(input),
+                read,
+                arena,
+            )?;
+            // The leaf is a query of its own, folded as the planner
+            // preprocesses it.
+            let typed = match outer {
+                Some(outer) => {
+                    query::fold_select_constants_nested(typed, arena, storage, txid, outer)?
+                }
+                None => query::fold_select_constants(typed, arena, storage, txid)?,
+            };
+            let leaf = in_nested_block(|| plan_select(storage, txid, typed, outer, branch, arena))?;
             let root = leaf.nodes[0];
             for node in &leaf.nodes[..leaf.count] {
                 let mut node = *node;
-                node.depth = node.depth.saturating_add(depth);
+                node.depth = node.depth.saturating_add(leaf_depth);
                 plan.push(node)?;
             }
             // SAFETY: plan nodes are values; nothing allocated while the
             // leaf was planned is read after its nodes are copied.
             unsafe { arena.rewind_to(mark) };
-            Ok(root)
+            planning.inputs[input] = (first, plan.count);
+            match read.filter(|_| coerced) {
+                Some(read) => {
+                    let mut constants = [false; 64];
+                    let constants = constant_items(select, &mut constants);
+                    let (scan, as_read) = input_scan(
+                        storage, txid, planning, input, constants, &root, depth, read,
+                    )?;
+                    plan.nodes[first] = scan;
+                    Ok(as_read)
+                }
+                None => Ok(PlanNode {
+                    output: referenced_output(&root.output)?,
+                    ..root
+                }),
+            }
         }
         SetTree::Op {
             operator: SetOp::Union,
             all: true,
+            left,
+            right,
             ..
-        } if flatten => {
-            // An input that is itself a `UNION ALL` joins its parent's
-            // `Append`, as PostgreSQL flattens one.
-            numbers.0 = numbers.0.saturating_add(1);
-            let SetTree::Op { left, right, .. } = tree else {
-                unreachable!("matched a set operation");
-            };
+        } if flatten && read == Some(planning.types.operation(usize::from(planning.numbers.0))) => {
+            // An input that is itself a `UNION ALL` of the same types joins
+            // its parent's `Append`.
+            let own = planning.types.operation(usize::from(planning.numbers.0));
+            planning.numbers.0 = planning.numbers.0.saturating_add(1);
             let left = push_set_tree(
-                plan, storage, txid, left, outer, arena, depth, block, numbers, true,
+                plan,
+                storage,
+                txid,
+                left,
+                outer,
+                arena,
+                depth,
+                block,
+                planning,
+                true,
+                Some(own),
             )?;
             let right = push_set_tree(
-                plan, storage, txid, right, outer, arena, depth, block, numbers, true,
+                plan,
+                storage,
+                txid,
+                right,
+                outer,
+                arena,
+                depth,
+                block,
+                planning,
+                true,
+                Some(own),
             )?;
             Ok(PlanNode {
                 rows: left.rows + right.rows,
@@ -12641,14 +12851,24 @@ fn push_set_tree(
             right,
             ..
         } => {
-            let at = plan.count;
-            plan.push(PlanNode::EMPTY)?;
-            let index = numbers.0;
-            let role = Role::SetOperation(index);
-            numbers.0 = numbers.0.saturating_add(1);
+            let index = planning.numbers.0;
+            let own = planning.types.operation(usize::from(index));
+            let coerced = read.is_some_and(|read| read != own);
             // PostgreSQL hashes a distinct union's rows from one `Append`
             // of its inputs.
             let hashed_union = *operator == SetOp::Union && !*all;
+            // A node that cannot project its coerced output gets a `Result`
+            // that does (`apply_projection_to_path`).
+            let result_at = plan.count;
+            let projected = coerced && !hashed_union;
+            if projected {
+                plan.push(PlanNode::EMPTY)?;
+            }
+            let depth = depth.saturating_add(u8::from(projected));
+            let at = plan.count;
+            plan.push(PlanNode::EMPTY)?;
+            let role = Role::SetOperation(index);
+            planning.numbers.0 = planning.numbers.0.saturating_add(1);
             let input_depth = if hashed_union {
                 plan.push(PlanNode {
                     name: StackStr::from_str("Append"),
@@ -12660,7 +12880,6 @@ fn push_set_tree(
             } else {
                 depth.saturating_add(1)
             };
-            let left_tree = left;
             let appended = *operator == SetOp::Union && *all;
             let left = push_set_tree(
                 plan,
@@ -12671,8 +12890,9 @@ fn push_set_tree(
                 arena,
                 input_depth,
                 block,
-                numbers,
+                planning,
                 appended,
+                Some(own),
             )?;
             let right = push_set_tree(
                 plan,
@@ -12683,8 +12903,9 @@ fn push_set_tree(
                 arena,
                 input_depth,
                 block,
-                numbers,
+                planning,
                 appended,
+                Some(own),
             )?;
             let rows = match (operator, all) {
                 (SetOp::Union, true) => left.rows + right.rows,
@@ -12697,50 +12918,30 @@ fn push_set_tree(
             let name = match (operator, all) {
                 (SetOp::Union, true) => "Append",
                 (SetOp::Union, false) => "HashAggregate",
-                (SetOp::Intersect, _) => "SetOp Intersect",
-                (SetOp::Except, _) => "SetOp Except",
+                (SetOp::Intersect, false) => "HashSetOp Intersect",
+                (SetOp::Intersect, true) => "HashSetOp Intersect All",
+                (SetOp::Except, false) => "HashSetOp Except",
+                (SetOp::Except, true) => "HashSetOp Except All",
             };
             let node = PlanNode {
                 name: StackStr::from_str(name),
-                bitmap_index: StackStr::new(),
-                relation: StackStr::new(),
-                alias: StackStr::new(),
                 output: left.output,
                 depth,
-                startup_cost: 0.0,
                 total_cost: left.total_cost + right.total_cost + rows * 0.01,
                 rows,
                 width: left.width.max(right.width),
                 object_requests: left.object_requests.saturating_add(right.object_requests),
                 cache_blocks: left.cache_blocks.saturating_add(right.cache_blocks),
-                constant_false: false,
-                quals: NO_QUALS,
-                keys: if hashed_union {
-                    union_group_keys(left_tree)
+                keys: if hashed_union && !left.output_unprintable {
+                    union_group_keys(&left.output)
                 } else {
                     PlanKeys::NONE
                 },
                 key: Some(NodeKey::new(block, role)),
-                hash_columns: None,
-                verbose_quals: NO_QUALS,
-                schema: StackStr::new(),
-                subplan: None,
-                subplan_number: 0,
-                shift: 0,
-                relations: StackStr::new(),
-                plain_relations: StackStr::new(),
                 output_unprintable: left.output_unprintable,
+                output_read: true,
                 unmodeled_costs: left.unmodeled_costs,
-                remote_sql: StackStr::new(),
-                batch_size: None,
-                passthrough: false,
-                subplans_removed: None,
-                target_member: false,
-                inner_unique: false,
-                bitmap_index_estimate: None,
-                planned_partitions: None,
-                hash_agg: None,
-                initplan_charge: 0.0,
+                ..PlanNode::EMPTY
             };
             let node = if hashed_union {
                 let width = node.width;
@@ -12755,54 +12956,356 @@ fn push_set_tree(
                 input.width = node.width;
                 input.output = node.output;
                 input.output_unprintable = node.output_unprintable;
+                input.output_read = true;
                 input.total_cost = left.total_cost + right.total_cost;
             }
-            Ok(node)
+            let Some(read) = read.filter(|_| coerced) else {
+                return Ok(node);
+            };
+            let as_read = coerced_output(storage, txid, &node.output, read, |column| {
+                own[column] != read[column]
+            })?;
+            if !projected {
+                return Ok(PlanNode {
+                    output: as_read,
+                    ..node
+                });
+            }
+            let result = PlanNode {
+                name: StackStr::from_str("Result"),
+                output: node.output,
+                output_unprintable: node.output_unprintable,
+                output_read: true,
+                depth: depth - 1,
+                startup_cost: node.startup_cost,
+                total_cost: node.total_cost + node.rows * 0.01,
+                rows: node.rows,
+                width: node.width,
+                object_requests: node.object_requests,
+                cache_blocks: node.cache_blocks,
+                unmodeled_costs: node.unmodeled_costs,
+                passthrough: true,
+                ..PlanNode::EMPTY
+            };
+            plan.nodes[result_at] = result;
+            Ok(PlanNode {
+                output: as_read,
+                ..result
+            })
         }
     }
 }
 
-/// A distinct union's `Group Key`: the columns of its first branch, which
-/// PostgreSQL names by that branch's relation. No keys unless that branch
-/// selects only columns of one relation.
-fn union_group_keys(tree: &SetTree<'_>) -> PlanKeys {
-    let mut first = tree;
-    while let SetTree::Op { left, .. } = first {
-        first = left;
+/// `select` with each untyped literal column typed as the reading
+/// operation's `read` column, as the parser coerces it in the input
+/// (`transformSetOperationTree`).
+fn typed_literals<'s>(
+    storage: &Storage,
+    txid: u32,
+    select: &'s Select<'s>,
+    own: &[Option<i32>],
+    read: Option<&[i32]>,
+    arena: &'s Arena,
+) -> Result<&'s Select<'s>, SqlError> {
+    let Some(read) = read else {
+        return Ok(select);
+    };
+    if select.set_body.is_some()
+        || own.iter().all(Option::is_some)
+        || select.items.len() != own.len()
+        || select
+            .items
+            .iter()
+            .any(|item| !matches!(item, SelectItem::Expr { .. }))
+    {
+        return Ok(select);
     }
-    let SetTree::Select(branch) = first else {
-        return PlanKeys::NONE;
+    let items = arena
+        .alloc_slice_with(select.items.len(), |index| select.items[index])
+        .map_err(|_| arena_full())?;
+    for ((item, own), read) in items.iter_mut().zip(own).zip(read) {
+        let SelectItem::Expr { expression, alias } = *item else {
+            continue;
+        };
+        if own.is_some() || !matches!(expression, Expr::Str(_) | Expr::Null) {
+            continue;
+        }
+        let type_name = arena
+            .alloc_str(crate::sql::catalog::format_type_oid(storage, txid, *read, -1).as_str())
+            .map_err(|_| arena_full())?;
+        let expression = arena
+            .alloc(Expr::Cast {
+                source_position: crate::sql::ast::SourcePosition::UNKNOWN,
+                operand: expression,
+                type_name,
+                type_mod: -1,
+                binding: crate::sql::ast::CastBinding::Resolve,
+                context: crate::sql::ast::CastContext::Explicit,
+            })
+            .map_err(|_| arena_full())?;
+        *item = SelectItem::Expr {
+            expression,
+            alias: Some(alias.unwrap_or("?column?")),
+        };
+    }
+    arena
+        .alloc(Select { items, ..*select })
+        .map_err(|_| arena_full())
+        .map(|select| &*select)
+}
+
+/// How many inputs a set-operation tree has, a `VALUES` list counted once.
+fn set_input_count(tree: &SetTree<'_>) -> u16 {
+    match tree {
+        SetTree::Op {
+            syntax: crate::sql::ast::SetOperationSyntax::Explicit,
+            left,
+            right,
+            ..
+        } => set_input_count(left).saturating_add(set_input_count(right)),
+        _ => 1,
+    }
+}
+
+/// Whether an input of `own` types is coerced by the operation reading
+/// it as `read`: an untyped literal is typed as the operation's column.
+fn coerces(own: &[Option<i32>], read: Option<&[i32]>) -> bool {
+    read.is_some_and(|read| {
+        own.iter()
+            .zip(read)
+            .any(|(own, read)| own.is_some_and(|own| own != *read))
+    })
+}
+
+/// Which of `select`'s columns are constants, which `generate_setop_tlist`
+/// copies into the `*SELECT* n` scan above it rather than reading them:
+/// none when a `*` leaves the columns' positions unknown here.
+fn constant_items<'f>(select: &Select<'_>, flags: &'f mut [bool; 64]) -> &'f [bool] {
+    if select.set_body.is_some()
+        || select.items.len() > flags.len()
+        || select
+            .items
+            .iter()
+            .any(|item| !matches!(item, SelectItem::Expr { .. }))
+    {
+        return &[];
+    }
+    fn constant(expression: &Expr<'_>) -> bool {
+        match expression {
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::NumericLit(_)
+            | Expr::Str(_)
+            | Expr::BitLit(_) => true,
+            Expr::Unary {
+                operator: crate::sql::ast::UnaryOp::Neg,
+                operand,
+                ..
+            } => matches!(operand, Expr::Int(_) | Expr::Float(_) | Expr::NumericLit(_)),
+            Expr::Cast { operand, .. } => matches!(operand, Expr::Str(_) | Expr::Null),
+            _ => false,
+        }
+    }
+    for (flag, item) in flags.iter_mut().zip(select.items) {
+        *flag = matches!(item, SelectItem::Expr { expression, .. } if constant(expression));
+    }
+    &flags[..select.items.len()]
+}
+
+/// The `*SELECT* n` subquery scan of set-operation input `input`, whose
+/// plan's top node is `root`, coercing its columns to the reading
+/// operation's `read` types; and the scan as that operation reads it. Its
+/// constant columns (`constants`) are copied, the others read by name.
+#[allow(clippy::too_many_arguments)]
+fn input_scan(
+    storage: &Storage,
+    txid: u32,
+    planning: &SetPlanning<'_>,
+    input: usize,
+    constants: &[bool],
+    root: &PlanNode,
+    depth: u8,
+    read: &[i32],
+) -> Result<(PlanNode, PlanNode), SqlError> {
+    let own = planning.types.input(input);
+    let names = planning.types.input_names(input);
+    let mut alias = StackStr::<96>::new();
+    let _ = write!(
+        alias,
+        "*SELECT* {}",
+        usize::from(planning.entries) + input + 1
+    );
+    let mut output = targets::Output::new();
+    let mut unprintable = false;
+    let mut root_entries = output_entries(root.output.as_str());
+    for (column, name) in names.iter().enumerate() {
+        let root_entry = root_entries.next();
+        if column != 0 {
+            let _ = output.write_str(", ");
+        }
+        if constants.get(column) == Some(&true) {
+            match root_entry.filter(|_| !root.output_unprintable) {
+                Some(entry) => {
+                    let _ = output.write_str(entry);
+                }
+                None => unprintable = true,
+            }
+        } else {
+            crate::sql::catalog::write_identifier(&mut output, alias.as_str());
+            let _ = output.write_char('.');
+            crate::sql::catalog::write_identifier(&mut output, name);
+        }
+    }
+    let output = checked_output(output)?;
+    let scan = PlanNode {
+        name: StackStr::from_str("Subquery Scan"),
+        alias,
+        output,
+        output_unprintable: unprintable,
+        depth,
+        startup_cost: root.startup_cost,
+        total_cost: root.total_cost + root.rows * 0.01,
+        rows: root.rows,
+        width: root.width,
+        object_requests: root.object_requests,
+        cache_blocks: root.cache_blocks,
+        unmodeled_costs: root.unmodeled_costs,
+        passthrough: true,
+        ..PlanNode::EMPTY
     };
-    let Some(from) = branch.from.as_ref().filter(|from| {
-        from.joins.is_empty() && from.base.subquery.is_none() && !from.base.is_function_source()
-    }) else {
-        return PlanKeys::NONE;
-    };
-    let relation = from.base.alias.unwrap_or(from.base.table);
+    let as_read = coerced_output(storage, txid, &output, read, |column| {
+        own[column].is_some_and(|own| own != read[column])
+    })?;
+    Ok((
+        scan,
+        PlanNode {
+            output: as_read,
+            ..scan
+        },
+    ))
+}
+
+/// Whether an `Output:` entry is a plain column (a `Var`), which a node
+/// reading it prints bare.
+fn plain_column(entry: &str) -> bool {
+    let bytes = entry.as_bytes();
+    let mut index = 0;
+    let mut parts = 0;
+    loop {
+        match bytes.get(index) {
+            Some(b'"') => {
+                index += 1;
+                loop {
+                    match bytes.get(index) {
+                        Some(b'"') if bytes.get(index + 1) == Some(&b'"') => index += 2,
+                        Some(b'"') => {
+                            index += 1;
+                            break;
+                        }
+                        Some(_) => index += 1,
+                        None => return false,
+                    }
+                }
+            }
+            Some(byte) if byte.is_ascii_alphabetic() || *byte == b'_' || !byte.is_ascii() => {
+                while bytes.get(index).is_some_and(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
+                }) {
+                    index += 1;
+                }
+            }
+            _ => return false,
+        }
+        parts += 1;
+        match bytes.get(index) {
+            None => break,
+            Some(b'.') => index += 1,
+            Some(_) => return false,
+        }
+    }
+    parts > 1 || !matches!(entry, "true" | "false")
+}
+
+/// `output` as a node reading it from its input prints it
+/// (`get_variable`): any entry but a plain column in parentheses.
+fn referenced_output(output: &targets::Output) -> Result<targets::Output, SqlError> {
+    let mut read = targets::Output::new();
+    for (index, entry) in output_entries(output.as_str()).enumerate() {
+        if index != 0 {
+            let _ = read.write_str(", ");
+        }
+        if plain_column(entry) {
+            let _ = read.write_str(entry);
+        } else {
+            let _ = write!(read, "({entry})");
+        }
+    }
+    checked_output(read)
+}
+
+/// `output`, read as its input's output, with each `coerced` column cast to
+/// its `read` type as a reading node shows the implicit coercion
+/// (`get_coercion_expr`).
+fn coerced_output(
+    storage: &Storage,
+    txid: u32,
+    output: &targets::Output,
+    read: &[i32],
+    coerced: impl Fn(usize) -> bool,
+) -> Result<targets::Output, SqlError> {
+    let mut shown = targets::Output::new();
+    for (column, entry) in output_entries(output.as_str()).enumerate() {
+        if column != 0 {
+            let _ = shown.write_str(", ");
+        }
+        match read.get(column).filter(|_| coerced(column)) {
+            Some(read) => {
+                let _ = write!(
+                    shown,
+                    "(({entry})::{})",
+                    crate::sql::catalog::format_type_oid(storage, txid, *read, -1).as_str()
+                );
+            }
+            None if plain_column(entry) => {
+                let _ = shown.write_str(entry);
+            }
+            None => {
+                let _ = write!(shown, "({entry})");
+            }
+        }
+    }
+    checked_output(shown)
+}
+
+/// `output`, or the error for a list longer than a node holds.
+fn checked_output(output: targets::Output) -> Result<targets::Output, SqlError> {
+    if output.is_truncated() {
+        return Err(sql_err!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "EXPLAIN output column list exceeds {} bytes",
+            targets::OUTPUT_BYTES
+        ));
+    }
+    Ok(output)
+}
+
+/// A distinct union's `Group Key`: its output columns, as its `Append`'s
+/// first input's output reads them.
+fn union_group_keys(output: &targets::Output) -> PlanKeys {
     let mut keys = PlanKeys {
         label: KeyLabel::Group,
         ..PlanKeys::NONE
     };
-    for (index, item) in branch.items.iter().enumerate() {
-        let SelectItem::Expr {
-            expression: Expr::Column { qualifier, name },
-            ..
-        } = item
-        else {
-            return PlanKeys::NONE;
-        };
-        if qualifier.is_some_and(|qualifier| qualifier != relation) {
-            return PlanKeys::NONE;
-        }
+    for (index, entry) in output_entries(output.as_str()).enumerate() {
         if index != 0 {
             let _ = keys.plain.write_char(KEY_SEPARATOR);
         }
-        crate::sql::catalog::write_identifier(&mut keys.plain, relation);
-        let _ = keys.plain.write_char('.');
-        crate::sql::catalog::write_identifier(&mut keys.plain, name);
+        let _ = keys.plain.write_str(entry);
     }
     keys.verbose = keys.plain;
-    if keys.plain.is_truncated() {
+    if keys.plain.is_truncated() || keys.plain.is_empty() {
         return PlanKeys::NONE;
     }
     keys
@@ -12877,13 +13380,13 @@ fn values_scan(plan: &Plan<'_>, tree: &SetTree<'_>, depth: u8) -> PlanNode {
     } else {
         let _ = write!(alias, "*VALUES*_{earlier}");
     }
-    let mut output = StackStr::new();
+    let mut output = targets::Output::new();
     for column in 1..=columns {
-        let _ = write!(
-            output,
-            "{}column{column}",
-            if column == 1 { "" } else { ", " }
-        );
+        if column != 1 {
+            let _ = output.write_str(", ");
+        }
+        crate::sql::catalog::write_identifier(&mut output, alias.as_str());
+        let _ = write!(output, ".column{column}");
     }
     PlanNode {
         name: StackStr::from_str("Values Scan"),
@@ -12897,9 +13400,78 @@ fn values_scan(plan: &Plan<'_>, tree: &SetTree<'_>, depth: u8) -> PlanNode {
     }
 }
 
-/// A set operation's `Sort Key`: its result columns, named as its first
-/// branch names them. No keys for an ordering by an expression.
-fn set_sort_keys(query: &SetQuery<'_>) -> PlanKeys {
+/// A set operation's `Sort Key`: its result columns as its top node reads
+/// them from its first input. No keys for an ordering by an expression.
+fn set_sort_keys(
+    query: &SetQuery<'_>,
+    root: &PlanNode,
+    types: &query::SetTreeTypes<'_>,
+) -> PlanKeys {
+    if matches!(
+        query.body,
+        SetTree::Op {
+            syntax: crate::sql::ast::SetOperationSyntax::Values,
+            ..
+        }
+    ) {
+        return values_sort_keys(query);
+    }
+    if root.output_unprintable {
+        return PlanKeys::NONE;
+    }
+    let names = types.input_names(0);
+    let mut keys = PlanKeys {
+        label: KeyLabel::Sort,
+        ..PlanKeys::NONE
+    };
+    for (index, order) in query.order_by.iter().enumerate() {
+        let position = match order.expression {
+            Expr::Int(position) => usize::try_from(*position)
+                .ok()
+                .and_then(|position| position.checked_sub(1)),
+            Expr::Column {
+                qualifier: None,
+                name,
+            } => names.iter().position(|output| output == name),
+            _ => None,
+        };
+        let Some(entry) =
+            position.and_then(|position| output_entries(root.output.as_str()).nth(position))
+        else {
+            return PlanKeys::NONE;
+        };
+        if index != 0 {
+            let _ = keys.plain.write_char(KEY_SEPARATOR);
+        }
+        let _ = keys.plain.write_str(entry);
+        write_sort_direction(&mut keys.plain, order);
+    }
+    keys.verbose = keys.plain;
+    if keys.plain.is_truncated() {
+        return PlanKeys::NONE;
+    }
+    keys
+}
+
+/// A sort key's `DESC` and `NULLS` decorations, as PostgreSQL prints the
+/// ones that differ from the defaults.
+fn write_sort_direction(key: &mut StackStr<256>, order: &crate::sql::ast::OrderBy<'_>) {
+    if order.descending {
+        let _ = write!(key, " DESC");
+    }
+    match (order.descending, order.nulls_first) {
+        (false, true) => {
+            let _ = write!(key, " NULLS FIRST");
+        }
+        (true, false) => {
+            let _ = write!(key, " NULLS LAST");
+        }
+        _ => {}
+    }
+}
+
+/// A `VALUES` list's `Sort Key`: its columns, which print bare.
+fn values_sort_keys(query: &SetQuery<'_>) -> PlanKeys {
     let mut first = query.body;
     while let SetTree::Op { left, .. } = first {
         first = left;
@@ -12907,13 +13479,6 @@ fn set_sort_keys(query: &SetQuery<'_>) -> PlanKeys {
     let SetTree::Select(branch) = first else {
         return PlanKeys::NONE;
     };
-    // A set operation's range table holds its branches, so PostgreSQL
-    // prints each key as the first branch's column, qualified by its
-    // relation.
-    let relation = branch.from.as_ref().and_then(|from| {
-        (from.joins.is_empty() && from.base.subquery.is_none() && from.base.func_args.is_none())
-            .then(|| from.base.alias.unwrap_or(from.base.table))
-    });
     fn output_name<'s>(item: &SelectItem<'s>) -> Option<&'s str> {
         match item {
             SelectItem::Expr {
@@ -12926,25 +13491,6 @@ fn set_sort_keys(query: &SetQuery<'_>) -> PlanKeys {
             _ => None,
         }
     }
-    let column = |position: usize| match branch.items.get(position)? {
-        // A `VALUES` row's columns print bare, by their names.
-        item if branch.from.is_none() => Some((None, output_name(item)?)),
-        SelectItem::Expr {
-            expression: Expr::Column { qualifier, name },
-            ..
-        } => match qualifier.or(relation) {
-            Some(qualifier) => Some((Some(qualifier), *name)),
-            // A `VALUES` list's columns print bare.
-            None if branch.from.as_ref().is_none_or(|from| {
-                from.joins.is_empty() && from.base.subquery.and_then(values_list).is_some()
-            }) =>
-            {
-                Some((None, *name))
-            }
-            None => None,
-        },
-        _ => None,
-    };
     let mut keys = PlanKeys {
         label: KeyLabel::Sort,
         ..PlanKeys::NONE
@@ -12963,29 +13509,17 @@ fn set_sort_keys(query: &SetQuery<'_>) -> PlanKeys {
                 .position(|item| output_name(item).is_some_and(|output| output == *name)),
             _ => None,
         };
-        let Some((qualifier, name)) = position.and_then(column) else {
+        let Some(name) = position
+            .and_then(|position| branch.items.get(position))
+            .and_then(output_name)
+        else {
             return PlanKeys::NONE;
         };
         if index != 0 {
             let _ = keys.plain.write_char(KEY_SEPARATOR);
         }
-        if let Some(qualifier) = qualifier {
-            crate::sql::catalog::write_identifier(&mut keys.plain, qualifier);
-            let _ = keys.plain.write_char('.');
-        }
         crate::sql::catalog::write_identifier(&mut keys.plain, name);
-        if order.descending {
-            let _ = write!(keys.plain, " DESC");
-        }
-        match (order.descending, order.nulls_first) {
-            (false, true) => {
-                let _ = write!(keys.plain, " NULLS FIRST");
-            }
-            (true, false) => {
-                let _ = write!(keys.plain, " NULLS LAST");
-            }
-            _ => {}
-        }
+        write_sort_direction(&mut keys.plain, order);
     }
     keys.verbose = keys.plain;
     if keys.plain.is_truncated() {
@@ -13003,6 +13537,20 @@ pub(super) fn plan_set_query<'a>(
     arena: &'a Arena,
 ) -> Result<Plan<'a>, SqlError> {
     let started = std::time::Instant::now();
+    // A rule action's set operation names its inputs after the action's
+    // `OLD` and `NEW` range table entries.
+    let entries = SET_INPUT_OFFSET.with(|entries| entries.replace(0));
+    let recursive_term = RECURSIVE_TERM.with(|term| term.replace(false));
+    let outer_types = outer.map(query::OuterColumnTypes);
+    let types = query::set_tree_types(
+        storage,
+        query.body,
+        txid,
+        arena,
+        outer_types
+            .as_ref()
+            .map(|types| types as &dyn ColumnLookup<'_>),
+    )?;
     let limited = limit_needed(query.limit, query.offset);
     let wrapper_count = usize::from(!query.order_by.is_empty()) + usize::from(limited);
     let mut plan = Plan::new(
@@ -13028,6 +13576,16 @@ pub(super) fn plan_set_query<'a>(
             ..PlanNode::EMPTY
         })?;
     }
+    let inputs = arena
+        .alloc_slice_with(types.input_count, |_| (0, 0))
+        .map_err(|_| arena_full())?;
+    let mut planning = SetPlanning {
+        numbers: (0, 0),
+        input: 0,
+        types: &types,
+        entries,
+        inputs,
+    };
     let root = push_set_tree(
         &mut plan,
         storage,
@@ -13037,8 +13595,9 @@ pub(super) fn plan_set_query<'a>(
         arena,
         wrapper_count as u8,
         block,
-        &mut (0, 0),
+        &mut planning,
         false,
+        None,
     )?;
     let mut child = root;
     for at in (0..wrapper_count).rev() {
@@ -13058,48 +13617,150 @@ pub(super) fn plan_set_query<'a>(
         node.object_requests = child.object_requests;
         node.cache_blocks = child.cache_blocks;
         node.output = child.output;
+        node.output_unprintable = child.output_unprintable;
+        node.output_read = child.output_read;
         if node.name.as_str() == "Sort" {
-            node.keys = set_sort_keys(query);
+            node.keys = set_sort_keys(query, &root, &types);
         }
         plan.nodes[at] = node;
         child = node;
     }
-    // PostgreSQL names each range table entry uniquely: a relation the
-    // branches read again gets a numeric suffix (`t1_1`). The branches'
-    // own relations come first, then each subplan's, by number.
-    let (units, last) = subplan_units(&plan.nodes[..plan.count], arena)?;
-    let mut named = crate::mem::arena::ArenaList::new(arena);
-    for number in 0..=last {
-        for at in 0..plan.count {
-            let node = plan.nodes[at];
-            if units[at] != number || node.relation.as_str().is_empty() {
-                continue;
-            }
-            let name = node.exposed_name();
-            let earlier = named
-                .as_slice()
-                .iter()
-                .filter(|earlier: &&StackStr<96>| {
-                    let exposed = earlier.as_str();
-                    exposed == name
-                        || exposed
-                            .strip_prefix(name)
-                            .and_then(|suffix| suffix.strip_prefix('_'))
-                            .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
-                })
-                .count();
-            if earlier != 0 {
-                let mut alias = StackStr::new();
-                let _ = write!(alias, "{name}_{earlier}");
-                plan.nodes[at].alias = alias;
-            }
-            named
-                .push(StackStr::<96>::from_str(plan.nodes[at].exposed_name()))
-                .map_err(|_| arena_full())?;
-        }
+    // A pulled-up union's inputs that are not safe append members stay
+    // subqueries, whose relations PostgreSQL names after the others'.
+    let late = arena
+        .alloc_slice_with(types.input_count, |_| false)
+        .map_err(|_| arena_full())?;
+    if !recursive_term && simple_union_tree(query.body, &types) {
+        let mut input = 0;
+        mark_late_inputs(storage, txid, query.body, late, &mut input, arena)?;
     }
+    name_set_inputs(&mut plan, planning.inputs, late, arena)?;
     plan.planning_micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     Ok(plan)
+}
+
+/// Marks the inputs of a pulled-up `UNION ALL` from `input` on that
+/// PostgreSQL keeps as subqueries: those that are not simple queries of
+/// one `FROM` item (`is_safe_append_member`).
+fn mark_late_inputs(
+    storage: &Storage,
+    txid: u32,
+    tree: &SetTree<'_>,
+    late: &mut [bool],
+    input: &mut usize,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    match tree {
+        SetTree::Op {
+            syntax: crate::sql::ast::SetOperationSyntax::Explicit,
+            left,
+            right,
+            ..
+        } => {
+            mark_late_inputs(storage, txid, left, late, input, arena)?;
+            mark_late_inputs(storage, txid, right, late, input, arena)
+        }
+        SetTree::Op { .. } => {
+            *input += 1;
+            Ok(())
+        }
+        SetTree::Select(select) => {
+            let appended = select
+                .from
+                .as_ref()
+                .is_some_and(|from| from.joins.is_empty())
+                && rewrite::pulled_up(storage, txid, select, arena)?
+                && !select.items.iter().any(|item| {
+                    matches!(item, SelectItem::Expr { expression, .. }
+                        if query::expression_contains_volatile(expression, storage, txid, false))
+                });
+            if let Some(flag) = late.get_mut(*input) {
+                *flag = !appended;
+            }
+            *input += 1;
+            Ok(())
+        }
+    }
+}
+
+/// Names each range table entry of a set operation's plan uniquely, as
+/// PostgreSQL does: a relation the inputs read again gets a numeric suffix
+/// (`t1_1`), which the input's columns and the nodes reading the input's
+/// output name. The inputs' own relations come first, those of `late`
+/// inputs after the others', then each subplan's, by number. `inputs`
+/// holds each input's nodes.
+fn name_set_inputs(
+    plan: &mut Plan<'_>,
+    inputs: &[(usize, usize)],
+    late: &[bool],
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    let (units, last) = subplan_units(&plan.nodes[..plan.count], arena)?;
+    let mut named = crate::mem::arena::ArenaList::new(arena);
+    let input_of = |at: usize| {
+        inputs
+            .iter()
+            .position(|(first, end)| (*first..*end).contains(&at))
+    };
+    let count = plan.count;
+    let order = (0..=last).flat_map(|number| {
+        [false, true]
+            .into_iter()
+            .flat_map(move |later| (0..count).map(move |at| (number, later, at)))
+    });
+    for (number, later, at) in order {
+        let node = plan.nodes[at];
+        if units[at] != number
+            || node.relation.as_str().is_empty()
+            || input_of(at).is_some_and(|input| late[input]) != later
+        {
+            continue;
+        }
+        let name = StackStr::<96>::from_str(node.exposed_name());
+        let name = name.as_str();
+        let earlier = named
+            .as_slice()
+            .iter()
+            .filter(|earlier: &&StackStr<96>| {
+                let exposed = earlier.as_str();
+                exposed == name
+                    || exposed
+                        .strip_prefix(name)
+                        .and_then(|suffix| suffix.strip_prefix('_'))
+                        .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+            })
+            .count();
+        if earlier != 0 {
+            let mut alias = StackStr::<96>::new();
+            let _ = write!(alias, "{name}_{earlier}");
+            plan.nodes[at].alias = alias;
+            plan.nodes[at].rtable_base = u8::try_from(name.len()).unwrap_or(0);
+            if let Some((first, end)) = input_of(at).map(|input| inputs[input]) {
+                // The input's nodes of the same query level name the
+                // relation's columns.
+                for other in first..end {
+                    if units[other] == number {
+                        plan.nodes[other].requalify(name, alias.as_str());
+                    }
+                }
+                // So do the nodes above that read the input's output
+                // as their first input's.
+                let mut child = first;
+                while let Some(parent) = (0..child)
+                    .rev()
+                    .find(|&parent| plan.nodes[parent].depth < plan.nodes[child].depth)
+                    .filter(|&parent| parent + 1 == child)
+                {
+                    plan.nodes[parent].requalify(name, alias.as_str());
+                    child = parent;
+                }
+            }
+        }
+        named
+            .push(StackStr::<96>::from_str(plan.nodes[at].exposed_name()))
+            .map_err(|_| arena_full())?;
+    }
+    Ok(())
 }
 
 pub(super) fn plan_modification<'a>(
@@ -13795,6 +14456,8 @@ fn plan_write<'a>(
         remote_sql: StackStr::new(),
         batch_size: None,
         passthrough: false,
+        output_read: false,
+        rtable_base: 0,
         subplans_removed: None,
         target_member: false,
         inner_unique: false,
@@ -17346,7 +18009,13 @@ fn name_subplan_relations(plan: &mut Plan<'_>, arena: &Arena) -> Result<(), SqlE
                 continue;
             }
             let name = node.exposed_name();
-            let unique = unique_rtable_name(name, &used[..used_count]);
+            // A set operation's suffix is chosen again among the
+            // statement's names.
+            let base = name
+                .get(..usize::from(node.rtable_base))
+                .filter(|base| !base.is_empty())
+                .unwrap_or(name);
+            let unique = unique_rtable_name(base, &used[..used_count]);
             if unique.as_str() != name {
                 renamed[at] = Some(unique);
             }
@@ -17368,6 +18037,24 @@ fn name_subplan_relations(plan: &mut Plan<'_>, arena: &Arena) -> Result<(), SqlE
             if same_level {
                 nodes[other].requalify(old.as_str(), new.as_str());
             }
+        }
+        // A set operation's nodes above its first input read the input's
+        // columns.
+        let mut child = at;
+        while let Some(parent) = (0..child)
+            .rev()
+            .find(|&parent| nodes[parent].depth < nodes[child].depth)
+            .filter(|&parent| {
+                parent + 1 == child
+                    && units[parent] == units[at]
+                    && (nodes[parent].output_read
+                        || block.is_some() && nodes[parent].key.map(|key| key.block) == block)
+            })
+        {
+            if nodes[parent].output_read {
+                nodes[parent].requalify(old.as_str(), new.as_str());
+            }
+            child = parent;
         }
         nodes[at].alias = new;
     }
@@ -18005,12 +18692,16 @@ fn structured_node_name(node: &PlanNode) -> (&str, Option<&str>) {
 }
 
 /// PostgreSQL's node type and the properties its name implies: an
-/// aggregate's strategy, a modification's operation and a join's type.
+/// aggregate's or set operation's strategy, a modification's operation, a
+/// join's type and a set operation's command.
 struct NodeKind<'n> {
     node_type: &'n str,
     strategy: Option<&'static str>,
+    /// An aggregate's `Partial Mode`, which a set operation lacks.
+    partial_mode: bool,
     operation: Option<&'n str>,
     join_type: Option<&'n str>,
+    command: Option<&'n str>,
     index_name: Option<&'n str>,
     scan_direction: bool,
 }
@@ -18020,8 +18711,10 @@ fn node_kind(node: &PlanNode) -> NodeKind<'_> {
     let mut kind = NodeKind {
         node_type: name,
         strategy: None,
+        partial_mode: false,
         operation: None,
         join_type: None,
+        command: None,
         index_name,
         scan_direction: index_name.is_some(),
     };
@@ -18035,20 +18728,32 @@ fn node_kind(node: &PlanNode) -> NodeKind<'_> {
             kind.node_type = "Foreign Scan";
             kind.operation = Some(&name["Foreign ".len()..]);
         }
-        "Aggregate" => kind.strategy = Some("Plain"),
+        "Aggregate" => {
+            kind.strategy = Some("Plain");
+            kind.partial_mode = true;
+        }
         "HashAggregate" => {
             kind.node_type = "Aggregate";
             kind.strategy = Some("Hashed");
+            kind.partial_mode = true;
         }
         "GroupAggregate" => {
             kind.node_type = "Aggregate";
             kind.strategy = Some("Sorted");
+            kind.partial_mode = true;
         }
         "MixedAggregate" => {
             kind.node_type = "Aggregate";
             kind.strategy = Some("Mixed");
+            kind.partial_mode = true;
         }
         "Nested Loop" | "Hash Join" | "Merge Join" => kind.join_type = Some("Inner"),
+        // `HashSetOp Except All`: the strategy, then the command.
+        _ if name.starts_with("HashSetOp ") => {
+            kind.node_type = "SetOp";
+            kind.strategy = Some("Hashed");
+            kind.command = Some(&name["HashSetOp ".len()..]);
+        }
         // `Nested Loop Left Join`, `Hash Right Semi Join`, ...: the node
         // type, then the join type.
         _ => {
@@ -18158,7 +18863,9 @@ fn structured_node(
     document.text("Node Type", kind.node_type);
     if let Some(strategy) = kind.strategy {
         document.text("Strategy", strategy);
-        document.text("Partial Mode", "Simple");
+        if kind.partial_mode {
+            document.text("Partial Mode", "Simple");
+        }
     }
     if let Some(operation) = kind.operation {
         document.text("Operation", operation);
@@ -18198,6 +18905,9 @@ fn structured_node(
     }
     if let Some(join_type) = kind.join_type {
         document.text("Join Type", join_type);
+    }
+    if let Some(command) = kind.command {
+        document.text("Command", command);
     }
     if options.costs {
         document.number(
@@ -18499,10 +19209,12 @@ fn structured_node(
             document.open_group("Plans", Some("Plans"), false);
         }
         // A subplan is no input of its parent: its first input is the
-        // outer, and an `Append`'s inputs are its members.
+        // outer, an `Append`'s inputs are its members and a subquery
+        // scan's is its subquery.
         let relationship = match plan.nodes[next].subplan.as_ref() {
             Some((kind, _)) => kind.relationship(),
             None if members => "Member",
+            None if node.name.as_str() == "Subquery Scan" => "Subquery",
             None if inputs == 0 => "Outer",
             None => "Inner",
         };
@@ -18729,7 +19441,11 @@ pub(super) fn rewritten_queries<'a>(
     arena: &'a Arena,
 ) -> Result<Option<crate::mem::arena::OwnedArenaSlice<'a, RewrittenQuery<'a>>>, SqlError> {
     let original = statement;
-    let Some(statements) = rewrite::rewritten_statements(storage, txid, statement, arena)? else {
+    let Some(rewrite::Rewritten {
+        statements,
+        action_sets,
+    }) = rewrite::rewritten_statements(storage, txid, statement, arena)?
+    else {
         return Ok(None);
     };
     let mut queries = arena
@@ -18741,7 +19457,21 @@ pub(super) fn rewritten_queries<'a>(
             let block = BlockId::ROOT.child(Segment::Query(
                 u16::try_from(position).map_err(|_| arena_full())?,
             ));
-            let plan = plan_statement(storage, txid, statement, block, arena)?;
+            let set = match statement {
+                Stmt::Insert(crate::sql::ast::Insert {
+                    select: Some(select),
+                    ..
+                }) => select.set_body,
+                Stmt::Select(select) => select.set_body,
+                Stmt::SetQuery(set_query) => Some(set_query.body),
+                _ => None,
+            };
+            let action_set =
+                set.is_some_and(|set| action_sets.iter().any(|action| core::ptr::eq(*action, set)));
+            SET_INPUT_OFFSET.with(|entries| entries.set(if action_set { 2 } else { 0 }));
+            let plan = plan_statement(storage, txid, statement, block, arena);
+            SET_INPUT_OFFSET.with(|entries| entries.set(0));
+            let plan = plan?;
             // A rule action inserting one row of expressions reads it from
             // the statement's rows: execution scans that one-row source
             // where PostgreSQL shows the action's `Result`.

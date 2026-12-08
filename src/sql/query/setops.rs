@@ -2458,6 +2458,284 @@ where
     Ok(n_cols)
 }
 
+/// The column types PostgreSQL's parser gives a set-operation tree
+/// (`transformSetOperationTree`): each operation's result types, operation
+/// by operation in pre-order, and each input's own output, input by input
+/// left to right. A `VALUES` list is one input. An input's untyped literal
+/// (`None`) is typed as its operation's column in the input itself.
+pub(crate) struct SetTreeTypes<'a> {
+    pub(crate) columns: usize,
+    pub(crate) input_count: usize,
+    operations: &'a [i32],
+    inputs: &'a [Option<i32>],
+    names: &'a [&'a str],
+}
+
+impl<'a> SetTreeTypes<'a> {
+    /// The result types of the set operation numbered `index` in pre-order.
+    pub(crate) fn operation(&self, index: usize) -> &'a [i32] {
+        &self.operations[index * self.columns..(index + 1) * self.columns]
+    }
+
+    /// The output types of input `index`.
+    pub(crate) fn input(&self, index: usize) -> &'a [Option<i32>] {
+        &self.inputs[index * self.columns..(index + 1) * self.columns]
+    }
+
+    /// The output column names of input `index`.
+    pub(crate) fn input_names(&self, index: usize) -> &'a [&'a str] {
+        &self.names[index * self.columns..(index + 1) * self.columns]
+    }
+}
+
+/// [`SetTreeTypes`] of `tree`.
+pub(crate) fn set_tree_types<'a, 'o>(
+    storage: &'a Storage,
+    tree: &'a SetTree<'a>,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'o>>,
+) -> Result<SetTreeTypes<'a>, SqlError>
+where
+    'a: 'o,
+{
+    fn counts(tree: &SetTree<'_>) -> (usize, usize) {
+        match tree {
+            SetTree::Select(_)
+            | SetTree::Op {
+                syntax: crate::sql::ast::SetOperationSyntax::Values,
+                ..
+            } => (1, 0),
+            SetTree::Op { left, right, .. } => {
+                let (left_inputs, left_operations) = counts(left);
+                let (right_inputs, right_operations) = counts(right);
+                (
+                    left_inputs + right_inputs,
+                    left_operations + right_operations + 1,
+                )
+            }
+        }
+    }
+    let (input_count, operation_count) = counts(tree);
+    let mut first = tree;
+    while let SetTree::Op {
+        syntax: crate::sql::ast::SetOperationSyntax::Explicit,
+        left,
+        ..
+    } = first
+    {
+        first = left;
+    }
+    let columns = describe_set_input(storage, first, txid, arena, outer, None)?;
+    let mut types = SetTreeTypes {
+        columns,
+        input_count,
+        operations: &[],
+        inputs: &[],
+        names: &[],
+    };
+    let operations = arena
+        .alloc_slice_with(operation_count * columns, |_| 0)
+        .map_err(|_| arena_full())?;
+    let inputs = arena
+        .alloc_slice_with(input_count * columns, |_| None)
+        .map_err(|_| arena_full())?;
+    let names = arena
+        .alloc_slice_with(input_count * columns, |_| "")
+        .map_err(|_| arena_full())?;
+    let mut numbers = (0, 0);
+    let mut output = [None; MAX_PROJ];
+    walk_set_types(
+        storage,
+        tree,
+        txid,
+        arena,
+        outer,
+        &mut SetTypeSlots {
+            columns,
+            operations,
+            inputs,
+            names,
+        },
+        &mut numbers,
+        &mut output[..columns],
+    )?;
+    types.operations = operations;
+    types.inputs = inputs;
+    types.names = names;
+    Ok(types)
+}
+
+struct SetTypeSlots<'s, 'a> {
+    columns: usize,
+    operations: &'s mut [i32],
+    inputs: &'s mut [Option<i32>],
+    names: &'s mut [&'a str],
+}
+
+/// Fills `slots` for `tree`, whose operations and inputs are numbered from
+/// `numbers`, and its result types into `output`.
+#[expect(clippy::too_many_arguments, reason = "the description context")]
+fn walk_set_types<'a, 'o>(
+    storage: &'a Storage,
+    tree: &'a SetTree<'a>,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'o>>,
+    slots: &mut SetTypeSlots<'_, 'a>,
+    numbers: &mut (usize, usize),
+    output: &mut [Option<i32>],
+) -> Result<(), SqlError>
+where
+    'a: 'o,
+{
+    let columns = slots.columns;
+    match tree {
+        SetTree::Op {
+            syntax: crate::sql::ast::SetOperationSyntax::Explicit,
+            left,
+            right,
+            operator,
+            ..
+        } => {
+            let index = numbers.0;
+            numbers.0 += 1;
+            walk_set_types(storage, left, txid, arena, outer, slots, numbers, output)?;
+            // Held in the arena: a deep tree recurses once per operation.
+            let right_types = arena
+                .alloc_slice_with(columns, |_| None)
+                .map_err(|_| arena_full())?;
+            walk_set_types(
+                storage,
+                right,
+                txid,
+                arena,
+                outer,
+                slots,
+                numbers,
+                right_types,
+            )?;
+            for (column, (left_type, right_type)) in output.iter_mut().zip(right_types).enumerate()
+            {
+                let resolved = match (*left_type, *right_type) {
+                    // Two untyped inputs resolve as text.
+                    (None, None) => crate::sql::types::oid::TEXT,
+                    (Some(known), None) | (None, Some(known)) => known,
+                    (Some(left_oid), Some(right_oid)) if left_oid == right_oid => left_oid,
+                    (Some(left_oid), Some(right_oid)) => {
+                        let ctype = |oid| {
+                            exec::catalog_column_type(storage, txid, oid).map(|(ctype, _)| ctype)
+                        };
+                        ctype(left_oid)
+                            .zip(ctype(right_oid))
+                            .and_then(|(left_ctype, right_ctype)| {
+                                unify_set_type(left_ctype, right_ctype)
+                            })
+                            .map(ColType::oid)
+                            .ok_or_else(|| {
+                                sql_err!(
+                                    sqlstate::DATATYPE_MISMATCH,
+                                    "{} types cannot be matched in column {}",
+                                    match operator {
+                                        SetOp::Union => "UNION",
+                                        SetOp::Intersect => "INTERSECT",
+                                        SetOp::Except => "EXCEPT",
+                                    },
+                                    column + 1
+                                )
+                            })?
+                    }
+                };
+                slots.operations[index * columns + column] = resolved;
+                *left_type = Some(resolved);
+            }
+            Ok(())
+        }
+        input => {
+            let index = numbers.1;
+            numbers.1 += 1;
+            let at = index * columns;
+            let count = describe_set_input(
+                storage,
+                input,
+                txid,
+                arena,
+                outer,
+                Some((
+                    &mut slots.inputs[at..at + columns],
+                    &mut slots.names[at..at + columns],
+                )),
+            )?;
+            if count != columns {
+                return Err(sql_err!(
+                    sqlstate::SYNTAX_ERROR,
+                    "each set operation query must have the same number of columns"
+                ));
+            }
+            output.copy_from_slice(&slots.inputs[at..at + columns]);
+            Ok(())
+        }
+    }
+}
+
+/// The output column count of one set-operation input, and into `into` its
+/// types and names.
+#[inline(never)]
+fn describe_set_input<'a, 'o>(
+    storage: &'a Storage,
+    input: &'a SetTree<'a>,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'o>>,
+    into: Option<(&mut [Option<i32>], &mut [&'a str])>,
+) -> Result<usize, SqlError>
+where
+    'a: 'o,
+{
+    let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
+    let mut leaf_types = [0; MAX_PROJ];
+    let count = match input {
+        SetTree::Select(leaf) => describe_leaf(
+            storage,
+            leaf,
+            txid,
+            &mut described,
+            arena,
+            &mut leaf_types,
+            outer,
+        )?,
+        values => {
+            let count = describe_set_body(
+                storage,
+                values,
+                txid,
+                &mut described,
+                arena,
+                None,
+                exec::DescriptionTarget::Sql,
+                outer,
+            )?;
+            for (slot, column) in leaf_types.iter_mut().zip(&described[..count]) {
+                *slot = column.type_oid;
+            }
+            count
+        }
+    };
+    if let Some((types, names)) = into
+        && count == types.len()
+    {
+        for column in 0..count {
+            let unknown = match input {
+                SetTree::Select(leaf) => leaf_col_unknown(storage, leaf, column, txid, arena),
+                _ => false,
+            };
+            types[column] = (!unknown).then_some(leaf_types[column]);
+            names[column] = described[column].name;
+        }
+    }
+    Ok(count)
+}
+
 /// The result of materializing a set-operation body: the combined encoded rows,
 /// the unified per-column types, and the column count.
 type MaterializedSet<'a> = (&'a [&'a [u8]], &'a [ColType], usize);

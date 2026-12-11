@@ -785,6 +785,8 @@ jobs:
           PORT: ${{ matrix.port }}
         run: |
           set -eu
+          readiness_url="http://127.0.0.1:$PORT/"
+          readiness_options=()
           if [ "$IMPLEMENTATION" = seaweedfs ]; then
             docker run -d --name object-store -p "$PORT:8333" \
               -e AWS_ACCESS_KEY_ID=pos3ql-contract \
@@ -795,9 +797,12 @@ jobs:
               -e MINIO_ROOT_USER=pos3ql-contract \
               -e MINIO_ROOT_PASSWORD=pos3ql-contract-secret \
               "$IMAGE" server /data
+            # Wait for the bucket metadata and write quorum before creating the bucket.
+            readiness_url="${readiness_url}minio/health/cluster"
+            readiness_options=(--fail)
           fi
           for attempt in $(seq 1 100); do
-            if curl --silent --output /dev/null "http://127.0.0.1:$PORT/"; then
+            if curl --silent --output /dev/null "${readiness_options[@]}" "$readiness_url"; then
               break
             fi
             if [ "$attempt" = 100 ]; then

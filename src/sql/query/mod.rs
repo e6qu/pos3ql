@@ -16366,6 +16366,7 @@ pub(crate) fn select_query_resumable<'a>(
         pushed.as_ref(),
         true,
         Some(statement),
+        true,
     ) {
         Ok(s) => s,
         Err(e) => return sql_fail(e),
@@ -16388,6 +16389,10 @@ pub(crate) fn select_query_resumable<'a>(
         }
     }
     let scope = scope;
+    let statement = match scope.select_after_gate(statement, arena) {
+        Ok(statement) => statement,
+        Err(error) => return sql_fail(error),
+    };
     // Relation locks are part of planning, before RowDescription. The scan
     // path repeats this idempotently for nested/correlated execution, but a
     // top-level wait must not leak a partial wire response.
@@ -18007,6 +18012,28 @@ fn select_into_rows_mode<'a>(
     };
 
     if let Some(tree) = statement.set_body {
+        // Without ORDER BY the branches stream, so a consumer or a LIMIT
+        // that stops reading leaves later branches unrun, as PostgreSQL's
+        // `Append` does.
+        if statement.order_by.is_empty() {
+            let columns = setops::set_body_columns(storage, txid, tree, arena, outer)?;
+            return setops::stream_set_query(
+                storage,
+                txid,
+                tree,
+                (statement.limit, statement.offset),
+                columns,
+                arena,
+                params,
+                seq,
+                outer,
+                recycle_rows,
+                &mut |values| {
+                    emit(values)?;
+                    Ok(true)
+                },
+            );
+        }
         if storage.spill_attached() {
             return setops::external_set_body_into(
                 storage,
@@ -18272,7 +18299,7 @@ fn select_into_rows_mode<'a>(
             emit(&vals[..n])?;
             return Ok(());
         };
-        let scope = QueryScope::resolve_exec_outer(
+        let scope = QueryScope::resolve_exec_level(
             storage,
             from,
             statement.where_clause,
@@ -18282,6 +18309,7 @@ fn select_into_rows_mode<'a>(
             seq,
             outer,
         )?;
+        let statement = scope.select_after_gate(statement, arena)?;
         let statement =
             resolve_group_ordinals(statement, Some(&scope), arena, storage, txid, outer)?;
         check_key_types(statement, &scope, arena, storage, txid)?;
@@ -18518,7 +18546,7 @@ fn select_into_rows_mode<'a>(
         return Ok(());
     }
     collect_table_sample_expressions(from, &mut sub_exprs[1 + statement.items.len()..]);
-    let scope = QueryScope::resolve_exec_outer(
+    let scope = QueryScope::resolve_exec_level(
         storage,
         from,
         statement.where_clause,
@@ -18529,6 +18557,8 @@ fn select_into_rows_mode<'a>(
         outer,
     )?;
     require_select_routine_execute(statement, &scope, arena, storage, txid)?;
+    let statement = scope.select_after_gate(statement, arena)?;
+    sub_exprs[0] = statement.where_clause;
     let resolved_columns = subquery::SubqueryColumns {
         scope: Some(&scope),
         outer,

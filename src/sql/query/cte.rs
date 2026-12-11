@@ -7286,7 +7286,7 @@ pub(crate) fn select_streams_with_calls(select: &Select<'_>, storage: &Storage, 
 /// PostgreSQL runs such a query once, computing each row when a reader
 /// first pulls it: one reader can read it row by row between the rows the
 /// write changes, and a later reader read on from there, so the routine
-/// sees the rows written before.
+/// sees the rows written before. `arena` holds scratch flags only.
 pub(crate) fn write_shares_query_with_calls(
     ctes: &[Cte<'_>],
     statement: &Stmt<'_>,

@@ -18194,7 +18194,8 @@ impl Engine {
         drop(scope);
         // Ordinary queries before it that its source reads more than once,
         // or that the statement shares, keep their stores in the statement
-        // arena, as the main write's do.
+        // arena. Use the block for scratch because the running routine row
+        // may hold the front of the statement arena.
         let shared = statement_arena.keeps_finalized()
             && !query::instrument::active()
             && (shared_ctes.is_some()
@@ -18203,7 +18204,7 @@ impl Engine {
                     dml,
                     &self.shared.storage,
                     txn.txid,
-                    statement_arena,
+                    block,
                 )?);
         let (work, buffers) = self.work.cursor_parts();
         DrivenInsert::open(

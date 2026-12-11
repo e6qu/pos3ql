@@ -665,10 +665,18 @@ struct TableIdentity {
     has_descendants: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ScanGate<'a> {
+    Unchecked,
+    Open(Option<&'a Expr<'a>>),
+    Closed,
+}
+
 /// The resolved FROM clause: per table, its exposed name (alias or table
 /// name), definition, and storage slot.
 pub struct QueryScope<'d> {
     txid: u32,
+    gate: ScanGate<'d>,
     type_sources: Option<crate::storage::StatementFileLease>,
     pub names: &'d mut [&'d str],
     target_aliases: &'d [&'d str],
@@ -1740,6 +1748,7 @@ impl<'d> QueryScope<'d> {
             .map_err(|_| arena_full())?;
         Ok(QueryScope {
             txid,
+            gate: ScanGate::Unchecked,
             type_sources: None,
             names,
             target_aliases: &[],
@@ -2253,6 +2262,31 @@ impl<'d> QueryScope<'d> {
     ) -> Result<QueryScope<'a>, SqlError> {
         Self::resolve_exec_pushed(
             storage, from, predicate, txid, arena, params, sequences, outer, None, false, None,
+            false,
+        )
+    }
+
+    /// [`Self::resolve_exec_outer`] for a query level whose `predicate` is
+    /// its `WHERE` condition: when that condition's pseudoconstant
+    /// conjuncts fail ([`level_gate`]), its one FROM item is not run
+    /// and reads no row, as PostgreSQL's gating `Result` skips its scan.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scope construction carries explicit query restrictions and execution context"
+    )]
+    pub(crate) fn resolve_exec_level<'a>(
+        storage: &Storage,
+        from: &'a FromClause<'a>,
+        predicate: Option<&'a Expr<'a>>,
+        txid: u32,
+        arena: &'a Arena,
+        params: &[Datum<'a>],
+        sequences: Option<&dyn SequenceAccess>,
+        outer: Option<&dyn ColumnLookup<'a>>,
+    ) -> Result<QueryScope<'a>, SqlError> {
+        Self::resolve_exec_pushed(
+            storage, from, predicate, txid, arena, params, sequences, outer, None, false, None,
+            true,
         )
     }
 
@@ -2261,6 +2295,9 @@ impl<'d> QueryScope<'d> {
     /// parenthesized joins wait: the join search runs their members, and
     /// another plan runs them first ([`QueryScope::run_deferred_joins`]).
     /// `consumer` is the statement reading the FROM items, when it is known.
+    /// With `gate`, `predicate` is the level's `WHERE` condition, whose
+    /// failing pseudoconstant conjuncts leave its one FROM item unrun
+    /// ([`Self::resolve_exec_level`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "scope construction carries explicit query restrictions and execution context"
@@ -2277,8 +2314,23 @@ impl<'d> QueryScope<'d> {
         pushed: Option<&crate::sql::foreign::deparse::ForeignSelectPlan<'a>>,
         defer_joins: bool,
         consumer: Option<&'a crate::sql::ast::Select<'a>>,
+        gate: bool,
     ) -> Result<QueryScope<'a>, SqlError> {
+        let gate = if gate && from.joins.is_empty() {
+            level_gate(
+                storage, from, predicate, txid, arena, params, sequences, outer,
+            )?
+        } else {
+            ScanGate::Unchecked
+        };
+        if matches!(gate, ScanGate::Closed) {
+            // The scan's gate failed: the item is described, not run.
+            let mut scope = QueryScope::resolve_schema(storage, from, txid, arena, outer)?;
+            scope.gate = gate;
+            return Ok(scope);
+        }
         let mut scope = QueryScope::empty(storage, txid, arena, from)?;
+        scope.gate = gate;
         scope.defer_joins = defer_joins;
         scope.consumer = consumer;
         scope.sole_source = from.joins.is_empty();
@@ -2316,6 +2368,35 @@ impl<'d> QueryScope<'d> {
         scope.build_merges(storage, txid, from, arena, Some(arena))?;
         scope.name_repeated_columns(arena)?;
         Ok(scope)
+    }
+
+    pub(super) fn gate_closed(&self) -> bool {
+        matches!(self.gate, ScanGate::Closed)
+    }
+
+    /// Leaves the per-row conditions after a successful one-time filter.
+    pub(super) fn scan_predicate(&self, predicate: Option<&'d Expr<'d>>) -> Option<&'d Expr<'d>> {
+        match self.gate {
+            ScanGate::Open(remaining) => remaining,
+            ScanGate::Unchecked | ScanGate::Closed => predicate,
+        }
+    }
+
+    pub(super) fn select_after_gate(
+        &self,
+        statement: &'d crate::sql::ast::Select<'d>,
+        arena: &'d Arena,
+    ) -> Result<&'d crate::sql::ast::Select<'d>, SqlError> {
+        match self.gate {
+            ScanGate::Open(where_clause) => arena
+                .alloc(crate::sql::ast::Select {
+                    where_clause,
+                    ..*statement
+                })
+                .map(|statement| &*statement)
+                .map_err(|_| arena_full()),
+            ScanGate::Unchecked | ScanGate::Closed => Ok(statement),
+        }
     }
 
     /// PostgreSQL analyses a join's `ON` condition against only the FROM
@@ -5497,5 +5578,160 @@ mod tests {
                 }
             }
         });
+    }
+}
+
+/// Splits off and evaluates the WHERE conjuncts that read no local column,
+/// contain no subquery, and invoke nothing volatile or with a defaulted
+/// argument. A successful gate leaves only the scan's per-row conditions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the gate is evaluated in its level's execution context"
+)]
+fn level_gate<'a>(
+    storage: &Storage,
+    from: &'a FromClause<'a>,
+    predicate: Option<&'a Expr<'a>>,
+    txid: u32,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    sequences: Option<&dyn SequenceAccess>,
+    outer: Option<&dyn ColumnLookup<'a>>,
+) -> Result<ScanGate<'a>, SqlError> {
+    use super::plan::MAX_CONJUNCTS;
+    let Some(predicate) = predicate else {
+        return Ok(ScanGate::Unchecked);
+    };
+    let mut conjuncts = [&Expr::Null; MAX_CONJUNCTS];
+    let mut count = 0;
+    if !super::plan::flatten_and(predicate, &mut conjuncts, &mut count) {
+        return Ok(ScanGate::Unchecked);
+    }
+    // A call that fills in an omitted argument from its default may run
+    // a volatile default, so it is not checked ahead of the scan.
+    let candidate = |conjunct: &Expr<'_>| {
+        !conjunct.contains_subquery()
+            && !super::expression_contains_volatile(conjunct, storage, txid, false)
+            && !super::cte::expression_contains_function(conjunct, &|name, arity| {
+                storage.has_defaulted_function_routine_candidate(name, arity, txid)
+            })
+    };
+    if !conjuncts[..count]
+        .iter()
+        .any(|conjunct| candidate(conjunct))
+    {
+        return Ok(ScanGate::Unchecked);
+    }
+    // The item's columns, which a gating conjunct does not read.
+    let mut level = None;
+    let catalog = super::storage_catalog(storage, arena, txid);
+    let hooks = crate::sql::eval::EvalHooks {
+        catalog: Some(&catalog),
+        sequences,
+        ..crate::sql::eval::NO_HOOKS
+    };
+    let row = Chained {
+        inner: &crate::sql::eval::NoColumns,
+        outer,
+    };
+    let mut is_gate = [false; MAX_CONJUNCTS];
+    for (index, &conjunct) in conjuncts[..count].iter().enumerate() {
+        if !candidate(conjunct) {
+            continue;
+        }
+        if expression_reads_columns(conjunct) {
+            if outer.is_none() {
+                continue;
+            }
+            if level.is_none() {
+                level = Some(QueryScope::resolve_schema(
+                    storage, from, txid, arena, outer,
+                )?);
+            }
+            if level
+                .as_ref()
+                .is_some_and(|level| reads_level_column(conjunct, level))
+            {
+                continue;
+            }
+        }
+        is_gate[index] = true;
+    }
+    if !is_gate[..count].contains(&true) {
+        return Ok(ScanGate::Unchecked);
+    }
+    let (mut gating, mut remaining) = (None, None);
+    for (&conjunct, is_gate) in conjuncts[..count].iter().zip(is_gate) {
+        let target = if is_gate { &mut gating } else { &mut remaining };
+        *target = super::and_where(*target, Some(conjunct), arena)?;
+    }
+    let columns = super::subquery::SubqueryColumns {
+        scope: None,
+        outer,
+        catalog: crate::sql::exec::CatalogCols {
+            remote_ctid: false,
+            definition: None,
+            alias: None,
+            output_aliases: &[],
+            storage,
+            txid,
+            arena,
+        },
+    };
+    let gating = super::order_qual(
+        gating.expect("at least one gating conjunct"),
+        &columns,
+        storage,
+        txid,
+        arena,
+    )?;
+    if super::where_passes(gating, arena, params, &row, &hooks)? {
+        Ok(ScanGate::Open(remaining))
+    } else {
+        Ok(ScanGate::Closed)
+    }
+}
+
+/// Whether `expression` reads a row: a column, whole row or field of a row,
+/// a recursive query's state, an enclosing query's aggregate, or a routine
+/// argument, which a column of the same name shadows.
+fn expression_reads_columns(expression: &Expr<'_>) -> bool {
+    if matches!(
+        expression,
+        Expr::Column { .. }
+            | Expr::RoutineParam { .. }
+            | Expr::WholeRow(_)
+            | Expr::SchemaColumn { .. }
+            | Expr::RecursiveState { .. }
+            | Expr::OuterAggregate { .. }
+    ) {
+        return true;
+    }
+    let mut found = false;
+    let _ = super::subquery::walk_children(expression, &mut |child| {
+        found |= expression_reads_columns(child);
+        Ok(())
+    });
+    found
+}
+
+/// Whether `expression` reads a column of `level`; a whole row,
+/// schema-qualified column or recursive query's state counts as the
+/// level's.
+fn reads_level_column(expression: &Expr<'_>, level: &QueryScope<'_>) -> bool {
+    match expression {
+        Expr::Column { qualifier, name }
+        | Expr::RoutineParam {
+            qualifier, name, ..
+        } => level.probe_column(*qualifier, name).is_some(),
+        Expr::WholeRow(_) | Expr::SchemaColumn { .. } | Expr::RecursiveState { .. } => true,
+        _ => {
+            let mut found = false;
+            let _ = super::subquery::walk_children(expression, &mut |child| {
+                found |= reads_level_column(child, level);
+                Ok(())
+            });
+            found
+        }
     }
 }

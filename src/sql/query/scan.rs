@@ -9301,7 +9301,9 @@ fn scan_source_mode<'a>(
     }
     let current_role = admit_sources(storage, scope, txid, pax_demand)?;
     validate_materialized_view_reads(storage, scope, where_clause, arena, txid)?;
-    if !one_time_filter_passes(where_clause, scope, arena, params, hooks, outer)? {
+    if scope.gate_closed()
+        || !one_time_filter_passes(where_clause, scope, arena, params, hooks, outer)?
+    {
         return Ok(());
     }
     let leaf = ScanLeaf::new();

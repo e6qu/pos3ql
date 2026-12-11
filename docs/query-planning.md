@@ -541,10 +541,26 @@ plus its per-call cost times the evaluations expected (the host node's rows,
 twice them for a condition) is no greater than the per-row plan's, and its
 rows fit in `hash_mem`. Execution and `EXPLAIN` share the choice, so a
 volatile `WITH` query behind a hashed subplan computes every row
-(`1147`). In a correlated subplan over one stored table, the conjuncts that
-read only the enclosing row gate the scan from a `Result` with a `One-Time
-Filter`, as PostgreSQL's pseudoconstant quals do, and its scan is costed
-without them.
+(`1147`).
+
+A query level reading one `FROM` item (a stored table, a `WITH` query, a
+function or a subquery) checks the conjuncts of its `WHERE` condition that
+read none of the item's columns and call nothing volatile once, before the
+item runs, as PostgreSQL's gating `Result` with a `One-Time Filter` does:
+in `EXISTS (SELECT 1 FROM w WHERE x = a AND b = 10)` a row whose `b` is not
+10 neither reads nor computes `w`. `EXPLAIN` shows the `Result`, and the
+scan is costed and estimated without those conjuncts. Execution checks only
+conjuncts without subqueries; `EXPLAIN` also moves ones whose subqueries
+run once.
+
+A subquery over a `UNION ALL` or `VALUES` list without `ORDER BY` reads its
+branches in turn, as PostgreSQL's `Append` and `Values Scan` do, and stops
+where its reader stops: `EXISTS` at the first row, a scalar subquery at its
+second (an error), `LIMIT` and `OFFSET` once their rows came out. A
+correlated `IN`, `ANY` or `ALL` subquery compares each row before it reads
+the next, as PostgreSQL's per-row subplan does, so it stops at the first
+row that decides the result; an uncorrelated one is hashed or run once and
+reads all its rows first (`1147`).
 
 Conditions run in `order_qual_clauses` order: by per-row cost, stably, a
 routine or user operator costing its declared `COST` times an operator, so

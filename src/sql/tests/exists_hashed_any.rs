@@ -142,3 +142,104 @@ fn in_subquery_compares_with_its_column_type() {
     );
     assert_eq!(rows, ["t"]);
 }
+
+#[test]
+fn failing_gates_leave_the_scan_unrun() {
+    let (mut e, mut b) = setup();
+    // Only the row whose gate holds computes the WITH query.
+    let (notices, rows) = run_ok(
+        &mut e,
+        &mut b,
+        "WITH w AS MATERIALIZED (SELECT note(g) AS x FROM generate_series(1, 5) g) \
+         SELECT a, (SELECT count(*) FROM w WHERE x <= a AND b = 20) FROM t ORDER BY a",
+    );
+    assert_eq!(notices, NOTES);
+    assert_eq!(rows, ["1|0", "2|2", "3|0", "5|0"]);
+    // A function in FROM runs only where its gate holds.
+    let (notices, rows) = run_ok(
+        &mut e,
+        &mut b,
+        "SELECT a, (SELECT count(*) FROM generate_series(1, note(3)) g \
+         WHERE g < a AND b = 20) FROM t ORDER BY a",
+    );
+    assert_eq!(notices, ["note 3"]);
+    assert_eq!(rows, ["1|0", "2|1", "3|0", "5|0"]);
+    // A constant false condition runs no FROM item.
+    let (notices, rows) = run_ok(
+        &mut e,
+        &mut b,
+        "SELECT count(*) FROM generate_series(1, note(3)) WHERE false",
+    );
+    assert!(notices.is_empty());
+    assert_eq!(rows, ["0"]);
+    // A routine argument named as a column of the scan reads the column.
+    for sql in [
+        "CREATE FUNCTION shadowed(a int) RETURNS int LANGUAGE sql \
+         AS 'SELECT a FROM t WHERE a = 2'",
+        "CREATE SEQUENCE calls",
+        "CREATE FUNCTION defaulted(v bigint DEFAULT nextval('calls')) RETURNS bigint \
+         IMMUTABLE LANGUAGE sql AS 'SELECT v'",
+    ] {
+        run_ok(&mut e, &mut b, sql);
+    }
+    let (_, rows) = run_ok(&mut e, &mut b, "SELECT shadowed(40)");
+    assert_eq!(rows, ["2"]);
+    // A volatile default runs for each row, not once ahead of the scan.
+    let (_, rows) = run_ok(
+        &mut e,
+        &mut b,
+        "SELECT count(*), currval('calls') FROM t WHERE defaulted() = 2",
+    );
+    assert_eq!(rows, ["1|4"]);
+}
+
+#[test]
+fn set_operation_subqueries_stop_where_their_reader_stops() {
+    let (mut e, mut b) = setup();
+    for (sql, notes, result) in [
+        (
+            "SELECT EXISTS (SELECT 1 UNION ALL SELECT note(2))",
+            &[][..],
+            "t",
+        ),
+        ("SELECT EXISTS (VALUES (1), (note(2)))", &[][..], "t"),
+        (
+            "SELECT EXISTS (SELECT 1, 2 UNION ALL SELECT 3, 4)",
+            &[][..],
+            "t",
+        ),
+        (
+            "SELECT ARRAY(SELECT note(1) UNION ALL SELECT note(2) LIMIT 1)",
+            &["note 1"][..],
+            "{1}",
+        ),
+        (
+            "SELECT a IN (SELECT note(a) UNION ALL SELECT note(a + 1)) FROM one",
+            &["note 1"][..],
+            "t",
+        ),
+        (
+            "SELECT a <> ALL (SELECT note(g) FROM generate_series(a, 3) g) FROM one",
+            &["note 1"][..],
+            "f",
+        ),
+        (
+            "SELECT NULL::int IN (SELECT note(g) FROM generate_series(a, 3) g) FROM one",
+            &["note 1", "note 2", "note 3"][..],
+            "NULL",
+        ),
+    ] {
+        let (notices, rows) = run_ok(&mut e, &mut b, sql);
+        assert_eq!(notices, notes, "{sql}");
+        assert_eq!(rows, [result], "{sql}");
+    }
+    // A scalar subquery stops at its second row.
+    for sql in [
+        "SELECT (SELECT note(1) UNION ALL SELECT note(2) UNION ALL SELECT note(3))",
+        "SELECT a, (SELECT note(g) FROM generate_series(1, 3) g) FROM one",
+    ] {
+        let output = run_with(&mut e, &mut b, sql);
+        assert_eq!(notice_messages(&output), ["note 1", "note 2"], "{sql}");
+        assert_eq!(error_sqlstates(&output), ["21000"], "{sql}");
+    }
+}

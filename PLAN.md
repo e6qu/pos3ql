@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 13 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 14 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -506,20 +506,45 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   the conjuncts that read only the enclosing row; and `1 IN (SELECT
   1::numeric)` no longer fails with `operator does not exist: integer =
   text`.
-- [ ] A conjunct of a correlated subquery that reads only the enclosing
-  query's values (`EXISTS (SELECT 1 FROM w WHERE x = a AND b = 10)`) gates
-  only a stored table's scan with a `Result` and `One-Time Filter`; over a
-  `WITH` query, function or subquery scan it stays in the scan's `Filter`,
-  so `EXPLAIN` differs and the scan's cost, which decides between the
-  per-row and hashed `EXISTS` plans, charges it per row. Execution also runs
-  the scan when the test is false, where PostgreSQL skips it. Needs gating
-  `Result` nodes for those scans and in the executor.
-- [ ] A subquery over a set operation materializes every branch before it is
-  read (`run_set_subquery`), where PostgreSQL's `Append` stops at the first
-  row an `EXISTS` needs: `EXISTS (SELECT 1 FROM w WHERE x = a UNION ALL
-  SELECT 2)` computes every row of a volatile `WITH` query `w`, where
-  PostgreSQL computes rows up to the first match. Needs the retained
-  `UNION ALL` readers of top-level queries in subqueries.
+- [x] A conjunct of a query level over one `FROM` item that reads only the
+  enclosing query's values (`EXISTS (SELECT 1 FROM w WHERE x = a AND b =
+  10)`) gates the scan of a `WITH` query, function or subquery as it gated
+  a stored table's, with a `Result` and `One-Time Filter` that `EXPLAIN`
+  shows and the scan's cost and estimate leave out, so the per-row and
+  hashed `EXISTS` plans are chosen as PostgreSQL chooses them. Execution
+  checks the gate once before the item runs, so a failing gate neither
+  reads a table nor computes a `WITH` query, function or subquery (also at
+  the top level: `SELECT count(*) FROM f() WHERE false` does not call `f`)
+  (`1147`).
+- [x] A subquery over a `UNION ALL` or `VALUES` list without `ORDER BY`
+  reads its branches in turn and stops where PostgreSQL's `Append` or
+  `Values Scan` stops: `EXISTS` at the first row, a scalar subquery at its
+  second, `LIMIT` once its rows came out, so a later branch's notices,
+  sequence values and errors do not happen. A correlated `IN`, `ANY` or
+  `ALL` subquery compares each row before reading the next and stops at
+  the first deciding row, as the per-row subplan does, and a scalar
+  subquery over a scan or grouping stops at its second row. `EXISTS` over a
+  multi-column set operation no longer fails, and `(VALUES ...)` and
+  `(TABLE t)` parse as subqueries in expressions (`1147`).
+- [ ] An uncorrelated `ANY` or `ALL` subquery PostgreSQL cannot hash (`a <
+  ANY (SELECT ...)`) reads its rows through a `Materialize` only as far as
+  each enclosing row's comparison needs, so a volatile select list runs for
+  fewer rows; pos3ql reads them all at the first evaluation. Needs a
+  resumable reader of a subquery's rows kept across enclosing rows.
+- [ ] A FROM subquery is computed whole before its reader starts when it
+  runs inside a subquery, or when its `UNION ALL` branches call routines,
+  and so is a `VALUES` list read as a `WITH` query; PostgreSQL's `Subquery
+  Scan`, `Append` or `Values Scan` reads only as far as the reader needs.
+  `(SELECT x FROM (SELECT note(g) FROM generate_series(1, 3) g) s(x) LIMIT
+  1)` and `SELECT * FROM (SELECT note(1) UNION ALL SELECT note(2)) s LIMIT
+  1` call `note` more often than PostgreSQL. Needs retained readers of FROM
+  subqueries whose rows call routines, and in subqueries.
+- [ ] A gating conjunct that calls a function with an omitted defaulted
+  argument is checked with each row instead of once before the scan, even
+  when the default is not volatile, so a failing gate still runs the scan
+  where PostgreSQL skips it: `EXPLAIN` shows the `One-Time Filter` and the
+  results match, but the scan's side effects happen. Needs the volatility
+  of the bound default expressions at the gate.
 - [x] A recursive `WITH` query, or one with a column list, inside a
   subquery is described with the columns of the query levels around it,
   at any depth, in `LATERAL` items, `EXISTS`, `IN` and `ARRAY` holders, and
@@ -1421,7 +1446,10 @@ server under load and checks recovery.
   procedure, a trigger or a `DO` block, an `INSERT ... SELECT` reading a
   data-modifying `WITH` query directly runs on the engine's driven write as
   at top level, each row written after the query's step that returned it,
-  `RETURNING ... INTO` stopping after its second row (fixture 1017). A
+  `RETURNING ... INTO` stopping after its second row (fixture 1017; such a
+  write no longer fails with `54000`, `query result exceeds the statement
+  arena`, when its `WITH` query's step opens while the body's row holds
+  the statement arena). A
   SQL function whose final statement is `WITH ... INSERT ... RETURNING` is
   accepted (`CREATE FUNCTION` failed with `42P13`), and the statement's row
   count is its main statement's after the queries that run after it; an

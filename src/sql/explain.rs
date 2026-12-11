@@ -1014,8 +1014,12 @@ fn cte_rows(
 /// relation of `scope`, filtered by `condition`: its rows and total cost.
 /// Its columns have no statistics, so an equality keeps one row of each
 /// distinct value, as many as its rows up to `DEFAULT_NUM_DISTINCT`.
+/// `cost_valuesscan` differs only in `per_row`, what reading a row costs
+/// before the filter.
+#[allow(clippy::too_many_arguments)]
 fn cte_scan_costs(
     tuples: f64,
+    per_row: f64,
     scope: &QueryScope<'_>,
     condition: Option<&Expr<'_>>,
     columns: &dyn crate::sql::exec::ColTypeResolver,
@@ -1031,7 +1035,7 @@ fn cte_scan_costs(
     let mut conjuncts = [&Expr::Null; MAX_CONJUNCTS];
     let mut count = 0;
     let mut selectivity = 1.0;
-    let mut per_tuple = 2.0 * CPU_TUPLE_COST;
+    let mut per_tuple = per_row;
     if let Some(condition) = condition
         && query::flatten_and(condition, &mut conjuncts, &mut count)
     {
@@ -8160,6 +8164,15 @@ fn plan_pulled_select<'a>(
     let chosen_scan = chosen_path
         .or(grouped_path)
         .or(grouping_sets.map(|(path, _, _)| path));
+    // A single relation's pseudoconstant conjuncts gate its scan
+    // (`create_gating_plan`): the scan filters by the rest, and they
+    // neither cost it per row nor change its estimate.
+    let (gating_where, scan_where) = match scope.as_ref() {
+        Some(scope) if scope.n == 1 => {
+            split_gating(storage, txid, Some(scope), statement.where_clause, arena)?
+        }
+        _ => (None, statement.where_clause),
+    };
     let mut estimated_rows = 1u64;
     let mut total_cost = 0.01f64;
     let mut object_requests = 0u64;
@@ -8216,7 +8229,7 @@ fn plan_pulled_select<'a>(
                 storage,
                 scope,
                 table,
-                statement.where_clause,
+                scan_where,
                 txid,
                 1,
                 arena,
@@ -9262,37 +9275,36 @@ fn plan_pulled_select<'a>(
                 };
             }
         }
+        // Conjuncts that read only subplans run once gate the one
+        // relation's scan from a `Result` above it, as PostgreSQL's
+        // pseudoconstant quals do; a condition folded to false or NULL
+        // leaves only its `Result`.
+        if let Some(gating) = gating_where.filter(|_| !constant_false) {
+            let filter = one_time_filter(storage, txid, Some(gating), arena)?;
+            if stage_count == stages.len() {
+                return Err(sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "EXPLAIN operator stack exceeds {} nodes",
+                    stages.len()
+                ));
+            }
+            stages.copy_within(0..stage_count, 1);
+            stages[0] = PlanNode {
+                name: StackStr::from_str("Result"),
+                rows: estimated_rows as f64,
+                width,
+                total_cost,
+                passthrough: true,
+                ..PlanNode::EMPTY
+            }
+            .with_qual(QualLabel::OneTimeFilter, filter);
+            stage_count += 1;
+            gated = true;
+        }
         if scope.n == 1
             && let Some((exposed, def)) = relation(0)
         {
-            // Conjuncts that read only subplans run once gate the scan
-            // from a `Result` above it, as PostgreSQL's pseudoconstant
-            // quals do.
-            let (gating, scanned) =
-                split_gating(storage, txid, Some(scope), statement.where_clause, arena)?;
-            // A condition folded to false or NULL leaves only its `Result`.
-            if let Some(gating) = gating.filter(|_| !constant_false) {
-                let filter = one_time_filter(storage, txid, Some(gating), arena)?;
-                if stage_count == stages.len() {
-                    return Err(sql_err!(
-                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                        "EXPLAIN operator stack exceeds {} nodes",
-                        stages.len()
-                    ));
-                }
-                stages.copy_within(0..stage_count, 1);
-                stages[0] = PlanNode {
-                    name: StackStr::from_str("Result"),
-                    rows: estimated_rows as f64,
-                    width,
-                    total_cost,
-                    passthrough: true,
-                    ..PlanNode::EMPTY
-                }
-                .with_qual(QualLabel::OneTimeFilter, filter);
-                stage_count += 1;
-                gated = true;
-            }
+            let scanned = scan_where;
             let security = select_security_quals(storage, scope, txid, arena)?;
             (index_conds[0], filters[0]) = single_relation_quals(
                 storage,
@@ -9401,6 +9413,18 @@ fn plan_pulled_select<'a>(
             && let Some(definition) = scope.defs.get(0)
             && let Some(from) = statement.from.as_ref()
         {
+            // Execution pushes a condition into a `VALUES` list's rows;
+            // PostgreSQL filters its scan by it.
+            let condition = if from.base.subquery.and_then(values_list).is_some()
+                && written
+                    .from
+                    .as_ref()
+                    .is_some_and(|written| written.joins.is_empty())
+            {
+                split_gating(storage, txid, Some(scope), written.where_clause, arena)?.1
+            } else {
+                scan_where
+            };
             filters[0] = derived_relation_filter(
                 storage,
                 txid,
@@ -9413,18 +9437,7 @@ fn plan_pulled_select<'a>(
                     Some(_) => DerivedNames::Qualified,
                     None => DerivedNames::Bare,
                 },
-                // Execution pushes a condition into a `VALUES` list's rows;
-                // PostgreSQL filters its scan by it.
-                if from.base.subquery.and_then(values_list).is_some()
-                    && written
-                        .from
-                        .as_ref()
-                        .is_some_and(|written| written.joins.is_empty())
-                {
-                    written.where_clause
-                } else {
-                    statement.where_clause
-                },
+                condition,
                 false,
                 arena,
             )?;
@@ -9440,18 +9453,7 @@ fn plan_pulled_select<'a>(
                     Some(_) => DerivedNames::Qualified,
                     None => DerivedNames::Bare,
                 },
-                // Execution pushes a condition into a `VALUES` list's rows;
-                // PostgreSQL filters its scan by it.
-                if from.base.subquery.and_then(values_list).is_some()
-                    && written
-                        .from
-                        .as_ref()
-                        .is_some_and(|written| written.joins.is_empty())
-                {
-                    written.where_clause
-                } else {
-                    statement.where_clause
-                },
+                condition,
                 true,
                 arena,
             )?;
@@ -9821,7 +9823,7 @@ fn plan_pulled_select<'a>(
                     scope,
                     table,
                     source,
-                    statement.where_clause.filter(|_| n == 1),
+                    scan_where.filter(|_| n == 1),
                     arena,
                 )?;
                 scan.startup_cost = estimate.startup;
@@ -9852,8 +9854,9 @@ fn plan_pulled_select<'a>(
                 {
                     let (rows, total) = cte_scan_costs(
                         tuples,
+                        2.0 * CPU_TUPLE_COST,
                         scope,
-                        statement.where_clause,
+                        scan_where,
                         columns,
                         storage,
                         txid,
@@ -9963,6 +9966,20 @@ fn plan_pulled_select<'a>(
                     }
                 }
             }
+            // A gating `Result` takes its scan's figures
+            // (`create_gating_plan`'s `copy_plan_costsize`).
+            if gated
+                && n == 1
+                && let Some(gate) = plan.nodes[..plan.count]
+                    .iter_mut()
+                    .rev()
+                    .find(|node| node.passthrough && node.name.as_str() == "Result")
+            {
+                gate.startup_cost = scan.startup_cost;
+                gate.total_cost = scan.total_cost;
+                gate.rows = scan.rows;
+                gate.width = scan.width;
+            }
             match expansions.get(table).copied().flatten() {
                 Some(expansion) => push_members(
                     &mut plan,
@@ -10024,12 +10041,39 @@ fn plan_pulled_select<'a>(
                     && node.alias.as_str() == scope.names[table]
                 {
                     let values = values_scan(&plan, tree, node.depth);
+                    // The one relation's scan costs as `cost_valuesscan`.
+                    let (rows, total_cost) = if scope.n == 1 {
+                        let (rows, total) = cte_scan_costs(
+                            values.rows,
+                            CPU_OPERATOR_COST + CPU_TUPLE_COST,
+                            scope,
+                            scan_where,
+                            columns,
+                            storage,
+                            txid,
+                            arena,
+                        );
+                        (rows, total)
+                    } else {
+                        (values.rows, node.total_cost)
+                    };
                     plan.nodes[at] = PlanNode {
                         name: values.name,
                         alias: values.alias,
-                        rows: values.rows,
+                        rows,
+                        total_cost,
                         ..node
                     };
+                    if gated
+                        && scope.n == 1
+                        && let Some(gate) = plan.nodes[..at]
+                            .iter_mut()
+                            .rev()
+                            .find(|node| node.passthrough && node.name.as_str() == "Result")
+                    {
+                        gate.rows = rows;
+                        gate.total_cost = total_cost;
+                    }
                 }
             }
         }

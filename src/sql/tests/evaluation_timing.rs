@@ -154,3 +154,34 @@ fn with_queries_an_insert_reads_twice_run_between_written_rows() {
         );
     });
 }
+
+/// A PL/pgSQL body's `INSERT` reading a data-modifying `WITH` query writes
+/// each row after the query's step that returned it, as at top level: the
+/// step opens while the body's row holds the statement arena.
+#[test]
+fn routine_writes_drive_their_with_query_steps() {
+    with_engine("routine-driven-writes", |engine, budget| {
+        for sql in [
+            "CREATE TABLE s (k int)",
+            "INSERT INTO s VALUES (1), (2), (3)",
+            "CREATE TABLE t (n int)",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql VOLATILE AS \
+             $$ SELECT count(*)::int FROM t $$",
+            "CREATE FUNCTION body() RETURNS void LANGUAGE plpgsql AS $$BEGIN \
+             WITH w AS (INSERT INTO t SELECT f() FROM s RETURNING n) \
+             INSERT INTO t SELECT n + 10 FROM w; END$$",
+        ] {
+            run_with(engine, budget, sql);
+        }
+        let output = run_with(engine, budget, "SELECT body()");
+        assert!(
+            error_sqlstates(&output).is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        assert_eq!(
+            data_rows(&run_with(engine, budget, "SELECT n FROM t ORDER BY n")),
+            ["0", "2", "4", "10", "12", "14"]
+        );
+    });
+}

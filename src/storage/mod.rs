@@ -12337,6 +12337,14 @@ impl RoutineDef {
             .map_or(self.attributes, |pending| pending.definition.attributes)
     }
 
+    /// The number of declared inputs as `txid` sees the routine.
+    fn input_count_for(&self, txid: u32) -> usize {
+        self.pending_definition_for(txid)
+            .map_or(self.argument_count, |pending| {
+                pending.definition.argument_count
+            })
+    }
+
     fn accepts_input_arity_for(&self, arity: usize, txid: u32) -> bool {
         let (argument_count, parameters) = self.pending_definition_for(txid).map_or(
             (
@@ -52483,13 +52491,46 @@ impl Storage {
         txid: u32,
         accepts: fn(RoutineKind, RoutineAttributes) -> bool,
     ) -> bool {
+        self.has_routine_candidate_where(name, txid, |routine| {
+            accepts(routine.kind_for(txid), routine.attributes_for(txid))
+                && routine.accepts_input_arity_for(arity, txid)
+        })
+    }
+
+    /// Whether a visible function that `name` with `arity` arguments could
+    /// call fills in an omitted input from its default.
+    pub(crate) fn has_defaulted_function_routine_candidate(
+        &self,
+        name: &str,
+        arity: usize,
+        txid: u32,
+    ) -> bool {
+        self.has_routine_candidate_where(name, txid, |routine| {
+            matches!(
+                routine.kind_for(txid),
+                RoutineKind::Function { .. }
+                    | RoutineKind::SetFunction { .. }
+                    | RoutineKind::RecordFunction { .. }
+                    | RoutineKind::TableFunction
+            ) && routine.accepts_input_arity_for(arity, txid)
+                && arity < routine.input_count_for(txid)
+        })
+    }
+
+    /// Whether a visible routine named `name`, schema-qualified or found on
+    /// the search path, satisfies `accepts`.
+    fn has_routine_candidate_where(
+        &self,
+        name: &str,
+        txid: u32,
+        accepts: impl Fn(&RoutineDef) -> bool,
+    ) -> bool {
         let matches = |schema: &str, routine_name: &str| {
             let catalog = self.routines.lock().expect("routine catalog lock poisoned");
             catalog.iter().any(|routine| {
                 routine.database == current_database()
                     && routine.visible_to(txid)
-                    && accepts(routine.kind_for(txid), routine.attributes_for(txid))
-                    && routine.accepts_input_arity_for(arity, txid)
+                    && accepts(routine)
                     && routine.schema_for(txid).as_str() == schema
                     && routine.name_for(txid).as_str() == routine_name
             })

@@ -9378,7 +9378,7 @@ impl<'a> Parser<'a> {
             } else if self.peeked == Tok::Op("(") {
                 let open_at = self.peek_at;
                 self.advance()?;
-                if matches!(self.peeked, Tok::Ident("select") | Tok::Ident("with")) {
+                if self.subquery_follows()? {
                     let select = self.query_select()?;
                     self.expect_op(")")?;
                     let select = self

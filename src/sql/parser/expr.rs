@@ -447,7 +447,7 @@ impl<'a> Parser<'a> {
                 };
                 if self.eat_ident("in")? {
                     self.expect_op("(")?;
-                    if matches!(self.peeked, Tok::Ident("select") | Tok::Ident("with")) {
+                    if self.subquery_follows()? {
                         let select = self.query_select()?;
                         self.expect_op(")")?;
                         let boxed = self
@@ -956,7 +956,7 @@ impl<'a> Parser<'a> {
             Tok::Op("(") => {
                 let source_position_at = self.peek_at;
                 self.advance()?;
-                if matches!(self.peeked, Tok::Ident("select") | Tok::Ident("with")) {
+                if self.subquery_follows()? {
                     let select = self.query_select()?;
                     self.expect_op(")")?;
                     let boxed = self
@@ -3097,6 +3097,17 @@ impl<'a> Parser<'a> {
     /// Whether `op ANY (` opens a subquery rather than an array expression:
     /// a query, possibly wrapped in parentheses that close together right
     /// before ANY's own, as PostgreSQL's `select_with_parens` reads it.
+    /// Whether a query opens at the peeked token, inside parentheses that
+    /// would otherwise hold an expression: `SELECT`, `WITH`, `TABLE`, or
+    /// `VALUES` before its first row (a column may be named `values`).
+    pub(super) fn subquery_follows(&self) -> Result<bool, ParseError> {
+        Ok(match self.peeked {
+            Tok::Ident("select" | "with" | "table") => true,
+            Tok::Ident("values") => self.lookahead(1)? == Tok::Op("("),
+            _ => false,
+        })
+    }
+
     fn quantified_subquery_follows(&mut self) -> Result<bool, ParseError> {
         let starts_query =
             |token: Tok<'_>| matches!(token, Tok::Ident("select" | "with" | "values"));

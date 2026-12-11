@@ -37,13 +37,9 @@ TABLE_ROWS = 5000
 # Results must exceed what loopback socket buffers can absorb (Linux grows a
 # send buffer to 4 MiB), so the server really holds output for a stalled client.
 ALL_PROTOCOLS = ("simple", "extended", "paged")
-# Where each result streams: in both storage modes, only in local mode, or
-# nowhere (it spools).
+# Where each result streams. An empty tuple means the result spools.
 BOTH = ("local", "object-store")
-LOCAL = ("local",)
 NOWHERE = ()
-# Paged only in local storage mode; see the sorted query below.
-LOCAL_PAGED = ("simple", "extended", "local-paged")
 COPY_TABLE = "COPY result_stream_rows TO STDOUT"
 QUERIES = (
     (f"SELECT g, repeat('x', 200) FROM generate_series(1, {ROWS}) g", ROWS, ALL_PROTOCOLS, BOTH),
@@ -71,23 +67,21 @@ QUERIES = (
         ALL_PROTOCOLS,
         BOTH,
     ),
-    # Local-mode sorts and hash joins resume row by row after their build;
-    # rows must still arrive as 1..n, so the sort key reverses a descending
-    # expression. Object-store mode sorts in external runs: that result
-    # spools, and a paged portal would buffer more than portal_result_bytes.
+    # Sorts resume row by row after their build, including paged portals
+    # reading a merged run in object-store mode. The sort key orders ids 1..n.
     (
         "SELECT id, payload FROM result_stream_rows ORDER BY -id DESC",
         TABLE_ROWS,
-        LOCAL_PAGED,
-        LOCAL,
+        ALL_PROTOCOLS,
+        BOTH,
     ),
     # A sorted stream keeps its uncorrelated subqueries too.
     (
         "SELECT id, payload FROM result_stream_rows "
         "WHERE id > (SELECT min(g) - 1 FROM generate_series(1, 3) g) ORDER BY -id DESC",
         TABLE_ROWS,
-        LOCAL_PAGED,
-        LOCAL,
+        ALL_PROTOCOLS,
+        BOTH,
     ),
     # Two tables' read positions exceed the starter result_stream_bytes, so
     # this hash join spools; a paged portal would buffer more than
@@ -134,12 +128,12 @@ QUERIES = (
         ALL_PROTOCOLS,
         BOTH,
     ),
-    # DISTINCT ON keeps each first row of a local-mode sort.
+    # DISTINCT ON keeps each first row of the sort in both storage modes.
     (
         "SELECT DISTINCT ON (-id) id, payload FROM result_stream_rows ORDER BY -id DESC",
         TABLE_ROWS,
-        LOCAL_PAGED,
-        LOCAL,
+        ALL_PROTOCOLS,
+        BOTH,
     ),
     # UNION ALL appends its queries' streams, in both storage modes.
     (
@@ -340,15 +334,6 @@ def interleaved_portals(host, port, user, database):
     return shape
 
 
-def protocols_for(protocols, mode):
-    for protocol in protocols:
-        if protocol == "local-paged":
-            if mode == "local":
-                yield "paged"
-        else:
-            yield protocol
-
-
 def stream_counters(operations):
     """pos3ql's (streamed, spooled) result counters, or None without --operations."""
     if operations is None:
@@ -371,7 +356,7 @@ def probe(host, port, user, database, mode, operations=None):
     for query, rows, protocol, streams_in in [
         (query, rows, protocol, streams_in)
         for query, rows, protocols, streams_in in QUERIES
-        for protocol in protocols_for(protocols, mode)
+        for protocol in protocols
     ]:
         before = stream_counters(operations)
         sock = stalled_client(host, port, user, database)

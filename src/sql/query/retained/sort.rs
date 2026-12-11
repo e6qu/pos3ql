@@ -85,7 +85,9 @@ struct Spill {
     sequences: usize,
     /// The id the next sequence's segments carry.
     next_sequence: u32,
-    merge: Option<Merge>,
+    /// One active merge. Lease its cursors after releasing the input row
+    /// buffers so they take no space in plans that never spill a sort.
+    merge: Option<MutableSlice<Merge>>,
 }
 
 #[derive(Clone, Copy)]
@@ -648,6 +650,7 @@ impl<'a> SortState<'a> {
         let missing = || sql_err!(sqlstate::INTERNAL_ERROR, "retained sort has no current row");
         let index = self.current.ok_or_else(missing)?;
         if let Some(merge) = self.spill.as_ref().and_then(|spill| spill.merge.as_ref()) {
+            let merge = &merge[0];
             let length = merge.row.ok_or_else(missing)?;
             return Ok(&self.bytes.as_slice()[..length]);
         }
@@ -789,6 +792,7 @@ impl<'a> SortState<'a> {
             if spill.merge.is_none() {
                 let returns = spill.sequences <= MERGE_FAN_IN;
                 let count = spill.sequences.min(MERGE_FAN_IN);
+                let mut state = storage.plan_build().lease(1).map_err(sort_full)?;
                 let mut merge = Merge {
                     returns,
                     count,
@@ -798,9 +802,6 @@ impl<'a> SortState<'a> {
                     returned: None,
                     row: None,
                 };
-                if !returns {
-                    spill.next_sequence += 1;
-                }
                 start_inputs(spill.segments.as_slice(), &mut merge.inputs[..count]);
                 for buffer in &mut merge.buffers[..count] {
                     let mut leased = storage
@@ -812,9 +813,11 @@ impl<'a> SortState<'a> {
                     }
                     *buffer = Some(leased);
                 }
-                spill.merge = Some(merge);
+                state.push_reserved(merge).map_err(sort_full)?;
+                spill.next_sequence += u32::from(!returns);
+                spill.merge = Some(state);
             }
-            if spill.merge.as_ref().is_some_and(|merge| merge.returns) {
+            if spill.merge.as_ref().is_some_and(|merge| merge[0].returns) {
                 return Ok(());
             }
             self.write_merge(storage, txid)?;
@@ -826,7 +829,7 @@ impl<'a> SortState<'a> {
     fn write_merge(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
         let keys = self.keys;
         let spill = self.spill.as_mut().expect("spill state");
-        let merge = spill.merge.as_mut().expect("merge state");
+        let merge = &mut spill.merge.as_mut().expect("merge state")[0];
         let mut sorter = storage.external_sorter()?;
         let mut reader = storage.external_run_reader()?;
         let written = storage
@@ -1025,7 +1028,7 @@ impl<'a> SortState<'a> {
         loop {
             let keys = self.keys;
             let spill = self.spill.as_mut().expect("spill state");
-            let merge = spill.merge.as_mut().expect("merge state");
+            let merge = &mut spill.merge.as_mut().expect("merge state")[0];
             if let Some(returned) = merge.returned.take() {
                 merge.inputs[returned].state = InputState::Needs;
             }
@@ -1085,10 +1088,11 @@ impl<'a> SortState<'a> {
     }
 
     fn merge_mut(&mut self) -> &mut Merge {
-        self.spill
+        &mut self
+            .spill
             .as_mut()
             .and_then(|spill| spill.merge.as_mut())
-            .expect("merge state")
+            .expect("merge state")[0]
     }
 
     /// Whether sorted row `index` repeats its predecessor's `DISTINCT ON`
@@ -1232,6 +1236,7 @@ impl<'a> SortState<'a> {
         if let Some(spill) = &mut self.spill
             && let Some(merge) = &mut spill.merge
         {
+            let merge = &mut merge[0];
             start_inputs(spill.segments.as_slice(), &mut merge.inputs[..merge.count]);
             merge.returned = None;
             merge.row = None;

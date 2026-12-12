@@ -6023,9 +6023,7 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
                     )
             });
         let material = crate::sql::guc::planner_methods().material;
-        if direct_function_scan(select, storage, txid, arena)
-            || ((values || table_scan) && !material)
-        {
+        if direct_function_scan(select, storage, txid) || ((values || table_scan) && !material) {
             let result = eval_subquery_nodes(
                 &[expression],
                 storage,
@@ -6099,23 +6097,12 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
 }
 
 /// A Function Scan with no operator above it that changes its rescan.
-fn direct_function_scan(select: &Select<'_>, storage: &Storage, txid: u32, arena: &Arena) -> bool {
+fn direct_function_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
     select
         .from
         .is_some_and(|from| from.joins.is_empty() && from.base.is_function_source())
-        && select.set_body.is_none()
-        && select.with.is_empty()
-        && select.order_by.is_empty()
-        && select.limit.is_none()
-        && select.offset.is_none()
+        && super::source_is_simple_subquery(select, storage, txid)
         && select.where_clause.is_none()
-        && select.locking.is_empty()
-        && !select.groups_rows()
-        && !select.distinct
-        && select.distinct_on.is_empty()
-        && select.windows.is_empty()
-        && !select_aggregates(select, storage, txid, arena)
-        && !super::srf::has_project_set(select.items, storage, txid)
         && super::cte::select_reads_repeatably(
             &Select {
                 items: &[],
@@ -6124,12 +6111,6 @@ fn direct_function_scan(select: &Select<'_>, storage: &Storage, txid: u32, arena
             storage,
             txid,
         )
-        && select.items.iter().all(|item| match item {
-            SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
-                !super::expr_has_window(expression)
-            }
-            _ => true,
-        })
 }
 
 /// Reads the cached prefix first and fills it only as far as the comparison

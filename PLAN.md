@@ -156,12 +156,12 @@ needs.
 runner with Docker; it readies the harness so step 2 is a rerun, not a
 debugging session.
 
-1. [ ] `tools/run-performance.sh full` and
+1. [x] `tools/run-performance.sh full` and
    `tools/run-performance-matrix.sh full` complete on the current revision
-   with MinIO and SeaweedFS; fix at the root whatever fails. The last retained
-   matrix is revision `90861f1b` (2026-09-23). The runner rehearsal reserves
-   4 MiB for manifest serialization and the matching object response, so
-   checkpoint setup can retain the analyzed distribution data. Replica setup
+   with the fixture, MinIO and SeaweedFS. The [2026-12-12 runner rehearsal](https://github.com/e6qu/pos3ql/actions/runs/49029891648)
+   completed the 1,000-row matrix at `138f63995`, using both PostgreSQL
+   controls. The rehearsal reserves 4 MiB for the manifest and matching
+   object response so checkpoint setup can retain statistics. Replica setup
    installs the benchmark schema before creating its replication slot in a
    standalone statement, with fixed row and journal buffers sized for the
    initial copy transaction. Subscription apply reuses its statement arena
@@ -533,7 +533,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   an eligible retained table scan reads only as far as each comparison
   needs, resuming after the stored prefix. With `enable_material` off it
   rescans the input. A direct function scan reruns its projection per
-  comparison and stops when the result is known (`1155`).
+  comparison and stops when the result is known. An empty scan returns
+  the quantifier's result without evaluating the operand (`1155`).
 - [ ] Other uncorrelated `ANY` and `ALL` subplans that need a
   `Materialize` still read whole at the first evaluation. Extend the kept
   row reader to the remaining shapes.

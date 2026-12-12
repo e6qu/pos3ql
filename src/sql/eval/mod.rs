@@ -9190,14 +9190,20 @@ fn eval_subquery_list<'a>(
                     |error| crate::sql::error_position::operator_at_node(error, expression),
                 )?;
             }
-            let value = materialize_named_composite(
-                single_column_row_constructor(
-                    operand,
-                    eval_full(operand, arena, params, row, hooks)?,
-                ),
-                hooks,
-                arena,
-            )?;
+            let value = if list.values.is_empty() && list.probe.is_none() {
+                // An empty scan has no row on which to run the test expression.
+                // Resolve its comparison from the declared operand type.
+                quantified_operand_witness(operand, arena, row, hooks)?
+            } else {
+                materialize_named_composite(
+                    single_column_row_constructor(
+                        operand,
+                        eval_full(operand, arena, params, row, hooks)?,
+                    ),
+                    hooks,
+                    arena,
+                )?
+            };
             // A comparison converts an unknown operand to the column's type;
             // a pattern operator resolves on the types as they are.
             let value = if matches!(
@@ -9285,6 +9291,36 @@ fn eval_subquery_list<'a>(
             })
         }
         _ => unreachable!("only IN, ANY and ALL subqueries have a list"),
+    }
+}
+
+fn quantified_operand_witness<'a>(
+    operand: &Expr<'a>,
+    arena: &'a Arena,
+    row: &impl ColumnLookup<'a>,
+    hooks: &EvalHooks<'_, 'a>,
+) -> Result<Datum<'a>, SqlError> {
+    let field = |expression: &Expr<'a>| {
+        Ok::<_, SqlError>(super::types::RecordField {
+            name: "",
+            type_oid: expression_type_identity(expression, row, hooks)?.record_field_oid(),
+            type_mod: expression_type_mod(expression, row),
+            value: match expression {
+                Expr::Str(text) => Datum::Text(text),
+                _ => Datum::Null,
+            },
+        })
+    };
+    match row_constructor_fields(operand) {
+        Some([single]) => typed_field_value(&field(single)?, hooks.catalog, arena),
+        Some(columns) => {
+            let mut fields = crate::mem::arena::ArenaList::new(arena);
+            for column in columns {
+                fields.push(field(column)?).map_err(|_| arena_full())?;
+            }
+            Ok(Datum::Record(fields.as_slice()))
+        }
+        None => typed_field_value(&field(operand)?, hooks.catalog, arena),
     }
 }
 

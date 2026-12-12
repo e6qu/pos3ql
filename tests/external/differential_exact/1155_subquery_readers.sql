@@ -39,3 +39,9 @@ SET enable_material = off;
 SELECT a, a < ANY (VALUES (note_value(1)), (note_value(2)), (fail_value(3)))
 FROM (VALUES (0), (1), (0)) o(a);
 RESET enable_material;
+
+-- Empty scans never evaluate the compared expression.
+SELECT fail_value(1) < ANY (SELECT n FROM quantified_input WHERE n > 8);
+SELECT fail_value(1) >= ALL (SELECT n FROM generate_series(1, 0) n);
+SELECT fail_value(1) < ANY (VALUES (1), (2) LIMIT 0);
+SELECT ROW(0, 0) < ANY (VALUES (note_value(1), NULL::int), (fail_value(3), 0));

@@ -2822,6 +2822,170 @@ pub(super) fn stream_set_body<'a>(
     })
 }
 
+/// An unordered `VALUES` body, with its rows indexed in source order so a
+/// reader can resume without evaluating any earlier row again.
+#[derive(Clone, Copy)]
+pub(super) struct ValuesRows<'a> {
+    rows: &'a [&'a SetTree<'a>],
+    target: &'a [ColType],
+    limit: Option<&'a Expr<'a>>,
+    offset: Option<&'a Expr<'a>>,
+}
+
+impl<'a> ValuesRows<'a> {
+    pub(super) fn open(
+        query: &'a SetTree<'a>,
+        storage: &Storage,
+        txid: u32,
+        arena: &'a Arena,
+        outer: Option<&dyn ColumnLookup<'a>>,
+    ) -> Result<Option<Self>, SqlError> {
+        let SetTree::Select(select) = query else {
+            return Ok(None);
+        };
+        let Some(mut tree) = select.set_body.filter(|_| {
+            select.order_by.is_empty() && select.with.is_empty() && select.locking.is_empty()
+        }) else {
+            return Ok(None);
+        };
+        while let SetTree::Select(select) = tree {
+            let Some(body) = streamed_body(select) else {
+                return Ok(None);
+            };
+            tree = body;
+        }
+        let Some((mut left, _)) = values_link(tree) else {
+            return Ok(None);
+        };
+        let mut count = 2;
+        while let Some((previous, _)) = values_link(left) {
+            count += 1;
+            left = previous;
+        }
+        let mark = arena.mark();
+        let target =
+            set_body_columns(storage, txid, tree, arena, outer).and_then(|(columns, _)| {
+                arena
+                    .alloc_persistent_slice_with(columns.len(), |index| columns[index])
+                    .map_err(|_| arena_full())
+            });
+        // SAFETY: the target types were copied into the persistent tail.
+        unsafe { arena.rewind_to(mark) };
+        let target = target?;
+        // The parser adds each VALUES row to the right of the previous
+        // rows. Follow the left spine, then put the rows in reading order.
+        let rows = arena
+            .alloc_persistent_slice_with(count, |_| {
+                if let Some((left, right)) = values_link(tree) {
+                    tree = left;
+                    right
+                } else {
+                    tree
+                }
+            })
+            .map_err(|_| arena_full())?;
+        rows.reverse();
+        Ok(Some(Self {
+            rows,
+            target,
+            limit: select.limit,
+            offset: select.offset,
+        }))
+    }
+
+    pub(super) fn window(
+        self,
+        arena: &'a Arena,
+        read: super::DeferredCteRead<'_, 'a>,
+        outer: Option<&dyn ColumnLookup<'a>>,
+    ) -> Result<(usize, usize), SqlError> {
+        let (offset, limit) = set_query_bounds(
+            read.storage,
+            read.txid,
+            (self.limit, self.offset),
+            arena,
+            read.params,
+            read.sequences,
+            outer,
+        )?;
+        if limit == 0 {
+            return Ok((0, 0));
+        }
+        let len = self.rows.len() as u64;
+        Ok((
+            offset.min(len) as usize,
+            offset.saturating_add(limit).min(len) as usize,
+        ))
+    }
+
+    pub(super) fn row(
+        self,
+        index: usize,
+        keep: bool,
+        arena: &'a Arena,
+        read: super::DeferredCteRead<'_, 'a>,
+        outer: Option<&dyn ColumnLookup<'a>>,
+    ) -> Result<Option<&'a [u8]>, SqlError> {
+        let scope = SetStream {
+            storage: read.storage,
+            txid: read.txid,
+            arena,
+            params: read.params,
+            sequences: read.sequences,
+            outer,
+            target: self.target,
+            collations: &[],
+            recycle: false,
+        };
+        let _values = instrument::enter(instrument::Segment::Branch(u16::MAX));
+        let mut row = None;
+        stream_set_tree(self.rows[index], &scope, &mut (0, 0), &mut |values| {
+            if keep {
+                row = Some(exec::encode_projected_persistent_pub(values, arena)?);
+            }
+            Ok(())
+        })?;
+        Ok(row)
+    }
+}
+
+fn values_link<'a>(tree: &'a SetTree<'a>) -> Option<(&'a SetTree<'a>, &'a SetTree<'a>)> {
+    match tree {
+        SetTree::Op {
+            syntax: crate::sql::ast::SetOperationSyntax::Values,
+            operator: SetOp::Union,
+            all: true,
+            left,
+            right,
+        } => Some((left, right)),
+        _ => None,
+    }
+}
+
+fn set_query_bounds<'a>(
+    storage: &Storage,
+    txid: u32,
+    bounds: (Option<&'a Expr<'a>>, Option<&'a Expr<'a>>),
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    sequences: Option<&dyn SequenceAccess>,
+    outer: Option<&dyn ColumnLookup<'a>>,
+) -> Result<(u64, u64), SqlError> {
+    let bound_catalog = super::storage_catalog(storage, arena, txid);
+    let bound_queries = super::ProceduralSubqueries { storage, txid };
+    let bound_hooks = crate::sql::eval::EvalHooks {
+        catalog: Some(&bound_catalog),
+        subquery_executor: Some(&bound_queries),
+        sequences,
+        ..crate::sql::eval::NO_HOOKS
+    };
+    let (limit, offset) = bounds;
+    Ok((
+        exec::eval_offset_pub(offset, arena, params, &bound_hooks, outer)?,
+        exec::eval_limit_pub(limit, arena, params, &bound_hooks, outer)?,
+    ))
+}
+
 /// Runs a set-operation query without `ORDER BY` as PostgreSQL's `Append`
 /// and `Limit` read it: branch after branch, skipping `OFFSET` rows and
 /// stopping once `LIMIT` rows came out (`LIMIT 0` reads none), or when
@@ -2846,17 +3010,7 @@ pub(super) fn stream_set_query<'a>(
     recycle: bool,
     emit: &mut super::RowEmitter<'_>,
 ) -> Result<(), SqlError> {
-    let bound_catalog = super::storage_catalog(storage, arena, txid);
-    let bound_queries = super::ProceduralSubqueries { storage, txid };
-    let bound_hooks = crate::sql::eval::EvalHooks {
-        catalog: Some(&bound_catalog),
-        subquery_executor: Some(&bound_queries),
-        sequences,
-        ..crate::sql::eval::NO_HOOKS
-    };
-    let (limit, offset) = bounds;
-    let offset = exec::eval_offset_pub(offset, arena, params, &bound_hooks, outer)?;
-    let limit = exec::eval_limit_pub(limit, arena, params, &bound_hooks, outer)?;
+    let (offset, limit) = set_query_bounds(storage, txid, bounds, arena, params, sequences, outer)?;
     let stages = instrument::Stages::current();
     let _stages = stages.start();
     let below_limit = stages.below_limit();

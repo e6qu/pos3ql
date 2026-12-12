@@ -28,6 +28,7 @@ SELECT n FROM outer_values WHERE gate() LIMIT 0;
 SELECT count(*) FROM generate_series(1, note_value(3)) WHERE gate() LIMIT 0;
 SELECT n FROM outer_values WHERE gate(actual => 1) LIMIT note_value(1);
 EXPLAIN (COSTS OFF) SELECT n FROM outer_values WHERE gate();
+EXPLAIN (COSTS OFF) SELECT n FROM outer_values WHERE gate(expected => 0);
 
 CREATE SEQUENCE gate_calls;
 CREATE FUNCTION defaulted(actual bigint DEFAULT nextval('gate_calls'), expected bigint DEFAULT 2)

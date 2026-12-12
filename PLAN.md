@@ -543,7 +543,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   its omitted arguments, including defaults that call other functions with
   defaults. A stable filter runs once before the scan, including in a
   correlated subquery and with named arguments. A volatile omitted default
-  runs per row, and `EXPLAIN` shows it as a scan filter. `LIMIT 0` starts
+  runs per row. `EXPLAIN` prints the planned arguments in the one-time or
+  per-row filter, including named and defaulted inputs. `LIMIT 0` starts
   neither the one-time filter nor its scan (1153).
 - [x] A recursive `WITH` query, or one with a column list, inside a
   subquery is described with the columns of the query levels around it,

@@ -602,6 +602,7 @@ struct Output<'a> {
     arena: &'a Arena,
     text: ArenaString<'a>,
     supported: bool,
+    default_routines: &'a [usize],
     /// `indentLevel` of PostgreSQL's indented query layout.
     indent: i32,
     /// The target-list wrap column; negative never wraps.
@@ -617,11 +618,24 @@ impl<'a> Output<'a> {
             arena,
             text: ArenaString::new(arena),
             supported: true,
+            default_routines: &[],
             indent: 0,
             wrap: 0,
             layout: false,
         }
     }
+}
+
+struct StoredCall<'a> {
+    slot: usize,
+    name: crate::util::StackStr<260>,
+    inputs: &'a [StoredCallInput<'a>],
+}
+
+struct StoredCallInput<'a> {
+    expression: &'a Expr<'a>,
+    type_oid: i32,
+    defaulted: bool,
 }
 
 impl Output<'_> {
@@ -977,7 +991,8 @@ impl Context<'_> {
         }
     }
 
-    /// A user-defined function selected for a positional call.
+    /// The stored function selected for this call. A planned call prints
+    /// its named and defaulted inputs in parameter order.
     fn selected_routine(
         &self,
         expression: &Expr<'_>,
@@ -996,33 +1011,144 @@ impl Context<'_> {
             return Ok(None);
         };
         if args.len() > crate::storage::MAX_ROUTINE_ARGUMENTS
-            || argument_names.iter().any(Option::is_some)
+            || (!self.folded && argument_names.iter().any(Option::is_some))
         {
             return Ok(None);
         }
         // A bound call keeps the routine its stored body selected at CREATE.
-        if let Some(slot) =
+        let slot = if let Some(slot) =
             bound_oid.and_then(|oid| self.storage.routine_slot_by_oid(oid, self.txid))
         {
-            let routine = self.storage.routine_for(slot, self.txid);
-            return Ok((routine.argument_count == args.len()).then_some((slot, routine)));
+            slot
+        } else {
+            let mut argument_oids = [oid::UNKNOWN; crate::storage::MAX_ROUTINE_ARGUMENTS];
+            for (target, argument) in argument_oids.iter_mut().zip(*args) {
+                *target = self.type_of(argument)?.unwrap_or(oid::UNKNOWN);
+            }
+            let crate::storage::RoutineCallSelection::Stored(slot) =
+                self.storage.select_routine_call(
+                    name,
+                    argument_names,
+                    &argument_oids[..args.len()],
+                    false,
+                    self.txid,
+                    crate::storage::RoutineCallKind::Function,
+                )
+            else {
+                return Ok(None);
+            };
+            slot
+        };
+        let routine = self.storage.routine_for(slot, self.txid);
+        Ok((routine.argument_count == args.len()
+            || (self.folded && args.len() < routine.argument_count))
+            .then_some((slot, routine)))
+    }
+
+    fn stored_call<'e>(
+        &self,
+        expression: &'e Expr<'e>,
+        arena: &'e Arena,
+    ) -> Result<Option<StoredCall<'e>>, SqlError> {
+        let Expr::Call {
+            args,
+            argument_names,
+            ..
+        } = expression
+        else {
+            return Ok(None);
+        };
+        let Some((slot, routine)) = self.selected_routine(expression)? else {
+            return Ok(None);
+        };
+        let Some((_, mapping)) =
+            self.storage
+                .routine_call_mapping(slot, argument_names, args.len(), false, self.txid)
+        else {
+            return Ok(None);
+        };
+        let count = routine.argument_count;
+        let mut supplied = [None; crate::storage::MAX_ROUTINE_ARGUMENTS];
+        for (&argument, input) in args.iter().zip(mapping) {
+            let Some(input) = supplied[..count].get_mut(usize::from(input)) else {
+                return Ok(None);
+            };
+            if input.replace(argument).is_some() {
+                return Ok(None);
+            }
         }
-        let mut argument_oids = [oid::UNKNOWN; crate::storage::MAX_ROUTINE_ARGUMENTS];
-        for (target, argument) in argument_oids.iter_mut().zip(*args) {
-            *target = self.type_of(argument)?.unwrap_or(oid::UNKNOWN);
+        let dependencies = (count > args.len())
+            .then(|| {
+                self.storage
+                    .snapshot_routine_dependencies_for(slot, self.txid, arena)
+            })
+            .transpose()?;
+        let inputs = arena
+            .alloc_slice_with(count, |_| StoredCallInput {
+                expression: &Expr::Null,
+                type_oid: oid::UNKNOWN,
+                defaulted: false,
+            })
+            .map_err(|_| arena_full())?;
+        let parameters = routine
+            .parameters()
+            .iter()
+            .enumerate()
+            .filter(|(_, parameter)| parameter.mode.is_input());
+        let mut parameter_oids = [oid::UNKNOWN; crate::storage::MAX_ROUTINE_ARGUMENTS];
+        for (index, ((parameter_index, parameter), input)) in
+            parameters.zip(inputs.iter_mut()).enumerate()
+        {
+            let argument = routine.arguments[index];
+            let Some(type_oid) =
+                self.storage
+                    .routine_type_oid(argument.ctype, argument.user_type, self.txid)
+            else {
+                return Ok(None);
+            };
+            parameter_oids[index] = type_oid;
+            let defaulted = supplied[index].is_none();
+            let expression = if let Some(expression) = supplied[index] {
+                expression
+            } else {
+                let Some(source) = parameter.mode.default_sql() else {
+                    return Ok(None);
+                };
+                crate::sql::query::bind_routine_parameter_default(
+                    source,
+                    parameter_index,
+                    self.storage,
+                    self.txid,
+                    dependencies
+                        .as_ref()
+                        .expect("omitted inputs have saved dependencies")
+                        .view(),
+                    arena,
+                )?
+            };
+            *input = StoredCallInput {
+                expression,
+                type_oid,
+                defaulted,
+            };
         }
-        let crate::storage::RoutineCallSelection::Stored(slot) = self.storage.select_routine_call(
-            name,
+        let mut name = crate::util::StackStr::<260>::new();
+        // `generate_function_name` qualifies a function the bare name
+        // would not select with the planned arguments.
+        if self.storage.select_routine_call(
+            routine.name.as_str(),
             &[],
-            &argument_oids[..args.len()],
+            &parameter_oids[..count],
             false,
             self.txid,
             crate::storage::RoutineCallKind::Function,
-        ) else {
-            return Ok(None);
-        };
-        let routine = self.storage.routine_for(slot, self.txid);
-        Ok((routine.argument_count == args.len()).then_some((slot, routine)))
+        ) != crate::storage::RoutineCallSelection::Stored(slot)
+        {
+            write_identifier(&mut name, routine.schema.as_str());
+            let _ = name.write_char('.');
+        }
+        write_identifier(&mut name, routine.name.as_str());
+        Ok(Some(StoredCall { slot, name, inputs }))
     }
 
     fn named_type(&self, type_name: &str) -> Option<i32> {
@@ -2265,46 +2391,37 @@ impl Context<'_> {
                 output.push("count(*)")?;
                 self.call_suffix(*filter, *over, output)
             }
-            Expr::Call { args, .. } if self.selected_builtin(expression)?.is_none() => {
-                let Some((slot, routine)) = self.selected_routine(expression)? else {
+            Expr::Call { .. } if self.selected_builtin(expression)?.is_none() => {
+                let Some(call) = self.stored_call(expression, output.arena)? else {
                     return output.unsupported();
                 };
-                let mut identifier = crate::util::StackStr::<260>::new();
-                // `generate_function_name` qualifies a function the bare
-                // name would not select.
-                let argument_oids = |index: usize| {
-                    let argument = routine.arguments[index];
-                    self.storage
-                        .routine_type_oid(argument.ctype, argument.user_type, self.txid)
-                };
-                let mut parameter_oids = [oid::UNKNOWN; crate::storage::MAX_ROUTINE_ARGUMENTS];
-                for (index, target) in parameter_oids.iter_mut().enumerate().take(args.len()) {
-                    let Some(found) = argument_oids(index) else {
-                        return output.unsupported();
-                    };
-                    *target = found;
-                }
-                if self.storage.select_routine_call(
-                    routine.name.as_str(),
-                    &[],
-                    &parameter_oids[..args.len()],
-                    false,
-                    self.txid,
-                    crate::storage::RoutineCallKind::Function,
-                ) != crate::storage::RoutineCallSelection::Stored(slot)
-                {
-                    write_identifier(&mut identifier, routine.schema.as_str());
-                    let _ = identifier.write_char('.');
-                }
-                write_identifier(&mut identifier, routine.name.as_str());
-                output.push(identifier.as_str())?;
+                output.push(call.name.as_str())?;
                 output.push("(")?;
                 self.call_prefix(expression, output)?;
-                for (index, argument) in args.iter().enumerate() {
+                for (index, input) in call.inputs.iter().enumerate() {
                     if index != 0 {
                         output.push(", ")?;
                     }
-                    self.write_argument(argument, Some(parameter_oids[index]), output)?;
+                    if input.defaulted {
+                        let parents = output.default_routines;
+                        if parents.contains(&call.slot) {
+                            return Err(crate::sql_err!(
+                                crate::sql::eval::sqlstate::STATEMENT_TOO_COMPLEX,
+                                "recursive function defaults cannot be expanded"
+                            ));
+                        }
+                        output.default_routines = output
+                            .arena
+                            .alloc_slice_with(parents.len() + 1, |index| {
+                                parents.get(index).copied().unwrap_or(call.slot)
+                            })
+                            .map_err(|_| arena_full())?;
+                        let result = self.write(input.expression, Some(input.type_oid), output);
+                        output.default_routines = parents;
+                        result?;
+                    } else {
+                        self.write_argument(input.expression, Some(input.type_oid), output)?;
+                    }
                 }
                 self.call_close(expression, output)
             }

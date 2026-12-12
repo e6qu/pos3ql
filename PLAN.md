@@ -116,10 +116,10 @@ sets. `EXPLAIN` of every `MERGE` prints the join its executor runs, and
 [public interface](#the-public-interface) above retires the rest of that
 goal.
 
-The project's core bet, that commits through object storage give useful
-latency and cost compared with PostgreSQL, is untested: the newest comparison
-(2026-09-23) ran MinIO and SeaweedFS on the benchmark host against an older
-revision, and nothing has been measured on separate machines.
+The December 2026 rehearsal compared the fixture, MinIO and SeaweedFS with
+PostgreSQL on one GitHub runner. The project's core bet, that commits through
+object storage give useful latency and cost in a deployment, still needs the
+[separate-host baseline](#measure-a-first-deployment-baseline).
 
 ## Milestones
 
@@ -158,8 +158,8 @@ debugging session.
 
 1. [x] `tools/run-performance.sh full` and
    `tools/run-performance-matrix.sh full` complete on the current revision
-   with the fixture, MinIO and SeaweedFS. The [2026-12-12 runner rehearsal](https://github.com/e6qu/pos3ql/actions/runs/49029891648)
-   completed the 1,000-row matrix at `138f63995`, using both PostgreSQL
+   with the fixture, MinIO and SeaweedFS. The [2026-12-12 runner rehearsal](https://github.com/e6qu/pos3ql/actions/runs/49031851791)
+   completed the 1,000-row matrix at `78c8968f`, using both PostgreSQL
    controls. The rehearsal reserves 4 MiB for the manifest and matching
    object response so checkpoint setup can retain statistics. Replica setup
    installs the benchmark schema before creating its replication slot in a
@@ -548,6 +548,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   on demand. A scalar subquery and a top-level SELECT both stop at their
   `LIMIT`, including a derived `UNION ALL` or `VALUES` list. Skipped
   rows and predicates still run before the first returned row (`1155`).
+  A source with a row-locking pass completes it before emitting results.
 - [ ] Other FROM shapes that need a retained reader, including joins that
   rescan a derived source, can still read the source whole before the
   consumer reaches its rows.

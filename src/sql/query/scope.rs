@@ -9,7 +9,7 @@
 //! describe, and an executing form that also materializes derived tables.
 
 use crate::mem::arena::{Arena, ArenaList};
-use crate::sql::ast::{BinaryOp, Expr, FromClause, MaterializedCte, TableRef};
+use crate::sql::ast::{BinaryOp, Expr, FromClause, MaterializedCte, Select, SetTree, TableRef};
 use crate::sql::eval::{ColumnLookup, SequenceAccess, SqlError, sqlstate};
 use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
@@ -23,6 +23,35 @@ use super::{
     Chained, arena_full, collect_aggs, collect_windows, select_into_rows, table_func_def,
     table_func_def_outer, table_func_rows_outer, using_common_type,
 };
+
+/// A relational source that can wait for a row lock has to finish its
+/// lock-acquisition pass before the consumer starts writing a result.
+fn takes_row_locks(select: &Select<'_>) -> bool {
+    fn set_takes_row_locks(tree: &SetTree<'_>) -> bool {
+        match tree {
+            SetTree::Select(select) => takes_row_locks(select),
+            SetTree::Op { left, right, .. } => {
+                set_takes_row_locks(left) || set_takes_row_locks(right)
+            }
+        }
+    }
+    !select.locking.is_empty()
+        || select.set_body.is_some_and(set_takes_row_locks)
+        || select.from.is_some_and(|from| {
+            core::iter::once(&from.base)
+                .chain(from.joins.iter().map(|join| &join.table))
+                .any(|table| {
+                    table.subquery.is_some_and(takes_row_locks)
+                        || table.cte.is_some_and(|cte| {
+                            matches!(
+                                cte.source,
+                                crate::sql::ast::MaterializedCteSource::Deferred(query)
+                                    if set_takes_row_locks(query.tree)
+                            )
+                        })
+                })
+        })
+}
 
 fn catalog_scan(
     table: &TableRef<'_>,
@@ -2913,6 +2942,7 @@ impl<'d> QueryScope<'d> {
             && !tref.lateral
             && tref.join_members.is_none()
             && sub.with.is_empty()
+            && !takes_row_locks(sub)
             && !super::cte::select_reads_repeatably(sub, storage, txid)
             && self.consumer.is_some_and(|consumer| {
                 consumer.order_by.is_empty()

@@ -28,6 +28,12 @@ SELECT a, a >= ALL (SELECT note_value(g) FROM generate_series(1, 4) g)
 FROM (VALUES (0), (1), (2)) o(a);
 SELECT a, a < ANY (VALUES (NULL::int), (note_value(1)), (note_value(2)), (fail_value(3)))
 FROM (VALUES (0), (1), (0)) o(a);
+CREATE TABLE quantified_input (n int);
+INSERT INTO quantified_input VALUES (1), (2), (3), (4);
+CREATE SEQUENCE quantified_steps;
+SELECT a, a < ANY (SELECT nextval('quantified_steps') FROM quantified_input)
+FROM (VALUES (0), (1), (2)) o(a);
+SELECT currval('quantified_steps');
 SET enable_material = off;
 SELECT a, a < ANY (VALUES (note_value(1)), (note_value(2)), (fail_value(3)))
 FROM (VALUES (0), (1), (0)) o(a);

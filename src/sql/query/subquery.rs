@@ -3607,7 +3607,7 @@ impl super::super::eval::SubqueryExecution for StatementSubqueries<'_> {
 
     fn evaluate_scanned_list<'a>(
         &self,
-        expression: &'a Expr<'a>,
+        expression: &Expr<'a>,
         arena: &'a Arena,
         params: &[Datum<'a>],
         _outer: &dyn ColumnLookup<'a>,
@@ -5989,7 +5989,7 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
 
     fn evaluate_scanned_list<'a>(
         &self,
-        expression: &'a Expr<'a>,
+        expression: &Expr<'a>,
         arena: &'a Arena,
         params: &[Datum<'a>],
         outer: &dyn ColumnLookup<'a>,
@@ -6008,8 +6008,24 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
         // and evaluates its projection again. A plain Values Scan has a
         // Materialize above it when enable_material is on.
         let values = super::setops::unordered_values_body(select).is_some();
+        let table_scan = super::source_is_simple_subquery(select, storage, txid)
+            && select.from.is_some_and(|from| {
+                let base = &from.base;
+                from.joins.is_empty()
+                    && base.cte.is_none()
+                    && base.subquery.is_none()
+                    && !base.is_function_source()
+                    && base.sample.is_none()
+                    && matches!(
+                        storage.resolve_relation(base.schema, base.table, txid),
+                        Some(crate::storage::ResolvedRelation::Table(slot))
+                            if storage.table_def(slot, txid).kind == crate::storage::TableKind::Local
+                    )
+            });
         let material = crate::sql::guc::planner_methods().material;
-        if direct_function_scan(select, storage, txid, arena) || (values && !material) {
+        if direct_function_scan(select, storage, txid, arena)
+            || ((values || table_scan) && !material)
+        {
             let result = eval_subquery_nodes(
                 &[expression],
                 storage,
@@ -6026,7 +6042,7 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             )?;
             return Ok(result.lists.first().copied());
         }
-        if !values {
+        if !values && !table_scan {
             return Ok(None);
         }
         let arity = sublink_arity(operand, select)?;
@@ -6035,15 +6051,26 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             .transpose()?;
         let witness = match row_witness {
             Some(witness) => witness,
-            None => spooled_column_witness(
-                select,
-                storage,
-                txid,
-                None,
-                arena,
-                &Expr::Null,
-                Some(outer),
-            )?,
+            None => {
+                let scope = select
+                    .from
+                    .as_ref()
+                    .map(|from| QueryScope::resolve_schema(storage, from, txid, arena, Some(outer)))
+                    .transpose()?;
+                let item = match select.items.first() {
+                    Some(SelectItem::Expr { expression, .. }) => expression,
+                    _ => &Expr::Null,
+                };
+                spooled_column_witness(
+                    select,
+                    storage,
+                    txid,
+                    scope.as_ref(),
+                    arena,
+                    item,
+                    Some(outer),
+                )?
+            }
         };
         let description = SubqueryList {
             node: (expression as *const Expr).cast(),
@@ -6066,8 +6093,8 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             sequences,
             outer: None,
         };
-        scan_materialized_values(scanned, arena, read, description, visit)?;
-        Ok(Some(description))
+        let ran = scan_materialized_list(scanned, arena, read, description, visit)?;
+        Ok(ran.then_some(description))
     }
 }
 
@@ -6107,13 +6134,13 @@ fn direct_function_scan(select: &Select<'_>, storage: &Storage, txid: u32, arena
 
 /// Reads the cached prefix first and fills it only as far as the comparison
 /// scans. The query and encoded rows live in the subplan's statement arena.
-fn scan_materialized_values<'a>(
+fn scan_materialized_list<'a>(
     scanned: crate::sql::eval::ScannedList<'_>,
     arena: &'a Arena,
     read: super::DeferredCteRead<'_, 'a>,
     description: SubqueryList<'a>,
     visit: &mut crate::sql::eval::ListVisitor<'_, 'a>,
-) -> Result<(), SqlError> {
+) -> Result<bool, SqlError> {
     let owner = scanned.owner;
     let read = super::DeferredCteRead {
         storage: read.storage,
@@ -6131,19 +6158,26 @@ fn scan_materialized_values<'a>(
             let Expr::QuantifiedSubquery { select, .. } = original else {
                 unreachable!("only a quantified comparison opens this store");
             };
-            let rows = super::setops::ValuesRows::open(
+            let run = if let Some(rows) = super::setops::ValuesRows::open(
                 select,
                 read.storage,
                 read.txid,
                 arena,
                 owner,
                 None,
-            )?
-            .expect("a materialized VALUES body opens a row reader");
-            let store = super::DeferredCteStoreRef::new(
-                owner,
-                super::DeferredRun::Values(super::DeferredValues::new(rows)),
-            )?;
+            )? {
+                super::DeferredRun::Values(super::DeferredValues::new(rows))
+            } else {
+                let wrapper = owner
+                    .alloc_persistent_slice_with(1, |_| SetTree::Select(select))
+                    .map_err(|_| arena_full())?;
+                let Some(producer) = super::open_query_producer(&wrapper[0], arena, owner, read)?
+                else {
+                    return Ok(false);
+                };
+                super::DeferredRun::Pulled(producer)
+            };
+            let store = super::DeferredCteStoreRef::new(owner, run)?;
             let mut cached = scanned.cache.get();
             cached.scanned_rows = Some(store.0 as usize);
             scanned.cache.set(cached);
@@ -6191,7 +6225,7 @@ fn scan_materialized_values<'a>(
         }
         index += 1;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// PL/pgSQL's own error for a second row of an expression written as a

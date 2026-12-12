@@ -116709,10 +116709,8 @@ fn coerce_column_value<'a>(
     let v = cast_to(v, col.ctype, arena).map_err(|e| {
         // Input errors and capacity limits retain their own diagnostics.
         if e.sqlstate.starts_with("22")
-            || matches!(
-                e.sqlstate,
-                sqlstate::FEATURE_NOT_SUPPORTED | sqlstate::PROGRAM_LIMIT_EXCEEDED
-            )
+            || e.sqlstate == sqlstate::FEATURE_NOT_SUPPORTED
+            || e.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED
         {
             e
         } else {

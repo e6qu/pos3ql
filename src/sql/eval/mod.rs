@@ -5565,7 +5565,7 @@ pub trait SubqueryExecution {
     )]
     fn evaluate_scanned_list<'a>(
         &self,
-        _expression: &'a Expr<'a>,
+        _expression: &Expr<'a>,
         _arena: &'a Arena,
         _params: &[Datum<'a>],
         _outer: &dyn ColumnLookup<'a>,

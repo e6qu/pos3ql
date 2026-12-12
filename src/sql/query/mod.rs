@@ -51,6 +51,7 @@ mod simplehash;
 pub(crate) use cte::{CteEnclosing, RecursiveChunk, RecursiveCteQuery};
 pub use setops::set_query;
 pub(crate) use setops::set_query_into_rows;
+pub(crate) use setops::unordered_values_body;
 pub(crate) use setops::{SetTreeTypes, describe_set_body, set_tree_types};
 
 pub(crate) mod generator;
@@ -1461,7 +1462,9 @@ impl<'a> DeferredValues<'a> {
         let variables = read.outer.map(super::eval::RoutineVariables);
         let mut shadowed = None;
         let outer = deferred_cte_outer(deferred, read.outer, &variables, &mut shadowed);
+        let _branch = instrument::enter(instrument::Segment::Branch(0));
         let limit = instrument::node(instrument::Role::Limit);
+        let values = instrument::node(instrument::Role::Values);
         let _loop = self.window.is_none().then(|| limit.start());
         loop {
             check_timeout()?;
@@ -1477,9 +1480,13 @@ impl<'a> DeferredValues<'a> {
             };
             let mark = arena.mark();
             let row = if let Some((first, _)) = self.window {
+                let _scan = (self.next == 0).then(|| values.start());
                 self.rows
                     .row(self.next, self.next >= first, arena, read, outer)
-                    .inspect(|_| self.next += 1)
+                    .inspect(|_| {
+                        self.next += 1;
+                        values.row();
+                    })
             } else {
                 self.rows.window(arena, read, outer).map(|window| {
                     self.window = Some(window);

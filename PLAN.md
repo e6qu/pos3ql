@@ -535,7 +535,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   only as far as its readers ask. A later reader shares the rows already
   read and continues the list, so its remaining calls and errors occur
   when it reaches them. The list's own `LIMIT` and `OFFSET` are evaluated
-  once per run (`1154`).
+  once per run, and `EXPLAIN ANALYZE` reports the scan that ran (`1154`).
 - [ ] A FROM subquery is computed whole before its reader starts when it
   runs inside a subquery, or when its `UNION ALL` branches call routines.
   PostgreSQL's `Subquery Scan` or `Append` reads only as far as the

@@ -7084,14 +7084,25 @@ fn plan_ctes<'a>(
             // Execution runs the query as a set operation's one branch.
             // PostgreSQL plans it as its own query level, preprocessed and
             // its constants folded (`subquery_planner`).
-            query::PlannedCteQuery::Select(select) => plan_derived(
-                storage,
-                txid,
-                preprocess_select(select, storage, txid, arena)?,
-                outer,
-                cte_block.child(Segment::Branch(0)),
-                arena,
-            )?,
+            query::PlannedCteQuery::Select(select) => {
+                let block = cte_block.child(Segment::Branch(0));
+                let plan = plan_derived(
+                    storage,
+                    txid,
+                    preprocess_select(select, storage, txid, arena)?,
+                    outer,
+                    block,
+                    arena,
+                )?;
+                if query::unordered_values_body(select).is_some()
+                    && let Some(scan) = plan.nodes[..plan.count]
+                        .iter_mut()
+                        .find(|node| node.name.as_str() == "Values Scan")
+                {
+                    scan.key = Some(NodeKey::new(block, Role::Values));
+                }
+                plan
+            }
             query::PlannedCteQuery::Recursive(select) => {
                 plan_recursive_union(storage, txid, cte.name, select, outer, cte_block, arena)?
             }

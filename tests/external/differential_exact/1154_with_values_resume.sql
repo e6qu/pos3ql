@@ -31,6 +31,14 @@ SELECT (SELECT v FROM w LIMIT 1), note_value(10), (SELECT sum(v) FROM w);
 WITH w(v) AS MATERIALIZED (VALUES (fail_value(1)), (fail_value(2)) LIMIT 0 OFFSET 1)
 SELECT count(*) FROM w;
 
+-- EXPLAIN ANALYZE runs the same demand-driven scan.
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+WITH w(v) AS MATERIALIZED (VALUES (note_value(1)), (fail_value(2)))
+SELECT v FROM w LIMIT 1;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+WITH w(v) AS MATERIALIZED (VALUES (1), (2), (3) LIMIT 2 OFFSET 1)
+SELECT v FROM w LIMIT 1;
+
 -- Lists can span more rows than a retained UNION ALL and share one type.
 CREATE SEQUENCE value_steps;
 WITH w(v, n) AS MATERIALIZED (

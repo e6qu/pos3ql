@@ -2843,21 +2843,11 @@ impl<'a> ValuesRows<'a> {
         let SetTree::Select(select) = query else {
             return Ok(None);
         };
-        let Some(mut tree) = select.set_body.filter(|_| {
-            select.order_by.is_empty() && select.with.is_empty() && select.locking.is_empty()
-        }) else {
+        let Some(mut tree) = unordered_values_body(select) else {
             return Ok(None);
         };
-        while let SetTree::Select(select) = tree {
-            let Some(body) = streamed_body(select) else {
-                return Ok(None);
-            };
-            tree = body;
-        }
-        let Some((mut left, _)) = values_link(tree) else {
-            return Ok(None);
-        };
-        let mut count = 2;
+        let mut left = tree;
+        let mut count = 1;
         while let Some((previous, _)) = values_link(left) {
             count += 1;
             left = previous;
@@ -2947,6 +2937,17 @@ impl<'a> ValuesRows<'a> {
         })?;
         Ok(row)
     }
+}
+
+/// The multi-row VALUES body a WITH query can read without sorting.
+pub(crate) fn unordered_values_body<'a>(select: &'a Select<'a>) -> Option<&'a SetTree<'a>> {
+    let mut tree = select.set_body.filter(|_| {
+        select.order_by.is_empty() && select.with.is_empty() && select.locking.is_empty()
+    })?;
+    while let SetTree::Select(select) = tree {
+        tree = streamed_body(select)?;
+    }
+    values_link(tree).map(|_| tree)
 }
 
 fn values_link<'a>(tree: &'a SetTree<'a>) -> Option<(&'a SetTree<'a>, &'a SetTree<'a>)> {

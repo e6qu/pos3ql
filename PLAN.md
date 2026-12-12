@@ -545,7 +545,9 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   correlated subquery and with named arguments. A volatile omitted default
   runs per row. `EXPLAIN` prints the planned arguments in the one-time or
   per-row filter, including named and defaulted inputs. `LIMIT 0` starts
-  neither the one-time filter nor its scan (1153).
+  neither the one-time filter nor its scan. `DROP SEQUENCE` reports
+  dependencies from routine defaults, and `CASCADE` drops the routines that
+  depend on the sequence directly or through another default (1153).
 - [x] A recursive `WITH` query, or one with a column list, inside a
   subquery is described with the columns of the query levels around it,
   at any depth, in `LATERAL` items, `EXISTS`, `IN` and `ARRAY` holders, and

@@ -1608,12 +1608,19 @@ fn type_dependencies(
         if entries.is_empty() {
             continue;
         }
-        // PostgreSQL records the parameter defaults' dependencies apart from
-        // the SQL-standard body's, each once. A default records only the
-        // enum types its bound literals name; every other entry is the
-        // body's, as are those its own bound literals name.
+        // A string body saves no dependencies at CREATE. Its captured
+        // entries come from parameter defaults or from signature row types,
+        // which were reported as type dependencies above.
+        let string_body = routine.body_kind == crate::storage::RoutineBodyKind::String;
         let in_defaults = arena
-            .alloc_slice_with(entries.len(), |_| false)
+            .alloc_slice_with(entries.len(), |index| {
+                string_body
+                    && !matches!(
+                        entries[index].class,
+                        crate::storage::DependencyClass::Table
+                            | crate::storage::DependencyClass::View
+                    )
+            })
             .map_err(|_| crate::sql::eval::arena_full())?;
         let in_body = arena
             .alloc_slice_with(entries.len(), |_| false)
@@ -1629,7 +1636,9 @@ fn type_dependencies(
                 }
             })?;
         }
-        if routine.body_kind != crate::storage::RoutineBodyKind::String {
+        if !string_body {
+            // Bound enum literals identify their section when a routine has
+            // both parameter defaults and a parsed SQL body.
             crate::sql::enum_values::bound_dependencies(
                 routine.body.as_str(),
                 arena,

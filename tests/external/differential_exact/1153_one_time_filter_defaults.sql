@@ -51,3 +51,8 @@ RETURNS boolean LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN answer; END $$;
 SELECT setval('gate_calls', 1, false);
 SELECT count(*) FROM generate_series(1, 3) WHERE nested_gate();
 SELECT currval('gate_calls');
+
+-- The default and the routine that calls it both depend on the sequence.
+DROP SEQUENCE gate_calls;
+DROP SEQUENCE gate_calls CASCADE;
+SELECT to_regprocedure('defaulted(bigint,bigint)'), to_regprocedure('nested_gate(boolean)');

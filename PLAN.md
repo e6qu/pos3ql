@@ -531,14 +531,14 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   multi-column set operation no longer fails, and `(VALUES ...)` and
   `(TABLE t)` parse as subqueries in expressions (`1147`).
 - [x] A non-hashed `ANY` or `ALL` comparison over a `VALUES` list or
-  an eligible retained table scan reads only as far as each comparison
+  an eligible scan of a resident table reads only as far as each comparison
   needs, resuming after the stored prefix. With `enable_material` off it
   rescans the input. A direct function scan reruns its projection per
   comparison and stops when the result is known. An empty scan returns
   the quantifier's result without evaluating the operand (`1155`).
 - [ ] Other uncorrelated `ANY` and `ALL` subplans that need a
   `Materialize` still read whole at the first evaluation. Extend the kept
-  row reader to the remaining shapes.
+  row reader to cold table scans and the remaining shapes.
 - [x] An unordered `VALUES` list in a materialized `WITH` query runs
   only as far as its readers ask. A later reader shares the rows already
   read and continues the list, so its remaining calls and errors occur

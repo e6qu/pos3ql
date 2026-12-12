@@ -5126,7 +5126,15 @@ impl<'a> ColumnLookup<'a> for StatementSubqueryScope<'_, 'a> {
 #[derive(Clone, Copy, Default)]
 pub struct DeferredSubqueryCache {
     saved: Option<SavedSubquery>,
-    pub(crate) scanned_rows: Option<usize>,
+    pub(crate) scanned_rows: ScannedRows,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ScannedRows {
+    #[default]
+    Unread,
+    Rescan,
+    Retained(usize),
 }
 
 /// Memory and original syntax of an uncorrelated scanned list subquery.
@@ -9453,6 +9461,7 @@ fn eval_full_inner<'a>(
             Expr::QuantifiedSubquery { all, operator, .. },
         ) = (deferred.executor, deferred.cache, expression)
             && (*all || *operator != BinaryOp::Eq)
+            && cache.get().saved.is_none()
             && let Some(result) =
                 eval_list_subquery(expression, *all, arena, params, row, hooks, |visit| {
                     executor.evaluate_scanned_list(

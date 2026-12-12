@@ -10,8 +10,8 @@
 use crate::mem::arena::{Arena, ArenaList};
 use crate::sql::ast::{BinaryOp, Collation, Expr, Select, SelectItem, SetTree};
 use crate::sql::eval::{
-    ColumnLookup, EvalHooks, SqlError, SubqueryList, SubqueryListProbe, SubqueryValues, eval_full,
-    sqlstate,
+    ColumnLookup, EvalHooks, ScannedRows, SqlError, SubqueryList, SubqueryListProbe,
+    SubqueryValues, eval_full, sqlstate,
 };
 use crate::sql::types::{ColType, Datum, RecordField};
 use crate::sql_err;
@@ -6004,26 +6004,22 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             return Ok(None);
         };
         let (storage, txid) = (self.storage, self.txid);
-        // A Function Scan already keeps its input, so it rescans that input
-        // and evaluates its projection again. A plain Values Scan has a
-        // Materialize above it when enable_material is on.
-        let values = super::setops::unordered_values_body(select).is_some();
-        let table_scan = super::source_is_simple_subquery(select, storage, txid)
-            && select.from.is_some_and(|from| {
-                let base = &from.base;
-                from.joins.is_empty()
-                    && base.cte.is_none()
-                    && base.subquery.is_none()
-                    && !base.is_function_source()
-                    && base.sample.is_none()
-                    && matches!(
-                        storage.resolve_relation(base.schema, base.table, txid),
-                        Some(crate::storage::ResolvedRelation::Table(slot))
-                            if storage.table_def(slot, txid).kind == crate::storage::TableKind::Local
-                    )
-            });
-        let material = crate::sql::guc::planner_methods().material;
-        if direct_function_scan(select, storage, txid) || ((values || table_scan) && !material) {
+        let rescan = match scanned.cache.get().scanned_rows {
+            ScannedRows::Rescan => true,
+            ScannedRows::Retained(_) => false,
+            ScannedRows::Unread if direct_function_scan(select, storage, txid) => true,
+            ScannedRows::Unread
+                if super::setops::unordered_values_body(select).is_some()
+                    || resident_list_scan(select, storage, txid) =>
+            {
+                !crate::sql::guc::planner_methods().material
+            }
+            ScannedRows::Unread => return Ok(None),
+        };
+        if rescan {
+            let mut cached = scanned.cache.get();
+            cached.scanned_rows = ScannedRows::Rescan;
+            scanned.cache.set(cached);
             let result = eval_subquery_nodes(
                 &[expression],
                 storage,
@@ -6039,9 +6035,6 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
                 Some(visit),
             )?;
             return Ok(result.lists.first().copied());
-        }
-        if !values && !table_scan {
-            return Ok(None);
         }
         let arity = sublink_arity(operand, select)?;
         let row_witness = (arity > 1)
@@ -6096,6 +6089,27 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
     }
 }
 
+/// A scan over resident rows can hold its read position in the statement
+/// arena. Cold scans keep the external run reader that owns their waits and
+/// files across portal pages.
+fn resident_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
+    super::source_is_simple_subquery(select, storage, txid)
+        && select.from.is_some_and(|from| {
+            let base = &from.base;
+            from.joins.is_empty()
+                && base.cte.is_none()
+                && base.subquery.is_none()
+                && !base.is_function_source()
+                && base.sample.is_none()
+                && matches!(
+                    storage.resolve_relation(base.schema, base.table, txid),
+                    Some(crate::storage::ResolvedRelation::Table(slot))
+                        if storage.table_def(slot, txid).kind == crate::storage::TableKind::Local
+                            && storage.spill_generation_count(slot) == 0
+                )
+        })
+}
+
 /// A Function Scan with no operator above it that changes its rescan.
 fn direct_function_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
     select
@@ -6131,8 +6145,9 @@ fn scan_materialized_list<'a>(
         outer: None,
     };
     let store = match scanned.cache.get().scanned_rows {
-        Some(address) => super::DeferredCteStoreRef(address as *mut _),
-        None => {
+        ScannedRows::Retained(address) => super::DeferredCteStoreRef(address as *mut _),
+        ScannedRows::Rescan => unreachable!("a rescanned list does not open a retained store"),
+        ScannedRows::Unread => {
             // SAFETY: the slot's original syntax outlives its cache. A
             // rewritten copy that reads this slot is only row-local.
             let original = unsafe { &*scanned.origin.cast::<Expr<'_>>() };
@@ -6160,7 +6175,7 @@ fn scan_materialized_list<'a>(
             };
             let store = super::DeferredCteStoreRef::new(owner, run)?;
             let mut cached = scanned.cache.get();
-            cached.scanned_rows = Some(store.0 as usize);
+            cached.scanned_rows = ScannedRows::Retained(store.0 as usize);
             scanned.cache.set(cached);
             store
         }

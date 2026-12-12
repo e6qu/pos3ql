@@ -736,7 +736,7 @@ branch, a function in `FROM`) has a slot in the persistent tail, so `SELECT
 `nextval` once.
 
 A non-hashed `ANY` or `ALL` can stop as soon as one row decides its result.
-For `VALUES` and eligible local table scans, the next comparison can reuse
+For `VALUES` and eligible scans of resident tables, the next comparison can reuse
 the rows already read and resume at the next row. With `enable_material`
 off, each comparison reads the source again. A direct function scan reruns
 its projection for each comparison. An empty scan returns `FALSE` for `ANY`

@@ -1646,7 +1646,10 @@ worker instead of the server.
    one row per call. Each merge keeps its run cursors, blocks, current rows
    and the output it wrote in the sort's leases, so a cold block pauses the
    reader and the next call continues without writing a run twice or
-   starting a read over (1149); writing a run reads no block.
+   starting a read over (1149); writing a run reads no block. A statement
+   that needs no routine handoff keeps the general executor's access path,
+   including a covering index that supplies its rows in order alongside a
+   read-only scalar subquery.
 4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
    `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
    cursor when its nodes cannot run backward (`995`). The fixture loads the

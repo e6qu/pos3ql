@@ -596,6 +596,30 @@ fn statement_sublinks<'a>(
     Ok(Some(nodes.as_slice()))
 }
 
+/// A statement opened only for routine calls stays on the general executor's
+/// access path when its bound expressions need no per-row handoff. Admitted
+/// subqueries have already been checked for routine calls.
+fn needs_row_handoff<'a>(
+    items: &[SelectItem<'a>],
+    predicate: Option<&'a Expr<'a>>,
+    having: Option<&'a Expr<'a>>,
+    catalog: &dyn crate::sql::eval::CatalogAccess,
+) -> bool {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
+                Some(*expression)
+            }
+            SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => None,
+        })
+        .chain(predicate)
+        .chain(having)
+        .any(|expression| {
+            crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
+        })
+}
+
 fn retained_scalar_calls(
     expression: &Expr<'_>,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
@@ -3916,22 +3940,7 @@ impl<'a> RetainedSelect<'a> {
         let predicate = predicate
             .map(|predicate| bind_expression(predicate, arena, binding_columns, None))
             .transpose()?;
-        if handoff_only
-            && !items.iter().any(|item| match item {
-                SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
-                    super::super::eval::routine_input_handoff(expression, Some(&catalog))
-                }
-                SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => false,
-            })
-            && !predicate.is_some_and(|predicate| {
-                super::super::eval::routine_input_handoff(predicate, Some(&catalog))
-            })
-            && !statement.having.is_some_and(|having| {
-                super::super::eval::routine_input_handoff(having, Some(&catalog))
-            })
-        {
-            // Binding can prove a cast/operator cannot suspend. Keep such
-            // queries on the general executor's existing index access paths.
+        if handoff_only && !needs_row_handoff(items, predicate, statement.having, &catalog) {
             return Ok(None);
         }
         if statement_use == StatementUse::WriteSource
@@ -4325,20 +4334,7 @@ impl<'a> RetainedSelect<'a> {
         let predicate = predicate
             .map(|predicate| bind_expression(predicate, arena, binding_columns, None))
             .transpose()?;
-        if handoff_only
-            && !items.iter().any(|item| match item {
-                SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
-                    super::super::eval::routine_input_handoff(expression, Some(&catalog))
-                }
-                SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => false,
-            })
-            && !predicate.is_some_and(|predicate| {
-                super::super::eval::routine_input_handoff(predicate, Some(&catalog))
-            })
-            && !statement.having.is_some_and(|having| {
-                super::super::eval::routine_input_handoff(having, Some(&catalog))
-            })
-        {
+        if handoff_only && !needs_row_handoff(items, predicate, statement.having, &catalog) {
             return Ok(None);
         }
         // PostgreSQL materializes a join under a scrollable cursor: revisited

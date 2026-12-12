@@ -3816,6 +3816,13 @@ impl<'a> RetainedSelect<'a> {
         else {
             return Ok(None);
         };
+        if statement_use == StatementUse::Handoff
+            && statement.from.is_some()
+            && let Some(predicate) = statement.where_clause
+            && QueryScope::has_defaulted_gate(predicate, &columns, storage, txid, arena)?
+        {
+            return Ok(None);
+        }
         super::require_select_routine_execute(statement, &scope, arena, storage, txid)?;
         let locking = if locks {
             if table.is_none() {

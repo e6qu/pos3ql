@@ -3179,6 +3179,27 @@ pub(crate) fn index_expression_is_mutable(
     Ok(properties.known.then_some(properties.volatility > 0))
 }
 
+/// A one-time filter must be proved free of volatile calls, including the
+/// conversions and omitted inputs of its selected overloads.
+pub(crate) fn expression_is_nonvolatile(
+    expression: &Expr<'_>,
+    columns: &dyn ColTypeResolver,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
+    let properties = expression_properties(
+        expression,
+        columns,
+        storage,
+        txid,
+        arena,
+        0,
+        Analysis::Planner,
+    )?;
+    Ok(properties.known && properties.volatility < RoutineVolatility::Volatile.code())
+}
+
 /// The properties of a SQL function's body when PostgreSQL's planner would
 /// inline the call, or `None` when the call keeps its declaration.
 fn inlined_body_properties(

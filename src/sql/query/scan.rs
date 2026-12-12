@@ -1650,9 +1650,6 @@ pub(crate) struct ChosenConditions<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct OrderedIndexAccessPlan<'a> {
     access: IndexAccessPlan<'a>,
-    index_oid: i32,
-    index_name: StackStr<64>,
-    include_mask: ColumnSet,
     covering_ready: bool,
     order_positions: [u8; MAX_INDEX_COLS],
     order: &'a [OrderBy<'a>],
@@ -1676,24 +1673,25 @@ impl<'a> OrderedIndexAccessPlan<'a> {
     }
 
     pub(crate) const fn index_name(&self) -> StackStr<64> {
-        self.index_name
+        self.access.index_name
     }
 
     pub(crate) fn covers(&self, demanded: ColumnSet) -> bool {
-        let mut available = self.include_mask;
-        for (position, &column) in self.access.columns[..self.access.n_columns]
-            .iter()
-            .enumerate()
-        {
-            if self.access.expression_mask & (1 << position) == 0 {
-                available.insert(usize::from(column));
-            }
-        }
-        self.covering_ready && demanded.is_subset_of(available)
+        self.covering_ready && self.access.covers_columns(demanded)
     }
 }
 
 impl<'a> IndexAccessPlan<'a> {
+    fn covers_columns(&self, demanded: ColumnSet) -> bool {
+        let mut available = self.include_mask;
+        for (position, &column) in self.columns[..self.n_columns].iter().enumerate() {
+            if self.expression_mask & (1 << position) == 0 {
+                available.insert(usize::from(column));
+            }
+        }
+        demanded.is_subset_of(available)
+    }
+
     /// The conditions of the path PostgreSQL chose, for EXPLAIN to print:
     /// an index scan's index conditions or a bitmap heap scan's recheck.
     pub(crate) fn chosen(path: &super::index_paths::ScanPath<'a>) -> Self {
@@ -2735,6 +2733,13 @@ fn index_plan_score(plan: IndexAccessPlan<'_>) -> usize {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RequiredIndexOrder<'a, 's> {
+    targets: &'s [&'a Expr<'a>],
+    keys: &'s [OrderBy<'a>],
+    needed: Option<ColumnSet>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn special_index_access_plan<'a, Resolve, Invariant>(
     storage: &Storage,
@@ -2745,14 +2750,14 @@ fn special_index_access_plan<'a, Resolve, Invariant>(
     resolve_candidate: &mut Resolve,
     operand_is_invariant: &Invariant,
     allow_unconstrained: bool,
-    required_order: Option<(&[&'a Expr<'a>], &[OrderBy<'a>])>,
+    required_order: Option<RequiredIndexOrder<'a, '_>>,
     arena: &'a Arena,
 ) -> Result<Option<IndexAccessPlan<'a>>, SqlError>
 where
     Resolve: FnMut(&Expr<'a>) -> Option<usize>,
     Invariant: Fn(&Expr<'a>) -> bool,
 {
-    let mut selected: Option<(usize, IndexAccessPlan<'a>)> = None;
+    let mut selected: Option<((usize, bool), IndexAccessPlan<'a>)> = None;
     for index in storage.indexes_for(definition.schema.as_str(), definition.name.as_str(), txid) {
         if !index.mutable_for(txid).kind.valid() {
             continue;
@@ -2909,19 +2914,25 @@ where
             }
         }
         exact &= n_constraints == index.n_cols;
-        let knn_required = required_order.and_then(|(targets, order)| {
-            (targets.len() == 1).then(|| {
-                knn_order_for_index(
-                    &index,
-                    targets[0],
-                    &order[0],
-                    &expressions,
-                    definition,
-                    resolve_candidate,
-                    operand_is_invariant,
-                )
-            })?
-        });
+        let knn_required = required_order.and_then(
+            |RequiredIndexOrder {
+                 targets,
+                 keys: order,
+                 ..
+             }| {
+                (targets.len() == 1).then(|| {
+                    knn_order_for_index(
+                        &index,
+                        targets[0],
+                        &order[0],
+                        &expressions,
+                        definition,
+                        resolve_candidate,
+                        operand_is_invariant,
+                    )
+                })?
+            },
+        );
         match index.method {
             crate::sql::ast::IndexAccessMethod::Hash if !exact || required_order.is_some() => {
                 continue;
@@ -2994,9 +3005,19 @@ where
             as_written: false,
             chosen: None,
         };
-        if let Some((targets, order)) = required_order {
+        let covered = required_order
+            .and_then(|order| order.needed)
+            .is_some_and(|needed| {
+                plan.covers_columns(needed) && storage.value_binding_durable_complete(slot, binding)
+            });
+        let score = (index_plan_score(plan), covered);
+        if let Some(RequiredIndexOrder {
+            targets,
+            keys: order,
+            ..
+        }) = required_order
+        {
             if knn_required.is_some() {
-                let score = index_plan_score(plan);
                 if selected.is_none_or(|(best, _)| score > best) {
                     selected = Some((score, plan));
                 }
@@ -3061,7 +3082,6 @@ where
                 continue;
             }
         }
-        let score = index_plan_score(plan);
         if selected.is_none_or(|(best, _)| score > best) {
             selected = Some((score, plan));
         }
@@ -3376,7 +3396,7 @@ pub(crate) fn ordered_index_access_plan<'a>(
     storage: &Storage,
     scope: &QueryScope<'a>,
     txid: u32,
-    include_descendants: bool,
+    from: &'a FromClause<'a>,
     where_clause: Option<&'a Expr<'a>>,
     items: &'a [SelectItem<'a>],
     order: &'a [OrderBy<'a>],
@@ -3392,7 +3412,8 @@ pub(crate) fn ordered_index_access_plan<'a>(
         || scope.n != 1
         || scope.derived[0].is_some()
         || scope.lateral[0]
-        || (include_descendants && storage.relation_has_descendants(scope.slots[0], txid))
+        || (from.base.inheritance == crate::sql::ast::RelationInheritance::Descendants
+            && storage.relation_has_descendants(scope.slots[0], txid))
         || !index_snapshot_is_current(storage, scope.slots[0], txid)
     {
         return Ok(None);
@@ -3483,7 +3504,15 @@ pub(crate) fn ordered_index_access_plan<'a>(
     }
 
     let slot = scope.slots[0];
-    let mut selected: Option<(usize, OrderedIndexAccessPlan<'a>)> = None;
+    let needed = super::streaming_pax_columns_ordered(scope, from, items, where_clause, order)
+        .selected_columns(0);
+    let score = |plan: OrderedIndexAccessPlan<'_>| {
+        (
+            plan.access.n_constraints,
+            needed.is_some_and(|needed| plan.covers(needed)),
+        )
+    };
+    let mut selected: Option<((usize, bool), OrderedIndexAccessPlan<'a>)> = None;
     for binding in 0..storage.value_binding_count(slot) {
         if order_columns[..order.len()].iter().any(Option::is_none) {
             break;
@@ -3520,25 +3549,19 @@ pub(crate) fn ordered_index_access_plan<'a>(
         if !contiguous {
             continue;
         }
-        let Some((index_oid, index_name, include_mask)) =
-            crate::sql::catalog::ordered_value_index_identity(
-                storage,
-                txid,
-                slot,
-                &access.columns[..access.n_columns],
-                equality_prefix,
-                &order_positions[..order.len()],
-                order,
-            )
-        else {
+        if !crate::sql::catalog::value_index_orders(
+            storage,
+            txid,
+            slot,
+            access.index_oid,
+            equality_prefix,
+            &order_positions[..order.len()],
+            order,
+        ) {
             continue;
-        };
-        let score = access.n_constraints * (MAX_INDEX_COLS + 1) + order.len();
+        }
         let plan = OrderedIndexAccessPlan {
             access,
-            index_oid,
-            index_name,
-            include_mask,
             covering_ready: storage.value_binding_durable_complete(slot, access.binding),
             order_positions,
             order,
@@ -3546,8 +3569,9 @@ pub(crate) fn ordered_index_access_plan<'a>(
             not_null_keys: not_null_keys(&access.columns[..access.n_columns])
                 & !access.expression_mask,
         };
-        if selected.is_none_or(|(best, _)| score > best) {
-            selected = Some((score, plan));
+        let rank = score(plan);
+        if selected.is_none_or(|(best, _)| rank > best) {
+            selected = Some((rank, plan));
         }
     }
     let definition = scope.defs.stored(0).expect("physical table has definition");
@@ -3560,7 +3584,11 @@ pub(crate) fn ordered_index_access_plan<'a>(
         &mut resolve_column,
         &operand_is_invariant,
         true,
-        Some((&order_targets[..order.len()], order)),
+        Some(RequiredIndexOrder {
+            targets: &order_targets[..order.len()],
+            keys: order,
+            needed,
+        }),
         arena,
     )? {
         let created_at = storage
@@ -3617,12 +3645,8 @@ pub(crate) fn ordered_index_access_plan<'a>(
         for (offset, position) in order_positions.iter_mut().enumerate().take(order.len()) {
             *position = (start + offset) as u8;
         }
-        let score = access.n_constraints * (MAX_INDEX_COLS + 1) + order.len();
         let plan = OrderedIndexAccessPlan {
             access,
-            index_oid: access.index_oid,
-            index_name: access.index_name,
-            include_mask: access.include_mask,
             covering_ready: storage.value_binding_durable_complete(slot, access.binding),
             order_positions,
             order,
@@ -3631,10 +3655,11 @@ pub(crate) fn ordered_index_access_plan<'a>(
             not_null_keys: not_null_keys(&access.columns[..access.n_columns])
                 & !access.expression_mask,
         };
+        let rank = score(plan);
         if (knn.is_some() || start <= equality_prefix)
-            && selected.is_none_or(|(best, _)| score > best)
+            && selected.is_none_or(|(best, _)| rank > best)
         {
-            selected = Some((score, plan));
+            selected = Some((rank, plan));
         }
     }
     Ok(selected.map(|(_, plan)| plan))
@@ -4186,7 +4211,7 @@ fn ranked_knn_candidates<'a>(
         return Ok(None);
     }
     let statistics = storage
-        .capture_index_statistics(txid, slot, ordered.index_oid)?
+        .capture_index_statistics(txid, slot, plan.index_oid)?
         .ticket();
     if window == 0 {
         return Ok(Some(IndexedCandidates {
@@ -4200,7 +4225,7 @@ fn ranked_knn_candidates<'a>(
             n_columns: plan.n_columns,
             expression_mask: plan.expression_mask,
             key_types: plan.key_types,
-            include_mask: ordered.include_mask,
+            include_mask: plan.include_mask,
             payload_mask: storage.value_binding_include_mask(slot, plan.binding),
             keys: Some(&[]),
             encoded_keys: &[],
@@ -4384,7 +4409,7 @@ fn ranked_knn_candidates<'a>(
         n_columns: plan.n_columns,
         expression_mask: plan.expression_mask,
         key_types: plan.key_types,
-        include_mask: ordered.include_mask,
+        include_mask: plan.include_mask,
         payload_mask: storage.value_binding_include_mask(slot, plan.binding),
         keys: Some(keys),
         encoded_keys: encoded,
@@ -4432,21 +4457,12 @@ fn indexed_candidates_for_plan<'a>(
                 .ticket(),
             chosen: made.chosen,
         },
-        None => {
-            let index_oid = ordered_plan.map_or(plan.index_oid, |ordered| ordered.index_oid);
-            IndexProbeChoice {
-                statistics: storage
-                    .capture_index_statistics(txid, slot, index_oid)?
-                    .ticket(),
-                chosen: plan.chosen_for_scan(
-                    storage,
-                    slot,
-                    definition,
-                    txid,
-                    ordered_plan.is_some(),
-                ),
-            }
-        }
+        None => IndexProbeChoice {
+            statistics: storage
+                .capture_index_statistics(txid, slot, plan.index_oid)?
+                .ticket(),
+            chosen: plan.chosen_for_scan(storage, slot, definition, txid, ordered_plan.is_some()),
+        },
     };
     choice.set(Some(made));
     let statistics = made.statistics;
@@ -4485,8 +4501,7 @@ fn indexed_candidates_for_plan<'a>(
                     n_columns: plan.n_columns,
                     expression_mask: plan.expression_mask,
                     key_types: plan.key_types,
-                    include_mask: ordered_plan
-                        .map_or(ColumnSet::EMPTY, |ordered| ordered.include_mask),
+                    include_mask: ordered_plan.map_or(ColumnSet::EMPTY, |_| plan.include_mask),
                     payload_mask: storage.value_binding_include_mask(slot, plan.binding),
                     keys: None,
                     encoded_keys: &[],
@@ -5039,7 +5054,7 @@ fn indexed_candidates_for_plan<'a>(
         n_columns: plan.n_columns,
         expression_mask: plan.expression_mask,
         key_types: plan.key_types,
-        include_mask: ordered_plan.map_or(ColumnSet::EMPTY, |ordered| ordered.include_mask),
+        include_mask: ordered_plan.map_or(ColumnSet::EMPTY, |_| plan.include_mask),
         payload_mask: storage.value_binding_include_mask(slot, plan.binding),
         keys: ordered_keys,
         encoded_keys: retained_key_bytes,

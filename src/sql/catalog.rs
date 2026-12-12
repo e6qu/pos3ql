@@ -10775,6 +10775,7 @@ pub(crate) fn value_index_identity(
         |index| {
             if found.is_none()
                 && index.table_slot == table_slot
+                && index.explicit_definition.is_none()
                 && index.n_cols == columns.len()
                 && &index.columns[..index.n_cols] == columns
                 && !index.expression_keys[..index.n_cols].iter().any(|key| *key)
@@ -10801,24 +10802,21 @@ pub(crate) fn value_index_identity(
     found
 }
 
-/// Resolves the concrete plain-column btree whose declared ordering satisfies
-/// `ORDER BY`. Equality-fixed key positions do not constrain scan direction;
-/// every remaining position must agree with either one forward scan or one
-/// backward scan of the same index.
-pub(crate) fn ordered_value_index_identity(
+/// Tests the declared order of the index that owns a value binding.
+/// Equality-fixed keys do not constrain scan direction.
+pub(crate) fn value_index_orders(
     storage: &Storage,
     txid: u32,
     table_slot: usize,
-    columns: &[u16],
+    index_oid: i32,
     equality_prefix: usize,
     order_positions: &[u8],
     order: &[crate::sql::ast::OrderBy<'_>],
-) -> Option<(i32, StackStr<64>, ColumnSet)> {
+) -> bool {
     if order_positions.len() != order.len() {
-        return None;
+        return false;
     }
-    let definition = storage.table_def(table_slot, txid);
-    let mut found = None;
+    let mut found = false;
     visit_indexes(
         storage,
         txid,
@@ -10827,24 +10825,8 @@ pub(crate) fn ordered_value_index_identity(
         ExplicitIndexes::Scanned,
         |index| {
             if index.table_slot != table_slot
+                || index.oid != index_oid
                 || index.method != crate::sql::ast::IndexAccessMethod::Btree
-                || index.n_cols != columns.len()
-                || &index.columns[..index.n_cols] != columns
-                || index.expression_keys[..index.n_cols].iter().any(|key| *key)
-                || index.predicate.is_some()
-                || index.columns[..index.n_cols]
-                    .iter()
-                    .enumerate()
-                    .any(|(position, column)| {
-                        index.explicit_collations[position]
-                            && index.collations[position]
-                                != definition.columns[*column as usize].collation
-                    })
-                || index.resolved_operator_classes[..index.n_cols]
-                    .iter()
-                    .any(|class| {
-                        matches!(class, Some(crate::storage::IndexOperatorClass::Catalog(_)))
-                    })
             {
                 return;
             }
@@ -10871,20 +10853,7 @@ pub(crate) fn ordered_value_index_identity(
                 }
                 backwards = Some(direction);
             }
-            let mut key_mask = ColumnSet::EMPTY;
-            for &column in &index.columns[..index.n_cols] {
-                key_mask.insert(usize::from(column));
-            }
-            let mut include_mask = ColumnSet::EMPTY;
-            for &column in &index.include_columns[..index.n_include_cols] {
-                include_mask.insert(usize::from(column));
-            }
-            include_mask = include_mask.difference(key_mask);
-            if found.is_none_or(|(_, _, prior_mask): (i32, StackStr<64>, ColumnSet)| {
-                include_mask.count_ones() > prior_mask.count_ones()
-            }) {
-                found = Some((index.oid, index.name, include_mask));
-            }
+            found = true;
         },
     );
     found

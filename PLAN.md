@@ -695,7 +695,9 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   inside a parenthesized join and custom plan parameters: folding raises an
   error or sends a notice before any row is read, as PostgreSQL does. A
   custom plan's values bind only the statement they were given for, not a
-  routine or trigger body it runs (1072).
+  routine or trigger body it runs (1072). A top-level one-time filter runs
+  after analysis and folding, so a select-list folding error takes precedence
+  over a filter error (1147).
 - [x] Parameter inference follows PostgreSQL's analysis order: join
   conditions, output list, `WHERE`, `HAVING`, `ORDER BY`, `GROUP BY`,
   `DISTINCT ON`, `OFFSET`, `LIMIT`; `UPDATE` reads `SET` last and `INSERT`

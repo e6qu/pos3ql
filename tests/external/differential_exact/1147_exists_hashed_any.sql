@@ -122,6 +122,8 @@ EXPLAIN (COSTS OFF) SELECT a, (SELECT max(s.x) FROM (SELECT g AS x FROM generate
 SELECT a, (SELECT max(s.x) FROM (SELECT note(g) AS x FROM generate_series(1, 3) g OFFSET 0) s WHERE s.x < a AND b = 20) FROM t ORDER BY a;
 EXPLAIN (COSTS OFF, VERBOSE) SELECT a, EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(x) WHERE x = a AND b = 10) FROM t;
 SELECT count(*) FROM generate_series(1, note(3)) WHERE false;
+-- The select list folds before the one-time filter runs.
+SELECT CASE WHEN a > 1 THEN 1 ELSE 2147483647 + 1 END FROM t WHERE 100 / 0.0 > 0;
 SELECT a, EXISTS (SELECT g FROM generate_series(1, note(3)) g WHERE a = 2) FROM one;
 CREATE FUNCTION gate_note(value int) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
 BEGIN

@@ -16351,6 +16351,28 @@ pub(crate) fn select_query_resumable<'a>(
         .from
         .as_ref()
         .expect("FROM-less handled by caller");
+    let folded_before_gate =
+        QueryScope::has_top_level_gate(from, statement.where_clause, storage, txid);
+    let statement = if folded_before_gate {
+        let planned =
+            QueryScope::resolve_schema(storage, from, txid, arena, None).and_then(|scope| {
+                let statement =
+                    resolve_group_ordinals(statement, Some(&scope), arena, storage, txid, None)?;
+                check_key_types(statement, &scope, arena, storage, txid)?;
+                check_select_types(statement, &scope, storage, txid, arena, None)?;
+                fold_select_constants(statement, arena, storage, txid)
+            });
+        match planned {
+            Ok(statement) => statement,
+            Err(error) => return sql_fail(error),
+        }
+    } else {
+        statement
+    };
+    let from = statement
+        .from
+        .as_ref()
+        .expect("FROM-less handled by caller");
     // Catalog relations (pg_catalog / information_schema) are synthesized and
     // registered as derived tables by resolve_exec, so they flow through the
     // general executor — joins, subqueries, aggregates, and ORDER BY included.
@@ -16519,15 +16541,21 @@ pub(crate) fn select_query_resumable<'a>(
         merge_action: None,
     };
 
-    if let Err(error) = check_select_types(statement, &scope, storage, txid, arena, None) {
+    if !folded_before_gate
+        && let Err(error) = check_select_types(statement, &scope, storage, txid, arena, None)
+    {
         return sql_fail(error);
     }
 
     // Constant folding runs after type analysis, matching PostgreSQL's
     // analyze-then-plan order: `min(boolean)` errors before `1/0` folds.
-    let statement = match fold_select_constants(statement, arena, storage, txid) {
-        Ok(statement) => statement,
-        Err(e) => return sql_fail(e),
+    let statement = if folded_before_gate {
+        statement
+    } else {
+        match fold_select_constants(statement, arena, storage, txid) {
+            Ok(statement) => statement,
+            Err(e) => return sql_fail(e),
+        }
     };
     // The scans read the folded join conditions.
     let from = statement

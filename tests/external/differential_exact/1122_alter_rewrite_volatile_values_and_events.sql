@@ -20,7 +20,10 @@ RESET enable_seqscan;
 ALTER TABLE t ADD COLUMN e uuid DEFAULT gen_random_uuid(),
   ALTER COLUMN b TYPE bigint USING b + (random() * 0)::int + pl(0);
 SELECT count(DISTINCT e), sum(b) FROM t;
-ALTER TABLE t ADD COLUMN f timestamptz DEFAULT clock_timestamp();
+-- Timestamp values have microsecond resolution. Separate reads can tie.
+CREATE FUNCTION rewrite_clock() RETURNS timestamptz LANGUAGE plpgsql VOLATILE AS $$
+BEGIN PERFORM pg_sleep(0.001); RETURN clock_timestamp(); END $$;
+ALTER TABLE t ADD COLUMN f timestamptz DEFAULT rewrite_clock();
 SELECT count(DISTINCT f) FROM t;
 ALTER TABLE t ADD COLUMN g int GENERATED ALWAYS AS IDENTITY;
 ALTER TABLE t ADD COLUMN h bigserial;

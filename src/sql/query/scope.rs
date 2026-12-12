@@ -2374,6 +2374,25 @@ impl<'d> QueryScope<'d> {
         matches!(self.gate, ScanGate::Closed)
     }
 
+    /// A top-level gate can run while the FROM scope opens. Its whole
+    /// SELECT must be analyzed and folded by then.
+    pub(super) fn has_top_level_gate(
+        from: &FromClause<'_>,
+        predicate: Option<&Expr<'_>>,
+        storage: &Storage,
+        txid: u32,
+    ) -> bool {
+        let Some(predicate) = predicate.filter(|_| from.joins.is_empty()) else {
+            return false;
+        };
+        let mut conjuncts = [&Expr::Null; super::plan::MAX_CONJUNCTS];
+        let mut count = 0;
+        super::plan::flatten_and(predicate, &mut conjuncts, &mut count)
+            && conjuncts[..count].iter().any(|conjunct| {
+                !expression_reads_columns(conjunct) && gate_candidate(conjunct, storage, txid)
+            })
+    }
+
     /// Leaves the per-row conditions after a successful one-time filter.
     pub(super) fn scan_predicate(&self, predicate: Option<&'d Expr<'d>>) -> Option<&'d Expr<'d>> {
         match self.gate {
@@ -5607,21 +5626,6 @@ fn level_gate<'a>(
     if !super::plan::flatten_and(predicate, &mut conjuncts, &mut count) {
         return Ok(ScanGate::Unchecked);
     }
-    // A call that fills in an omitted argument from its default may run
-    // a volatile default, so it is not checked ahead of the scan.
-    let candidate = |conjunct: &Expr<'_>| {
-        !conjunct.contains_subquery()
-            && !super::expression_contains_volatile(conjunct, storage, txid, false)
-            && !super::cte::expression_contains_function(conjunct, &|name, arity| {
-                storage.has_defaulted_function_routine_candidate(name, arity, txid)
-            })
-    };
-    if !conjuncts[..count]
-        .iter()
-        .any(|conjunct| candidate(conjunct))
-    {
-        return Ok(ScanGate::Unchecked);
-    }
     // The item's columns, which a gating conjunct does not read.
     let mut level = None;
     let catalog = super::storage_catalog(storage, arena, txid);
@@ -5636,7 +5640,7 @@ fn level_gate<'a>(
     };
     let mut is_gate = [false; MAX_CONJUNCTS];
     for (index, &conjunct) in conjuncts[..count].iter().enumerate() {
-        if !candidate(conjunct) {
+        if !gate_candidate(conjunct, storage, txid) {
             continue;
         }
         if expression_reads_columns(conjunct) {
@@ -5690,6 +5694,15 @@ fn level_gate<'a>(
     } else {
         Ok(ScanGate::Closed)
     }
+}
+
+fn gate_candidate(conjunct: &Expr<'_>, storage: &Storage, txid: u32) -> bool {
+    // An omitted argument may have a volatile default.
+    !conjunct.contains_subquery()
+        && !super::expression_contains_volatile(conjunct, storage, txid, false)
+        && !super::cte::expression_contains_function(conjunct, &|name, arity| {
+            storage.has_defaulted_function_routine_candidate(name, arity, txid)
+        })
 }
 
 /// Whether `expression` reads a row: a column, whole row or field of a row,

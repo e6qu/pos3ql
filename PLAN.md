@@ -531,10 +531,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   each enclosing row's comparison needs, so a volatile select list runs for
   fewer rows; pos3ql reads them all at the first evaluation. Needs a
   resumable reader of a subquery's rows kept across enclosing rows.
+- [x] An unordered `VALUES` list in a materialized `WITH` query runs
+  only as far as its readers ask. A later reader shares the rows already
+  read and continues the list, so its remaining calls and errors occur
+  when it reaches them. The list's own `LIMIT` and `OFFSET` are evaluated
+  once per run, and `EXPLAIN ANALYZE` reports the scan that ran (`1154`).
 - [ ] A FROM subquery is computed whole before its reader starts when it
-  runs inside a subquery, or when its `UNION ALL` branches call routines,
-  and so is a `VALUES` list read as a `WITH` query; PostgreSQL's `Subquery
-  Scan`, `Append` or `Values Scan` reads only as far as the reader needs.
+  runs inside a subquery, or when its `UNION ALL` branches call routines.
+  PostgreSQL's `Subquery Scan` or `Append` reads only as far as the
+  reader needs.
   `(SELECT x FROM (SELECT note(g) FROM generate_series(1, 3) g) s(x) LIMIT
   1)` and `SELECT * FROM (SELECT note(1) UNION ALL SELECT note(2)) s LIMIT
   1` call `note` more often than PostgreSQL. Needs retained readers of FROM
@@ -1247,7 +1252,7 @@ runs 4 workers (2 active) and the differential server 4 (3 active);
 store) reloads `sql_workers` 1 to 4 to 1 and to invalid values under
 autocommit, transactional, two-phase and cursor load, checks every
 acknowledged write and sequence value once and every read, then kills the
-server under load and checks recovery.
+server under load and checks recovery with a 180-second connection deadline.
 
 **Remaining:**
 

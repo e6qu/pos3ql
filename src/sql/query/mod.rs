@@ -51,6 +51,7 @@ mod simplehash;
 pub(crate) use cte::{CteEnclosing, RecursiveChunk, RecursiveCteQuery};
 pub use setops::set_query;
 pub(crate) use setops::set_query_into_rows;
+pub(crate) use setops::unordered_values_body;
 pub(crate) use setops::{SetTreeTypes, describe_set_body, set_tree_types};
 
 pub(crate) mod generator;
@@ -1406,6 +1407,109 @@ enum DeferredRun<'a> {
     /// A producer that pauses between rows runs the query once
     /// ([`DeferredProducer`]); it lives in the store's arena, which drops it.
     Pulled(*mut DeferredProducer<'a>),
+    Values(DeferredValues<'a>),
+}
+
+impl<'a> DeferredRun<'a> {
+    fn resumable(self) -> bool {
+        matches!(self, Self::Pulled(_) | Self::Values(_))
+    }
+
+    fn close(self) {
+        if let Self::Pulled(producer) = self {
+            // SAFETY: the producer lives in the store's arena, and its
+            // current row has returned before the store closes it.
+            unsafe { &mut *producer }.close();
+        }
+    }
+
+    fn restart(self) -> Self {
+        self.close();
+        match self {
+            Self::Values(values) => Self::Values(DeferredValues::new(values.rows)),
+            _ => Self::Undecided,
+        }
+    }
+}
+
+/// One run of a VALUES list. Its source position includes the rows an
+/// OFFSET evaluates and skips before the store receives its first row.
+#[derive(Clone, Copy)]
+struct DeferredValues<'a> {
+    rows: setops::ValuesRows<'a>,
+    window: Option<(usize, usize)>,
+    next: usize,
+    /// Bounds or a row can hand off a routine call before advancing.
+    resume: Option<Option<InvocationPosition>>,
+}
+
+impl<'a> DeferredValues<'a> {
+    fn new(rows: setops::ValuesRows<'a>) -> Self {
+        Self {
+            rows,
+            window: None,
+            next: 0,
+            resume: None,
+        }
+    }
+
+    fn next_row(
+        &mut self,
+        deferred: super::ast::DeferredCteQuery<'a>,
+        arena: &'a Arena,
+        read: DeferredCteRead<'_, 'a>,
+    ) -> Result<Option<&'a [u8]>, SqlError> {
+        let variables = read.outer.map(super::eval::RoutineVariables);
+        let mut shadowed = None;
+        let outer = deferred_cte_outer(deferred, read.outer, &variables, &mut shadowed);
+        let _branch = instrument::enter(instrument::Segment::Branch(0));
+        let limit = instrument::node(instrument::Role::Limit);
+        let values = instrument::node(instrument::Role::Values);
+        let _loop = self.window.is_none().then(|| limit.start());
+        loop {
+            check_timeout()?;
+            if self.window.is_some_and(|(_, end)| self.next == end) {
+                return Ok(None);
+            }
+            let start = match self.resume.take() {
+                Some(start) => {
+                    seek_active_invocations(start)?;
+                    start
+                }
+                None => active_invocation_position(),
+            };
+            let mark = arena.mark();
+            let row = if let Some((first, _)) = self.window {
+                let _scan = (self.next == 0).then(|| values.start());
+                self.rows
+                    .row(self.next, self.next >= first, arena, read, outer)
+                    .inspect(|_| {
+                        self.next += 1;
+                        values.row();
+                    })
+            } else {
+                self.rows.window(arena, read, outer).map(|window| {
+                    self.window = Some(window);
+                    None
+                })
+            };
+            // SAFETY: only the persistently encoded row escapes.
+            unsafe { arena.rewind_to(mark) };
+            match row {
+                Ok(None) => continue,
+                Ok(Some(row)) => {
+                    limit.row();
+                    return Ok(Some(row));
+                }
+                Err(error) => {
+                    if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION {
+                        self.resume = Some(start);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
 }
 
 /// The one run of a deferred query, paused between the rows its readers
@@ -1423,8 +1527,6 @@ struct DeferredProducer<'a> {
     /// The query's column types, which each query's values are converted
     /// to; kept in the persistent tail, as everything the producer holds.
     target: &'a [ColType],
-    /// A row is being run; a read of the store from inside it fails.
-    running: bool,
     /// The current query's row whose evaluation handed a routine call to
     /// the engine, with the invocation log position it started at: the next
     /// read evaluates that row again from there, replaying the finished
@@ -1960,7 +2062,6 @@ fn open_deferred_producer<'a>(
             next: 0,
             count,
             target,
-            running: false,
             resume: None,
         })
         .map_err(|_| arena_full())?;
@@ -1975,7 +2076,6 @@ fn open_deferred_producer<'a>(
 fn pulled_deferred_row<'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
     store: DeferredCteStoreRef<'a>,
-    producer: *mut DeferredProducer<'a>,
     index: usize,
     arena: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
@@ -1984,30 +2084,52 @@ fn pulled_deferred_row<'a>(
         if let Some(row) = store.rows().get(index) {
             return Ok(Some(*row));
         }
-        if store.get().done {
+        let current = store.get();
+        if current.done {
             return Ok(None);
         }
-        // SAFETY: the producer lives in the store's arena until it resets,
-        // and `running` keeps a read inside its row from borrowing it again.
-        let producer = unsafe { &mut *producer };
-        if producer.running {
+        if current.producing != 0 {
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
                 "WITH query \"{}\" was read while it ran a row",
                 deferred.name
             ));
         }
-        producer.running = true;
+        store.set(DeferredCteStore {
+            producing: 1,
+            ..current
+        });
         let row = {
+            let _run = DeferredCteRun { store: Some(store) };
             // The reader's own nodes count in its block, not the query's.
             let _cte = instrument::enter_block(deferred.block);
-            producer.next_row(arena, read)
+            match current.run {
+                DeferredRun::Pulled(producer) => {
+                    // SAFETY: the producer lives in the store's arena, and the
+                    // producing flag keeps a reader from borrowing it again.
+                    unsafe { &mut *producer }.next_row(arena, read)
+                }
+                DeferredRun::Values(mut values) => {
+                    let row = values.next_row(deferred, arena, read);
+                    store.set(DeferredCteStore {
+                        run: DeferredRun::Values(values),
+                        ..store.get()
+                    });
+                    row
+                }
+                _ => unreachable!("a pulled row needs a resumable producer"),
+            }
         };
-        producer.running = false;
+        let row = row.and_then(|row| {
+            if let Some(row) = row {
+                store.push(row, arena)?;
+            }
+            Ok(row)
+        });
         match row {
-            Ok(Some(row)) => store.push(row, arena)?,
+            Ok(Some(_)) => {}
             Ok(None) => {
-                producer.close();
+                current.run.close();
                 let mut current = store.get();
                 current.done = true;
                 store.set(current);
@@ -2019,12 +2141,11 @@ fn pulled_deferred_row<'a>(
                 return Err(error);
             }
             Err(error) => {
-                producer.close();
                 let current = store.get();
                 store.set(DeferredCteStore {
                     count: 0,
                     done: false,
-                    run: DeferredRun::Undecided,
+                    run: current.run.restart(),
                     ..current
                 });
                 return Err(error);
@@ -2045,10 +2166,19 @@ fn deferred_run<'a>(
     if !matches!(current.run, DeferredRun::Undecided) {
         return Ok(current.run);
     }
+    let values = {
+        let _cte = instrument::enter_block(deferred.block);
+        let variables = read.outer.map(super::eval::RoutineVariables);
+        let mut shadowed = None;
+        let outer = deferred_cte_outer(deferred, read.outer, &variables, &mut shadowed);
+        setops::ValuesRows::open(deferred.tree, read.storage, read.txid, arena, outer)?
+    };
     // A query without calls to repeat runs again without notice, so it is
     // only read whole where PostgreSQL's plan reads it whole.
     let repeats_calls = deferred.volatile || deferred.calls_routines;
-    let run = if runs_whole(deferred.tree)
+    let run = if let Some(rows) = values {
+        DeferredRun::Values(DeferredValues::new(rows))
+    } else if runs_whole(deferred.tree)
         || (repeats_calls && reads_whole_at_first_row(deferred.tree, read.storage, read.txid))
         || (repeats_calls
             && hashed_grouping_reads_whole(deferred.tree, read.storage, read.txid, arena)?)
@@ -2218,7 +2348,7 @@ pub(crate) fn restart_correlated_cte<'a>(
         count: 0,
         done: false,
         generation: run,
-        run: DeferredRun::Undecided,
+        run: current.run.restart(),
         ..current
     });
     Ok(())
@@ -2385,11 +2515,10 @@ pub(crate) fn scan_deferred_cte<'a>(
     let store = deferred_cte_store(deferred, arena)?;
     if !store.get().done {
         match deferred_run(deferred, store, arena, read)? {
-            DeferredRun::Pulled(producer) => {
+            DeferredRun::Pulled(_) | DeferredRun::Values(_) => {
                 let mut index = 0usize;
                 let finished = loop {
-                    let Some(row) =
-                        pulled_deferred_row(deferred, store, producer, index, arena, read)?
+                    let Some(row) = pulled_deferred_row(deferred, store, index, arena, read)?
                     else {
                         break true;
                     };
@@ -2494,8 +2623,8 @@ pub(crate) fn deferred_cte_row<'a>(
     if store.get().done {
         return Ok(None);
     }
-    if let DeferredRun::Pulled(producer) = deferred_run(deferred, store, arena, read)? {
-        return pulled_deferred_row(deferred, store, producer, index, arena, read);
+    if deferred_run(deferred, store, arena, read)?.resumable() {
+        return pulled_deferred_row(deferred, store, index, arena, read);
     }
     if store.get().count == 0 && store.get().producing == 0 {
         run_deferred_cte(

@@ -21,6 +21,7 @@ sql_workers line before it exits and leaves no server running.
 """
 
 import argparse
+import math
 import os
 import random
 import re
@@ -35,8 +36,8 @@ import urllib.request
 import psycopg
 
 
-def connect(port):
-    deadline = time.time() + 30
+def connect(port, *, timeout=30):
+    deadline = time.monotonic() + timeout
     while True:
         try:
             return psycopg.connect(
@@ -45,11 +46,13 @@ def connect(port):
                 user="postgres",
                 dbname="postgres",
                 autocommit=True,
+                connect_timeout=max(2, math.ceil(deadline - time.monotonic())),
             )
         except psycopg.OperationalError:
-            if time.time() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise
-            time.sleep(0.1)
+            time.sleep(min(remaining, 0.1))
 
 
 def wait_for_bindable_port(port):
@@ -367,7 +370,9 @@ def main():
         # this script exits; its closed listener shows it is gone.
         wait_for_bindable_port(port)
         process = subprocess.Popen([binary, "--config", config.path], stdout=log, stderr=log)
-        with connect(port) as connection:
+        # With the injected object-store delay, recovering the writes can
+        # outlast the driver's default connection timeout.
+        with connect(port, timeout=180) as connection:
             # A transaction prepared before the crash but never committed is
             # unacknowledged; roll it back so it holds no locks or slots.
             for (gid,) in connection.execute(

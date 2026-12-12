@@ -1252,7 +1252,7 @@ runs 4 workers (2 active) and the differential server 4 (3 active);
 store) reloads `sql_workers` 1 to 4 to 1 and to invalid values under
 autocommit, transactional, two-phase and cursor load, checks every
 acknowledged write and sequence value once and every read, then kills the
-server under load and checks recovery.
+server under load and checks recovery with a 180-second connection deadline.
 
 **Remaining:**
 

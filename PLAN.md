@@ -164,8 +164,11 @@ debugging session.
    checkpoint setup can retain the analyzed distribution data. Replica setup
    installs the benchmark schema before creating its replication slot in a
    standalone statement, with fixed row and journal buffers sized for the
-   initial copy transaction. The harness creates and checks the test bucket
-   using signed S3 requests on MinIO and SeaweedFS.
+   initial copy transaction. Subscription apply reuses its statement arena
+   for each COPY row and each replication message, releasing the previous
+   row's routine replay records. A cast that exhausts this arena reports
+   `54000`. The harness creates and checks the test bucket using signed S3
+   requests on MinIO and SeaweedFS.
 2. [x] Count submitted object-store HTTP requests and body bytes by operation
    in `/metrics`. Report the workload interval per completed autocommit
    transaction on every backend. Compare fixture startup with independent

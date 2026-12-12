@@ -21,11 +21,12 @@ SELECT * FROM (SELECT note_value(1) UNION ALL SELECT note_value(2)
 SELECT (SELECT x FROM (VALUES (note_value(1)), (note_value(2)), (fail_value(3))) s(x)
         WHERE x > 1 LIMIT 1);
 
--- Non-hashable quantified subplans share the rows they have read.
+-- Function scans rerun their projected calls on each comparison.
 SELECT a, a < ANY (SELECT note_value(g) FROM generate_series(1, 4) g)
 FROM (VALUES (0), (1), (2)) o(a);
 SELECT a, a >= ALL (SELECT note_value(g) FROM generate_series(1, 4) g)
 FROM (VALUES (0), (1), (2)) o(a);
+-- Materialized subplans share the rows they have read.
 SELECT a, a < ANY (VALUES (NULL::int), (note_value(1)), (note_value(2)), (fail_value(3)))
 FROM (VALUES (0), (1), (0)) o(a);
 CREATE TABLE quantified_input (n int);

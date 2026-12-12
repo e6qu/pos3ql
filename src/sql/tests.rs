@@ -97306,6 +97306,76 @@ fn subscription_copy_transition_values_survive_worker_rewinds_and_abort() {
 }
 
 #[test]
+fn subscription_copy_releases_row_invocations_in_both_formats() {
+    use crate::pg::subscription_apply::SubscriptionApply;
+    use crate::storage::SqlName;
+
+    let mut config = test_config("subscription-copy-row-memory");
+    config.subscription_arena_bytes = 128 << 10;
+    let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE FUNCTION copy_label(n integer) RETURNS text LANGUAGE plpgsql AS \
+         'BEGIN RETURN repeat(''x'', n); END'; \
+         CREATE TABLE copy_rows (id integer PRIMARY KEY, label text DEFAULT copy_label(64)); \
+         CREATE SUBSCRIPTION copy_row_memory CONNECTION \
+         'host=127.0.0.1 port=5432 user=repl dbname=publisher sslmode=disable' \
+         PUBLICATION changes WITH (connect = false, slot_name = NONE)",
+        true,
+    );
+    let mut apply = SubscriptionApply::new(
+        &mut budget,
+        engine.subscription_stream("copy_row_memory").unwrap(),
+        &config,
+        0,
+        crate::storage::SubscriptionBehavior::POSTGRESQL_18_DEFAULT,
+    )
+    .unwrap();
+    let schema = SqlName::parse("public").unwrap();
+    let table = SqlName::parse("copy_rows").unwrap();
+    let columns = [SqlName::parse("id").unwrap()];
+    crate::mem::guard::forbid_alloc(|| {
+        apply.begin_bootstrap(&mut engine).unwrap();
+        apply
+            .register_bootstrap_relation(&mut engine, schema, table)
+            .unwrap();
+        let setup = apply
+            .start_copy_table(&mut engine, schema, table, &columns)
+            .unwrap();
+        for id in 1..=512_i32 {
+            let line = crate::stack_format!(4, "{id}");
+            apply
+                .copy_line(&mut engine, &setup, line.as_str().as_bytes(), id as u64)
+                .unwrap();
+        }
+        apply.finish_copy_table(&mut engine, &setup).unwrap();
+        let setup = apply
+            .start_copy_table(&mut engine, schema, table, &columns)
+            .unwrap();
+        let mut row = [0, 1, 0, 0, 0, 4, 0, 0, 0, 0];
+        for id in 513..=1024_i32 {
+            row[6..].copy_from_slice(&id.to_be_bytes());
+            apply
+                .copy_binary_row(&mut engine, &setup, &row, (id - 512) as u64)
+                .unwrap();
+        }
+        apply.finish_copy_table(&mut engine, &setup).unwrap();
+        apply.finish_bootstrap(&mut engine, 41).unwrap();
+    });
+    assert_eq!(apply.confirmed_lsn(), 41);
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "SELECT count(*), min(id), max(id), sum(length(label)) FROM copy_rows",
+            true,
+        )),
+        ["1024|1|1024|65536"]
+    );
+}
+
+#[test]
 fn dml_target_upsert_applies_referenced_key_actions() {
     let config = test_config("dml-target-upsert-referenced-key");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));

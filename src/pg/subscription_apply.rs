@@ -340,9 +340,13 @@ impl SubscriptionApply {
         // (ORIGIN triggers) leave rows exactly as the publisher sent them.
         guc.set_config("session_replication_role", Some("replica"), false)
             .expect("replica is a valid replication role");
+        let mut txn = TxnState::new_with_config(budget, config)?;
+        let sqlprep = crate::sql::prep::SqlPreparedPool::new(config, budget)?;
+        txn.bind_plan_invalidations(&sqlprep.plan_invalidations)
+            .expect("new subscription transaction can bind its worker's plan owner");
         Ok(Self {
             stream,
-            txn: TxnState::new_with_config(budget, config)?,
+            txn,
             guc,
             relations: RelationMap::new(budget, config.subscription_relation_capacity)?,
             arena: Arena::new(
@@ -351,7 +355,7 @@ impl SubscriptionApply {
                 config.subscription_arena_bytes,
             )?,
             cursors: crate::sql::cursor::CursorPool::new(config, budget)?,
-            sqlprep: crate::sql::prep::SqlPreparedPool::new(config, budget)?,
+            sqlprep,
             trigger_response: FixedBuf::new(
                 budget,
                 "subscription_trigger_response",
@@ -769,6 +773,7 @@ impl SubscriptionApply {
             engine.rollback_txn(&mut self.txn, &self.guc);
         }
         self.cursors.on_rollback();
+        self.sqlprep.clear_request_type_inputs();
         self.remote = RemoteTransaction::Idle;
         self.arena.reset();
         self.copy_transition_scratch.clear();

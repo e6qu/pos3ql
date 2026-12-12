@@ -166,9 +166,10 @@ debugging session.
    standalone statement, with fixed row and journal buffers sized for the
    initial copy transaction. Subscription apply reuses its statement arena
    for each COPY row and each replication message, releasing the previous
-   row's routine replay records. A cast that exhausts this arena reports
-   `54000`. The harness creates and checks the test bucket using signed S3
-   requests on MinIO and SeaweedFS.
+   row's routine replay records. Its transaction uses the worker's plan
+   invalidation state when a local default or a trigger prepares a routine
+   plan. A cast that exhausts the arena reports `54000`. The harness creates
+   and checks the test bucket using signed S3 requests on MinIO and SeaweedFS.
 2. [x] Count submitted object-store HTTP requests and body bytes by operation
    in `/metrics`. Report the workload interval per completed autocommit
    transaction on every backend. Compare fixture startup with independent

@@ -87,6 +87,7 @@ impl Output<'_> {
             arena: self.arena,
             text: ArenaString::new(self.arena),
             supported: true,
+            default_routines: self.default_routines,
             indent: self.indent,
             wrap: self.wrap,
             layout: self.layout,

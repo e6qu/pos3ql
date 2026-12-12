@@ -539,12 +539,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   1)` and `SELECT * FROM (SELECT note(1) UNION ALL SELECT note(2)) s LIMIT
   1` call `note` more often than PostgreSQL. Needs retained readers of FROM
   subqueries whose rows call routines, and in subqueries.
-- [ ] A gating conjunct that calls a function with an omitted defaulted
-  argument is checked with each row instead of once before the scan, even
-  when the default is not volatile, so a failing gate still runs the scan
-  where PostgreSQL skips it: `EXPLAIN` shows the `One-Time Filter` and the
-  results match, but the scan's side effects happen. Needs the volatility
-  of the bound default expressions at the gate.
+- [x] A one-time filter uses the volatility of the selected function and
+  its omitted arguments, including defaults that call other functions with
+  defaults. A stable filter runs once before the scan, including in a
+  correlated subquery and with named arguments. A volatile omitted default
+  runs per row. `EXPLAIN` prints the planned arguments in the one-time or
+  per-row filter, including named and defaulted inputs. `LIMIT 0` starts
+  neither the one-time filter nor its scan. `DROP SEQUENCE` reports
+  dependencies from routine defaults, and `CASCADE` drops the routines that
+  depend on the sequence directly or through another default (1153).
 - [x] A recursive `WITH` query, or one with a column list, inside a
   subquery is described with the columns of the query levels around it,
   at any depth, in `LATERAL` items, `EXISTS`, `IN` and `ARRAY` holders, and

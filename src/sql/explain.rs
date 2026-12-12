@@ -1297,6 +1297,7 @@ fn split_gating<'e>(
     txid: u32,
     scope: Option<&QueryScope<'_>>,
     condition: Option<&'e Expr<'e>>,
+    columns: &dyn crate::sql::exec::ColTypeResolver,
     arena: &'e Arena,
 ) -> Result<(Option<&'e Expr<'e>>, Option<&'e Expr<'e>>), SqlError> {
     let Some(condition) = condition else {
@@ -1309,13 +1310,13 @@ fn split_gating<'e>(
     }
     let (mut gating, mut rest) = (None, None);
     for conjunct in &conjuncts[..count] {
-        let columns = reads_level(conjunct, scope);
-        let pseudoconstant = if conjunct.contains_subquery() {
-            sublinks_registered(conjunct, false)
-        } else {
-            !query::expression_contains_volatile(conjunct, storage, txid, false)
-        };
-        if !columns && pseudoconstant {
+        if !reads_level(conjunct, scope)
+            && if conjunct.contains_subquery() {
+                sublinks_registered(conjunct, false)
+            } else {
+                query::scan_gate_is_nonvolatile(conjunct, columns, storage, txid, arena)?
+            }
+        {
             gating = query::and_where(gating, Some(conjunct), arena)?;
         } else {
             rest = query::and_where(rest, Some(conjunct), arena)?;
@@ -4826,7 +4827,15 @@ fn grouped_scan_path<'a>(
         storage,
         scope,
         txid,
-        split_gating(storage, txid, Some(scope), statement.where_clause, arena)?.1,
+        split_gating(
+            storage,
+            txid,
+            Some(scope),
+            statement.where_clause,
+            columns,
+            arena,
+        )?
+        .1,
         needed,
         &[],
         arena,
@@ -5160,7 +5169,15 @@ fn grouping_sets_scan_path<'a>(
                 + query::index_paths::column_width(storage, txid, scope.slots[0], column);
         }
     }
-    let condition = split_gating(storage, txid, Some(scope), statement.where_clause, arena)?.1;
+    let condition = split_gating(
+        storage,
+        txid,
+        Some(scope),
+        statement.where_clause,
+        columns,
+        arena,
+    )?
+    .1;
     // Each set's groups (`estimate_num_groups`), and the relation's
     // cheapest path, from the grouping of its columns.
     let mut scan = None;
@@ -7603,9 +7620,15 @@ fn plan_pulled_select<'a>(
     // `ORDER BY` items first), then any sort its `ORDER BY` needs.
     // A pseudoconstant condition gates the scan; PostgreSQL then plans the
     // `DISTINCT` over a relation it may prove empty, outside the model.
-    let gated = split_gating(storage, txid, scope.as_ref(), statement.where_clause, arena)?
-        .0
-        .is_some();
+    let (gating, scan_conditions) = split_gating(
+        storage,
+        txid,
+        scope.as_ref(),
+        statement.where_clause,
+        columns,
+        arena,
+    )?;
+    let gated = gating.is_some();
     let distinct_grouping = match (scope.as_ref(), statement.from.as_ref()) {
         (Some(scope), Some(from)) if foreign_scan.is_none() && !gated => {
             match distinct_as_grouping(statement, scope, arena)? {
@@ -8115,7 +8138,7 @@ fn plan_pulled_select<'a>(
                 storage,
                 scope,
                 txid,
-                split_gating(storage, txid, Some(scope), statement.where_clause, arena)?.1,
+                scan_conditions,
                 query::streaming_pax_columns_ordered(
                     scope,
                     from,
@@ -8167,9 +8190,7 @@ fn plan_pulled_select<'a>(
     // (`create_gating_plan`): the scan filters by the rest, and they
     // neither cost it per row nor change its estimate.
     let (gating_where, scan_where) = match scope.as_ref() {
-        Some(scope) if scope.n == 1 => {
-            split_gating(storage, txid, Some(scope), statement.where_clause, arena)?
-        }
+        Some(scope) if scope.n == 1 => (gating, scan_conditions),
         _ => (None, statement.where_clause),
     };
     let mut estimated_rows = 1u64;
@@ -9420,7 +9441,15 @@ fn plan_pulled_select<'a>(
                     .as_ref()
                     .is_some_and(|written| written.joins.is_empty())
             {
-                split_gating(storage, txid, Some(scope), written.where_clause, arena)?.1
+                split_gating(
+                    storage,
+                    txid,
+                    Some(scope),
+                    written.where_clause,
+                    columns,
+                    arena,
+                )?
+                .1
             } else {
                 scan_where
             };

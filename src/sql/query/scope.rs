@@ -2389,8 +2389,36 @@ impl<'d> QueryScope<'d> {
         let mut count = 0;
         super::plan::flatten_and(predicate, &mut conjuncts, &mut count)
             && conjuncts[..count].iter().any(|conjunct| {
-                !expression_reads_columns(conjunct) && gate_candidate(conjunct, storage, txid)
+                !expression_reads_columns(conjunct)
+                    && !conjunct.contains_subquery()
+                    && (super::may_use_function_defaults(conjunct, storage, txid)
+                        || !super::expression_contains_volatile(conjunct, storage, txid, false))
             })
+    }
+
+    /// Retained readers hand off calls on rows. A defaulted call that gates
+    /// the input runs in the general executor before a row exists.
+    pub(super) fn has_defaulted_gate(
+        predicate: &Expr<'_>,
+        columns: &dyn crate::sql::exec::ColTypeResolver,
+        storage: &Storage,
+        txid: u32,
+        arena: &Arena,
+    ) -> Result<bool, SqlError> {
+        let mut conjuncts = [&Expr::Null; super::plan::MAX_CONJUNCTS];
+        let mut count = 0;
+        if super::plan::flatten_and(predicate, &mut conjuncts, &mut count) {
+            for conjunct in &conjuncts[..count] {
+                if !expression_reads_columns(conjunct)
+                    && !conjunct.contains_subquery()
+                    && super::may_use_function_defaults(conjunct, storage, txid)
+                    && super::scan_gate_is_nonvolatile(conjunct, columns, storage, txid, arena)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Leaves the per-row conditions after a successful one-time filter.
@@ -5601,8 +5629,8 @@ mod tests {
 }
 
 /// Splits off and evaluates the WHERE conjuncts that read no local column,
-/// contain no subquery, and invoke nothing volatile or with a defaulted
-/// argument. A successful gate leaves only the scan's per-row conditions.
+/// contain no subquery, and invoke nothing volatile. A successful gate
+/// leaves only the scan's per-row conditions.
 #[expect(
     clippy::too_many_arguments,
     reason = "the gate is evaluated in its level's execution context"
@@ -5638,9 +5666,22 @@ fn level_gate<'a>(
         inner: &crate::sql::eval::NoColumns,
         outer,
     };
+    let columns = super::subquery::SubqueryColumns {
+        scope: None,
+        outer,
+        catalog: crate::sql::exec::CatalogCols {
+            remote_ctid: false,
+            definition: None,
+            alias: None,
+            output_aliases: &[],
+            storage,
+            txid,
+            arena,
+        },
+    };
     let mut is_gate = [false; MAX_CONJUNCTS];
     for (index, &conjunct) in conjuncts[..count].iter().enumerate() {
-        if !gate_candidate(conjunct, storage, txid) {
+        if conjunct.contains_subquery() {
             continue;
         }
         if expression_reads_columns(conjunct) {
@@ -5659,7 +5700,7 @@ fn level_gate<'a>(
                 continue;
             }
         }
-        is_gate[index] = true;
+        is_gate[index] = super::scan_gate_is_nonvolatile(conjunct, &columns, storage, txid, arena)?;
     }
     if !is_gate[..count].contains(&true) {
         return Ok(ScanGate::Unchecked);
@@ -5669,19 +5710,6 @@ fn level_gate<'a>(
         let target = if is_gate { &mut gating } else { &mut remaining };
         *target = super::and_where(*target, Some(conjunct), arena)?;
     }
-    let columns = super::subquery::SubqueryColumns {
-        scope: None,
-        outer,
-        catalog: crate::sql::exec::CatalogCols {
-            remote_ctid: false,
-            definition: None,
-            alias: None,
-            output_aliases: &[],
-            storage,
-            txid,
-            arena,
-        },
-    };
     let gating = super::order_qual(
         gating.expect("at least one gating conjunct"),
         &columns,
@@ -5694,15 +5722,6 @@ fn level_gate<'a>(
     } else {
         Ok(ScanGate::Closed)
     }
-}
-
-fn gate_candidate(conjunct: &Expr<'_>, storage: &Storage, txid: u32) -> bool {
-    // An omitted argument may have a volatile default.
-    !conjunct.contains_subquery()
-        && !super::expression_contains_volatile(conjunct, storage, txid, false)
-        && !super::cte::expression_contains_function(conjunct, &|name, arity| {
-            storage.has_defaulted_function_routine_candidate(name, arity, txid)
-        })
 }
 
 /// Whether `expression` reads a row: a column, whole row or field of a row,

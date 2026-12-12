@@ -210,6 +210,32 @@ pub(crate) fn expression_contains_volatile(
     })
 }
 
+fn may_use_function_defaults(expression: &Expr<'_>, storage: &Storage, txid: u32) -> bool {
+    cte::expression_contains_function(expression, &|name, arity| {
+        storage.has_defaulted_function_routine_candidate(name, arity, txid)
+    })
+}
+
+/// A scan gate uses the volatility of its selected overload and omitted
+/// inputs when a function could supply a default.
+pub(crate) fn scan_gate_is_nonvolatile(
+    expression: &Expr<'_>,
+    columns: &dyn super::exec::ColTypeResolver,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
+    if may_use_function_defaults(expression, storage, txid) {
+        crate::sql::planner_inputs::inline::expression_is_nonvolatile(
+            expression, columns, storage, txid, arena,
+        )
+    } else {
+        Ok(!expression_contains_volatile(
+            expression, storage, txid, false,
+        ))
+    }
+}
+
 /// Whether `expression` calls a user-defined routine (outside subqueries).
 pub(crate) fn expression_calls_user_routine(
     expression: &Expr<'_>,
@@ -16196,6 +16222,18 @@ fn enter_scan_context<'a>(
     )
 }
 
+fn select_scan_bounds<'a>(
+    statement: &Select<'a>,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    hooks: &EvalHooks<'_, 'a>,
+) -> Result<(u64, u64), SqlError> {
+    Ok((
+        super::exec::eval_offset_pub(statement.offset, arena, params, hooks, None)?,
+        super::exec::eval_limit_pub(statement.limit, arena, params, hooks, None)?,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_query_resumable<'a>(
     storage: &Storage,
@@ -16222,7 +16260,6 @@ pub(crate) fn select_query_resumable<'a>(
         sequences: seq,
         ..crate::sql::eval::NO_HOOKS
     };
-
     let from = statement
         .from
         .as_ref()
@@ -16373,23 +16410,39 @@ pub(crate) fn select_query_resumable<'a>(
         .from
         .as_ref()
         .expect("FROM-less handled by caller");
+    // Limit evaluates its bounds before asking its child for the first row.
+    // A zero limit starts neither the one-time filter nor its scan.
+    let gated_bounds =
+        if folded_before_gate && (statement.limit.is_some() || statement.offset.is_some()) {
+            match select_scan_bounds(statement, arena, params, &bound_hooks) {
+                Ok(bounds) => Some(bounds),
+                Err(error) => return sql_fail(error),
+            }
+        } else {
+            None
+        };
     // Catalog relations (pg_catalog / information_schema) are synthesized and
     // registered as derived tables by resolve_exec, so they flow through the
     // general executor — joins, subqueries, aggregates, and ORDER BY included.
-    let mut scope = match QueryScope::resolve_exec_pushed(
-        storage,
-        from,
-        statement.where_clause,
-        txid,
-        arena,
-        params,
-        seq,
-        None,
-        pushed.as_ref(),
-        true,
-        Some(statement),
-        true,
-    ) {
+    let scope = if matches!(gated_bounds, Some((_, 0))) {
+        QueryScope::resolve_schema(storage, from, txid, arena, None)
+    } else {
+        QueryScope::resolve_exec_pushed(
+            storage,
+            from,
+            statement.where_clause,
+            txid,
+            arena,
+            params,
+            seq,
+            None,
+            pushed.as_ref(),
+            true,
+            Some(statement),
+            true,
+        )
+    };
+    let mut scope = match scope {
         Ok(s) => s,
         Err(e) => return sql_fail(e),
     };
@@ -16608,16 +16661,13 @@ pub(crate) fn select_query_resumable<'a>(
     }
     responder.row_description(&columns[..n_cols])?;
 
-    let offset =
-        match super::exec::eval_offset_pub(statement.offset, arena, params, &bound_hooks, None) {
-            Ok(o) => o,
-            Err(e) => return sql_fail(e),
-        };
-    let limit =
-        match super::exec::eval_limit_pub(statement.limit, arena, params, &bound_hooks, None) {
-            Ok(l) => l,
-            Err(e) => return sql_fail(e),
-        };
+    let (offset, limit) = match gated_bounds {
+        Some(bounds) => bounds,
+        None => match select_scan_bounds(statement, arena, params, &bound_hooks) {
+            Ok(bounds) => bounds,
+            Err(error) => return sql_fail(error),
+        },
+    };
 
     // LIMIT 0 returns no rows without scanning or projecting anything, as
     // PostgreSQL does — so a per-row error in an unreturned row does not

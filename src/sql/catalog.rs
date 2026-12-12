@@ -10757,6 +10757,8 @@ pub(crate) fn planner_indexes(
     );
 }
 
+/// Finds the catalog index for a shared plain-column binding. An explicit
+/// catalog row can back a table constraint and use this binding too.
 pub(crate) fn value_index_identity(
     storage: &Storage,
     txid: u32,
@@ -10775,7 +10777,11 @@ pub(crate) fn value_index_identity(
         |index| {
             if found.is_none()
                 && index.table_slot == table_slot
-                && index.explicit_definition.is_none()
+                && index.identity.is_none_or(|identity| {
+                    storage
+                        .value_binding_for_index(table_slot, identity.created_at())
+                        .is_none()
+                })
                 && index.n_cols == columns.len()
                 && &index.columns[..index.n_cols] == columns
                 && !index.expression_keys[..index.n_cols].iter().any(|key| *key)

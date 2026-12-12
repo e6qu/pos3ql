@@ -6563,6 +6563,16 @@ pub enum Expr<'a> {
     /// `EXISTS (SELECT ...)`: true when the subquery yields at least one row.
     /// `NOT EXISTS` parses as `NOT` wrapping this.
     Exists(&'a Select<'a>),
+    /// An `EXISTS` subquery the planner runs as a hashed `ANY` subplan
+    /// (`convert_EXISTS_to_ANY`): `any` is the `IN` of the enclosing query's
+    /// compared values over the rewritten query, which reads no column of
+    /// the enclosing query and runs whole when first evaluated. Unlike `IN`
+    /// it is false, never NULL, when no row matches. `exists` is the query
+    /// as written, planned (and numbered) first.
+    HashedExists {
+        exists: &'a Select<'a>,
+        any: &'a Expr<'a>,
+    },
     /// `ARRAY(SELECT ...)`: builds a one-dimensional array from a single-column
     /// subquery's rows, in row order.
     ArraySubquery(&'a Select<'a>),
@@ -6959,6 +6969,7 @@ impl<'a> Expr<'a> {
             | Expr::InSubquery { .. }
             | Expr::QuantifiedSubquery { .. }
             | Expr::Exists(_)
+            | Expr::HashedExists { .. }
             | Expr::ArraySubquery(_)
             | Expr::DefaultMarker => false,
             // A catalog-free probe cannot classify a named type's input or
@@ -7143,6 +7154,7 @@ impl<'a> Expr<'a> {
             | Expr::InSubquery { .. }
             | Expr::QuantifiedSubquery { .. }
             | Expr::Exists(_)
+            | Expr::HashedExists { .. }
             | Expr::ArraySubquery(_) => true,
         }
     }
@@ -7168,6 +7180,7 @@ impl<'a> Expr<'a> {
             | Expr::QuantifiedSubquery { .. }
             | Expr::Exists(_)
             | Expr::ArraySubquery(_) => Some(self),
+            Expr::HashedExists { any, .. } => any.first_subquery(),
             Expr::Null
             | Expr::Bool(_)
             | Expr::Int(_)
@@ -7321,6 +7334,7 @@ impl<'a> Expr<'a> {
             | Expr::InSubquery { .. }
             | Expr::QuantifiedSubquery { .. }
             | Expr::Exists(_)
+            | Expr::HashedExists { .. }
             | Expr::ArraySubquery(_) => None,
             Expr::Unary { operand, .. }
             | Expr::Cast { operand, .. }
@@ -7407,6 +7421,7 @@ impl<'a> Expr<'a> {
             | Expr::InSubquery { .. }
             | Expr::QuantifiedSubquery { .. }
             | Expr::Exists(_)
+            | Expr::HashedExists { .. }
             | Expr::ArraySubquery(_) => {}
             Expr::Unary { operand, .. }
             | Expr::Cast { operand, .. }
@@ -7491,6 +7506,7 @@ impl<'a> Expr<'a> {
     pub fn for_each_column_reference(&self, f: &mut dyn FnMut(Option<&str>, &str)) {
         match self {
             Expr::Column { qualifier, name } => f(*qualifier, name),
+            Expr::HashedExists { any, .. } => any.for_each_column_reference(f),
             Expr::InSubquery { operand, .. } | Expr::QuantifiedSubquery { operand, .. } => {
                 operand.for_each_column_reference(f);
             }

@@ -1541,6 +1541,37 @@ fn expression_cost(
             right: left,
             ..
         } => expression_cost(left, columns, storage, txid, arena, use_),
+        // A row comparison compares its fields, each with its own operator
+        // (`make_row_comparison_op`).
+        Binary {
+            operator:
+                operator @ (crate::sql::ast::BinaryOp::Eq
+                | crate::sql::ast::BinaryOp::NotEq
+                | crate::sql::ast::BinaryOp::Lt
+                | crate::sql::ast::BinaryOp::LtEq
+                | crate::sql::ast::BinaryOp::Gt
+                | crate::sql::ast::BinaryOp::GtEq),
+            left: left @ Call { args: lefts, .. },
+            right: right @ Call { args: rights, .. },
+            source_position,
+        } if left.is_row_constructor()
+            && right.is_row_constructor()
+            && lefts.len() == rights.len() =>
+        {
+            lefts
+                .iter()
+                .zip(rights.iter())
+                .map(|(left, right)| {
+                    let field = Binary {
+                        operator: *operator,
+                        left,
+                        right,
+                        source_position: *source_position,
+                    };
+                    expression_cost(&field, columns, storage, txid, arena, use_)
+                })
+                .sum()
+        }
         Binary { left, right, .. } => {
             expression_cost(left, columns, storage, txid, arena, use_)
                 + expression_cost(right, columns, storage, txid, arena, use_)
@@ -1757,6 +1788,8 @@ fn expression_cost(
                 })
                 .sum::<f64>()
         }
+        // The hashed set's test, which a condition reads as an `IN`.
+        HashedExists { any, .. } => expression_cost(any, columns, storage, txid, arena, use_),
         Subquery(_)
         | RowSubquery { .. }
         | Exists(_)
@@ -1891,7 +1924,7 @@ const MAX_SUBPLAN_COSTS: usize = 64;
 
 /// Recorded subplan costs: (query address, startup, per-row cost) each,
 /// and how many are held.
-type SubplanCosts = ([(usize, f64, f64); MAX_SUBPLAN_COSTS], usize);
+pub(crate) type SubplanCosts = ([(usize, f64, f64); MAX_SUBPLAN_COSTS], usize);
 
 thread_local! {
     /// Per subquery the statement being explained runs as a subplan, by
@@ -1905,6 +1938,35 @@ thread_local! {
 /// Forgets the subplan costs of the statement explained before.
 pub(crate) fn reset_subplan_costs() {
     SUBPLAN_COSTS.with(|costs| costs.borrow_mut().1 = 0);
+}
+
+/// The recorded subplan costs, which are forgotten until
+/// [`restore_subplan_costs`] puts them back.
+pub(crate) fn take_subplan_costs() -> SubplanCosts {
+    SUBPLAN_COSTS.with(|costs| {
+        let mut costs = costs.borrow_mut();
+        let held = *costs;
+        costs.1 = 0;
+        held
+    })
+}
+
+/// Puts back the subplan costs [`take_subplan_costs`] took.
+pub(crate) fn restore_subplan_costs(held: SubplanCosts) {
+    SUBPLAN_COSTS.with(|costs| *costs.borrow_mut() = held);
+}
+
+/// How many subplan costs are recorded.
+pub(crate) fn subplan_costs_mark() -> usize {
+    SUBPLAN_COSTS.with(|costs| costs.borrow().1)
+}
+
+/// Forgets the subplan costs recorded after `mark`.
+pub(crate) fn rewind_subplan_costs(mark: usize) {
+    SUBPLAN_COSTS.with(|costs| {
+        let mut costs = costs.borrow_mut();
+        costs.1 = costs.1.min(mark);
+    });
 }
 
 /// Records what a condition reading the subplan of `select` costs.

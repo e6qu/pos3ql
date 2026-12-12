@@ -2103,6 +2103,48 @@ pub(super) fn groups_in_key_order<'a>(
     }
 }
 
+/// Whether PostgreSQL's plan of `statement`, grouping one plain table by its
+/// `GROUP BY` or, with `distinct`, by its output list, hashes the grouping
+/// in an order the general executor replays: a `HashAggregate` that reads
+/// its whole input before its first group.
+pub(super) fn plans_hashed_grouping<'a>(
+    storage: &Storage,
+    txid: u32,
+    statement: &'a Select<'a>,
+    distinct: bool,
+    arena: &'a Arena,
+) -> Result<bool, SqlError> {
+    let Some(from) = statement.from.as_ref() else {
+        return Ok(false);
+    };
+    let scope = QueryScope::resolve_schema(storage, from, txid, arena, None)?;
+    if scope.n != 1 || !one_plain_table(storage, &scope, txid) {
+        return Ok(false);
+    }
+    let planned = if distinct {
+        let Some(grouping) = crate::sql::explain::distinct_as_grouping(statement, &scope, arena)?
+        else {
+            return Ok(false);
+        };
+        grouping
+    } else {
+        let resolved =
+            super::resolve_group_ordinals(statement, Some(&scope), arena, storage, txid, None)?;
+        planner_statement(resolved, &scope, storage, txid, arena)?
+    };
+    let columns = super::CatalogScopeCols {
+        scope: &scope,
+        outer: None,
+        storage,
+        txid,
+        arena,
+    };
+    Ok(crate::sql::explain::grouping_strategy(
+        storage, txid, planned, distinct, &scope, from, &columns, arena,
+    )?
+    .is_some())
+}
+
 #[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
 fn hashed_table_group_order<'a>(
     storage: &Storage,
@@ -3165,6 +3207,7 @@ pub(super) fn ungrouped_column<'e, 'a>(
         | Expr::RowSubquery { .. }
         | Expr::Exists(_)
         | Expr::ArraySubquery(_) => None,
+        Expr::HashedExists { any, .. } => ungrouped_column(any, group_by, scope, agg_nodes),
         Expr::Unary { operand, .. }
         | Expr::Cast { operand, .. }
         | Expr::BoundDefault {

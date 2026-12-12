@@ -384,6 +384,7 @@ impl<'a> Walk<'_, 'a> {
             | Expr::InSubquery { .. }
             | Expr::QuantifiedSubquery { .. }
             | Expr::Exists(_)
+            | Expr::HashedExists { .. }
             | Expr::ArraySubquery(_)
             | Expr::Subscript { .. }
             | Expr::Slice { .. }

@@ -541,7 +541,7 @@ impl<'a> Parser<'a> {
     }
 
     fn create_aggregate(&mut self, or_replace: bool) -> Result<Stmt<'a>, ParseError> {
-        let name = self.qual_name("aggregate name")?;
+        let name = self.func_name("aggregate name")?;
         self.expect_op("(")?;
         let starts_old_options = matches!(
             self.peeked,
@@ -2545,7 +2545,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn routine_identity(&mut self) -> Result<RoutineIdentity<'a>, ParseError> {
-        let name = self.qual_name("routine name")?;
+        let name = self.existing_routine_name("routine name")?;
         let mut argument_types =
             [RoutineArgumentType::EMPTY; crate::storage::MAX_ROUTINE_ARGUMENTS];
         let mut count = 0usize;
@@ -3866,7 +3866,7 @@ impl<'a> Parser<'a> {
         or_replace: bool,
         function: bool,
     ) -> Result<Stmt<'a>, ParseError> {
-        let name = self.qual_name(if function {
+        let name = self.func_name(if function {
             "function name"
         } else {
             "procedure name"
@@ -7552,7 +7552,7 @@ impl<'a> Parser<'a> {
         };
         let mut routines = ArenaList::new(self.arena);
         loop {
-            let name = self.qual_name("function name")?;
+            let name = self.existing_routine_name("function name")?;
             let mut argument_types =
                 [RoutineArgumentType::EMPTY; crate::storage::MAX_ROUTINE_ARGUMENTS];
             let mut argument_count = 0;
@@ -7610,7 +7610,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn aggregate_identity(&mut self) -> Result<AggregateIdentity<'a>, ParseError> {
-        let name = self.qual_name("aggregate name")?;
+        let name = self.func_name("aggregate name")?;
         self.expect_op("(")?;
         let mut arguments = [RoutineArgumentType::EMPTY; crate::storage::MAX_ROUTINE_ARGUMENTS];
         let mut count = 0usize;
@@ -7738,7 +7738,7 @@ impl<'a> Parser<'a> {
         &mut self,
         kind: RoutineTargetKind,
     ) -> Result<Stmt<'a>, ParseError> {
-        let name = self.qual_name("routine name")?;
+        let name = self.existing_routine_name("routine name")?;
         let mut argument_types =
             [RoutineArgumentType::EMPTY; crate::storage::MAX_ROUTINE_ARGUMENTS];
         let mut count = 0;

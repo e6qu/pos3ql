@@ -5505,7 +5505,51 @@ pub trait SubqueryExecution {
         outer: &dyn ColumnLookup<'a>,
         sequences: Option<&dyn SequenceAccess>,
     ) -> Result<SubqueryResult<'a>, SqlError>;
+
+    /// Runs the `IN`, `ANY` or `ALL` subquery `expression`, handing its
+    /// rows to `visit` as lists until `visit` returns `false`, and returns
+    /// the list's description without members. This executor runs the
+    /// subquery whole and hands over one list, as a hashed or once-run
+    /// subplan reads all its rows first; one running a correlated subquery
+    /// hands over each row as it comes, as PostgreSQL's per-row subplan
+    /// compares a row before it reads the next.
+    fn evaluate_list<'a>(
+        &self,
+        expression: &Expr<'a>,
+        arena: &'a Arena,
+        params: &[Datum<'a>],
+        outer: &dyn ColumnLookup<'a>,
+        sequences: Option<&dyn SequenceAccess>,
+        visit: &mut ListVisitor<'_, 'a>,
+    ) -> Result<SubqueryList<'a>, SqlError> {
+        let SubqueryResult::List(list) =
+            self.evaluate(expression, arena, params, outer, sequences)?
+        else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a list subquery produced a scalar"
+            ));
+        };
+        let empty = list.values.is_empty()
+            && list.probe.is_none_or(|probe| {
+                // SAFETY: see the lifetime invariant on `SubqueryList::probe`.
+                unsafe { probe.as_ref() }.is_empty()
+            });
+        if !empty {
+            visit(list)?;
+        }
+        Ok(SubqueryList {
+            values: &[],
+            probe: None,
+            saw_null: false,
+            ..list
+        })
+    }
 }
+
+/// Receives an `IN`, `ANY` or `ALL` subquery's rows as lists and answers
+/// whether to read on.
+pub type ListVisitor<'v, 'a> = dyn FnMut(SubqueryList<'a>) -> Result<bool, SqlError> + 'v;
 
 pub const NO_HOOKS: EvalHooks<'static, 'static> = EvalHooks {
     group: None,
@@ -6303,6 +6347,7 @@ fn fold<'a>(
         | Expr::Subquery(_)
         | Expr::RowSubquery { .. }
         | Expr::Exists(_)
+        | Expr::HashedExists { .. }
         | Expr::ArraySubquery(_) => Ok((expression, None)),
         // Boolean connectives short-circuit like PostgreSQL's folding: a FALSE
         // (AND) / TRUE (OR) operand settles the result and drops the sibling,
@@ -9213,6 +9258,80 @@ fn eval_subquery_list<'a>(
     }
 }
 
+/// Evaluates the `IN`, `ANY` or `ALL` subquery `expression` over the lists
+/// `executor` hands over, as PostgreSQL's subplan scans its rows: it stops
+/// at the first list that decides the result, and otherwise ends at
+/// `exhausted` (NULL when a comparison was unknown). Over no rows the
+/// result is the empty set's, with its type checks.
+#[allow(clippy::too_many_arguments)]
+fn eval_list_subquery<'a>(
+    expression: &Expr<'a>,
+    exhausted: bool,
+    executor: &dyn SubqueryExecution,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    outer: &dyn ColumnLookup<'a>,
+    row: &impl ColumnLookup<'a>,
+    hooks: &EvalHooks<'_, 'a>,
+) -> Result<Datum<'a>, SqlError> {
+    let node = (expression as *const Expr).cast();
+    let mut decided = None;
+    let mut unknown = false;
+    let mut visited = false;
+    let sublink = crate::sql::query::enter_sublink_of(expression);
+    let description = executor.evaluate_list(
+        expression,
+        arena,
+        params,
+        outer,
+        hooks.sequences,
+        &mut |list| {
+            visited = true;
+            match eval_subquery_list(
+                expression,
+                SubqueryList { node, ..list },
+                arena,
+                params,
+                row,
+                hooks,
+            )? {
+                Datum::Bool(result) if result == exhausted => Ok(true),
+                Datum::Null => {
+                    unknown = true;
+                    Ok(true)
+                }
+                result => {
+                    decided = Some(result);
+                    Ok(false)
+                }
+            }
+        },
+    );
+    drop(sublink);
+    let description = description?;
+    if let Some(result) = decided {
+        return Ok(result);
+    }
+    if !visited {
+        return eval_subquery_list(
+            expression,
+            SubqueryList {
+                node,
+                ..description
+            },
+            arena,
+            params,
+            row,
+            hooks,
+        );
+    }
+    Ok(if unknown {
+        Datum::Null
+    } else {
+        Datum::Bool(exhausted)
+    })
+}
+
 fn eval_full_inner<'a>(
     expression: &Expr<'a>,
     arena: &'a Arena,
@@ -9241,6 +9360,21 @@ fn eval_full_inner<'a>(
             hooks.subs.map(|subs| subs.statement).unwrap_or_default(),
             &mut scope,
         );
+        // A correlated list subquery, run for each row, compares its rows
+        // as they come.
+        if let (
+            DeferredRunner::Executor(executor),
+            None,
+            Expr::InSubquery {
+                negated: exhausted, ..
+            }
+            | Expr::QuantifiedSubquery { all: exhausted, .. },
+        ) = (deferred.executor, deferred.cache, expression)
+        {
+            return eval_list_subquery(
+                expression, *exhausted, executor, arena, params, outer, row, hooks,
+            );
+        }
         let sublink = crate::sql::query::enter_sublink_of(expression);
         let evaluated = deferred.evaluate(expression, arena, params, outer, hooks);
         drop(sublink);
@@ -9310,6 +9444,13 @@ fn eval_full_inner<'a>(
             hooks.subs.map(|subs| subs.statement).unwrap_or_default(),
             &mut scope,
         );
+        if let Expr::InSubquery { negated, .. } | Expr::QuantifiedSubquery { all: negated, .. } =
+            expression
+        {
+            return eval_list_subquery(
+                expression, *negated, executor, arena, params, outer, row, hooks,
+            );
+        }
         let sublink = crate::sql::query::enter_sublink_of(expression);
         let result = executor.evaluate(expression, arena, params, outer, hooks.sequences);
         drop(sublink);
@@ -10380,6 +10521,12 @@ fn eval_full_inner<'a>(
                 })?;
             eval_subquery_list(expression, list, arena, params, row, hooks)
         }
+        // The hashed set holds no row with a NULL compared value, and a
+        // NULL operand matches none: what `IN` leaves unknown is no match.
+        Expr::HashedExists { any, .. } => Ok(match eval_full(any, arena, params, row, hooks)? {
+            Datum::Null => Datum::Bool(false),
+            value => value,
+        }),
         Expr::Exists(_) => {
             // EXISTS results are pre-evaluated (uncorrelated) or evaluated per
             // outer row (correlated) and stored as a boolean scalar keyed by

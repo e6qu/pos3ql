@@ -83525,6 +83525,7 @@ fn copy_predicate_node<Definition0: crate::storage::DefinitionBacking>(
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. }
         | Expr::Exists(_)
+        | Expr::HashedExists { .. }
         | Expr::ArraySubquery(_) => Err(crate::sql::error_position::at_node(
             sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -96167,6 +96168,7 @@ fn open_streamed_source<'a>(
             crate::storage::CursorScratch::Reader(&mut *buffers),
             arena,
             params,
+            None,
         )?;
     Ok(Some(StreamedSource {
         reader,
@@ -96207,6 +96209,7 @@ fn next_streamed_row<'a>(
                 crate::storage::CursorScratch::Reader(&mut *buffers),
                 arena,
                 params,
+                Some(sequences),
             )?
         {
             return Ok(None);
@@ -99569,6 +99572,18 @@ pub(crate) fn update<'a>(
         Ok(plan) => plan,
         Err(error) => return sql_fail(error),
     };
+    if let Err(error) = run_joined_with_queries(
+        statement.from,
+        storage,
+        txn.txid,
+        txn.command_id(),
+        params,
+        hooks.sequences,
+        outer,
+        arena,
+    ) {
+        return sql_fail(error);
+    }
     // A condition that reads no row of the statement runs once, before the
     // target scan, as PostgreSQL's one-time filter: when it fails, no row
     // is read and no other condition runs.
@@ -101394,6 +101409,18 @@ pub(crate) fn delete<'a>(
     } else {
         row_security
     };
+    if let Err(error) = run_joined_with_queries(
+        statement.using,
+        storage,
+        txn.txid,
+        txn.command_id(),
+        params,
+        hooks.sequences,
+        outer,
+        arena,
+    ) {
+        return sql_fail(error);
+    }
     // A condition that reads no row of the statement runs once, before the
     // target scan, as PostgreSQL's one-time filter: when it fails, no row
     // is read and no other condition runs.
@@ -113197,6 +113224,47 @@ fn for_each_physical_row(
 pub(super) enum DmlSelection {
     Qualified,
     Candidates,
+}
+
+/// Runs, whole, each `WITH` query the statement runs once that an
+/// `UPDATE ... FROM` or `DELETE ... USING` item reads, before the write
+/// selects its first row, as PostgreSQL's hash and merge joins read such a
+/// query's rows before their first joined row: its calls run before any row
+/// changes, at the same place in every attempt of the write.
+#[allow(clippy::too_many_arguments)]
+fn run_joined_with_queries<'a>(
+    from: Option<&'a crate::sql::ast::FromClause<'a>>,
+    storage: &Storage,
+    txid: u32,
+    command: u32,
+    params: &[Datum<'a>],
+    sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+    outer: Option<&dyn ColumnLookup<'a>>,
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    let Some(from) = from else {
+        return Ok(());
+    };
+    let _snapshot = storage.dml_expression_snapshot(command);
+    for table in core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table)) {
+        if let Some(cte) = table.cte
+            && let crate::sql::ast::MaterializedCteSource::Deferred(deferred) = cte.source
+            && !deferred.correlated
+        {
+            super::query::read_deferred_cte(
+                deferred,
+                arena,
+                Some(super::query::DeferredCteRead {
+                    storage,
+                    txid,
+                    params,
+                    sequences,
+                    outer,
+                }),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `UPDATE` or `DELETE` qualifies each candidate row in its change

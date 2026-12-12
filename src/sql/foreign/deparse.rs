@@ -2048,6 +2048,7 @@ fn read_columns(
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. }
         | Expr::Exists(_)
+        | Expr::HashedExists { .. }
         | Expr::ArraySubquery(_)
         | Expr::OuterAggregate { .. } => None,
         Expr::Unary { operand, .. }

@@ -82,7 +82,8 @@ pub(crate) fn duplicate_expression<'a>(
         | Expr::Field { base: operand, .. }
         | Expr::RecordFieldIndex { base: operand, .. }
         | Expr::InSubquery { operand, .. }
-        | Expr::QuantifiedSubquery { operand, .. } => {
+        | Expr::QuantifiedSubquery { operand, .. }
+        | Expr::HashedExists { any: operand, .. } => {
             *operand = duplicate_expression(operand, arena, shared)?;
         }
         Expr::Binary { left, right, .. }
@@ -237,7 +238,8 @@ pub(crate) fn rewrite_expression<'a, E: From<ArenaFull>>(
         | Expr::Field { base: operand, .. }
         | Expr::RecordFieldIndex { base: operand, .. }
         | Expr::InSubquery { operand, .. }
-        | Expr::QuantifiedSubquery { operand, .. } => {
+        | Expr::QuantifiedSubquery { operand, .. }
+        | Expr::HashedExists { any: operand, .. } => {
             *operand = child(operand, arena, replace, changed)?
         }
         Expr::Binary { left, right, .. }

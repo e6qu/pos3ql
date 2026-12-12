@@ -26,14 +26,23 @@ use super::{
 };
 use crate::util::StackStr;
 
-/// The statements `statement` is rewritten into, in PostgreSQL's order, or
-/// None when no rule or view rewrite applies.
+/// The statements a statement is rewritten into.
+pub(super) struct Rewritten<'a> {
+    /// The statements, in PostgreSQL's order.
+    pub(super) statements: &'a [&'a Stmt<'a>],
+    /// The set operations that rule actions' queries are, whose range
+    /// tables hold the actions' `OLD` and `NEW` ahead of their inputs.
+    pub(super) action_sets: &'a [&'a SetTree<'a>],
+}
+
+/// The statements `statement` is rewritten into, or None when no rule or
+/// view rewrite applies.
 pub(super) fn rewritten_statements<'a>(
     storage: &Storage,
     txid: u32,
     statement: &'a Stmt<'a>,
     arena: &'a Arena,
-) -> Result<Option<&'a [&'a Stmt<'a>]>, SqlError> {
+) -> Result<Option<Rewritten<'a>>, SqlError> {
     let role = crate::sql::guc::active_session_replication_role()?;
     if !rule_rewrite::statement_is_rewritten(storage, txid, role, statement) {
         return Ok(None);
@@ -42,20 +51,24 @@ pub(super) fn rewritten_statements<'a>(
     // lists) come before anything is planned.
     rule_rewrite::walk_rewritten(storage, txid, role, statement, arena, &mut |_| Ok(()))?;
     let mut out = ArenaList::new(arena);
-    Rewriter {
+    let rewriter = Rewriter {
         storage,
         txid,
         role,
         arena,
-    }
-    .query(statement, &mut out)?;
+        action_sets: core::cell::RefCell::new(ArenaList::new(arena)),
+    };
+    rewriter.query(statement, &mut out)?;
     let out = out.as_slice();
     if let [only] = out
         && core::ptr::eq(*only, statement)
     {
         return Ok(None);
     }
-    Ok(Some(out))
+    Ok(Some(Rewritten {
+        statements: out,
+        action_sets: rewriter.action_sets.into_inner().as_slice(),
+    }))
 }
 
 struct Rewriter<'s, 'a> {
@@ -63,6 +76,8 @@ struct Rewriter<'s, 'a> {
     txid: u32,
     role: crate::sql::guc::SessionReplicationRole,
     arena: &'a Arena,
+    /// The set operations of the actions' queries.
+    action_sets: core::cell::RefCell<ArenaList<'a, &'a SetTree<'a>>>,
 }
 
 /// How an `INSERT`'s `NEW` row is read.
@@ -436,6 +451,21 @@ impl<'a> Rewriter<'_, 'a> {
                     )?;
                     let action = self.bind_action_target(action, dependencies.view())?;
                     let product = self.action(&original, action, condition, substituted)?;
+                    let action_set = match product {
+                        Stmt::Insert(Insert {
+                            select: Some(select),
+                            ..
+                        }) => select.set_body,
+                        Stmt::Select(select) => select.set_body,
+                        Stmt::SetQuery(set_query) => Some(set_query.body),
+                        _ => None,
+                    };
+                    if let Some(set) = action_set {
+                        self.action_sets
+                            .borrow_mut()
+                            .push(set)
+                            .map_err(|_| arena_full())?;
+                    }
                     products.push(product).map_err(|_| arena_full())?;
                 }
                 Ok(())
@@ -1210,7 +1240,8 @@ fn qualify_columns<'a>(
 /// pulls the query up into the `INSERT`'s, whose top node then runs its
 /// InitPlans. PostgreSQL reads a query it cannot pull up as the `*SELECT*`
 /// subquery, whose `Subquery Scan` it drops when the scan only passes the
-/// subquery's columns on unchanged to every target column in order.
+/// subquery's columns on unchanged to every target column in order. The
+/// node computing the `INSERT`'s target list outputs it.
 pub(super) fn insert_source_plan<'a>(
     storage: &Storage,
     txid: u32,
@@ -1221,20 +1252,17 @@ pub(super) fn insert_source_plan<'a>(
 ) -> Result<(Plan<'a>, bool), SqlError> {
     // Execution runs the source in its own block.
     let source = block.child(Segment::Source);
-    let mut pulled = false;
-    let (plan, wrapper) = if select.set_body.is_some() {
-        (
-            plan_derived(storage, txid, select, None, source, arena)?,
-            None,
-        )
-    } else if pulled_up(storage, txid, select, arena)?
+    if let Some(tree) = select.set_body {
+        return set_source_plan(storage, txid, insert, select, tree, source, arena)
+            .map(|plan| (plan, false));
+    }
+    let (mut plan, wrapper) = if pulled_up(storage, txid, select, arena)?
         // PostgreSQL's `is_simple_subquery` keeps a source whose select
         // list calls a volatile function as a subquery.
         && !select.items.iter().any(|item| {
             matches!(item, SelectItem::Expr { expression, .. }
                 if query::expression_contains_volatile(expression, storage, txid, false))
-        })
-    {
+        }) {
         match lone_derived(select) {
             Some((alias, body)) => {
                 let passes = passes_columns(storage, txid, insert, select, Some(body), arena)?;
@@ -1251,14 +1279,49 @@ pub(super) fn insert_source_plan<'a>(
                 )
             }
             None => {
-                pulled = true;
                 let plan = plan_select(storage, txid, select, None, source, arena)?;
                 // Its top node computes the `INSERT`'s target list.
                 match pulled_target_width(storage, txid, insert, select, arena)? {
                     Some(width) => plan.nodes[0].width = width,
                     None => plan.nodes[0].unmodeled_costs = true,
                 }
-                (plan, None)
+                let unwrapped = plan.count;
+                let plan = derived_source_plan(storage, txid, insert, select, plan, arena)?;
+                if plan.count != unwrapped {
+                    return Ok((plan, true));
+                }
+                let root = plan.nodes[0];
+                let mut entries = [""; 64];
+                let mut constants = [None; 64];
+                let count = output_entries_into(&root.output, &mut entries);
+                if !root.output_unprintable
+                    && count == Some(select.items.len())
+                    && select
+                        .items
+                        .iter()
+                        .all(|item| matches!(item, SelectItem::Expr { .. }))
+                {
+                    for (constant, item) in constants.iter_mut().zip(select.items) {
+                        if let SelectItem::Expr { expression, .. } = item
+                            && expression.is_constant(false)
+                            && !expression.calls_routine()
+                        {
+                            *constant = Some(*expression);
+                        }
+                    }
+                    let output = inserted_output(
+                        storage,
+                        txid,
+                        insert,
+                        &entries[..select.items.len()],
+                        &constants[..select.items.len()],
+                        arena,
+                    )?;
+                    if output.is_some() {
+                        plan.nodes[0].set_output(output);
+                    }
+                }
+                return Ok((plan, true));
             }
         }
     } else {
@@ -1269,29 +1332,380 @@ pub(super) fn insert_source_plan<'a>(
         )
     };
     let Some(alias) = wrapper else {
-        return Ok((plan, pulled));
+        return Ok((plan, false));
     };
+    // The scan reads the query's columns by name, as the query names them.
+    let output = if select
+        .items
+        .iter()
+        .all(|item| matches!(item, SelectItem::Expr { .. }))
+        && select.items.len() <= 64
+    {
+        let mut texts = [StackStr::<200>::new(); 64];
+        let reads_derived = alias != "*SELECT*";
+        for (text, item) in texts.iter_mut().zip(select.items) {
+            crate::sql::catalog::write_identifier(text, alias);
+            let _ = core::fmt::Write::write_char(text, '.');
+            let name = match item {
+                // A derived table's column as the query reads it.
+                SelectItem::Expr {
+                    expression: Expr::Column { name, .. },
+                    ..
+                } if reads_derived => name,
+                item => output_name(item),
+            };
+            crate::sql::catalog::write_identifier(text, name);
+        }
+        let mut entries = [""; 64];
+        for (entry, text) in entries.iter_mut().zip(&texts) {
+            *entry = text.as_str();
+        }
+        let count = select.items.len();
+        inserted_output(storage, txid, insert, &entries[..count], &[], arena)?
+    } else {
+        None
+    };
+    plan = wrapped(plan, "Subquery Scan", alias, output, arena)?;
+    Ok((plan, false))
+}
+
+/// `plan` under a node named `name` on `alias` that reads every row of
+/// it unchanged but for its `output`.
+fn wrapped<'a>(
+    plan: Plan<'a>,
+    name: &str,
+    alias: &str,
+    output: Option<super::targets::Output>,
+    arena: &'a Arena,
+) -> Result<Plan<'a>, SqlError> {
     let mut wrapped = Plan::new(arena, plan.count + 1)?;
     wrapped.methods = plan.methods;
     let root = plan.nodes[0];
-    wrapped.push(PlanNode {
-        name: StackStr::from_str("Subquery Scan"),
+    let mut node = PlanNode {
+        name: StackStr::from_str(name),
         alias: StackStr::from_str(alias),
         rows: root.rows,
         width: root.width,
-        total_cost: root.total_cost,
+        startup_cost: root.startup_cost,
+        total_cost: root.total_cost + root.rows * 0.01,
         object_requests: root.object_requests,
         cache_blocks: root.cache_blocks,
+        unmodeled_costs: root.unmodeled_costs,
         passthrough: true,
         ..PlanNode::EMPTY
-    })?;
+    };
+    node.set_output(output);
+    wrapped.push(node)?;
     for node in &plan.nodes[..plan.count] {
         wrapped.push(PlanNode {
             depth: node.depth.saturating_add(1),
             ..*node
         })?;
     }
-    Ok((wrapped, false))
+    Ok(wrapped)
+}
+
+/// The `INSERT`'s target list over its source's `entries`, or None for a
+/// target this does not describe.
+fn inserted_output(
+    storage: &Storage,
+    txid: u32,
+    insert: &Insert<'_>,
+    entries: &[&str],
+    constants: &[Option<&Expr<'_>>],
+    arena: &Arena,
+) -> Result<Option<super::targets::Output>, SqlError> {
+    let Some(ResolvedRelation::Table(slot)) =
+        storage.resolve_relation(insert.table.schema, insert.table.name, txid)
+    else {
+        return Ok(None);
+    };
+    let definition = storage.table_def(slot, txid);
+    let lists = super::targets::RelationTargets::returning_scope(
+        storage,
+        txid,
+        &definition,
+        insert.alias.unwrap_or(insert.table.name),
+        insert.returning,
+        true,
+        arena,
+    )?;
+    lists.inserted_from(insert.columns, entries, constants)
+}
+
+/// Splits `output` into `entries`; None when it holds more.
+fn output_entries_into<'o>(
+    output: &'o super::targets::Output,
+    entries: &mut [&'o str],
+) -> Option<usize> {
+    let mut count = 0;
+    for entry in super::output_entries(output.as_str()) {
+        *entries.get_mut(count)? = entry;
+        count += 1;
+    }
+    Some(count)
+}
+
+/// An `INSERT`'s set-operation source. PostgreSQL pulls a simple
+/// `UNION ALL` up into the `INSERT` (see [`simple_union_all`]), whose
+/// `Append` a `Result` projects onto the target; it reads any other as the
+/// `*SELECT*` subquery, whose scan does. Neither stays where the target
+/// list is the source's output as is.
+fn set_source_plan<'a>(
+    storage: &Storage,
+    txid: u32,
+    insert: &Insert<'_>,
+    select: &Select<'_>,
+    tree: &SetTree<'_>,
+    source: BlockId,
+    arena: &'a Arena,
+) -> Result<Plan<'a>, SqlError> {
+    let simple = simple_union_all(storage, txid, select, tree, arena)?;
+    let plan = plan_derived(storage, txid, select, None, source, arena)?;
+    let mut described = [crate::sql::types::ColDesc::new("", 0, 0); crate::sql::exec::MAX_PROJ];
+    let count = query::describe_set_body(
+        storage,
+        tree,
+        txid,
+        &mut described,
+        arena,
+        None,
+        crate::sql::exec::DescriptionTarget::Sql,
+        None,
+    )?;
+    let mut positions = [0; 64];
+    if count > positions.len() {
+        return Ok(plan);
+    }
+    for (at, position) in positions.iter_mut().enumerate() {
+        *position = at;
+    }
+    projected_source(
+        storage,
+        txid,
+        insert,
+        plan,
+        &described[..count],
+        &positions[..count],
+        simple,
+        "*SELECT*",
+        arena,
+    )
+}
+
+/// Whether PostgreSQL pulls `select`, whose set operation is `tree`, up
+/// into an append relation (`is_simple_union_all`): a simple `UNION ALL`
+/// (see [`super::simple_union_tree`]) without `ORDER BY`, `LIMIT`, locking
+/// or `WITH`.
+fn simple_union_all(
+    storage: &Storage,
+    txid: u32,
+    select: &Select<'_>,
+    tree: &SetTree<'_>,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
+    if !(select.order_by.is_empty()
+        && select.limit.is_none()
+        && select.offset.is_none()
+        && select.with.is_empty()
+        && select.locking.is_empty())
+    {
+        return Ok(false);
+    }
+    let types = query::set_tree_types(storage, tree, txid, arena, None)?;
+    Ok(super::simple_union_tree(tree, &types))
+}
+
+/// A pulled-up `INSERT` source reading only a derived table, whose
+/// `Subquery Scan` the source's plan dropped: PostgreSQL keeps the scan
+/// (or, over a pulled-up `UNION ALL`, adds a `Result`) where the plan's
+/// top node cannot project the `INSERT`'s target list.
+fn derived_source_plan<'a>(
+    storage: &Storage,
+    txid: u32,
+    insert: &Insert<'_>,
+    select: &Select<'_>,
+    plan: Plan<'a>,
+    arena: &'a Arena,
+) -> Result<Plan<'a>, SqlError> {
+    let projects = |node: &PlanNode| {
+        !(matches!(
+            node.name.as_str(),
+            "Append"
+                | "Merge Append"
+                | "Sort"
+                | "Incremental Sort"
+                | "Limit"
+                | "Unique"
+                | "Materialize"
+                | "LockRows"
+                | "Recursive Union"
+                | "Memoize"
+        ) || node.name.as_str().starts_with("HashSetOp ")
+            || node.name.as_str().starts_with("SetOp "))
+    };
+    let Some(from) = select.from.as_ref() else {
+        return Ok(plan);
+    };
+    let Some(body) = from.base.subquery else {
+        return Ok(plan);
+    };
+    if projects(&plan.nodes[0])
+        || !from.joins.is_empty()
+        || select.where_clause.is_some()
+        || from.base.col_alias.is_some()
+    {
+        return Ok(plan);
+    }
+    let alias = from.base.alias.unwrap_or("unnamed_subquery");
+    let mut described = [crate::sql::types::ColDesc::new("", 0, 0); crate::sql::exec::MAX_PROJ];
+    let body_copy = arena.alloc(*body).map_err(|_| arena_full())?;
+    let count = query::describe_select(
+        body_copy,
+        storage,
+        txid,
+        arena,
+        &mut described,
+        crate::sql::exec::DescriptionTarget::Sql,
+        None,
+    )?;
+    // The source's columns, as positions among the derived table's.
+    let mut positions = [0; 64];
+    let mut used = 0;
+    for item in select.items {
+        let range = match item {
+            SelectItem::Wildcard(_) => 0..count,
+            SelectItem::Expr {
+                expression: Expr::Column { qualifier, name },
+                ..
+            } if qualifier.is_none_or(|qualifier| qualifier == alias) => {
+                let Some(at) = described[..count]
+                    .iter()
+                    .position(|column| column.name == *name)
+                else {
+                    return Ok(plan);
+                };
+                at..at + 1
+            }
+            _ => return Ok(plan),
+        };
+        for at in range {
+            let Some(slot) = positions.get_mut(used) else {
+                return Ok(plan);
+            };
+            *slot = at;
+            used += 1;
+        }
+    }
+    let simple = match body.set_body {
+        Some(tree) => simple_union_all(storage, txid, body, tree, arena)?,
+        None => false,
+    };
+    projected_source(
+        storage,
+        txid,
+        insert,
+        plan,
+        &described[..count],
+        &positions[..used],
+        simple,
+        alias,
+        arena,
+    )
+}
+
+/// `plan`, an `INSERT` source whose output columns are `columns`, of which
+/// the `INSERT` reads those at `positions`, under the node computing the
+/// target list from them (`trivial_subqueryscan` removes a scan whose list
+/// reads every column in order, each of its target column's type): a
+/// `Result` reading a pulled-up `UNION ALL`'s `Append` when `pulled`, else
+/// a `Subquery Scan` reading `alias`.
+#[expect(clippy::too_many_arguments, reason = "the source's description")]
+fn projected_source<'a>(
+    storage: &Storage,
+    txid: u32,
+    insert: &Insert<'_>,
+    plan: Plan<'a>,
+    columns: &[crate::sql::types::ColDesc<'_>],
+    positions: &[usize],
+    pulled: bool,
+    alias: &str,
+    arena: &'a Arena,
+) -> Result<Plan<'a>, SqlError> {
+    let Some(ResolvedRelation::Table(slot)) =
+        storage.resolve_relation(insert.table.schema, insert.table.name, txid)
+    else {
+        return Ok(plan);
+    };
+    let definition = storage.table_def(slot, txid);
+    let targets = definition.columns();
+    let trivial = definition.attributes.dropped() == 0
+        && positions.len() == targets.len()
+        && positions
+            .iter()
+            .enumerate()
+            .all(|(at, position)| at == *position)
+        && (insert.columns.is_empty()
+            || insert
+                .columns
+                .iter()
+                .zip(targets)
+                .all(|(named, column)| *named == column.name.as_str()))
+        && positions.iter().zip(targets).all(|(position, column)| {
+            let output = &columns[*position];
+            Some(output.type_oid) == storage.routine_type_oid(column.ctype, column.user_type, txid)
+                && (column.type_mod < 0 || column.type_mod == output.type_mod)
+        });
+    if trivial {
+        return Ok(plan);
+    }
+    let root = plan.nodes[0];
+    let mut read = [""; 64];
+    let read_count = output_entries_into(&root.output, &mut read);
+    let mut names = [StackStr::<200>::new(); 64];
+    let mut entries = [""; 64];
+    let printable = if pulled {
+        // The `Result` reads the `Append`'s output.
+        match read_count.filter(|_| !root.output_unprintable) {
+            Some(read_count) => {
+                for (entry, position) in entries.iter_mut().zip(positions) {
+                    match read[..read_count].get(*position) {
+                        Some(read) => *entry = read,
+                        None => return Ok(plan),
+                    }
+                }
+                true
+            }
+            None => false,
+        }
+    } else {
+        for (name, position) in names.iter_mut().zip(positions) {
+            crate::sql::catalog::write_identifier(name, alias);
+            let _ = core::fmt::Write::write_char(name, '.');
+            crate::sql::catalog::write_identifier(name, columns[*position].name);
+        }
+        for (entry, name) in entries.iter_mut().zip(&names) {
+            *entry = name.as_str();
+        }
+        true
+    };
+    let output = if printable {
+        inserted_output(
+            storage,
+            txid,
+            insert,
+            &entries[..positions.len()],
+            &[],
+            arena,
+        )?
+    } else {
+        None
+    };
+    if pulled {
+        wrapped(plan, "Result", "", output, arena)
+    } else {
+        wrapped(plan, "Subquery Scan", alias, output, arena)
+    }
 }
 
 /// The width of the target list a pulled-up `INSERT` source computes

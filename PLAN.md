@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 12 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 14 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -461,19 +461,24 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   turn as an `Append` reads them. The producer holds leases and read
   positions, so the arena drops it as a finalizer when it resets, and the
   run closes it at its end or error. A top-level set operation other than
-  `UNION ALL`, a sort whose output nothing postpones, an aggregate without
-  `GROUP BY`, and a query without `FROM` run whole at the first read, as
-  PostgreSQL's plan computes them. A producer whose readers' read positions
-  do not fit the arena is not opened (1144). Everything the producer keeps,
-  its column types included, is in the persistent tail, so a correlated
-  reader whose outer scan waits on storage continues it (forced-spill 1144
-  failed with `cannot cast type integer to boolean[]`).
+  `UNION ALL`, an aggregate without `GROUP BY`, and a query without `FROM`
+  run whole at the first read, as PostgreSQL's plan computes them; a sort
+  reads its input whole at the first read and runs its postponed output as
+  each row is first read (1149). A producer whose readers' read positions
+  do not fit the arena is not opened (1144). A query reading another
+  `WITH` query (`v AS (SELECT x * 10 AS y FROM w)`) pulls that query's rows
+  through its store as a retained source, so both run once and their calls
+  interleave as PostgreSQL's CTE scans interleave them (1146). Everything
+  the producer keeps, its column types included, is in the persistent tail,
+  so a correlated reader whose outer scan waits on storage continues it
+  (forced-spill 1144 failed with `cannot cast type integer to boolean[]`).
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:
-  a query reading another `WITH` query (`v AS (SELECT x * 10 AS y FROM
-  w)`), a sort with volatile output (`SELECT note(a) FROM t ORDER BY a`),
-  a grouping, a window function or set-returning output, a nested `WITH`,
+  a grouping PostgreSQL does not hash (`GroupAggregate`, grouping sets, a
+  join), or one whose `HAVING` or output list calls such a function once per
+  group (`WITH w AS (SELECT k, note(sum(v)) AS t FROM s GROUP BY k)`), a
+  window function or set-returning output, a nested `WITH`,
   more than eight `UNION ALL` queries, readers whose read positions do not
   fit the statement arena, a run under `EXPLAIN ANALYZE` (retained readers
   count no plan nodes), a correlated query (`SELECT (WITH w AS
@@ -481,16 +486,65 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   SELECT (SELECT x FROM w LIMIT 1) + (SELECT sum(x) FROM w)) FROM t`), and
   one inside a routine body, whose names include the routine's variables.
   Each needs a retained reader of that shape: a deferred store as a retained
-  source, sorts and groupings that hold their input across pauses (step 3 of
-  "Pause and resume the remaining paths"), and the enclosing row and routine
-  variables as reader parameters.
-- [ ] An uncorrelated `EXISTS` subquery in a select list whose condition
-  compares an outer column for equality (`SELECT a, EXISTS (SELECT 1 FROM w
-  WHERE x = a + 1) FROM t`) runs per outer row and stops at its first match,
-  where PostgreSQL turns it into a hashed `ANY` subplan
-  (`convert_EXISTS_to_ANY`) that reads its whole input at its first
-  evaluation, so a volatile `WITH` query behind it computes rows past the
-  match.
+  source, groupings that hold their input across pauses (step 3 of "Pause
+  and resume the remaining paths"), and the enclosing row and routine
+  variables as reader parameters. A sorted query is pulled: its sort reads
+  the whole input at the first read and its output after the sort runs as
+  each row is first read, with or without object storage (1149). A `GROUP
+  BY` or plain `DISTINCT` over one table that PostgreSQL hashes runs whole
+  at the first read, as `HashAggregate` reads its whole input, filter and
+  aggregate arguments included, before its first group; so does a plain
+  `DISTINCT` whose keys call a volatile function, which PostgreSQL hashes
+  or sorts (1150).
+- [x] A correlated `EXISTS` subplan comparing the enclosing row's values for
+  equality (`SELECT a, EXISTS (SELECT 1 FROM w WHERE x = a + 1) FROM t`)
+  runs as PostgreSQL's hashed `ANY` subplan (`convert_EXISTS_to_ANY`) when
+  that costs less, reading its whole input at its first evaluation, in
+  execution and `EXPLAIN` (`1147`). `EXISTS` subqueries also honour a
+  constant `OFFSET`, stop at `LIMIT 0`, and run aggregates whole; a stored
+  table's scan in a correlated subplan is gated by a `One-Time Filter` of
+  the conjuncts that read only the enclosing row; and `1 IN (SELECT
+  1::numeric)` no longer fails with `operator does not exist: integer =
+  text`.
+- [x] A conjunct of a query level over one `FROM` item that reads only the
+  enclosing query's values (`EXISTS (SELECT 1 FROM w WHERE x = a AND b =
+  10)`) gates the scan of a `WITH` query, function or subquery as it gated
+  a stored table's, with a `Result` and `One-Time Filter` that `EXPLAIN`
+  shows and the scan's cost and estimate leave out, so the per-row and
+  hashed `EXISTS` plans are chosen as PostgreSQL chooses them. Execution
+  checks the gate once before the item runs, so a failing gate neither
+  reads a table nor computes a `WITH` query, function or subquery (also at
+  the top level: `SELECT count(*) FROM f() WHERE false` does not call `f`)
+  (`1147`).
+- [x] A subquery over a `UNION ALL` or `VALUES` list without `ORDER BY`
+  reads its branches in turn and stops where PostgreSQL's `Append` or
+  `Values Scan` stops: `EXISTS` at the first row, a scalar subquery at its
+  second, `LIMIT` once its rows came out, so a later branch's notices,
+  sequence values and errors do not happen. A correlated `IN`, `ANY` or
+  `ALL` subquery compares each row before reading the next and stops at
+  the first deciding row, as the per-row subplan does, and a scalar
+  subquery over a scan or grouping stops at its second row. `EXISTS` over a
+  multi-column set operation no longer fails, and `(VALUES ...)` and
+  `(TABLE t)` parse as subqueries in expressions (`1147`).
+- [ ] An uncorrelated `ANY` or `ALL` subquery PostgreSQL cannot hash (`a <
+  ANY (SELECT ...)`) reads its rows through a `Materialize` only as far as
+  each enclosing row's comparison needs, so a volatile select list runs for
+  fewer rows; pos3ql reads them all at the first evaluation. Needs a
+  resumable reader of a subquery's rows kept across enclosing rows.
+- [ ] A FROM subquery is computed whole before its reader starts when it
+  runs inside a subquery, or when its `UNION ALL` branches call routines,
+  and so is a `VALUES` list read as a `WITH` query; PostgreSQL's `Subquery
+  Scan`, `Append` or `Values Scan` reads only as far as the reader needs.
+  `(SELECT x FROM (SELECT note(g) FROM generate_series(1, 3) g) s(x) LIMIT
+  1)` and `SELECT * FROM (SELECT note(1) UNION ALL SELECT note(2)) s LIMIT
+  1` call `note` more often than PostgreSQL. Needs retained readers of FROM
+  subqueries whose rows call routines, and in subqueries.
+- [ ] A gating conjunct that calls a function with an omitted defaulted
+  argument is checked with each row instead of once before the scan, even
+  when the default is not volatile, so a failing gate still runs the scan
+  where PostgreSQL skips it: `EXPLAIN` shows the `One-Time Filter` and the
+  results match, but the scan's side effects happen. Needs the volatility
+  of the bound default expressions at the gate.
 - [x] A recursive `WITH` query, or one with a column list, inside a
   subquery is described with the columns of the query levels around it,
   at any depth, in `LATERAL` items, `EXISTS`, `IN` and `ARRAY` holders, and
@@ -558,24 +612,92 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   rows each FETCH returns.
 - [ ] A row-locking cursor over a join locks each row as FETCH returns it;
   today the first FETCH locks every joined row.
-- [ ] A `WITH` query that one reader of a materialized `INSERT ... SELECT`
-  source reads row by row and a later reader reads whole (an aggregate, a
-  sort or a join over it) runs its calls as the source materializes; in
-  PostgreSQL the first reader's rows see the rows inserted before them:
-  with `f` counting `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT
-  INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` inserts 0, 1, 2
-  and 3 where pos3ql inserts 0, 0, 0 and 3: the aggregate reader is not
-  split (`deferred_source.rs`), so `c` runs whole as the source
-  materializes, before the first row is written. The insert needs to write
-  each row as its reader pulls it from `c`'s paused run: the driven insert
-  (`driven_insert.rs`) reading a deferred `WITH` query and calling user
-  routines between rows.
+- [x] A `WITH` query a write reads more than once and that calls a user
+  routine, itself or through a `WITH` query it reads, runs once, each row
+  computed when a reader first pulls it: `WITH c AS (SELECT f() AS n FROM
+  s) INSERT INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c`, with
+  `f` counting `t`'s rows, inserts 0, 1, 2 and 3 (pos3ql inserted 0, 0, 0
+  and 3). The driven insert (`driven_insert.rs`) reads such a query from
+  the statement arena's store as a retained source, so its first reader
+  writes each row before pulling the next and a later reader (an
+  aggregate, a filter, a grouping, a sort) reads the rows already computed;
+  a data-modifying `WITH` query's `INSERT` reads the queries before it the
+  same way. `UPDATE ... FROM` and `DELETE ... USING` run a `WITH` query
+  they join whole before changing a row, as PostgreSQL's hash or merge join
+  does (each call ran once per changed row, seeing the sums already
+  changed). Row triggers, `RETURNING`, `ON CONFLICT`, parameters,
+  `nextval`, errors and savepoints match (1145). Along the way: a
+  non-volatile SQL function's statements read under the calling
+  statement's snapshot, as PostgreSQL runs a read-only function under its
+  caller's active snapshot (each read the latest rows, so a `STABLE`
+  function saw rows its calling statement had just written); a statement
+  with a `WITH` list that rules rewrite into more than one query fails with
+  PostgreSQL's `WITH cannot be used in a query that is rewritten by rules
+  into multiple queries` (pos3ql ran the `WITH` queries for each); and a
+  routine is named by PostgreSQL's `func_name`, so `CREATE FUNCTION
+  out(int)` and `DROP FUNCTION out(int)` are syntax errors while `CALL
+  left()`, `CREATE FUNCTION public.select(int)` and `DROP FUNCTION out` are
+  not (1148).
+- [x] A data-modifying `WITH` query and the main statement of a driven
+  `INSERT` that both read `c` share one run of it, as PostgreSQL's CTE
+  Scans share one tuplestore (`WITH c AS (SELECT k, cnt() AS n FROM s), w
+  AS (INSERT INTO t SELECT k, n FROM c RETURNING n) INSERT INTO log SELECT
+  n FROM w UNION ALL SELECT sum(n) FROM c` summed 9 where PostgreSQL sums
+  3, as each expansion of the `WITH` list built its own store; a `nextval`
+  query numbered its rows twice). The ordinary queries before the first
+  data-modifying one that a data-modifying query reads, directly or through
+  another query, are materialized once in the statement arena's persistent
+  tail and kept with the statement's invocation log, so every attempt and
+  every step of the data-modifying queries reads the same store; the store
+  is created there first, so a read through any other memory fails instead
+  of keeping a second one. A query appended to a driven write reads a
+  data-modifying query row by row, so the main statement that reads `c`
+  first computes its rows before the write's (pos3ql ran the write whole
+  first), and a `FROM` subquery that is not pulled up (`SELECT n FROM
+  (SELECT n FROM c LIMIT 2) x`) is read in place, so the rows after its
+  `LIMIT` stay unrun (1151).
+- [ ] A write's `WITH` query still runs whole, or runs again, before the
+  first row is written in these shapes: a join that does not hash the
+  query (`SELECT c.n * 10 + s.k FROM c, s`, a nested loop with `c` outer),
+  which needs the retained join reader to take a deferred store as a leaf
+  and rescan it; a call in an appended query's expressions (`SELECT n FROM
+  c UNION ALL SELECT sum(n) + lcnt() FROM c`), which evaluates below the
+  statement driver where no call can hand off, so the appended row's output
+  must move up to the driver's call log; a routine body's statement, whose
+  scoped arena does not keep runs paused between rows; `EXPLAIN ANALYZE`,
+  as retained readers count no plan nodes; a main statement the engine does
+  not drive (a `SELECT`, `UPDATE`, `DELETE` or `MERGE`, or an `INSERT`
+  whose source the retained reader does not read), whose general executor
+  expands the list into memory each attempt reclaims, so its stores cannot
+  be the ones the data-modifying queries keep; and an ordinary query after
+  the first data-modifying or recursive one. A sorted reader runs on the
+  retained sort with object storage on too (1149).
+- [x] `EXPLAIN` shows a set operation's subquery scans where PostgreSQL's
+  planner keeps them, in every form (`VERBOSE` output lists, `COSTS OFF`,
+  `ANALYZE`, `JSON`): an input whose output the operation coerces to its
+  column types keeps its `Subquery Scan on "*SELECT* n"`, numbered after a
+  rule action's `OLD` and `NEW` and across a recursive union's terms; a
+  `UNION ALL` input of other column types sits under a `Result`; nodes
+  above read the coerced columns (`(("*SELECT* 1".k)::bigint)`); an untyped
+  literal input takes the column's type. An `INSERT ... SELECT` reads a
+  simple `UNION ALL` (every input of the result's types, no `ORDER BY` or
+  `LIMIT`) as an `Append` under a `Result` computing the target list, and
+  any other set operation, or a derived table whose top node cannot
+  project, through `Subquery Scan on "*SELECT*"` (or the table's alias),
+  removed where the target list is that output as is. `CREATE TABLE AS`,
+  views, updatable views and rule actions follow the same rules. A
+  flattened `UNION ALL`'s inputs that stay subqueries name their relations
+  after the others'. Each input's and recursive term's constants are folded,
+  and a folded constant keeps its type modifier (`1.50::numeric(4,2)`)
+  (1152).
 - [x] Constant folding of aggregate arguments, filters and orderings, window
   specifications, `FROM` subqueries, `MERGE` into a view, join conditions
   inside a parenthesized join and custom plan parameters: folding raises an
   error or sends a notice before any row is read, as PostgreSQL does. A
   custom plan's values bind only the statement they were given for, not a
-  routine or trigger body it runs (1072).
+  routine or trigger body it runs (1072). A top-level one-time filter runs
+  after analysis and folding, so a select-list folding error takes precedence
+  over a filter error (1147).
 - [x] Parameter inference follows PostgreSQL's analysis order: join
   conditions, output list, `WHERE`, `HAVING`, `ORDER BY`, `GROUP BY`,
   `DISTINCT ON`, `OFFSET`, `LIMIT`; `UPDATE` reads `SET` last and `INSERT`
@@ -1326,7 +1448,10 @@ server under load and checks recovery.
   procedure, a trigger or a `DO` block, an `INSERT ... SELECT` reading a
   data-modifying `WITH` query directly runs on the engine's driven write as
   at top level, each row written after the query's step that returned it,
-  `RETURNING ... INTO` stopping after its second row (fixture 1017). A
+  `RETURNING ... INTO` stopping after its second row (fixture 1017; such a
+  write no longer fails with `54000`, `query result exceeds the statement
+  arena`, when its `WITH` query's step opens while the body's row holds
+  the statement arena). A
   SQL function whose final statement is `WITH ... INSERT ... RETURNING` is
   accepted (`CREATE FUNCTION` failed with `42P13`), and the statement's row
   count is its main statement's after the queries that run after it; an
@@ -1513,9 +1638,18 @@ worker instead of the server.
    Modeled sequential `LATERAL` scans retain their qualification and constant
    bounds for each outer row. Grouped joins with a defined output order retain
    count, integer and Boolean transition states. Early input release in
-   incremental and top-N sorts, sorts that outgrow the leases, hash
-   aggregation with variable transition states, `GROUP BY` state that streams
-   instead of materializing, and other `LATERAL` plans remain open.
+   incremental and top-N sorts, hash aggregation with variable transition
+   states, `GROUP BY` state that streams instead of materializing, and other
+   `LATERAL` plans remain open. In object-store mode a retained sort past
+   `work_mem` or its leases writes external runs, keeps only their handles
+   across pauses, and merges them eight at a time, returning the last merge
+   one row per call. Each merge keeps its run cursors, blocks, current rows
+   and the output it wrote in the sort's leases, so a cold block pauses the
+   reader and the next call continues without writing a run twice or
+   starting a read over (1149); writing a run reads no block. A statement
+   that needs no routine handoff keeps the general executor's access path,
+   including a covering index that supplies its rows in order alongside a
+   read-only scalar subquery.
 4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
    `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
    cursor when its nodes cannot run backward (`995`). The fixture loads the
@@ -1534,8 +1668,7 @@ worker instead of the server.
   once per first call of a SQL-language routine (work grows with the square of
   those calls): retain `DISTINCT` over routine output, grouping sets,
   groupings whose keys or inputs call routines, correlated subqueries,
-  object-store sorts, sorts over non-volatile routine output, and index-probed
-  joins.
+  sorts over non-volatile routine output, and index-probed joins.
 - [ ] A write whose scan runs a volatile built-in pauses instead of reading
   its rows synchronously.
 - [ ] Reads after an `AFTER` event's first effect pause (a trigger body that
@@ -1560,11 +1693,11 @@ worker instead of the server.
   cursors fetch through their branches and can rewind across them;
   set-returning functions with non-constant arguments, user-defined ones and
   column definition lists (`jsonb_to_recordset(...) AS t(a int)`).
-- [ ] Object-store sorts stream through a run reader per stream (today a
-  large ordered `SELECT` there spools, and a paged portal over one buffers in
-  `portal_result_bytes`). Declared cursors use the retained sort and read the
-  retained shapes as they fetch instead of running the query at the first
-  read; a declared cursor over a `WITH` query runs it as it fetches.
+- [ ] Declared cursors use the retained sort and read the retained shapes as
+  they fetch instead of running the query at the first read; a declared
+  cursor over a `WITH` query runs it as it fetches. (Result streams and paged
+  portals over an object-store sort already read its merged run one row per
+  call.)
 - [ ] Retained position checkpoints bound a scrollable cursor's reread when it
   moves back (today it rereads from the first row).
 - [ ] In object-store mode a join or grouping opens as a stream before it

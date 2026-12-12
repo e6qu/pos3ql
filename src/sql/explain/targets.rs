@@ -1892,6 +1892,63 @@ impl<'a> RelationTargets<'a> {
     /// A several-row `INSERT`'s `Values Scan`: its columns, each a column
     /// of the `*VALUES*` list. Only rows naming every column in order
     /// without `DEFAULT` are covered.
+    /// The target list an `INSERT` computes from a query
+    /// (`expand_insert_targetlist`): each target column's entry of
+    /// `source`, the query's output as the computing node reads it, or the
+    /// column's default where the column list omits it. A `constants`
+    /// entry is a constant output the planner folds into the column's
+    /// type. None for a default this does not print or a dropped column.
+    pub(super) fn inserted_from(
+        &self,
+        columns: &[&str],
+        source: &[&str],
+        constants: &[Option<&'a Expr<'a>>],
+    ) -> Result<Option<Output>, SqlError> {
+        if self.table.attributes.dropped() != 0 {
+            return Ok(None);
+        }
+        let mut output = Output::new();
+        for (index, column) in self.table.columns().iter().enumerate() {
+            let at = if columns.is_empty() {
+                (index < source.len()).then_some(index)
+            } else {
+                columns
+                    .iter()
+                    .position(|named| *named == column.name.as_str())
+            };
+            if index != 0 {
+                let _ = output.write_str(", ");
+            }
+            let value = match at {
+                Some(at) => match constants.get(at).copied().flatten() {
+                    Some(constant) => constant,
+                    None => {
+                        let Some(entry) = source.get(at) else {
+                            return Ok(None);
+                        };
+                        let _ = output.write_str(entry);
+                        continue;
+                    }
+                },
+                None if column.is_identity
+                    || column.auto_increment
+                    || matches!(
+                        column.default,
+                        crate::storage::ColumnDefault::Generated { .. }
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                None => &Expr::DefaultMarker,
+            };
+            let Some(entry) = self.assigned(column, value, None)? else {
+                return Ok(None);
+            };
+            let _ = output.write_str(entry.text);
+        }
+        checked(output).map(Some)
+    }
+
     pub(super) fn values_scan(
         &self,
         columns: &[&str],

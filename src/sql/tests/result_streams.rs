@@ -175,6 +175,30 @@ enum ColdRequest {
     /// on each download until the restart bound reads the rest of its row
     /// synchronously.
     PagedListCleanup,
+    /// A simple Query sorting the cold table by its key, descending, with
+    /// object storage on and `work_mem` at 64 kB: the retained sort writes
+    /// its rows as external runs and merges them once its input ends, one
+    /// row per call, yielding on each uncached block.
+    SpilledSortQuery,
+    /// The same sort read by a paged portal.
+    PagedSpilledSort,
+    /// A paged portal of `DISTINCT ON` over the same spilled sort.
+    PagedSpilledDistinctOn,
+    /// A paged portal of the same sort whose rows also carry their code
+    /// three times: over eight runs, so earlier merges write their output as
+    /// runs, pausing on cold blocks and continuing where they stopped.
+    PagedSpilledMerges,
+}
+
+/// The `plan_build_bytes` the spilled sorts run with: eight merge inputs of
+/// 512 KiB each, the run handles and the rows below `work_mem`.
+const SPILLED_SORT_PLAN_BUILD: usize = 5 << 20;
+
+/// Sets `work_mem` for the spilled sorts, ahead of their request.
+fn spilled_sort_work_mem() -> Vec<u8> {
+    let mut wire = parse_and_bind("SET work_mem = '64kB'");
+    wire.extend_from_slice(&message(b'E', b"\0\0\0\0\0"));
+    wire
 }
 
 #[test]
@@ -205,6 +229,30 @@ fn paged_orders_and_groups_resume_a_modeled_join_on_cold_reads() {
 #[test]
 fn paged_lateral_resumes_on_cold_reads() {
     cold_result_stream("result-stream-cold-lateral", ColdRequest::PagedLateral);
+}
+
+#[test]
+fn spilled_sorts_stream_their_runs_and_yield_on_cold_blocks() {
+    cold_result_stream(
+        "result-stream-cold-spilled-sort",
+        ColdRequest::SpilledSortQuery,
+    );
+    cold_result_stream(
+        "result-stream-cold-paged-spilled-sort",
+        ColdRequest::PagedSpilledSort,
+    );
+    cold_result_stream(
+        "result-stream-cold-paged-spilled-distinct-on",
+        ColdRequest::PagedSpilledDistinctOn,
+    );
+}
+
+#[test]
+fn spilled_sorts_resume_merges_that_write_runs_on_cold_blocks() {
+    cold_result_stream(
+        "result-stream-cold-paged-spilled-merges",
+        ColdRequest::PagedSpilledMerges,
+    );
 }
 
 #[test]
@@ -386,7 +434,18 @@ fn drive_until(
         if messages(&received).iter().any(|message| message.0 == kind) {
             return (received, yielded);
         }
-        assert!(Instant::now() < deadline, "the request did not finish");
+        assert!(
+            Instant::now() < deadline,
+            "the request did not finish: parked {:?}, received {:?}",
+            conn.parked_wait(),
+            messages(&received)
+                .iter()
+                .map(|message| (
+                    message.0 as char,
+                    String::from_utf8_lossy(message.1).into_owned()
+                ))
+                .collect::<Vec<_>>()
+        );
         yielded |=
             conn.parked_wait() == Some(StatementWait::ObjectIo) && conn.result_stream_active();
         let served = objects.requests.load(std::sync::atomic::Ordering::Relaxed);
@@ -556,6 +615,188 @@ fn list_probes_yield_on_uncached_run_blocks_and_reuse_the_cache() {
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
 }
 
+/// A paged portal over a sort spilled to external runs, closed after its
+/// first page, and a portal whose sort key fails after rows were spilled:
+/// either way the sort returns every `plan_build_bytes` lease and its runs
+/// lose their owner with the statement, so cleanup may delete them.
+#[test]
+fn spilled_sorts_release_their_runs_and_leases_when_abandoned() {
+    let name = "result-stream-spilled-sort-release";
+    let mut config = test_config(name);
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("{name}-{}", std::process::id());
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.object_store_get_slots = 4;
+    config.object_store_hedge_after_ms = 0;
+    config.block_cache_bytes = 0;
+    config.disk_cache_bytes = 0;
+    config.memtable_bytes = 8 << 20;
+    config.result_stream_bytes = 256 << 10;
+    config.plan_build_bytes = SPILLED_SORT_PLAN_BUILD;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let _namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 229);
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE cold_orders(id integer, code text); \
+         INSERT INTO cold_orders SELECT g, repeat(md5(g::text), 32) \
+         FROM generate_series(1, 320) g",
+        false,
+    );
+    assert!(engine.checkpoint().unwrap());
+    drop((session, engine));
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut network = config.clone();
+    let objects = HttpObjectServer::start(&mut network);
+    replace_uncached_blocks(&mut engine, &network);
+    let mut conn = Conn::new(&config, &mut budget).unwrap();
+    let (mut client, server) = socket_pair();
+    conn.open(server, 1).unwrap();
+    conn.enter_ready_for_tests(&engine);
+    let owners = engine.storage.test_run_owners();
+    let leases_free = |engine: &Engine| {
+        engine
+            .storage
+            .plan_build()
+            .lease::<u8>(SPILLED_SORT_PLAN_BUILD)
+            .is_ok()
+    };
+    assert!(leases_free(&engine));
+
+    let mut first = spilled_sort_work_mem();
+    first.extend(parse_and_bind(
+        "SELECT id, code FROM cold_orders ORDER BY id DESC",
+    ));
+    first.extend_from_slice(&message(b'E', b"\0\0\0\0\x32"));
+    first.extend_from_slice(&message(b'H', b""));
+    let (page, _) = drive_until(&mut engine, &mut conn, &mut client, &first, b's', &objects);
+    let ids: Vec<i32> = messages(&page)
+        .iter()
+        .filter(|message| message.0 == b'D')
+        .map(|message| {
+            core::str::from_utf8(fields(message.1)[0])
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(ids, (271..=320).rev().collect::<Vec<_>>());
+    assert!(objects.uploads.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    // The suspended portal keeps its sort's merge inputs and its runs.
+    assert!(!leases_free(&engine));
+    assert_eq!(engine.storage.test_run_owners(), owners + 1);
+
+    // Sync ends the implicit transaction, which closes the portal.
+    let (closed, _) = drive_until(
+        &mut engine,
+        &mut conn,
+        &mut client,
+        &message(b'S', b""),
+        b'Z',
+        &objects,
+    );
+    assert!(messages(&closed).iter().all(|message| message.0 != b'E'));
+    assert!(leases_free(&engine));
+    assert_eq!(engine.storage.test_run_owners(), owners);
+
+    // The key fails at the 300th input row, after earlier rows were spilled.
+    let mut failing =
+        parse_and_bind("SELECT id, code FROM cold_orders ORDER BY 1 / (id - 300), id");
+    failing.extend_from_slice(&message(b'E', b"\0\0\0\0\x32"));
+    failing.extend_from_slice(&message(b'S', b""));
+    let (failed, _) = drive_until(
+        &mut engine,
+        &mut conn,
+        &mut client,
+        &failing,
+        b'Z',
+        &objects,
+    );
+    let failed = messages(&failed);
+    let error = failed
+        .iter()
+        .find(|message| message.0 == b'E')
+        .expect("the sort key fails");
+    assert!(
+        error
+            .1
+            .split(|byte| *byte == 0)
+            .any(|field| field == b"C22012"),
+        "{:?}",
+        String::from_utf8_lossy(error.1)
+    );
+    assert!(failed.iter().all(|message| message.0 != b'D'));
+    assert!(leases_free(&engine));
+    assert_eq!(engine.storage.test_run_owners(), owners);
+    drop(conn.close());
+    drop((engine, objects));
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+/// A write driven by a sorted `WITH` reader whose sort spills past
+/// `work_mem`, with less `plan_build_bytes` than the merge inputs that read
+/// its runs back: the statement fails with `54000` naming the pool, writes
+/// nothing, and returns the sort's leases and runs.
+#[test]
+fn spilled_sorts_name_plan_build_bytes_when_their_merge_inputs_do_not_fit() {
+    const PLAN_BUILD: usize = 128 << 10;
+    let name = "result-stream-spilled-sort-exhausted";
+    let mut config = test_config(name);
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("{name}-{}", std::process::id());
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.plan_build_bytes = PLAN_BUILD;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE sorted_rows(id integer, h text); \
+         INSERT INTO sorted_rows SELECT g, md5(g::text) FROM generate_series(1, 2000) g; \
+         CREATE TABLE sorted_sink(pos bigint, id integer, h text); \
+         CREATE SEQUENCE sorted_pos; \
+         CREATE FUNCTION sorted_next() RETURNS bigint LANGUAGE sql VOLATILE \
+         AS $$SELECT nextval('sorted_pos')$$",
+        false,
+    );
+    let owners = engine.storage.test_run_owners();
+    session.success(&mut engine, "SET work_mem = '64kB'", false);
+    let failed = session.execute(
+        &mut engine,
+        "WITH c AS (SELECT id, h, sorted_next() AS p FROM sorted_rows) \
+         INSERT INTO sorted_sink (SELECT p, id, h FROM c LIMIT 3) \
+         UNION ALL (SELECT p, id, h FROM c ORDER BY h DESC)",
+        false,
+    );
+    let error = super::aggregate_levels::error_message(&failed).expect("the sort fails");
+    assert!(
+        error.starts_with("54000: retained sort exceeds plan_build_bytes"),
+        "{error}"
+    );
+    // The sort read all of `c`, whose calls ran once per row.
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "SELECT count(*) FROM sorted_sink; SELECT nextval('sorted_pos')",
+            false,
+        )),
+        ["0", "2001"]
+    );
+    assert!(engine.storage.plan_build().lease::<u8>(PLAN_BUILD).is_ok());
+    assert_eq!(engine.storage.test_run_owners(), owners);
+    drop((session, engine));
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
 fn cold_result_stream(name: &str, request: ColdRequest) {
     const HASHED_JOIN: &str = "SELECT a.id, count(*) FROM cold_orders a \
                                JOIN cold_orders b ON a.id = b.id GROUP BY a.id";
@@ -576,6 +817,16 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::HashedJoin
             | ColdRequest::Subquery
             | ColdRequest::PagedListCleanup
+            | ColdRequest::PagedSpilledSort
+            | ColdRequest::PagedSpilledDistinctOn
+            | ColdRequest::PagedSpilledMerges
+    );
+    let spilled_sort = matches!(
+        request,
+        ColdRequest::SpilledSortQuery
+            | ColdRequest::PagedSpilledSort
+            | ColdRequest::PagedSpilledDistinctOn
+            | ColdRequest::PagedSpilledMerges
     );
     let mut config = test_config(name);
     config.object_store_on = true;
@@ -590,6 +841,9 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     config.max_spill_generations_per_table = 2;
     config.memtable_bytes = 8 << 20;
     config.result_stream_bytes = 256 << 10;
+    if spilled_sort {
+        config.plan_build_bytes = SPILLED_SORT_PLAN_BUILD;
+    }
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
     let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 229);
     let mut budget = test_engine_budget(&config, 1 << 29);
@@ -760,6 +1014,33 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                  WHERE id >= (SELECT min(id) FROM cold_orders) AND EXISTS (SELECT 1)",
                 50,
             ),
+            ColdRequest::SpilledSortQuery => query(
+                "SET work_mem = '64kB'; SELECT id, code FROM cold_orders ORDER BY id DESC",
+            ),
+            ColdRequest::PagedSpilledSort => {
+                let mut wire = spilled_sort_work_mem();
+                wire.extend(paged_request(
+                    "SELECT id, code FROM cold_orders ORDER BY id DESC",
+                    50,
+                ));
+                wire
+            }
+            ColdRequest::PagedSpilledDistinctOn => {
+                let mut wire = spilled_sort_work_mem();
+                wire.extend(paged_request(
+                    "SELECT DISTINCT ON (id) id, code FROM cold_orders ORDER BY id DESC, code",
+                    50,
+                ));
+                wire
+            }
+            ColdRequest::PagedSpilledMerges => {
+                let mut wire = spilled_sort_work_mem();
+                wire.extend(paged_request(
+                    "SELECT id, code, repeat(code, 3) FROM cold_orders ORDER BY id DESC",
+                    50,
+                ));
+                wire
+            }
             ColdRequest::PagedListCleanup => paged_request(
                 "SELECT id, code FROM cold_orders \
                  WHERE id <> ALL (SELECT id + 1000 FROM cold_orders WHERE id <= 4)",
@@ -824,7 +1105,16 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         }
         assert!(
             Instant::now() < deadline,
-            "cold result stream did not finish"
+            "cold result stream did not finish: parked {:?}, received {:?}",
+            conn.parked_wait(),
+            messages(&received)
+                .iter()
+                .filter(|message| !matches!(message.0, b'D' | b'd'))
+                .map(|message| (
+                    message.0 as char,
+                    String::from_utf8_lossy(message.1).into_owned()
+                ))
+                .collect::<Vec<_>>()
         );
         // The sort or grouping can wait while building its first output.
         let building_output = matches!(
@@ -836,6 +1126,10 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                 | ColdRequest::PagedTopN
                 | ColdRequest::GroupedJoin
                 | ColdRequest::HashedJoin
+                | ColdRequest::SpilledSortQuery
+                | ColdRequest::PagedSpilledSort
+                | ColdRequest::PagedSpilledDistinctOn
+                | ColdRequest::PagedSpilledMerges
         );
         if conn.parked_wait() == Some(StatementWait::ObjectIo)
             && conn.result_stream_active()
@@ -927,7 +1221,10 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::GroupedJoin
         | ColdRequest::HashedJoin
         | ColdRequest::Subquery
-        | ColdRequest::PagedListCleanup => {
+        | ColdRequest::PagedListCleanup
+        | ColdRequest::PagedSpilledSort
+        | ColdRequest::PagedSpilledDistinctOn
+        | ColdRequest::PagedSpilledMerges => {
             // Each full page suspends; the unlimited Execute returns the rest.
             assert_eq!(kinds.iter().filter(|kind| **kind == b's').count(), 3);
             assert_eq!(response[kinds.len() - 2].1, b"SELECT 170\0");
@@ -949,7 +1246,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::SpooledJoin
         | ColdRequest::CteTwice
         | ColdRequest::DerivedSelfJoin
-        | ColdRequest::NestLoopQuery => {
+        | ColdRequest::NestLoopQuery
+        | ColdRequest::SpilledSortQuery => {
             assert_eq!(kinds.iter().filter(|kind| **kind == b'T').count(), 1);
             assert_eq!(response[kinds.len() - 2].1, b"SELECT 320\0");
         }
@@ -998,12 +1296,19 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             continue;
         }
         let index = match request {
-            ColdRequest::OrderedSemiJoin => expected.len() - 1 - index,
+            ColdRequest::OrderedSemiJoin
+            | ColdRequest::SpilledSortQuery
+            | ColdRequest::PagedSpilledSort
+            | ColdRequest::PagedSpilledDistinctOn
+            | ColdRequest::PagedSpilledMerges => expected.len() - 1 - index,
             ColdRequest::PagedTopN => expected.len() - 5 - index,
             _ => index,
         };
         assert_eq!(values[0], (index + 1).to_string().as_bytes());
         assert_eq!(checksum(values[1]), expected[index]);
+        if request == ColdRequest::PagedSpilledMerges {
+            assert_eq!(values[2], values[1].repeat(3));
+        }
         if matches!(
             request,
             ColdRequest::Grouped | ColdRequest::GroupedQuery | ColdRequest::GroupedJoin
@@ -1030,6 +1335,18 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         assert_eq!(
             metrics.spooled_shape + metrics.spooled_capacity + metrics.spooled_effects,
             0
+        );
+    }
+    if spilled_sort {
+        // The sort wrote its rows to object storage rather than holding
+        // them, and returned every lease once the statement ended.
+        assert!(objects.uploads.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        drop(
+            engine
+                .storage
+                .plan_build()
+                .lease::<u8>(SPILLED_SORT_PLAN_BUILD)
+                .expect("the spilled sort returned its leases"),
         );
     }
     if request == ColdRequest::PagedListCleanup {

@@ -2094,6 +2094,69 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// PostgreSQL's `func_name`, which names a routine being created or
+    /// called: a bare name is a `type_function_name`, so a `col_name_keyword`
+    /// such as `out` or `int` is refused at the token after it, while a
+    /// qualified one starts with a `ColId`, which refuses a
+    /// `type_func_name_keyword` such as `left` at its `.`, and continues
+    /// with names that may be any keyword.
+    fn func_name(&mut self, what: &str) -> Result<QualName<'a>, ParseError> {
+        self.routine_name(what, false)
+    }
+
+    /// PostgreSQL's name in `function_with_argtypes`, which an existing
+    /// routine is named by: a [`Self::func_name`], or a bare `ColId` with
+    /// no argument list, so `DROP FUNCTION out` is accepted and `DROP
+    /// FUNCTION out(int)` is not.
+    fn existing_routine_name(&mut self, what: &str) -> Result<QualName<'a>, ParseError> {
+        self.routine_name(what, true)
+    }
+
+    fn routine_name(
+        &mut self,
+        what: &str,
+        bare_column_keyword: bool,
+    ) -> Result<QualName<'a>, ParseError> {
+        let category = match self.peeked {
+            Tok::Ident(word) => keyword_category(word),
+            _ => None,
+        };
+        if category == Some(Keyword::Reserved) {
+            return Err(self.syntax_error_here());
+        }
+        let source = NamespaceSource {
+            start: self.peek_at,
+            end: self.lexer.token_end(),
+        };
+        let at = self.peek_at;
+        let first = self.any_ident(what)?;
+        if self.peeked != Tok::Op(".") {
+            if category == Some(Keyword::ColumnName)
+                && (!bare_column_keyword || self.peeked == Tok::Op("("))
+            {
+                return Err(self.syntax_error_here());
+            }
+            return Ok(QualName::bare(first));
+        }
+        if category == Some(Keyword::TypeFuncName) {
+            return Err(self.syntax_error_here());
+        }
+        self.advance()?;
+        self.record_namespace(source)?;
+        let second = self.any_ident(what)?;
+        if self.eat_op(".")? {
+            let (schema, name) = self.catalog_qualified_name(at, first, second, what)?;
+            return Ok(QualName {
+                schema: Some(schema),
+                name,
+            });
+        }
+        Ok(QualName {
+            schema: Some(first),
+            name: second,
+        })
+    }
+
     /// The rest of a dotted name after `first.second` when another `.`
     /// follows: `database.schema.name` must name the session's database, and
     /// a longer name is improper, as in PostgreSQL's parse analysis.
@@ -3350,7 +3413,7 @@ impl<'a> Parser<'a> {
 
     fn call_procedure(&mut self) -> Result<Stmt<'a>, ParseError> {
         self.advance()?;
-        let name = self.qual_name("procedure name")?;
+        let name = self.func_name("procedure name")?;
         self.expect_op("(")?;
         let mut arguments = ArenaList::new(self.arena);
         let mut argument_names = ArenaList::new(self.arena);
@@ -9315,7 +9378,7 @@ impl<'a> Parser<'a> {
             } else if self.peeked == Tok::Op("(") {
                 let open_at = self.peek_at;
                 self.advance()?;
-                if matches!(self.peeked, Tok::Ident("select") | Tok::Ident("with")) {
+                if self.subquery_follows()? {
                     let select = self.query_select()?;
                     self.expect_op(")")?;
                     let select = self
@@ -14512,6 +14575,60 @@ mod tests {
             "CREATE FUNCTION f() RETURNS TABLE (\"position\" integer) LANGUAGE SQL AS 'SELECT 1'",
             "CREATE FUNCTION f() RETURNS TABLE (left integer) LANGUAGE SQL AS 'SELECT 1'",
             "CREATE FUNCTION f() RETURNS TABLE (begin integer, set text) LANGUAGE SQL AS 'SELECT 1, NULL'",
+        ] {
+            with_parser(sql, |parser| {
+                assert!(parser.next_stmt().unwrap().is_some(), "rejected {sql}")
+            });
+        }
+    }
+
+    #[test]
+    fn routine_names_obey_postgresql_func_name_grammar() {
+        for (sql, near) in [
+            (
+                "CREATE FUNCTION out(int) RETURNS int LANGUAGE SQL AS 'SELECT 1'",
+                "(",
+            ),
+            ("CREATE PROCEDURE between() LANGUAGE SQL AS 'SELECT 1'", "("),
+            (
+                "CREATE AGGREGATE int(int) (sfunc = int4pl, stype = int)",
+                "(",
+            ),
+            (
+                "CREATE FUNCTION select(int) RETURNS int LANGUAGE SQL AS 'SELECT 1'",
+                "select",
+            ),
+            (
+                "CREATE FUNCTION left.f(int) RETURNS int LANGUAGE SQL AS 'SELECT 1'",
+                ".",
+            ),
+            ("CALL out()", "("),
+            ("DROP FUNCTION out(int)", "("),
+            ("ALTER AGGREGATE int(int) RENAME TO i", "("),
+            ("DROP FUNCTION select", "select"),
+        ] {
+            with_parser(sql, |parser| {
+                let error = parser.next_stmt().expect_err(sql);
+                let token = error
+                    .message
+                    .as_str()
+                    .strip_prefix("syntax error at or near \"")
+                    .and_then(|rest| rest.strip_suffix('"'));
+                assert_eq!(token, Some(near), "{sql}");
+            });
+        }
+        for sql in [
+            "CREATE FUNCTION public.out(int) RETURNS int LANGUAGE SQL AS 'SELECT 1'",
+            "CREATE FUNCTION public.select(int) RETURNS int LANGUAGE SQL AS 'SELECT 1'",
+            "CREATE FUNCTION int.f(int) RETURNS int LANGUAGE SQL AS 'SELECT 1'",
+            "CREATE FUNCTION \"out\"(int) RETURNS int LANGUAGE SQL AS 'SELECT 1'",
+            "CREATE PROCEDURE left() LANGUAGE SQL AS 'SELECT 1'",
+            "CALL left()",
+            "CALL public.left()",
+            "DROP FUNCTION out",
+            "DROP PROCEDURE left",
+            "ALTER FUNCTION public.out(int) RENAME TO o",
+            "DROP AGGREGATE public.int(int)",
         ] {
             with_parser(sql, |parser| {
                 assert!(parser.next_stmt().unwrap().is_some(), "rejected {sql}")

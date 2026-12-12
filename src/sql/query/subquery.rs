@@ -399,6 +399,76 @@ fn external_list_subquery<'a>(
     outer: Option<&dyn ColumnLookup<'a>>,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
 ) -> Result<SubqueryList<'a>, SqlError> {
+    let mut sorter = storage.external_sorter()?;
+    sorter.reset();
+    let mut compare = |_left: &[u8], _right: &[u8]| Ok(core::cmp::Ordering::Equal);
+    let witness = list_subquery_rows(
+        select,
+        storage,
+        txid,
+        arena,
+        params,
+        depth,
+        row_arity,
+        row_witness,
+        outer,
+        sequences,
+        &mut |value, _| {
+            storage
+                .with_block_store(|blocks| {
+                    sorter.push_projected_by(storage, blocks, 1, |_| Ok(value), &mut compare)
+                })
+                .expect("external subquery run has a block store")?;
+            Ok(true)
+        },
+    )?;
+    let run = storage
+        .with_block_store(|blocks| sorter.finish(blocks, &mut compare))
+        .expect("external subquery run has a block store")?;
+    drop(sorter);
+    let probe = match run {
+        Some(run) => {
+            let probe: &mut dyn SubqueryListProbe = arena
+                .alloc(ExternalSubqueryList {
+                    access: storage.external_run_access()?,
+                    run,
+                })
+                .map_err(|_| arena_full())?;
+            Some(core::ptr::NonNull::from(probe))
+        }
+        None => None,
+    };
+    Ok(SubqueryList {
+        node: (node as *const Expr).cast(),
+        values: &[],
+        probe,
+        saw_null: false,
+        witness,
+        column_types,
+        collations,
+    })
+}
+
+/// Reads an `IN`, `ANY` or `ALL` subquery's rows, each as the value it
+/// compares (a record of a row's fields when `row_arity` is above one),
+/// handing it with the column's type witness to `each` until `each`
+/// returns `false`. Returns the witness, which a correlated column that
+/// cannot be typed before a row arrives takes from the first non-null
+/// value.
+#[allow(clippy::too_many_arguments)]
+fn list_subquery_rows<'a>(
+    select: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    depth: u32,
+    row_arity: usize,
+    row_witness: Option<Datum<'a>>,
+    outer: Option<&dyn ColumnLookup<'a>>,
+    sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+    each: &mut dyn FnMut(Datum<'_>, Datum<'a>) -> Result<bool, SqlError>,
+) -> Result<Datum<'a>, SqlError> {
     let select = super::pullup::pull_up_subqueries(select, storage, txid, arena, outer)?;
     if depth == 0 {
         return Err(sql_err!(
@@ -406,9 +476,6 @@ fn external_list_subquery<'a>(
             "subqueries nested too deeply"
         ));
     }
-    let mut sorter = storage.external_sorter()?;
-    sorter.reset();
-    let mut compare = |_left: &[u8], _right: &[u8]| Ok(core::cmp::Ordering::Equal);
     let item = match select.items.first() {
         Some(SelectItem::Expr { expression, .. }) => *expression,
         _ => &Expr::Null,
@@ -460,7 +527,8 @@ fn external_list_subquery<'a>(
         }
     }
     let projected_columns = if assemble_record { row_arity } else { 1 };
-    select_into_rows_recycling(
+    let mut stopped = false;
+    let read = select_into_rows_recycling(
         storage,
         txid,
         select,
@@ -502,38 +570,21 @@ fn external_list_subquery<'a>(
             if row_arity == 1 && witness.is_null() && !value.is_null() {
                 witness = catalog_type_witness(storage, txid, value.type_oid())?;
             }
-            storage
-                .with_block_store(|blocks| {
-                    sorter.push_projected_by(storage, blocks, 1, |_| Ok(value), &mut compare)
-                })
-                .expect("external subquery run has a block store")
+            if each(value, witness)? {
+                return Ok(());
+            }
+            stopped = true;
+            Err(sql_err!(
+                sqlstate::INTERNAL_QUERY_CONSUMER_COMPLETE,
+                "list subquery reader completed"
+            ))
         },
-    )?;
-    let run = storage
-        .with_block_store(|blocks| sorter.finish(blocks, &mut compare))
-        .expect("external subquery run has a block store")?;
-    drop(sorter);
-    let probe = match run {
-        Some(run) => {
-            let probe: &mut dyn SubqueryListProbe = arena
-                .alloc(ExternalSubqueryList {
-                    access: storage.external_run_access()?,
-                    run,
-                })
-                .map_err(|_| arena_full())?;
-            Some(core::ptr::NonNull::from(probe))
-        }
-        None => None,
-    };
-    Ok(SubqueryList {
-        node: (node as *const Expr).cast(),
-        values: &[],
-        probe,
-        saw_null: false,
-        witness,
-        column_types,
-        collations,
-    })
+    );
+    match read {
+        Err(error) if stopped && error.sqlstate == sqlstate::INTERNAL_QUERY_CONSUMER_COMPLETE => {}
+        read => read?,
+    }
+    Ok(witness)
 }
 
 /// The declared types of the columns an `IN` or quantified subquery compares
@@ -1192,7 +1243,9 @@ pub(crate) fn walk_children<'a>(
             }
             Ok(())
         }
-        Expr::InSubquery { operand, .. } | Expr::QuantifiedSubquery { operand, .. } => f(operand),
+        Expr::InSubquery { operand, .. }
+        | Expr::QuantifiedSubquery { operand, .. }
+        | Expr::HashedExists { any: operand, .. } => f(operand),
         // A quantified comparison's array side may be a collected subquery.
         Expr::AnyAll { operand, array, .. } => {
             f(operand)?;
@@ -1219,7 +1272,26 @@ pub(crate) fn walk_children<'a>(
             Ok(())
         }
         Expr::Field { base, .. } | Expr::RecordFieldIndex { base, .. } => f(base),
-        _ => Ok(()),
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::NumericLit(_)
+        | Expr::Str(_)
+        | Expr::BitLit(_)
+        | Expr::Column { .. }
+        | Expr::RoutineParam { .. }
+        | Expr::Param(_)
+        | Expr::OuterAggregate { .. }
+        | Expr::BoundLiteral { .. }
+        | Expr::DefaultMarker
+        | Expr::Subquery(_)
+        | Expr::RowSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ArraySubquery(_)
+        | Expr::WholeRow(_)
+        | Expr::SchemaColumn { .. }
+        | Expr::RecursiveState { .. } => Ok(()),
     }
 }
 
@@ -1682,6 +1754,7 @@ pub fn prepare_subqueries<'h, 'a: 'h>(
             runs: DeferredRuns::Query(storage),
         },
         &[],
+        None,
     )
 }
 
@@ -1703,6 +1776,9 @@ fn eval_subquery_nodes<'h, 'a: 'h>(
     timing: SubqueryTiming<'h>,
     // Correlated subqueries the statement bound once, for a run `Now`.
     bindings: &[SubqueryBinding<'a>],
+    // Receives an `IN`, `ANY` or `ALL` subquery's rows one at a time, whose
+    // list then has no members.
+    mut list_rows: Option<&mut crate::sql::eval::ListVisitor<'_, 'a>>,
 ) -> Result<SubqueryValues<'h, 'a>, SqlError> {
     // A run for a row of a query the statement runs again for each row
     // finds its correlated subqueries' bindings in the statement's scope.
@@ -1868,6 +1944,7 @@ fn eval_subquery_nodes<'h, 'a: 'h>(
                         1,
                         sequences,
                         SubqueryBinding::of(bindings, select),
+                        Some(2),
                     )?;
                     if values.len() > 1 {
                         return Err(second_scalar_row(select));
@@ -1913,6 +1990,7 @@ fn eval_subquery_nodes<'h, 'a: 'h>(
                         1,
                         sequences,
                         SubqueryBinding::of(bindings, select),
+                        None,
                     )?;
                     let v = build_array_scalar(values, plan, storage, txid, arena)?;
                     scalars[n_scalars] = (*node as *const _, v, v);
@@ -1973,6 +2051,54 @@ fn eval_subquery_nodes<'h, 'a: 'h>(
                             (collations, row_witness, column_types)
                         }
                     };
+                    if let Some(visit) = list_rows.as_deref_mut() {
+                        // Each row is compared before the next is read.
+                        let node = (*node as *const Expr).cast();
+                        let witness = super::group::with_unobserved_order(select, || {
+                            list_subquery_rows(
+                                select,
+                                storage,
+                                txid,
+                                arena,
+                                params,
+                                depth,
+                                arity,
+                                row_witness,
+                                outer,
+                                sequences,
+                                &mut |value, witness| {
+                                    let encoded =
+                                        crate::sql::exec::encode_projected_pub(&[value], arena)?;
+                                    let value = crate::sql::exec::decode_projected_col_record(
+                                        encoded, 0, arena,
+                                    )?;
+                                    let values = arena
+                                        .alloc_slice_copy(&[value])
+                                        .map_err(|_| arena_full())?;
+                                    visit(SubqueryList {
+                                        node,
+                                        values,
+                                        probe: None,
+                                        saw_null: value.is_null(),
+                                        witness,
+                                        column_types,
+                                        collations,
+                                    })
+                                },
+                            )
+                        })?;
+                        lists[n_lists] = SubqueryList {
+                            node,
+                            values: &[],
+                            probe: None,
+                            saw_null: false,
+                            witness,
+                            column_types,
+                            collations,
+                        };
+                        n_lists += 1;
+                        return Ok(());
+                    }
                     if storage.spill_attached() {
                         // `IN`, `ANY` and `ALL` read the rows as a set.
                         lists[n_lists] = super::group::with_unobserved_order(select, || {
@@ -2009,6 +2135,7 @@ fn eval_subquery_nodes<'h, 'a: 'h>(
                                 arity,
                                 sequences,
                                 binding.filter(|_| arity == 1),
+                                None,
                             )
                         })?;
                     lists[n_lists] = SubqueryList {
@@ -2096,6 +2223,19 @@ fn subquery_exists<'a>(
     binding: Option<&SubqueryBinding<'a>>,
 ) -> Result<bool, SqlError> {
     let select = super::pullup::pull_up_subqueries(select, storage, txid, arena, outer)?;
+    // `simplify_EXISTS_query`: grouping without aggregates, `DISTINCT`,
+    // ordering and a positive constant `LIMIT` cannot change whether a row
+    // comes back, so the plan drops them and stops at the first row.
+    let select = if select.groups_rows()
+        || select.distinct
+        || !select.distinct_on.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+    {
+        super::simplified_exists(select, storage, txid, arena)?.unwrap_or(select)
+    } else {
+        select
+    };
     // A binding describes the query as written; one rewritten for this row
     // is analysed again.
     let binding = binding.filter(|binding| core::ptr::eq(binding.select, select));
@@ -2105,11 +2245,20 @@ fn subquery_exists<'a>(
             "subqueries nested too deeply"
         ));
     }
-    if let Some(tree) = select.set_body {
-        let (vals, _, _) = run_set_subquery(
-            tree, select, storage, txid, arena, params, 1, outer, sequences,
+    if select.set_body.is_some() {
+        // The branches stream and stop at the first row, as PostgreSQL's
+        // `Append` under the subplan does.
+        let _sublink = super::instrument::enter_sublink(select);
+        let mut found = false;
+        super::consume_query_rows(
+            core::num::NonZeroU64::MIN,
+            |rows| select_into_rows(storage, txid, select, arena, params, outer, sequences, rows),
+            &mut |_| {
+                found = true;
+                Ok(())
+            },
         )?;
-        return Ok(!vals.is_empty());
+        return Ok(found);
     }
     let row_source = match binding {
         Some(binding) => binding.row_source,
@@ -2118,6 +2267,19 @@ fn subquery_exists<'a>(
             needs_row_source(select, storage, txid, arena)?
         }
     };
+    // Constant bounds are counted while scanning; other bounds run in the
+    // general executor, as does an aggregate, which reads all its input
+    // before its one row.
+    let constant_bound = |bound: Option<&Expr<'_>>| match bound {
+        None | Some(Expr::Null) => Some(None),
+        Some(Expr::Int(count)) if *count >= 0 => Some(Some(*count)),
+        Some(_) => None,
+    };
+    let bounds = constant_bound(select.limit).zip(constant_bound(select.offset));
+    let row_source = row_source
+        || bounds.is_none()
+        || (select.from.is_none() && (select.limit.is_some() || select.offset.is_some()))
+        || select_aggregates(select, storage, txid, arena);
     if row_source {
         // Grouped/DISTINCT EXISTS: the row-source executor already handles
         // grouping, HAVING, and DISTINCT — existence is whether it emits. It
@@ -2237,7 +2399,11 @@ fn subquery_exists<'a>(
         }
         return Ok(true);
     };
-    let scope = QueryScope::resolve_exec_outer(
+    let (limit, offset) = bounds.expect("other bounds run in the general executor");
+    if limit == Some(0) {
+        return Ok(false);
+    }
+    let scope = QueryScope::resolve_exec_level(
         storage,
         from,
         select.where_clause,
@@ -2248,7 +2414,9 @@ fn subquery_exists<'a>(
         outer,
     )?;
     let mut found = false;
-    let pax_columns = match select.where_clause {
+    let mut skipped = offset.unwrap_or(0);
+    let predicate = scope.scan_predicate(select.where_clause);
+    let pax_columns = match predicate {
         Some(predicate) => pax_column_demand(&scope, from, &[predicate]),
         None => pax_column_demand(&scope, from, &[]),
     };
@@ -2257,13 +2425,18 @@ fn subquery_exists<'a>(
         &scope,
         from,
         txid,
-        select.where_clause,
+        predicate,
         arena,
         params,
         &hooks,
         outer,
         pax_columns,
         &mut |_| {
+            // `OFFSET` rows are read and passed over.
+            if skipped > 0 {
+                skipped -= 1;
+                return Ok(true);
+            }
             found = true;
             Ok(false) // stop at the first row
         },
@@ -2310,6 +2483,33 @@ fn needs_row_source<'a>(
     // that rewritten query.
     Ok(!select_correlated(select, storage, txid, arena)?
         && super::local_minmax_subquery(storage, txid, select, arena)?.is_some())
+}
+
+/// Whether the select list or ordering of `select` calls an aggregate of
+/// its own level; one whose calls do not resolve counts.
+fn select_aggregates(select: &Select<'_>, storage: &Storage, txid: u32, arena: &Arena) -> bool {
+    let columns = crate::sql::exec::CatalogCols {
+        remote_ctid: false,
+        definition: None,
+        alias: None,
+        output_aliases: &[],
+        storage,
+        txid,
+        arena,
+    };
+    select
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
+                Some(*expression)
+            }
+            _ => None,
+        })
+        .chain(select.order_by.iter().map(|order| order.expression))
+        .any(|expression| {
+            super::expr_has_aggregate(expression, storage, txid, &columns).unwrap_or(true)
+        })
 }
 
 /// A chain of query scopes from innermost outward, used to decide whether a
@@ -2965,6 +3165,7 @@ pub(super) fn prepare_outer_subqueries<'h, 'a: 'h>(
             runs: DeferredRuns::Query(storage),
         },
         &[],
+        None,
     )?;
     base.statement = statement;
     base.bindings = match inherited.bindings {
@@ -3470,6 +3671,42 @@ impl<'s> super::super::eval::SubqueryExecution for CorrelatedSubqueries<'s, '_> 
         row: &dyn ColumnLookup<'x>,
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<super::super::eval::SubqueryResult<'x>, SqlError> {
+        self.run(expression, arena, params, row, sequences, None)
+    }
+
+    /// A correlated subquery's rows come one at a time, as PostgreSQL's
+    /// per-row subplan compares each before it reads the next.
+    fn evaluate_list<'x>(
+        &self,
+        expression: &Expr<'x>,
+        arena: &'x Arena,
+        params: &[Datum<'x>],
+        row: &dyn ColumnLookup<'x>,
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+        visit: &mut crate::sql::eval::ListVisitor<'_, 'x>,
+    ) -> Result<SubqueryList<'x>, SqlError> {
+        match self.run(expression, arena, params, row, sequences, Some(visit))? {
+            super::super::eval::SubqueryResult::List(list) => Ok(list),
+            super::super::eval::SubqueryResult::Scalar { .. } => Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a list subquery produced a scalar"
+            )),
+        }
+    }
+}
+
+impl<'s> CorrelatedSubqueries<'s, '_> {
+    /// Runs `expression` for the bound row; an `IN`, `ANY` or `ALL`
+    /// subquery hands its rows to `list_rows` when given.
+    fn run<'x>(
+        &self,
+        expression: &Expr<'x>,
+        arena: &'x Arena,
+        params: &[Datum<'x>],
+        row: &dyn ColumnLookup<'x>,
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+        list_rows: Option<&mut crate::sql::eval::ListVisitor<'_, 'x>>,
+    ) -> Result<super::super::eval::SubqueryResult<'x>, SqlError> {
         // SAFETY: a bound row outlives its binding (see `bind_row`), and the
         // statement's bindings outlive every row.
         let (row, enclosing, bindings, statement) = unsafe {
@@ -3521,6 +3758,7 @@ impl<'s> super::super::eval::SubqueryExecution for CorrelatedSubqueries<'s, '_> 
             sequences,
             SubqueryTiming::Now,
             bindings,
+            list_rows,
         )?;
         let values = detach_subquery_values(borrowed, arena)?;
         match (values.scalars, values.lists) {
@@ -3676,9 +3914,9 @@ pub(crate) fn type_witness(ct: ColType) -> Result<Datum<'static>, SqlError> {
         | ColType::Refcursor
         | ColType::Varchar
         | ColType::Bpchar
-        | ColType::Name
-        | ColType::Bytea
-        | ColType::Numeric => Datum::Text(""),
+        | ColType::Name => Datum::Text(""),
+        ColType::Bytea => Datum::Bytea(&[]),
+        ColType::Numeric => Datum::Numeric(crate::sql::numeric::Numeric::ZERO),
         ColType::Range(kind) => Datum::Range {
             text: "empty",
             kind,
@@ -4546,7 +4784,16 @@ fn run_row_subquery<'a>(
     }
     if let Some(tree) = select.set_body {
         let (values, saw_null, witness) = run_set_subquery(
-            tree, select, storage, txid, arena, params, row_arity, outer, sequences,
+            tree,
+            select,
+            storage,
+            txid,
+            arena,
+            params,
+            row_arity,
+            outer,
+            sequences,
+            Some(2),
         )?;
         if values.len() > 1 {
             return Err(second_scalar_row(select));
@@ -4582,6 +4829,9 @@ fn run_subquery<'a>(
     row_arity: usize,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     binding: Option<&SubqueryBinding<'a>>,
+    // The most rows the caller reads: a scalar subquery stops at its
+    // second row, which is an error.
+    wanted: Option<usize>,
 ) -> Result<(&'a [Datum<'a>], bool, Datum<'a>), SqlError> {
     // A subquery's operators are kept apart from its query's.
     let _sublink = super::instrument::enter_sublink(select);
@@ -4597,7 +4847,7 @@ fn run_subquery<'a>(
     }
     if let Some(tree) = select.set_body {
         return run_set_subquery(
-            tree, select, storage, txid, arena, params, row_arity, outer, sequences,
+            tree, select, storage, txid, arena, params, row_arity, outer, sequences, wanted,
         );
     }
     if row_arity > 1 {
@@ -4657,33 +4907,30 @@ fn run_subquery<'a>(
         // expansion; collect its single output column.
         let mut out = ArenaList::new(arena);
         let mut any_null = false;
-        select_into_rows(
-            storage,
-            txid,
-            select,
-            arena,
-            params,
-            outer,
-            sequences,
-            &mut |vals| {
-                if vals.len() != 1 {
-                    return Err(sql_err!(
-                        sqlstate::SYNTAX_ERROR,
-                        "subquery must return only one column"
-                    ));
-                }
-                // Row-source values may borrow a recycling external-run
-                // reader. Re-encode the scalar into the statement arena
-                // before retaining it in the subquery result.
-                let encoded = crate::sql::exec::encode_projected_pub(vals, arena)?;
-                out.push(crate::sql::exec::decode_projected_col_record(
-                    encoded, 0, arena,
-                )?)
-                .map_err(|_| arena_full())?;
-                any_null |= vals[0].is_null();
-                Ok(())
-            },
-        )?;
+        let read = |rows: &mut super::RowSink<'_>| {
+            select_into_rows(storage, txid, select, arena, params, outer, sequences, rows)
+        };
+        let wanted = wanted
+            .and_then(|wanted| core::num::NonZeroU64::new(wanted as u64))
+            .unwrap_or(core::num::NonZeroU64::MAX);
+        super::consume_query_rows(wanted, read, &mut |vals| {
+            if vals.len() != 1 {
+                return Err(sql_err!(
+                    sqlstate::SYNTAX_ERROR,
+                    "subquery must return only one column"
+                ));
+            }
+            // Row-source values may borrow a recycling external-run
+            // reader. Re-encode the scalar into the statement arena
+            // before retaining it in the subquery result.
+            let encoded = crate::sql::exec::encode_projected_pub(vals, arena)?;
+            out.push(crate::sql::exec::decode_projected_col_record(
+                encoded, 0, arena,
+            )?)
+            .map_err(|_| arena_full())?;
+            any_null |= vals[0].is_null();
+            Ok(())
+        })?;
         let witness = bound_witness(binding, || {
             let own_scope = select
                 .from
@@ -4865,7 +5112,7 @@ fn run_subquery<'a>(
             })?,
         ));
     };
-    let scope = QueryScope::resolve_exec_outer(
+    let scope = QueryScope::resolve_exec_level(
         storage,
         from,
         select.where_clause,
@@ -4875,6 +5122,7 @@ fn run_subquery<'a>(
         hooks.sequences,
         outer,
     )?;
+    let select = scope.select_after_gate(select, arena)?;
 
     // `SELECT *` is a single-column subquery only if the source is exactly one
     // column; expand it to that column so the row-value path below applies.
@@ -5014,12 +5262,13 @@ fn run_subquery<'a>(
     }
     let pax_columns = pax_column_demand(&scope, from, &expressions[..expression_count]);
     // Without ORDER BY, LIMIT ends the scan once its rows are read, as
-    // PostgreSQL's Limit stops pulling from the plan below it.
-    let stop_after = if select.order_by.is_empty() && select.limit.is_some() {
+    // PostgreSQL's Limit stops pulling from the plan below it, and so do
+    // the rows the caller wants.
+    let stop_after = if select.order_by.is_empty() && (select.limit.is_some() || wanted.is_some()) {
         let offset =
             crate::sql::exec::eval_offset_pub(select.offset, arena, params, &hooks, outer)?;
         let limit = crate::sql::exec::eval_limit_pub(select.limit, arena, params, &hooks, outer)?;
-        Some(offset.saturating_add(limit))
+        Some(offset.saturating_add(limit.min(wanted.map_or(u64::MAX, |wanted| wanted as u64))))
     } else {
         None
     };
@@ -5157,6 +5406,7 @@ fn run_set_subquery<'a>(
     row_arity: usize,
     outer: Option<&dyn ColumnLookup<'a>>,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+    wanted: Option<usize>,
 ) -> Result<(&'a [Datum<'a>], bool, Datum<'a>), SqlError> {
     let _sublink = super::instrument::enter_sublink(outer_select);
     let bound_catalog = super::storage_catalog(storage, arena, txid);
@@ -5168,35 +5418,70 @@ fn run_set_subquery<'a>(
         ..crate::sql::eval::NO_HOOKS
     };
 
-    // The ORDER BY is checked before any branch runs.
-    let order_columns = super::setops::check_set_body_order(
-        storage,
-        txid,
-        tree,
-        arena,
-        outer,
-        outer_select.order_by,
-    )?;
-    let (rows, target, n_cols) = super::setops::materialize_set_body_tied(
-        storage, txid, tree, arena, params, sequences, outer,
-    )?;
-    // The trailing ORDER BY sorts the combined rows before LIMIT and OFFSET.
-    let rows = if let Some(columns) = order_columns {
-        let sorted = arena.alloc_slice_copy(rows).map_err(|_| arena_full())?;
-        super::setops::sort_set_rows(
+    // Without ORDER BY the branches stream, and stop once `wanted` rows
+    // came out, as PostgreSQL's `Append` does under the subplan; OFFSET
+    // and LIMIT apply as the rows arrive.
+    let (rows, target, n_cols, window) = if outer_select.order_by.is_empty() {
+        let (target, collations) =
+            super::setops::set_body_columns(storage, txid, tree, arena, outer)?;
+        if target.len() != row_arity {
+            return Err(sql_err!(
+                sqlstate::SYNTAX_ERROR,
+                "subquery must return only one column"
+            ));
+        }
+        let mut rows = ArenaList::new_persistent(arena);
+        super::setops::stream_set_query(
             storage,
             txid,
+            tree,
+            (outer_select.limit, outer_select.offset),
+            (target, collations),
             arena,
-            sorted,
-            (tree, outer),
-            outer_select.order_by,
-            &columns[..n_cols],
-            None,
-            super::instrument::node(super::instrument::Role::Sort),
+            params,
+            sequences,
+            outer,
+            false,
+            &mut |values| {
+                let encoded = crate::sql::exec::encode_projected_persistent_pub(values, arena)?;
+                rows.push(encoded).map_err(|_| arena_full())?;
+                Ok(wanted.is_none_or(|wanted| rows.len() < wanted))
+            },
         )?;
-        &*sorted
+        let rows: &'a [&'a [u8]] = rows.into_mut_slice().map_err(|_| arena_full())?;
+        (rows, target, target.len(), Some((0, rows.len())))
     } else {
-        rows
+        // The ORDER BY is checked before any branch runs.
+        let order_columns = super::setops::check_set_body_order(
+            storage,
+            txid,
+            tree,
+            arena,
+            outer,
+            outer_select.order_by,
+        )?;
+        let (rows, target, n_cols) = super::setops::materialize_set_body_tied(
+            storage, txid, tree, arena, params, sequences, outer,
+        )?;
+        // The trailing ORDER BY sorts the combined rows before LIMIT and OFFSET.
+        let rows = if let Some(columns) = order_columns {
+            let sorted = arena.alloc_slice_copy(rows).map_err(|_| arena_full())?;
+            super::setops::sort_set_rows(
+                storage,
+                txid,
+                arena,
+                sorted,
+                (tree, outer),
+                outer_select.order_by,
+                &columns[..n_cols],
+                None,
+                super::instrument::node(super::instrument::Role::Sort),
+            )?;
+            &*sorted
+        } else {
+            rows
+        };
+        (rows, target, n_cols, None)
     };
     if n_cols != row_arity {
         return Err(sql_err!(
@@ -5204,17 +5489,13 @@ fn run_set_subquery<'a>(
             "subquery must return only one column"
         ));
     }
+    let (start, n) = match window {
+        Some(window) => window,
+        None => set_window(rows.len(), outer_select, arena, params, &bound_hooks)?,
+    };
     if row_arity > 1 {
-        return set_record_rows(
-            rows,
-            &target[..n_cols],
-            outer_select,
-            arena,
-            params,
-            &bound_hooks,
-        );
+        return set_record_rows(&rows[start..start + n], &target[..n_cols], arena);
     }
-    let (start, n) = set_window(rows.len(), outer_select, arena, params, &bound_hooks)?;
     let mut saw_null = false;
     // The slice is reserved before any element decodes: a record column's
     // structural decode allocates its fields from the same arena, which must
@@ -5252,12 +5533,8 @@ fn run_set_subquery<'a>(
 fn set_record_rows<'a>(
     rows: &'a [&'a [u8]],
     target: &[ColType],
-    outer_select: &'a Select<'a>,
     arena: &'a Arena,
-    params: &[Datum<'a>],
-    hooks: &EvalHooks<'_, 'a>,
 ) -> Result<(&'a [Datum<'a>], bool, Datum<'a>), SqlError> {
-    let (start, n) = set_window(rows.len(), outer_select, arena, params, hooks)?;
     let mut names = [""; MAX_PROJ];
     for (column, name) in names[..target.len()].iter_mut().enumerate() {
         let text = stack_format!(12, "f{}", column + 1);
@@ -5284,11 +5561,11 @@ fn set_record_rows<'a>(
         Ok(Datum::Record(&*fields))
     };
     let out = arena
-        .alloc_slice_with(n, |_| Datum::Null)
+        .alloc_slice_with(rows.len(), |_| Datum::Null)
         .map_err(|_| arena_full())?;
-    for (i, slot) in out.iter_mut().enumerate() {
+    for (slot, row) in out.iter_mut().zip(rows) {
         *slot = record(&mut |column| {
-            crate::sql::exec::decode_projected_col_record(rows[start + i], column, arena)
+            crate::sql::exec::decode_projected_col_record(row, column, arena)
         })?;
     }
     // The witness types the IN operand before any comparison, so it is built
@@ -5416,6 +5693,7 @@ pub(crate) fn data_change_subquery_hooks<'a>(
             runs: DeferredRuns::DataChange { command },
         },
         &[],
+        None,
     )?;
     detach_subquery_values(borrowed, arena)
 }
@@ -5466,6 +5744,7 @@ pub(crate) fn uncorrelated_subquery_hooks<'h, 'a: 'h>(
             runs,
         },
         &[],
+        None,
     )?;
     detach_subquery_values(borrowed, arena)
 }
@@ -5518,6 +5797,7 @@ pub(crate) fn subquery_hooks_in_statement<'h, 'a: 'h>(
             runs: DeferredRuns::Query(storage),
         },
         &[],
+        None,
     )?;
     detach_subquery_values(borrowed, arena)
 }
@@ -5659,6 +5939,7 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             sequences,
             SubqueryTiming::Now,
             &[],
+            None,
         )?;
         let values = detach_subquery_values(borrowed, arena)?;
         match (values.scalars, values.lists) {

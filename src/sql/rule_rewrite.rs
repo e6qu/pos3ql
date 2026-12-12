@@ -452,6 +452,30 @@ impl Walk<'_, '_> {
     }
 }
 
+/// PostgreSQL's check of a statement with a `WITH` list: its rules may not
+/// rewrite it into more than one query other than `NOTIFY`, as each would
+/// run the `WITH` queries again.
+pub(crate) fn check_with_main_statement(
+    storage: &Storage,
+    txid: u32,
+    role: SessionReplicationRole,
+    statement: &Stmt<'_>,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    let mut count = 0usize;
+    walk_rewritten(storage, txid, role, statement, arena, &mut |query| {
+        count += usize::from(query.command != QueryCommand::Notify);
+        Ok(())
+    })?;
+    if count > 1 {
+        return Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "WITH cannot be used in a query that is rewritten by rules into multiple queries"
+        ));
+    }
+    Ok(())
+}
+
 /// PostgreSQL's check of a data-modifying `WITH` query: its rewrite must
 /// leave exactly one `INSERT`, `UPDATE`, `DELETE` or `MERGE`.
 pub(crate) fn check_with_query(

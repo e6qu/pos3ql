@@ -997,7 +997,8 @@ pub(super) fn scan_statement_source<'a>(
     planned: &PlannedJoin<'a>,
     visit: &mut dyn FnMut(&JoinRow<'_, 'a, '_>) -> Result<bool, SqlError>,
 ) -> Result<(), SqlError> {
-    if outer.is_none()
+    if !scope.gate_closed()
+        && outer.is_none()
         && let Some(model) = planned.get(storage, txid, statement, scope, params, arena)?
     {
         // A `GroupAggregate` over the join's rows sorted by its keys reads

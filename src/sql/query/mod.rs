@@ -49,9 +49,9 @@ mod hashagg;
 mod setops;
 mod simplehash;
 pub(crate) use cte::{CteEnclosing, RecursiveChunk, RecursiveCteQuery};
-pub(crate) use setops::describe_set_body;
 pub use setops::set_query;
 pub(crate) use setops::set_query_into_rows;
+pub(crate) use setops::{SetTreeTypes, describe_set_body, set_tree_types};
 
 pub(crate) mod generator;
 pub(crate) mod join_exec;
@@ -77,7 +77,8 @@ pub(crate) mod partition_prune;
 mod scan;
 pub(crate) use plan::{
     MAX_CONJUNCTS, flatten_and, order_qual, plan_time_bool, qual_cost, record_subplan_cost,
-    reset_subplan_costs, subplan_qual_cost,
+    reset_subplan_costs, restore_subplan_costs, rewind_subplan_costs, subplan_costs_mark,
+    subplan_qual_cost, take_subplan_costs,
 };
 pub(crate) use scan::Chained;
 #[cfg(test)]
@@ -132,6 +133,7 @@ pub(crate) use cte::{
 pub(crate) use cte::{bind_stored_level_expression, captured_type_oid};
 pub(crate) use cte::{
     select_calls_user_routines, select_reads_repeatably, select_streams_with_calls,
+    write_shares_query_with_calls,
 };
 pub(crate) use view_write::NotAutoUpdatable;
 pub use view_write::{
@@ -160,12 +162,17 @@ pub(crate) use cte::expand_from_schema;
 pub(crate) use cte::{
     PlannedCte, PlannedCteQuery, expand_ctes_for_plan, expand_dml_ctes_for_plan, wrap_set_tree_with,
 };
+pub(crate) use cte::{
+    SharedCte, enter_shared_ctes, materialize_shared_ctes, writes_read_shared_query,
+};
 pub(crate) use cte::{expand_dml_views, expand_set_tree_views, expand_views};
+mod exists_any;
 pub(crate) mod instrument;
 mod outer_joins;
 pub(crate) mod postgres_memory;
 pub(crate) mod postgres_values;
 mod pullup;
+pub(crate) use exists_any::{ExistsAny, costing, exists_as_any, simplified_exists, while_costing};
 mod query_runs;
 pub(crate) mod transition_memory;
 use cte::expand_set_tree_exec;
@@ -1392,6 +1399,11 @@ struct DeferredProducer<'a> {
     target: &'a [ColType],
     /// A row is being run; a read of the store from inside it fails.
     running: bool,
+    /// The current query's row whose evaluation handed a routine call to
+    /// the engine, with the invocation log position it started at: the next
+    /// read evaluates that row again from there, replaying the finished
+    /// call, as a write driven row by row completes the call and reads on.
+    resume: Option<Option<InvocationPosition>>,
 }
 
 /// The `UNION ALL` queries one producer reads, as a retained stream's
@@ -1407,6 +1419,7 @@ impl<'a> DeferredProducer<'a> {
     fn close(&mut self) {
         self.readers = Default::default();
         self.next = self.count;
+        self.resume = None;
     }
 
     /// Runs the query's next row into `arena`'s persistent tail; `None` at
@@ -1421,7 +1434,7 @@ impl<'a> DeferredProducer<'a> {
                 .as_mut()
                 .expect("an unfinished query keeps its reader");
             let mark = arena.mark();
-            let row = pulled_row(reader, block, self.target, arena, read);
+            let row = pulled_row(reader, block, self.target, &mut self.resume, arena, read);
             // SAFETY: the row kept is encoded in the persistent tail; the
             // values it was built from are scratch.
             unsafe { arena.rewind_to(mark) };
@@ -1438,8 +1451,55 @@ impl<'a> DeferredProducer<'a> {
 }
 
 /// One row of a pulled query's reader, filtered, projected, converted to the
-/// query's column types and encoded in `arena`'s persistent tail.
+/// query's column types and encoded in `arena`'s persistent tail. A row
+/// whose evaluation hands a call off stays prepared in `resume`.
 fn pulled_row<'a>(
+    reader: &mut RetainedSelect<'a>,
+    block: &'a Arena,
+    target: &[ColType],
+    resume: &mut Option<Option<InvocationPosition>>,
+    arena: &'a Arena,
+    read: DeferredCteRead<'_, 'a>,
+) -> Result<Option<&'a [u8]>, SqlError> {
+    let storage = read.storage;
+    loop {
+        check_timeout()?;
+        let start = match resume.take() {
+            Some(start) => {
+                seek_active_invocations(start)?;
+                start
+            }
+            None => {
+                if !reader.prepare_statement_row(
+                    storage,
+                    read.txid,
+                    crate::sql::datetime::now_micros(),
+                    block,
+                    crate::storage::CursorScratch::Statement,
+                    arena,
+                    read.params,
+                    read.sequences,
+                )? {
+                    return Ok(None);
+                }
+                active_invocation_position()
+            }
+        };
+        match pulled_row_values(reader, block, target, arena, read) {
+            Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {
+                *resume = Some(start);
+                return Err(error);
+            }
+            Ok(None) => continue,
+            Ok(Some(row)) => return Ok(Some(row)),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// [`pulled_row`] for the reader's prepared row: `None` when its filter
+/// rejects or its bounds skip it.
+fn pulled_row_values<'a>(
     reader: &mut RetainedSelect<'a>,
     block: &'a Arena,
     target: &[ColType],
@@ -1447,21 +1507,27 @@ fn pulled_row<'a>(
     read: DeferredCteRead<'_, 'a>,
 ) -> Result<Option<&'a [u8]>, SqlError> {
     let (storage, txid, params) = (read.storage, read.txid, read.params);
-    loop {
-        check_timeout()?;
-        if !reader.prepare_statement_row(
-            storage,
-            txid,
-            crate::sql::datetime::now_micros(),
-            block,
-            crate::storage::CursorScratch::Statement,
-            arena,
-            params,
-        )? {
-            return Ok(None);
-        }
-        let mark = arena.mark();
-        if !reader.evaluate_statement_predicate(
+    let mark = arena.mark();
+    if !reader.evaluate_statement_predicate(
+        storage,
+        txid,
+        arena,
+        params,
+        read.sequences,
+        None,
+        arena,
+    )? || reader.skip_statement_row()
+    {
+        reader.finish_statement_row(block, false);
+        // SAFETY: the rejected row's values were dropped.
+        unsafe { arena.rewind_to(mark) };
+        return Ok(None);
+    }
+    let mut values = [Datum::Null; MAX_PROJ];
+    let mut width = 0usize;
+    for index in 0..reader.statement_items_len() {
+        for value in reader.evaluate_statement_item(
+            index,
             storage,
             txid,
             arena,
@@ -1469,50 +1535,30 @@ fn pulled_row<'a>(
             read.sequences,
             None,
             arena,
-        )? || reader.skip_statement_row()
-        {
-            reader.finish_statement_row(block, false);
-            // SAFETY: the rejected row's values were dropped.
-            unsafe { arena.rewind_to(mark) };
-            continue;
+        )? {
+            let Some(slot) = values.get_mut(width) else {
+                return Err(sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "target lists can have at most {} entries",
+                    MAX_PROJ
+                ));
+            };
+            *slot = *value;
+            width += 1;
         }
-        let mut values = [Datum::Null; MAX_PROJ];
-        let mut width = 0usize;
-        for index in 0..reader.statement_items_len() {
-            for value in reader.evaluate_statement_item(
-                index,
-                storage,
-                txid,
-                arena,
-                params,
-                read.sequences,
-                None,
-                arena,
-            )? {
-                let Some(slot) = values.get_mut(width) else {
-                    return Err(sql_err!(
-                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                        "target lists can have at most {} entries",
-                        MAX_PROJ
-                    ));
-                };
-                *slot = *value;
-                width += 1;
-            }
-        }
-        if width != target.len() {
-            return Err(sql_err!(
-                sqlstate::SYNTAX_ERROR,
-                "each UNION query must have the same number of columns"
-            ));
-        }
-        for (value, &column) in values[..width].iter_mut().zip(target) {
-            *value = setops::coerce_set_value(*value, column, arena)?;
-        }
-        let row = super::exec::encode_projected_persistent_pub(&values[..width], arena)?;
-        reader.finish_statement_row(block, true);
-        return Ok(Some(row));
     }
+    if width != target.len() {
+        return Err(sql_err!(
+            sqlstate::SYNTAX_ERROR,
+            "each UNION query must have the same number of columns"
+        ));
+    }
+    for (value, &column) in values[..width].iter_mut().zip(target) {
+        *value = setops::coerce_set_value(*value, column, arena)?;
+    }
+    let row = super::exec::encode_projected_persistent_pub(&values[..width], arena)?;
+    reader.finish_statement_row(block, true);
+    Ok(Some(row))
 }
 
 /// The queries of a deferred query's `UNION ALL`, in the order PostgreSQL's
@@ -1635,6 +1681,144 @@ fn reads_whole_at_first_row(tree: &super::ast::SetTree<'_>, storage: &Storage, t
                 .any(|expression| expression_contains_volatile(expression, storage, txid, false)))
 }
 
+/// Whether a deferred query that groups one table, by `GROUP BY` or a plain
+/// `DISTINCT`, makes every call at its first row: PostgreSQL's plan hashes
+/// the grouping (`HashAggregate`), which reads its whole input, filter,
+/// grouping keys and aggregate arguments included, before it returns a
+/// group, and nothing it runs per group (`HAVING`, the output list outside
+/// keys and aggregates) calls a volatile function or a user routine; or a
+/// `DISTINCT` whose keys call a volatile function, which no index orders.
+/// Such a query is computed whole at the first read, as that plan computes
+/// it.
+fn hashed_grouping_reads_whole<'a>(
+    tree: &'a super::ast::SetTree<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<bool, SqlError> {
+    let super::ast::SetTree::Select(select) = tree else {
+        return Ok(false);
+    };
+    let distinct = select.distinct && select.distinct_on.is_empty();
+    if select.set_body.is_some()
+        || !select.with.is_empty()
+        || !select.locking.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || !select.windows.is_empty()
+        || !select.grouping_sets.is_empty()
+        || !select.distinct_on.is_empty()
+        || select.group_by.is_empty() == !distinct
+        || select
+            .from
+            .as_ref()
+            .is_none_or(|from| !from.joins.is_empty())
+        || has_set_returning_items(select.items, storage, txid)
+    {
+        return Ok(false);
+    }
+    // A plain `DISTINCT` groups by its output list, every item a key. A key
+    // that calls a volatile function has no index order to stream, so
+    // PostgreSQL hashes or sorts it, either way computing every key before
+    // its first row.
+    if distinct
+        && select.items.iter().any(|item| {
+            matches!(item, SelectItem::Expr { expression, .. }
+                if expression_contains_volatile(expression, storage, txid, false))
+        })
+    {
+        return Ok(true);
+    }
+    if !distinct {
+        let mut keys = [None; MAX_PROJ];
+        if select.group_by.len() > keys.len() {
+            return Ok(false);
+        }
+        for (key, group) in keys.iter_mut().zip(select.group_by) {
+            *key = Some(match group {
+                Expr::Int(position) => match usize::try_from(*position)
+                    .ok()
+                    .and_then(|position| position.checked_sub(1))
+                    .and_then(|index| select.items.get(index))
+                {
+                    Some(SelectItem::Expr { expression, .. }) => *expression,
+                    _ => return Ok(false),
+                },
+                key => *key,
+            });
+        }
+        let keys = &keys[..select.group_by.len()];
+        for item in select.items {
+            let SelectItem::Expr { expression, .. } = item else {
+                return Ok(false);
+            };
+            if calls_per_group(expression, keys, storage, txid) {
+                return Ok(false);
+            }
+        }
+        if select
+            .having
+            .is_some_and(|having| calls_per_group(having, keys, storage, txid))
+        {
+            return Ok(false);
+        }
+    }
+    let mark = arena.mark();
+    let hashed = group::plans_hashed_grouping(storage, txid, select, distinct, arena);
+    // SAFETY: the planner's answer is a boolean; nothing keeps its scratch.
+    unsafe { arena.rewind_to(mark) };
+    hashed
+}
+
+/// Whether `expression`, run once per group, calls a volatile function or a
+/// user routine outside the grouping `keys` and its aggregates' arguments,
+/// which the grouping computed from its input.
+fn calls_per_group(
+    expression: &Expr<'_>,
+    keys: &[Option<&Expr<'_>>],
+    storage: &Storage,
+    txid: u32,
+) -> bool {
+    if keys.iter().flatten().any(|key| **key == *expression) {
+        return false;
+    }
+    if let Expr::Call {
+        name,
+        args,
+        over: None,
+        ..
+    } = expression
+        && (expression.is_aggregate()
+            || storage.has_aggregate_routine_candidate(name, args.len(), txid))
+    {
+        return false;
+    }
+    match expression {
+        Expr::Call { name, args, .. }
+            if crate::sql::ast::is_volatile_function(name)
+                || storage.has_volatile_function_routine_candidate(name, args.len(), txid)
+                || storage.has_non_aggregate_routine_candidate(name, args.len(), txid) =>
+        {
+            return true;
+        }
+        // A subquery runs per group with calls of its own.
+        Expr::Subquery(_)
+        | Expr::Exists(_)
+        | Expr::ArraySubquery(_)
+        | Expr::RowSubquery { .. }
+        | Expr::InSubquery { .. }
+        | Expr::QuantifiedSubquery { .. } => return true,
+        _ => {}
+    }
+    let mut found = false;
+    walk_children(expression, &mut |child| {
+        found = found || calls_per_group(child, keys, storage, txid);
+        Ok(())
+    })
+    .expect("expression visitor cannot fail");
+    found
+}
+
 /// The bytes a pulled reader of `select` holds: each scanned table's read
 /// position (one record per resident row and saved generation), a join
 /// plan's records, and its fixed headroom; `None` when its shape is not one
@@ -1675,11 +1859,12 @@ fn pulled_query_bytes<'a>(
 /// Opens the producer of a deferred query whose every `UNION ALL` query a
 /// retained reader runs row by row, each in a block of `arena`'s persistent
 /// tail. `None` when one does not: a correlated query, one analysed with
-/// names around its statement, a sort or grouping, which reads its whole
-/// input first, another shape the readers do not run, readers whose read
-/// positions the arena cannot hold, or a run `EXPLAIN ANALYZE` counts. The
-/// query then pushes its rows, and a read past a stop that would repeat its
-/// calls fails.
+/// names around its statement, a grouping, another shape the readers do not
+/// run, readers whose read positions the arena cannot hold, or a run
+/// `EXPLAIN ANALYZE` counts. The query then pushes its rows, and a read past
+/// a stop that would repeat its calls fails. A sort reads its whole input at
+/// the first pull, as PostgreSQL's does, and runs the output it postpones
+/// as each row is pulled.
 fn open_deferred_producer<'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
     arena: &'a Arena,
@@ -1739,7 +1924,7 @@ fn open_deferred_producer<'a>(
         // SAFETY: planning keeps nothing the reader holds in `arena`.
         unsafe { arena.rewind_to(mark) };
         match opened? {
-            Some(reader) if !reader.sorts_or_groups() => readers[index] = Some((reader, block)),
+            Some(reader) if !reader.groups() => readers[index] = Some((reader, block)),
             _ => return Ok(None),
         }
     }
@@ -1750,14 +1935,16 @@ fn open_deferred_producer<'a>(
             count,
             target,
             running: false,
+            resume: None,
         })
         .map_err(|_| arena_full())?;
     Ok(Some(core::ptr::from_mut(producer)))
 }
 
 /// Row `index` of a deferred query a producer runs, running the rows before
-/// it that no reader read yet; `None` past its last row. A failed row ends
-/// the run: the next read runs the query again from its first row, as the
+/// it that no reader read yet; `None` past its last row. A row that hands a
+/// routine call off stays the next one to run; any other failure ends the
+/// run: the next read runs the query again from its first row, as the
 /// attempt that failed is abandoned.
 fn pulled_deferred_row<'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
@@ -1799,6 +1986,12 @@ fn pulled_deferred_row<'a>(
                 current.done = true;
                 store.set(current);
             }
+            // The row stays prepared: a reader that completes the call
+            // reads it again, as a write driven row by row does. An attempt
+            // that stops for the call instead runs in a fresh arena.
+            Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {
+                return Err(error);
+            }
             Err(error) => {
                 producer.close();
                 let current = store.get();
@@ -1831,6 +2024,8 @@ fn deferred_run<'a>(
     let repeats_calls = deferred.volatile || deferred.calls_routines;
     let run = if runs_whole(deferred.tree)
         || (repeats_calls && reads_whole_at_first_row(deferred.tree, read.storage, read.txid))
+        || (repeats_calls
+            && hashed_grouping_reads_whole(deferred.tree, read.storage, read.txid, arena)?)
     {
         DeferredRun::Whole
     } else {
@@ -1912,6 +2107,28 @@ impl Drop for DeferredCteRun<'_> {
 fn deferred_cte_dry_run(read: DeferredCteRead<'_, '_>) -> bool {
     read.sequences
         .is_some_and(|sequences| !sequences.has_effects())
+}
+
+/// Whether a run of a deferred query reached its end, so its store holds
+/// every row and reading it runs none of its calls.
+pub(crate) fn deferred_cte_finished(deferred: super::ast::DeferredCteQuery<'_>) -> bool {
+    let saved = deferred.rows.load(core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: a saved address names the persistent store `deferred_cte_store`
+    // allocated, which lives until its arena resets.
+    saved != 0
+        && DeferredCteStoreRef(saved as *mut DeferredCteStore<'_>)
+            .get()
+            .done
+}
+
+/// Creates the store of a deferred query in `arena` before any reader
+/// reads it, so a reader through another arena fails instead of keeping
+/// its own store.
+pub(crate) fn prepare_deferred_cte_store<'a>(
+    deferred: super::ast::DeferredCteQuery<'a>,
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    deferred_cte_store(deferred, arena).map(|_| ())
 }
 
 fn deferred_cte_store<'a>(
@@ -2232,6 +2449,44 @@ pub(crate) fn read_deferred_cte<'a>(
     }
     record_cte_storage(deferred.block, store.rows());
     Ok(store.rows())
+}
+
+/// Row `index` of a deferred ordinary `WITH` query, for a reader that keeps
+/// its own position, as a `CTE Scan` reads its tuplestore: a paused run
+/// continues to that row; `None` past the query's last row. A query no
+/// producer can pause runs whole at the first read past its stored rows.
+pub(crate) fn deferred_cte_row<'a>(
+    deferred: super::ast::DeferredCteQuery<'a>,
+    index: usize,
+    arena: &'a Arena,
+    read: DeferredCteRead<'_, 'a>,
+) -> Result<Option<&'a [u8]>, SqlError> {
+    let store = deferred_cte_store(deferred, arena)?;
+    if let Some(row) = store.rows().get(index) {
+        return Ok(Some(*row));
+    }
+    if store.get().done {
+        return Ok(None);
+    }
+    if let DeferredRun::Pulled(producer) = deferred_run(deferred, store, arena, read)? {
+        return pulled_deferred_row(deferred, store, producer, index, arena, read);
+    }
+    if store.get().count == 0 && store.get().producing == 0 {
+        run_deferred_cte(
+            deferred,
+            Some(store),
+            usize::MAX,
+            arena,
+            read,
+            &mut |_, _| Ok(true),
+        )?;
+        return Ok(store.rows().get(index).copied());
+    }
+    Err(sql_err!(
+        sqlstate::INTERNAL_ERROR,
+        "WITH query \"{}\" was read past the rows an unfinished run stored",
+        deferred.name
+    ))
 }
 
 /// Under `EXPLAIN ANALYZE`, records the memory the tuplestore of the `WITH`
@@ -2736,6 +2991,10 @@ pub(crate) struct RoutineInvocationState {
     /// The statement reads data-modifying `WITH` queries, so any attempt may
     /// still restart after its main query has produced rows.
     reads_writes: Cell<bool>,
+    /// The ordinary `WITH` queries the statement materialized once for its
+    /// data-modifying queries and main statement to share, as a slice of
+    /// [`SharedCte`] in the statement arena's persistent tail.
+    shared_ctes: Cell<Option<(usize, usize)>>,
     inputs: input_progress::RoutineInputs,
     /// Where each uncorrelated subquery the statement keeps the value of
     /// (PostgreSQL's initPlan) first ran, keyed by its expression's identity
@@ -3461,6 +3720,7 @@ impl RoutineInvocationState {
             produced: Cell::new(false),
             writes_root: Cell::new(0),
             reads_writes: Cell::new(false),
+            shared_ctes: Cell::new(None),
             inputs: input_progress::RoutineInputs::new(),
             initplans: RefCell::new(crate::mem::arena::RetainedList::new()),
             initplan_counts: RefCell::new(crate::mem::arena::RetainedList::new()),
@@ -3510,6 +3770,25 @@ impl RoutineInvocationState {
             // A child state lives only inside the call on its root that made it.
             unsafe { &*(root as *const Self) }
         }
+    }
+
+    /// The ordinary `WITH` queries the statement shares between its
+    /// data-modifying queries and its main statement, once materialized:
+    /// none when its main statement is not driven.
+    pub(crate) fn shared_ctes<'a>(&self) -> Option<&'a [SharedCte<'a>]> {
+        let (address, length) = self.write_table().shared_ctes.get()?;
+        // SAFETY: `keep_shared_ctes` took a slice of the statement arena's
+        // persistent tail, which outlives the statement's invocation log.
+        Some(unsafe { core::slice::from_raw_parts(address as *const SharedCte<'a>, length) })
+    }
+
+    /// Keeps the statement's shared `WITH` queries for its later attempts and
+    /// its data-modifying queries' steps. `shared` must live in the statement
+    /// arena's persistent tail.
+    pub(crate) fn keep_shared_ctes(&self, shared: &[SharedCte<'_>]) {
+        self.write_table()
+            .shared_ctes
+            .set(Some((shared.as_ptr() as usize, shared.len())));
     }
 
     /// The invocation log of one run of a pending write query. Its calls
@@ -13621,6 +13900,10 @@ fn rewrite_grouped_expr<'a>(
             select,
             negated: *negated,
         }),
+        Expr::HashedExists { exists, any } => alloc(Expr::HashedExists {
+            exists,
+            any: rewrite(any)?,
+        }),
         Expr::QuantifiedSubquery {
             operand,
             operator,
@@ -16068,6 +16351,28 @@ pub(crate) fn select_query_resumable<'a>(
         .from
         .as_ref()
         .expect("FROM-less handled by caller");
+    let folded_before_gate =
+        QueryScope::has_top_level_gate(from, statement.where_clause, storage, txid);
+    let statement = if folded_before_gate {
+        let planned =
+            QueryScope::resolve_schema(storage, from, txid, arena, None).and_then(|scope| {
+                let statement =
+                    resolve_group_ordinals(statement, Some(&scope), arena, storage, txid, None)?;
+                check_key_types(statement, &scope, arena, storage, txid)?;
+                check_select_types(statement, &scope, storage, txid, arena, None)?;
+                fold_select_constants(statement, arena, storage, txid)
+            });
+        match planned {
+            Ok(statement) => statement,
+            Err(error) => return sql_fail(error),
+        }
+    } else {
+        statement
+    };
+    let from = statement
+        .from
+        .as_ref()
+        .expect("FROM-less handled by caller");
     // Catalog relations (pg_catalog / information_schema) are synthesized and
     // registered as derived tables by resolve_exec, so they flow through the
     // general executor — joins, subqueries, aggregates, and ORDER BY included.
@@ -16083,6 +16388,7 @@ pub(crate) fn select_query_resumable<'a>(
         pushed.as_ref(),
         true,
         Some(statement),
+        true,
     ) {
         Ok(s) => s,
         Err(e) => return sql_fail(e),
@@ -16105,6 +16411,10 @@ pub(crate) fn select_query_resumable<'a>(
         }
     }
     let scope = scope;
+    let statement = match scope.select_after_gate(statement, arena) {
+        Ok(statement) => statement,
+        Err(error) => return sql_fail(error),
+    };
     // Relation locks are part of planning, before RowDescription. The scan
     // path repeats this idempotently for nested/correlated execution, but a
     // top-level wait must not leak a partial wire response.
@@ -16231,15 +16541,21 @@ pub(crate) fn select_query_resumable<'a>(
         merge_action: None,
     };
 
-    if let Err(error) = check_select_types(statement, &scope, storage, txid, arena, None) {
+    if !folded_before_gate
+        && let Err(error) = check_select_types(statement, &scope, storage, txid, arena, None)
+    {
         return sql_fail(error);
     }
 
     // Constant folding runs after type analysis, matching PostgreSQL's
     // analyze-then-plan order: `min(boolean)` errors before `1/0` folds.
-    let statement = match fold_select_constants(statement, arena, storage, txid) {
-        Ok(statement) => statement,
-        Err(e) => return sql_fail(e),
+    let statement = if folded_before_gate {
+        statement
+    } else {
+        match fold_select_constants(statement, arena, storage, txid) {
+            Ok(statement) => statement,
+            Err(e) => return sql_fail(e),
+        }
     };
     // The scans read the folded join conditions.
     let from = statement
@@ -17724,6 +18040,28 @@ fn select_into_rows_mode<'a>(
     };
 
     if let Some(tree) = statement.set_body {
+        // Without ORDER BY the branches stream, so a consumer or a LIMIT
+        // that stops reading leaves later branches unrun, as PostgreSQL's
+        // `Append` does.
+        if statement.order_by.is_empty() {
+            let columns = setops::set_body_columns(storage, txid, tree, arena, outer)?;
+            return setops::stream_set_query(
+                storage,
+                txid,
+                tree,
+                (statement.limit, statement.offset),
+                columns,
+                arena,
+                params,
+                seq,
+                outer,
+                recycle_rows,
+                &mut |values| {
+                    emit(values)?;
+                    Ok(true)
+                },
+            );
+        }
         if storage.spill_attached() {
             return setops::external_set_body_into(
                 storage,
@@ -17989,7 +18327,7 @@ fn select_into_rows_mode<'a>(
             emit(&vals[..n])?;
             return Ok(());
         };
-        let scope = QueryScope::resolve_exec_outer(
+        let scope = QueryScope::resolve_exec_level(
             storage,
             from,
             statement.where_clause,
@@ -17999,6 +18337,7 @@ fn select_into_rows_mode<'a>(
             seq,
             outer,
         )?;
+        let statement = scope.select_after_gate(statement, arena)?;
         let statement =
             resolve_group_ordinals(statement, Some(&scope), arena, storage, txid, outer)?;
         check_key_types(statement, &scope, arena, storage, txid)?;
@@ -18235,7 +18574,7 @@ fn select_into_rows_mode<'a>(
         return Ok(());
     }
     collect_table_sample_expressions(from, &mut sub_exprs[1 + statement.items.len()..]);
-    let scope = QueryScope::resolve_exec_outer(
+    let scope = QueryScope::resolve_exec_level(
         storage,
         from,
         statement.where_clause,
@@ -18246,6 +18585,8 @@ fn select_into_rows_mode<'a>(
         outer,
     )?;
     require_select_routine_execute(statement, &scope, arena, storage, txid)?;
+    let statement = scope.select_after_gate(statement, arena)?;
+    sub_exprs[0] = statement.where_clause;
     let resolved_columns = subquery::SubqueryColumns {
         scope: Some(&scope),
         outer,

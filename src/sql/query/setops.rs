@@ -18,7 +18,7 @@ use crate::{sql_err, stack_format};
 
 use super::{
     Outcome, QueryScope, arena_full, describe_scope_items, expand_set_tree_exec, infer_scope_type,
-    instrument, select_into_rows, select_into_rows_recycling, sql_fail, sql_ok,
+    instrument, select_into_rows_recycling, sql_fail, sql_ok,
 };
 
 #[derive(Clone, Copy)]
@@ -2458,6 +2458,284 @@ where
     Ok(n_cols)
 }
 
+/// The column types PostgreSQL's parser gives a set-operation tree
+/// (`transformSetOperationTree`): each operation's result types, operation
+/// by operation in pre-order, and each input's own output, input by input
+/// left to right. A `VALUES` list is one input. An input's untyped literal
+/// (`None`) is typed as its operation's column in the input itself.
+pub(crate) struct SetTreeTypes<'a> {
+    pub(crate) columns: usize,
+    pub(crate) input_count: usize,
+    operations: &'a [i32],
+    inputs: &'a [Option<i32>],
+    names: &'a [&'a str],
+}
+
+impl<'a> SetTreeTypes<'a> {
+    /// The result types of the set operation numbered `index` in pre-order.
+    pub(crate) fn operation(&self, index: usize) -> &'a [i32] {
+        &self.operations[index * self.columns..(index + 1) * self.columns]
+    }
+
+    /// The output types of input `index`.
+    pub(crate) fn input(&self, index: usize) -> &'a [Option<i32>] {
+        &self.inputs[index * self.columns..(index + 1) * self.columns]
+    }
+
+    /// The output column names of input `index`.
+    pub(crate) fn input_names(&self, index: usize) -> &'a [&'a str] {
+        &self.names[index * self.columns..(index + 1) * self.columns]
+    }
+}
+
+/// [`SetTreeTypes`] of `tree`.
+pub(crate) fn set_tree_types<'a, 'o>(
+    storage: &'a Storage,
+    tree: &'a SetTree<'a>,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'o>>,
+) -> Result<SetTreeTypes<'a>, SqlError>
+where
+    'a: 'o,
+{
+    fn counts(tree: &SetTree<'_>) -> (usize, usize) {
+        match tree {
+            SetTree::Select(_)
+            | SetTree::Op {
+                syntax: crate::sql::ast::SetOperationSyntax::Values,
+                ..
+            } => (1, 0),
+            SetTree::Op { left, right, .. } => {
+                let (left_inputs, left_operations) = counts(left);
+                let (right_inputs, right_operations) = counts(right);
+                (
+                    left_inputs + right_inputs,
+                    left_operations + right_operations + 1,
+                )
+            }
+        }
+    }
+    let (input_count, operation_count) = counts(tree);
+    let mut first = tree;
+    while let SetTree::Op {
+        syntax: crate::sql::ast::SetOperationSyntax::Explicit,
+        left,
+        ..
+    } = first
+    {
+        first = left;
+    }
+    let columns = describe_set_input(storage, first, txid, arena, outer, None)?;
+    let mut types = SetTreeTypes {
+        columns,
+        input_count,
+        operations: &[],
+        inputs: &[],
+        names: &[],
+    };
+    let operations = arena
+        .alloc_slice_with(operation_count * columns, |_| 0)
+        .map_err(|_| arena_full())?;
+    let inputs = arena
+        .alloc_slice_with(input_count * columns, |_| None)
+        .map_err(|_| arena_full())?;
+    let names = arena
+        .alloc_slice_with(input_count * columns, |_| "")
+        .map_err(|_| arena_full())?;
+    let mut numbers = (0, 0);
+    let mut output = [None; MAX_PROJ];
+    walk_set_types(
+        storage,
+        tree,
+        txid,
+        arena,
+        outer,
+        &mut SetTypeSlots {
+            columns,
+            operations,
+            inputs,
+            names,
+        },
+        &mut numbers,
+        &mut output[..columns],
+    )?;
+    types.operations = operations;
+    types.inputs = inputs;
+    types.names = names;
+    Ok(types)
+}
+
+struct SetTypeSlots<'s, 'a> {
+    columns: usize,
+    operations: &'s mut [i32],
+    inputs: &'s mut [Option<i32>],
+    names: &'s mut [&'a str],
+}
+
+/// Fills `slots` for `tree`, whose operations and inputs are numbered from
+/// `numbers`, and its result types into `output`.
+#[expect(clippy::too_many_arguments, reason = "the description context")]
+fn walk_set_types<'a, 'o>(
+    storage: &'a Storage,
+    tree: &'a SetTree<'a>,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'o>>,
+    slots: &mut SetTypeSlots<'_, 'a>,
+    numbers: &mut (usize, usize),
+    output: &mut [Option<i32>],
+) -> Result<(), SqlError>
+where
+    'a: 'o,
+{
+    let columns = slots.columns;
+    match tree {
+        SetTree::Op {
+            syntax: crate::sql::ast::SetOperationSyntax::Explicit,
+            left,
+            right,
+            operator,
+            ..
+        } => {
+            let index = numbers.0;
+            numbers.0 += 1;
+            walk_set_types(storage, left, txid, arena, outer, slots, numbers, output)?;
+            // Held in the arena: a deep tree recurses once per operation.
+            let right_types = arena
+                .alloc_slice_with(columns, |_| None)
+                .map_err(|_| arena_full())?;
+            walk_set_types(
+                storage,
+                right,
+                txid,
+                arena,
+                outer,
+                slots,
+                numbers,
+                right_types,
+            )?;
+            for (column, (left_type, right_type)) in output.iter_mut().zip(right_types).enumerate()
+            {
+                let resolved = match (*left_type, *right_type) {
+                    // Two untyped inputs resolve as text.
+                    (None, None) => crate::sql::types::oid::TEXT,
+                    (Some(known), None) | (None, Some(known)) => known,
+                    (Some(left_oid), Some(right_oid)) if left_oid == right_oid => left_oid,
+                    (Some(left_oid), Some(right_oid)) => {
+                        let ctype = |oid| {
+                            exec::catalog_column_type(storage, txid, oid).map(|(ctype, _)| ctype)
+                        };
+                        ctype(left_oid)
+                            .zip(ctype(right_oid))
+                            .and_then(|(left_ctype, right_ctype)| {
+                                unify_set_type(left_ctype, right_ctype)
+                            })
+                            .map(ColType::oid)
+                            .ok_or_else(|| {
+                                sql_err!(
+                                    sqlstate::DATATYPE_MISMATCH,
+                                    "{} types cannot be matched in column {}",
+                                    match operator {
+                                        SetOp::Union => "UNION",
+                                        SetOp::Intersect => "INTERSECT",
+                                        SetOp::Except => "EXCEPT",
+                                    },
+                                    column + 1
+                                )
+                            })?
+                    }
+                };
+                slots.operations[index * columns + column] = resolved;
+                *left_type = Some(resolved);
+            }
+            Ok(())
+        }
+        input => {
+            let index = numbers.1;
+            numbers.1 += 1;
+            let at = index * columns;
+            let count = describe_set_input(
+                storage,
+                input,
+                txid,
+                arena,
+                outer,
+                Some((
+                    &mut slots.inputs[at..at + columns],
+                    &mut slots.names[at..at + columns],
+                )),
+            )?;
+            if count != columns {
+                return Err(sql_err!(
+                    sqlstate::SYNTAX_ERROR,
+                    "each set operation query must have the same number of columns"
+                ));
+            }
+            output.copy_from_slice(&slots.inputs[at..at + columns]);
+            Ok(())
+        }
+    }
+}
+
+/// The output column count of one set-operation input, and into `into` its
+/// types and names.
+#[inline(never)]
+fn describe_set_input<'a, 'o>(
+    storage: &'a Storage,
+    input: &'a SetTree<'a>,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'o>>,
+    into: Option<(&mut [Option<i32>], &mut [&'a str])>,
+) -> Result<usize, SqlError>
+where
+    'a: 'o,
+{
+    let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
+    let mut leaf_types = [0; MAX_PROJ];
+    let count = match input {
+        SetTree::Select(leaf) => describe_leaf(
+            storage,
+            leaf,
+            txid,
+            &mut described,
+            arena,
+            &mut leaf_types,
+            outer,
+        )?,
+        values => {
+            let count = describe_set_body(
+                storage,
+                values,
+                txid,
+                &mut described,
+                arena,
+                None,
+                exec::DescriptionTarget::Sql,
+                outer,
+            )?;
+            for (slot, column) in leaf_types.iter_mut().zip(&described[..count]) {
+                *slot = column.type_oid;
+            }
+            count
+        }
+    };
+    if let Some((types, names)) = into
+        && count == types.len()
+    {
+        for column in 0..count {
+            let unknown = match input {
+                SetTree::Select(leaf) => leaf_col_unknown(storage, leaf, column, txid, arena),
+                _ => false,
+            };
+            types[column] = (!unknown).then_some(leaf_types[column]);
+            names[column] = described[column].name;
+        }
+    }
+    Ok(count)
+}
+
 /// The result of materializing a set-operation body: the combined encoded rows,
 /// the unified per-column types, and the column count.
 type MaterializedSet<'a> = (&'a [&'a [u8]], &'a [ColType], usize);
@@ -2510,11 +2788,9 @@ pub(super) fn materialize_set_body_tied<'a>(
 }
 
 /// Runs a set-operation body as its reader pulls rows, as PostgreSQL's
-/// executor does under a `CTE Scan`: each leaf `SELECT` streams, and a
-/// `UNION ALL` reads its right input only after its left one ended. Other
-/// set operations read both inputs whole first, as their PostgreSQL nodes
-/// do. Each row is encoded in the arena's persistent tail before `emit`
-/// sees it; an error from `emit` stops the body.
+/// executor does under a `CTE Scan` (see [`stream_set_tree`]). Each row is
+/// encoded in the arena's persistent tail before `emit` sees it; an error
+/// from `emit` stops the body.
 #[expect(
     clippy::too_many_arguments,
     reason = "set body carries its execution scope"
@@ -2530,75 +2806,161 @@ pub(super) fn stream_set_body<'a>(
     emit: &mut dyn FnMut(&'a [u8]) -> Result<(), SqlError>,
 ) -> Result<(), SqlError> {
     let (target, collations) = set_body_columns(storage, txid, tree, arena, outer)?;
-    stream_set_tree(
-        tree,
+    let scope = SetStream {
         storage,
         txid,
         arena,
         params,
         sequences,
+        outer,
         target,
         collations,
-        outer,
-        &mut (0, 0),
-        emit,
-    )
+        recycle: false,
+    };
+    stream_set_tree(tree, &scope, &mut (0, 0), &mut |values| {
+        emit(exec::encode_projected_persistent_pub(values, arena)?)
+    })
 }
 
+/// Runs a set-operation query without `ORDER BY` as PostgreSQL's `Append`
+/// and `Limit` read it: branch after branch, skipping `OFFSET` rows and
+/// stopping once `LIMIT` rows came out (`LIMIT 0` reads none), or when
+/// `emit` returns `false`. Its bounds are evaluated before any branch runs.
+/// `columns` are the body's unified types and collations
+/// ([`set_body_columns`]). With `recycle`, a leaf's row frame is reused
+/// once `emit` returns.
 #[expect(
     clippy::too_many_arguments,
-    reason = "set tree carries its execution scope"
+    reason = "set query carries its execution scope"
 )]
-fn stream_set_tree<'a>(
-    tree: &'a SetTree<'a>,
+pub(super) fn stream_set_query<'a>(
     storage: &Storage,
     txid: u32,
+    tree: &'a SetTree<'a>,
+    bounds: (Option<&'a Expr<'a>>, Option<&'a Expr<'a>>),
+    columns: (&'a [ColType], &'a [Collation]),
     arena: &'a Arena,
     params: &[Datum<'a>],
     sequences: Option<&dyn SequenceAccess>,
-    target: &[ColType],
-    collations: &[Collation],
     outer: Option<&dyn ColumnLookup<'a>>,
+    recycle: bool,
+    emit: &mut super::RowEmitter<'_>,
+) -> Result<(), SqlError> {
+    let bound_catalog = super::storage_catalog(storage, arena, txid);
+    let bound_queries = super::ProceduralSubqueries { storage, txid };
+    let bound_hooks = crate::sql::eval::EvalHooks {
+        catalog: Some(&bound_catalog),
+        subquery_executor: Some(&bound_queries),
+        sequences,
+        ..crate::sql::eval::NO_HOOKS
+    };
+    let (limit, offset) = bounds;
+    let offset = exec::eval_offset_pub(offset, arena, params, &bound_hooks, outer)?;
+    let limit = exec::eval_limit_pub(limit, arena, params, &bound_hooks, outer)?;
+    let stages = instrument::Stages::current();
+    let _stages = stages.start();
+    let below_limit = stages.below_limit();
+    if limit == 0 {
+        return Ok(());
+    }
+    let window = offset.saturating_add(limit);
+    let scope = SetStream {
+        storage,
+        txid,
+        arena,
+        params,
+        sequences,
+        outer,
+        target: columns.0,
+        collations: columns.1,
+        recycle,
+    };
+    let mut read = 0u64;
+    let mut stopped = false;
+    let result = stream_set_tree(tree, &scope, &mut (0, 0), &mut |values| {
+        below_limit.row();
+        read += 1;
+        if read > offset {
+            stages.limit.row();
+            if !emit(values)? {
+                stopped = true;
+            }
+        }
+        if read >= window {
+            stopped = true;
+        }
+        if stopped {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_QUERY_CONSUMER_COMPLETE,
+                "set-operation reader completed"
+            ));
+        }
+        Ok(())
+    });
+    match result {
+        Err(error) if stopped && error.sqlstate == sqlstate::INTERNAL_QUERY_CONSUMER_COMPLETE => {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// The set operation a leaf `SELECT` only wraps, which streams as part of
+/// the tree around it.
+fn streamed_body<'a>(select: &Select<'a>) -> Option<&'a SetTree<'a>> {
+    select.set_body.filter(|_| {
+        select.order_by.is_empty()
+            && select.limit.is_none()
+            && select.offset.is_none()
+            && select.with.is_empty()
+            && select.locking.is_empty()
+    })
+}
+
+/// The execution scope of a streamed set-operation body.
+struct SetStream<'s, 'a> {
+    storage: &'s Storage,
+    txid: u32,
+    arena: &'a Arena,
+    params: &'s [Datum<'a>],
+    sequences: Option<&'s dyn SequenceAccess>,
+    outer: Option<&'s dyn ColumnLookup<'a>>,
+    target: &'s [ColType],
+    collations: &'s [Collation],
+    recycle: bool,
+}
+
+/// Streams `tree`'s rows, coerced to the body's column types, to `emit`,
+/// as PostgreSQL's executor pulls them: each leaf `SELECT` streams, and a
+/// `UNION ALL` or `VALUES` list reads its right input only after its left
+/// one ended. Other set operations read both inputs whole first, as their
+/// PostgreSQL nodes do. An error from `emit` stops the body.
+fn stream_set_tree<'a>(
+    tree: &'a SetTree<'a>,
+    scope: &SetStream<'_, 'a>,
     numbers: &mut (u16, u16),
-    emit: &mut dyn FnMut(&'a [u8]) -> Result<(), SqlError>,
+    emit: &mut super::RowSink<'_>,
 ) -> Result<(), SqlError> {
     match tree {
         SetTree::Select(s) => {
             let _branch = instrument::enter(instrument::Segment::Branch(numbers.1));
             numbers.1 = numbers.1.saturating_add(1);
-            if let Some(body) = s.set_body
-                && s.order_by.is_empty()
-                && s.limit.is_none()
-                && s.offset.is_none()
-                && s.with.is_empty()
-                && s.locking.is_empty()
-            {
+            if let Some(body) = streamed_body(s) {
                 // A set operation the leaf only wraps streams too.
                 let stages = instrument::Stages::current();
                 let _stages = stages.start();
-                return stream_set_tree(
-                    body,
-                    storage,
-                    txid,
-                    arena,
-                    params,
-                    sequences,
-                    target,
-                    collations,
-                    outer,
-                    &mut (0, 0),
-                    emit,
-                );
+                return stream_set_tree(body, scope, &mut (0, 0), emit);
             }
-            let n = target.len();
-            select_into_rows(
-                storage,
-                txid,
+            let n = scope.target.len();
+            super::select_into_rows_mode(
+                scope.storage,
+                scope.txid,
                 s,
-                arena,
-                params,
-                outer,
-                sequences,
+                scope.arena,
+                scope.params,
+                scope.outer,
+                scope.sequences,
+                scope.recycle,
                 &mut |vals| {
                     if vals.len() != n {
                         return Err(sql_err!(
@@ -2608,11 +2970,25 @@ fn stream_set_tree<'a>(
                     }
                     let mut coerced = [Datum::Null; MAX_PROJ];
                     for c in 0..n {
-                        coerced[c] = coerce_set_value(vals[c], target[c], arena)?;
+                        coerced[c] = coerce_set_value(vals[c], scope.target[c], scope.arena)?;
                     }
-                    emit(exec::encode_projected_persistent_pub(&coerced[..n], arena)?)
+                    emit(&coerced[..n])
                 },
             )
+        }
+        SetTree::Op {
+            syntax: crate::sql::ast::SetOperationSyntax::Values,
+            operator: SetOp::Union,
+            all: true,
+            left,
+            right,
+        } => {
+            // EXPLAIN shows a `VALUES` list as one scan; its rows are not
+            // numbered branches.
+            let _values = instrument::enter(instrument::Segment::Branch(u16::MAX));
+            let mut unnumbered = (0, 0);
+            stream_set_tree(left, scope, &mut unnumbered, emit)?;
+            stream_set_tree(right, scope, &mut unnumbered, emit)
         }
         SetTree::Op {
             syntax: crate::sql::ast::SetOperationSyntax::Explicit,
@@ -2627,31 +3003,70 @@ fn stream_set_tree<'a>(
             let _loop = node.start();
             let _input_loop = input.start();
             for side in [left, right] {
-                stream_set_tree(
-                    side,
+                stream_set_tree(side, scope, numbers, &mut |values| {
+                    input.row();
+                    node.row();
+                    emit(values)
+                })?;
+            }
+            Ok(())
+        }
+        // Spilled rows of an operation that holds them go to an external
+        // run, read back as the reader asks.
+        SetTree::Op { .. } if scope.storage.spill_attached() => {
+            let storage = scope.storage;
+            let Some(run) = external_set_tree(
+                tree,
+                ExternalSetContext {
                     storage,
-                    txid,
-                    arena,
-                    params,
-                    sequences,
-                    target,
-                    collations,
-                    outer,
-                    numbers,
-                    &mut |row| {
-                        input.row();
-                        node.row();
-                        emit(row)
-                    },
-                )?;
+                    txid: scope.txid,
+                    arena: scope.arena,
+                    params: scope.params,
+                    sequences: scope.sequences,
+                    outer: scope.outer,
+                },
+                scope.target,
+                false,
+                numbers,
+            )?
+            else {
+                return Ok(());
+            };
+            let n = scope.target.len();
+            let mut reader = storage.external_run_reader()?;
+            storage
+                .with_block_store(|blocks| reader.start(blocks, run))
+                .expect("spill-attached block store")?;
+            while let Some(context) = reader.context() {
+                let mut values = [Datum::Null; MAX_PROJ];
+                decode_set_row(context.row, n, scope.arena, &mut values)?;
+                emit(&values[..n])?;
+                storage
+                    .with_block_store(|blocks| reader.advance(blocks))
+                    .expect("spill-attached block store")?;
             }
             Ok(())
         }
         SetTree::Op { .. } => {
             let rows = eval_set_tree(
-                tree, storage, txid, arena, params, sequences, target, collations, outer, numbers,
+                tree,
+                scope.storage,
+                scope.txid,
+                scope.arena,
+                scope.params,
+                scope.sequences,
+                scope.target,
+                scope.collations,
+                scope.outer,
+                numbers,
             )?;
-            rows.iter().try_for_each(|row| emit(row))
+            let n = scope.target.len();
+            let mut values = [Datum::Null; MAX_PROJ];
+            for row in rows.iter() {
+                decode_set_row(row, n, scope.arena, &mut values)?;
+                emit(&values[..n])?;
+            }
+            Ok(())
         }
     }
 }

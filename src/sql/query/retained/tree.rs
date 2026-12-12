@@ -33,6 +33,8 @@ impl<'a> ScanNode<'a> {
     /// position and releases its scratch bytes.
     pub(super) fn read(
         &mut self,
+        storage: &Storage,
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
         state_arena: &'a Arena,
         scratch: CursorScratch<'_>,
     ) -> Result<bool, SqlError> {
@@ -40,7 +42,14 @@ impl<'a> ScanNode<'a> {
             return Ok(true);
         }
         let mark = state_arena.mark();
-        match next_source_row(&mut self.source, state_arena, scratch, self.decoded_columns) {
+        match next_source_row(
+            &mut self.source,
+            storage,
+            sequences,
+            state_arena,
+            scratch,
+            self.decoded_columns,
+        ) {
             Ok(Some(row)) => {
                 self.pending = Some(PendingRow {
                     row,
@@ -153,6 +162,9 @@ pub(super) struct Pull<'c, 'a> {
     pub(super) params: &'c [Datum<'c>],
     /// The statement's subquery results, run before its first row.
     pub(super) subqueries: Option<&'c crate::sql::eval::SubqueryValues<'c, 'c>>,
+    /// The sequence functions of the `WITH` queries a source reads as it
+    /// pulls their rows.
+    pub(super) sequences: Option<&'c dyn crate::sql::eval::SequenceAccess>,
 }
 
 /// A retained plan: its nodes, leaf first and root last.
@@ -532,7 +544,12 @@ fn advance<'a>(
                 });
                 return Ok(true);
             }
-            if !scan.read(pull.state_arena, pull.scratch.reborrow())? {
+            if !scan.read(
+                pull.storage,
+                pull.sequences,
+                pull.state_arena,
+                pull.scratch.reborrow(),
+            )? {
                 *state = ReaderState::Complete;
                 if !keep_finished {
                     scan.source.close();
@@ -648,7 +665,7 @@ fn advance<'a>(
                         pull.subqueries,
                     )
                 })
-                .and_then(|row| sort.push_encoded(row));
+                .and_then(|row| sort.push_encoded(pull.storage, pull.txid, row));
                 // SAFETY: the encoded row was copied into the sort's lease.
                 unsafe { work.rewind_to(mark) };
                 pushed?;

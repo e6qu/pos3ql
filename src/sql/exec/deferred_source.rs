@@ -615,6 +615,7 @@ fn output_used_by_source(select: &Select<'_>, index: usize, item: &SelectItem<'_
         key => key == *expression,
     };
     select.order_by.iter().any(|key| names_item(key.expression))
+        || select.distinct_on.iter().any(|key| names_item(key))
         || select.group_by.iter().any(|key| names_item(key))
 }
 
@@ -1219,7 +1220,9 @@ impl<'a> Split<'_, 'a> {
     /// Splits a `SELECT` whose rows the source materializes. Its output
     /// calls run per row; so do its conditions' calls when nothing computes
     /// the rows as a whole first (ordering, grouping, limits, windows, row
-    /// locks).
+    /// locks). Under `DISTINCT ON`, as PostgreSQL's `Unique` keeps each
+    /// first sorted row before the output list runs, only the kept rows'
+    /// calls run, each as its row is written.
     fn leaf(
         &mut self,
         select: &'a Select<'a>,
@@ -1227,11 +1230,12 @@ impl<'a> Split<'_, 'a> {
         alone: bool,
     ) -> Result<bool, SqlError> {
         let (storage, txid) = (self.storage, self.txid);
+        // `distinct` is set under `DISTINCT ON` too.
         if select.set_body.is_some()
-            || select.distinct
-            || !select.distinct_on.is_empty()
+            || select.distinct && select.distinct_on.is_empty()
             || (!alone
                 && (!select.order_by.is_empty()
+                    || !select.distinct_on.is_empty()
                     || select.limit.is_some()
                     || select.offset.is_some()))
         {
@@ -1270,6 +1274,7 @@ impl<'a> Split<'_, 'a> {
             || grouped
             || self.limited
             || !select.order_by.is_empty()
+            || !select.distinct_on.is_empty()
             || select.limit.is_some()
             || select.offset.is_some()
             || !select.locking.is_empty();

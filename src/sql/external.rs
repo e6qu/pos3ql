@@ -47,7 +47,9 @@ impl BlockWriter for RunBlocks<'_> {
 const MERGE_FAN_IN: usize = 8;
 const MERGE_LEVELS: usize = 16;
 const ROWS_PER_CHUNK: usize = 8192;
-const ORDINAL_BYTES: usize = 8;
+/// Every run row starts with its input ordinal, little-endian, so equal
+/// keys keep input order.
+pub(crate) const ORDINAL_BYTES: usize = 8;
 
 #[derive(Clone, Copy)]
 struct BufferedRow {
@@ -219,6 +221,32 @@ impl ExternalRunReader {
         Some(row.len())
     }
 
+    /// Reads the next row, its ordinal prefix included, of a run whose
+    /// position and decoded data block the caller keeps between calls, as a
+    /// retained sort does across pauses; this reader lends only its index,
+    /// decompression and row scratch. `data` holds at least one block's
+    /// payload. A wait leaves `cursor` where the next call resumes.
+    pub(crate) fn next_prefixed(
+        &mut self,
+        store: &mut dyn BlockStore,
+        cursor: &mut SstCursor,
+        data: &mut [u8],
+    ) -> Result<Option<&[u8]>, SqlError> {
+        let MergeReader {
+            index,
+            bounce,
+            current,
+            ..
+        } = &mut self.reader;
+        match cursor
+            .next_copy(store, index, data, bounce, current)
+            .map_err(run_error)?
+        {
+            Some((_, length)) => Ok(Some(&current[..length])),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn advance(&mut self, store: &mut dyn BlockStore) -> Result<(), SqlError> {
         if let Some(prefixed) = self.reader.row() {
             let row = &prefixed[ORDINAL_BYTES..];
@@ -287,6 +315,8 @@ pub(crate) struct ExternalSorter {
     heap_charge: Option<usize>,
     /// Scratch positions of a bounded heap.
     heap: Box<[usize]>,
+    /// Rows appended to the segment [`ExternalSorter::begin_segment`] started.
+    segment_rows: u64,
 }
 
 impl ExternalSorter {
@@ -325,6 +355,7 @@ impl ExternalSorter {
             exact: ExactScratch::new(),
             heap_charge: None,
             heap: vec![0usize; ROWS_PER_CHUNK].into_boxed_slice(),
+            segment_rows: 0,
         })
     }
 
@@ -351,6 +382,7 @@ impl ExternalSorter {
     pub(crate) fn reset(&mut self) {
         self.chunk_len = 0;
         self.row_count = 0;
+        self.segment_rows = 0;
         self.levels = [[None; MERGE_FAN_IN]; MERGE_LEVELS];
         self.level_counts = [0; MERGE_LEVELS];
         self.writer.reset();
@@ -368,6 +400,91 @@ impl ExternalSorter {
             reader.cursor = None;
             reader.current_len = 0;
         }
+    }
+
+    /// Writes `rows`, in input order, as sorted runs of at most one chunk
+    /// each, numbering them from `ordinal` on, and hands each run to `run`
+    /// without merging any; returns the next row's ordinal. Writing reads no
+    /// block, so it never waits on storage. Called after [`Self::reset`].
+    pub(crate) fn write_unmerged_runs<'r>(
+        &mut self,
+        store: &mut dyn BlockStore,
+        compare: &mut impl FnMut(&[u8], &[u8]) -> Result<Ordering, SqlError>,
+        ordinal: u64,
+        rows: impl Iterator<Item = &'r [u8]>,
+        run: &mut impl FnMut(ExternalRun) -> Result<(), SqlError>,
+    ) -> Result<u64, SqlError> {
+        self.next_ordinal = ordinal;
+        for row in rows {
+            let total = ORDINAL_BYTES
+                .checked_add(row.len())
+                .ok_or_else(row_too_large)?;
+            if total > MAX_INLINE_ROW {
+                return Err(row_too_large());
+            }
+            if (self.row_count == self.rows.len() || self.chunk_len + total > self.chunk.len())
+                && let Some(written) = self.write_chunk(store, compare, false)?
+            {
+                run(written)?;
+            }
+            let offset = self.chunk_len;
+            self.chunk[offset..offset + ORDINAL_BYTES]
+                .copy_from_slice(&self.next_ordinal.to_le_bytes());
+            self.chunk[offset + ORDINAL_BYTES..offset + total].copy_from_slice(row);
+            self.rows[self.row_count] = BufferedRow {
+                offset: offset as u32,
+                length: total as u32,
+                ordinal: self.next_ordinal,
+            };
+            self.row_count += 1;
+            self.chunk_len += total;
+            self.next_ordinal = self.next_ordinal.checked_add(1).ok_or_else(|| {
+                sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "external query row ordinal exhausted"
+                )
+            })?;
+        }
+        if let Some(written) = self.write_chunk(store, compare, false)? {
+            run(written)?;
+        }
+        Ok(self.next_ordinal)
+    }
+
+    /// Starts writing one segment of a merge's output, rows already in
+    /// order and prefixed with their ordinals.
+    pub(crate) fn begin_segment(&mut self) {
+        self.writer.reset();
+        self.segment_rows = 0;
+    }
+
+    /// Appends the next row of the segment [`Self::begin_segment`] started.
+    pub(crate) fn append_segment(
+        &mut self,
+        store: &mut dyn BlockStore,
+        row: &[u8],
+    ) -> Result<(), SqlError> {
+        let mut blocks = Self::run_blocks(&self.files, store)?;
+        self.writer
+            .append(&mut blocks, self.segment_rows + 1, row)
+            .map_err(run_error)?;
+        self.segment_rows += 1;
+        Ok(())
+    }
+
+    /// Ends the segment as a run; `None` when no row was appended.
+    pub(crate) fn finish_segment(
+        &mut self,
+        store: &mut dyn BlockStore,
+    ) -> Result<Option<ExternalRun>, SqlError> {
+        let mut blocks = Self::run_blocks(&self.files, store)?;
+        let rows = self.segment_rows;
+        self.segment_rows = 0;
+        Ok(self
+            .writer
+            .finish(&mut blocks)
+            .map_err(run_error)?
+            .map(|handle| ExternalRun { handle, rows }))
     }
 
     /// Sizes the space `EXPLAIN ANALYZE` reports for this input as
@@ -661,8 +778,22 @@ impl ExternalSorter {
         compare: &mut impl FnMut(&[u8], &[u8]) -> Result<Ordering, SqlError>,
         last: bool,
     ) -> Result<(), SqlError> {
+        match self.write_chunk(store, compare, last)? {
+            Some(run) => self.add_run(store, run, 0, compare),
+            None => Ok(()),
+        }
+    }
+
+    /// Sorts the buffered rows and writes them as one run, empty when no row
+    /// is buffered.
+    fn write_chunk(
+        &mut self,
+        store: &mut dyn BlockStore,
+        compare: &mut impl FnMut(&[u8], &[u8]) -> Result<Ordering, SqlError>,
+        last: bool,
+    ) -> Result<Option<ExternalRun>, SqlError> {
         if self.row_count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         self.sort_chunk(compare, last)?;
         self.writer.reset();
@@ -683,7 +814,7 @@ impl ExternalSorter {
             .expect("non-empty run");
         self.chunk_len = 0;
         self.row_count = 0;
-        self.add_run(store, ExternalRun { handle, rows }, 0, compare)
+        Ok(Some(ExternalRun { handle, rows }))
     }
 
     fn sort_chunk(

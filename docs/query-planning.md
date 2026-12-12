@@ -421,7 +421,10 @@ Values are charged at PostgreSQL's sizes, including `jsonb`
 `jsonpath`; `pg_column_size` reports the same (`919`). A value with no size
 here fails with `0A000`. `jsonb` orders as `compareJsonbContainers` does.
 With an object store attached, a sort past its memory runs in the external
-sorter.
+sorter. A retained reader's sort (a result stream, paged portal or driven
+write) keeps its rows in leases up to `work_mem`, then writes them as
+external runs and merges them back one row per call, pausing on uncached
+blocks and continuing each merge where it stopped ([architecture](architecture.md#retained-plan-tree)).
 
 A `HashAggregate` runs as `nodeAgg.c` does (`926`): past the memory or group
 limit it spills new groups to a power of two of partitions, estimated by a
@@ -506,11 +509,58 @@ is the query's only `FROM` item (`840`). Its readers share one run that
 pauses between rows: each `UNION ALL` query is a retained reader kept in the
 statement arena, so a reader that stops (a `LIMIT`) leaves the run where it
 is and a later reader continues it, each row's calls running once (`1144`).
-A sort whose output nothing postpones past it, an aggregate without `GROUP
-BY`, a query without `FROM`, and a set operation other than `UNION ALL` run
-whole at the first read, as PostgreSQL's plan computes them. An `INSERT`
+A data-modifying `WITH` query of a top-level `INSERT` whose main query the
+engine reads row by row shares that run with the main query: the queries it
+reads are materialized once in the statement arena for every attempt of the
+statement, so a row computed for one reader is the row the other reads, and
+a `FROM` subquery with a `LIMIT` is read in place (`1151`).
+A sort reads its whole input at the first read and runs the output it
+postpones past it as each row is first read (`1149`). An aggregate without
+`GROUP BY`, a query without `FROM`, and a set operation other than `UNION
+ALL` run whole at the first read, as PostgreSQL's plan computes them. So does
+a `GROUP BY` or plain `DISTINCT` of one table that PostgreSQL hashes when
+nothing it runs per group calls a volatile function or user routine, and a
+plain `DISTINCT` whose keys call a volatile function: a `HashAggregate`
+evaluates its filter, keys and aggregate arguments for every row before its
+first group (`1150`). Other groupings of a `WITH` query whose calls would run
+again past a stop fail with `0A000`. An `INSERT`
 whose source PostgreSQL pulls up runs the source's InitPlans in its `Insert`
 node (`943`).
+
+A correlated `EXISTS` subplan whose condition compares the enclosing row's
+values for equality with its own (`EXISTS (SELECT 1 FROM w WHERE x = a +
+1)`) is planned twice, as `convert_EXISTS_to_ANY` does: per row, stopping at
+the first match, and as a hashed `ANY` subplan (`a + 1 = ANY (SELECT x FROM
+w)`) that reads its whole input at its first evaluation. The equalities must
+hash and their enclosing side read nothing of the subquery; the rest of the
+condition must read nothing around the subquery and call nothing volatile;
+`OFFSET`, aggregates, set operations and a `LIMIT` other than a positive
+constant keep the per-row plan, and a top-level `EXISTS` or `NOT EXISTS`
+condition over plain tables is a semi or anti join instead. The hashed plan runs when its startup cost
+plus its per-call cost times the evaluations expected (the host node's rows,
+twice them for a condition) is no greater than the per-row plan's, and its
+rows fit in `hash_mem`. Execution and `EXPLAIN` share the choice, so a
+volatile `WITH` query behind a hashed subplan computes every row
+(`1147`).
+
+A query level reading one `FROM` item (a stored table, a `WITH` query, a
+function or a subquery) checks the conjuncts of its `WHERE` condition that
+read none of the item's columns and call nothing volatile once, before the
+item runs, as PostgreSQL's gating `Result` with a `One-Time Filter` does:
+in `EXISTS (SELECT 1 FROM w WHERE x = a AND b = 10)` a row whose `b` is not
+10 neither reads nor computes `w`. `EXPLAIN` shows the `Result`, and the
+scan is costed and estimated without those conjuncts. Execution checks only
+conjuncts without subqueries; `EXPLAIN` also moves ones whose subqueries
+run once.
+
+A subquery over a `UNION ALL` or `VALUES` list without `ORDER BY` reads its
+branches in turn, as PostgreSQL's `Append` and `Values Scan` do, and stops
+where its reader stops: `EXISTS` at the first row, a scalar subquery at its
+second (an error), `LIMIT` and `OFFSET` once their rows came out. A
+correlated `IN`, `ANY` or `ALL` subquery compares each row before it reads
+the next, as PostgreSQL's per-row subplan does, so it stops at the first
+row that decides the result; an uncorrelated one is hashed or run once and
+reads all its rows first (`1147`).
 
 Conditions run in `order_qual_clauses` order: by per-row cost, stably, a
 routine or user operator costing its declared `COST` times an operator, so
@@ -555,6 +605,13 @@ a condition folded to false, and an `IN` list of constants as one array.
 - `VERBOSE` prints target lists as `show_plan_tlist` does; a node whose list
   the deparser does not cover prints no `Output:` line. A constant `OFFSET 0` or `LIMIT NULL` adds no `Limit`, and a
   trivial `Subquery Scan` is removed.
+- A set operation keeps a `Subquery Scan on "*SELECT* n"` only above an
+  input whose columns it converts to its own types: `SELECT k FROM s UNION
+  ALL SELECT b FROM s` with `k` an `integer` and `b` a `bigint` scans
+  `"*SELECT* 1"` and reads `(("*SELECT* 1".k)::bigint)` above it. An
+  `INSERT ... SELECT` over a set operation shows `Subquery Scan on
+  "*SELECT*"`, or a `Result` above a `UNION ALL` of matching types, where
+  its target list converts, reorders or adds default columns (`1152`).
 - Error and notice positions follow PostgreSQL's parser for syntax errors,
   unknown names, failed constant input and the cases in `812`, `814`,
   `830`-`832`, `860`, `861`.

@@ -616,7 +616,7 @@ pub(crate) fn locked_row_where_passes<'a>(
 /// query over ordinary relations without grouping, aggregates, window
 /// functions, set operations, `OFFSET` or a non-constant `LIMIT`, whose
 /// `WHERE` calls no volatile function.
-fn semi_join_exists(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
+pub(super) fn semi_join_exists(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
     let Some(from) = select.from.as_ref() else {
         return false;
     };
@@ -2399,7 +2399,7 @@ pub(crate) fn materialized_rows<'a>(
             storage,
             scope,
             txid,
-            from.base.inheritance == crate::sql::ast::RelationInheritance::Descendants,
+            from,
             where_in_scan,
             statement.items,
             statement.order_by,
@@ -3463,7 +3463,7 @@ pub(crate) fn external_materialized_into<'a>(
             storage,
             scope,
             txid,
-            from.base.inheritance == crate::sql::ast::RelationInheritance::Descendants,
+            from,
             plan.where_in_scan,
             statement.items,
             statement.order_by,

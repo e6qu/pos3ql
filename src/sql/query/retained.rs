@@ -159,6 +159,19 @@ enum RetainedSource<'a> {
         source: crate::sql::ast::WriteQuerySource<'a>,
         next: usize,
     },
+    /// An ordinary `WITH` query the statement runs once, read from the
+    /// store its readers share as PostgreSQL's CTE scan reads its
+    /// tuplestore: a row past the stored ones continues the query's paused
+    /// run. A routine call there hands off with the position kept, and the
+    /// same read runs again after it. The store lives in `arena`'s
+    /// persistent tail; `next` is `usize::MAX` once closed.
+    Deferred {
+        query: crate::sql::ast::DeferredCteQuery<'a>,
+        next: usize,
+        arena: &'a Arena,
+        txid: u32,
+        params: &'a [Datum<'a>],
+    },
     /// The queries of a `UNION ALL`, read one after another as PostgreSQL's
     /// Append node does; each row is coerced to the combined column types.
     Append {
@@ -181,7 +194,7 @@ impl<'a> RetainedSource<'a> {
                     generator.rewind();
                 }
             }
-            Self::Produced { next, .. } => *next = 0,
+            Self::Produced { next, .. } | Self::Deferred { next, .. } => *next = 0,
             Self::Append { branches, next, .. } => {
                 for branch in branches.iter_mut().take(*next + 1) {
                     branch.rewind(state_arena)?;
@@ -200,7 +213,7 @@ impl<'a> RetainedSource<'a> {
             Self::Generated { generator, .. } => {
                 *generator = Some(super::generator::FunctionRows::finished());
             }
-            Self::Produced { next, .. } => *next = usize::MAX,
+            Self::Produced { next, .. } | Self::Deferred { next, .. } => *next = usize::MAX,
             Self::Append { branches, next, .. } => {
                 for branch in branches.iter_mut().skip(*next) {
                     branch.plan.finish_input();
@@ -581,6 +594,30 @@ fn statement_sublinks<'a>(
         }
     }
     Ok(Some(nodes.as_slice()))
+}
+
+/// A statement opened only for routine calls stays on the general executor's
+/// access path when its bound expressions need no per-row handoff. Admitted
+/// subqueries have already been checked for routine calls.
+fn needs_row_handoff<'a>(
+    items: &[SelectItem<'a>],
+    predicate: Option<&'a Expr<'a>>,
+    having: Option<&'a Expr<'a>>,
+    catalog: &dyn crate::sql::eval::CatalogAccess,
+) -> bool {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
+                Some(*expression)
+            }
+            SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => None,
+        })
+        .chain(predicate)
+        .chain(having)
+        .any(|expression| {
+            crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
+        })
 }
 
 fn retained_scalar_calls(
@@ -1570,7 +1607,7 @@ fn retained_join_scope<'a>(
     if !scope_expressions_retained(statement, &columns, &catalog, aggregates.is_some())?
         || aggregates.is_none()
             && sort::sorts(statement)
-            && !sort::sort_admitted(statement, &columns, &catalog, true)?
+            && !sort::sort_admitted(statement, &columns, &catalog)?
     {
         return Ok(None);
     }
@@ -1619,9 +1656,7 @@ fn retained_join_scope<'a>(
     if let Some(pulled) = modeled? {
         return Ok(pulled.then_some((scope, JoinReader::Modeled, statement, aggregates)));
     }
-    if aggregates.is_some_and(|group| group.needs_hash_order)
-        || aggregates.is_none() && sort::sorts(statement) && storage.spill_attached()
-    {
+    if aggregates.is_some_and(|group| group.needs_hash_order) {
         return Ok(None);
     }
     let Some(shape) = join::join_shape(storage, txid, from, statement.where_clause, &scope, arena)?
@@ -1784,6 +1819,8 @@ fn start_generator_source<'a>(
 /// Reads a source's next row into `state_arena`.
 fn next_source_row<'a>(
     source: &mut RetainedSource<'a>,
+    storage: &Storage,
+    sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     state_arena: &'a Arena,
     scratch: CursorScratch<'_>,
     decoded_columns: Option<&[bool; MAX_COLUMNS]>,
@@ -1820,6 +1857,29 @@ fn next_source_row<'a>(
                 }
                 super::ProducedRead::End => Ok(None),
             }
+        }
+        RetainedSource::Deferred {
+            query,
+            next,
+            arena,
+            txid,
+            params,
+        } => {
+            if *next == usize::MAX {
+                return Ok(None);
+            }
+            let read = super::DeferredCteRead {
+                storage,
+                txid: *txid,
+                params,
+                sequences,
+                outer: None,
+            };
+            let row = super::deferred_cte_row(*query, *next, arena, read)?;
+            if row.is_some() {
+                *next += 1;
+            }
+            Ok(row.map(RetainedRow::Literal))
         }
         RetainedSource::Append { .. } => Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
@@ -1880,6 +1940,32 @@ fn appended_leaves<'a>(
     }
     leaves
         .into_mut_slice()
+        .map(|leaves| Some(&*leaves))
+        .map_err(|_| arena_full())
+}
+
+/// The query of `statement`'s only `FROM` item, a subquery that is not a
+/// set operation or a literal list, as the one query a reader appends;
+/// `None` for any other statement.
+fn derived_leaf<'a>(
+    statement: &'a Select<'a>,
+    arena: &'a Arena,
+) -> Result<Option<&'a [&'a Select<'a>]>, SqlError> {
+    let Some(from) = statement.from.as_ref() else {
+        return Ok(None);
+    };
+    let Some(query) = from.base.subquery.filter(|query| {
+        from.joins.is_empty()
+            && !from.base.lateral
+            && query.set_body.is_none()
+            && query.with.is_empty()
+            && query.locking.is_empty()
+            && literal_source(query).is_none()
+    }) else {
+        return Ok(None);
+    };
+    arena
+        .alloc_slice_copy(&[query])
         .map(|leaves| Some(&*leaves))
         .map_err(|_| arena_full())
 }
@@ -3077,8 +3163,7 @@ impl<'a> RetainedSelect<'a> {
                     return Ok(None);
                 }
             }
-            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog, false)?
-            {
+            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog)? {
                 return Ok(None);
             }
         }
@@ -3227,6 +3312,7 @@ impl<'a> RetainedSelect<'a> {
             RetainedMode::Cursor,
             reader_use,
             StatementUse::Handoff,
+            None,
         )
     }
 
@@ -3246,6 +3332,7 @@ impl<'a> RetainedSelect<'a> {
             arena,
             Some(responder),
             StatementUse::Handoff,
+            None,
         )
     }
 
@@ -3268,11 +3355,14 @@ impl<'a> RetainedSelect<'a> {
             arena,
             Some(responder),
             StatementUse::WriteSource,
+            None,
         )
     }
 
     /// A reader of an `INSERT ... SELECT` source the engine reads row by
-    /// row, whatever its calls.
+    /// row, whatever its calls. With `deferred`, the statement arena holding
+    /// their stores, it reads the ordinary `WITH` queries the statement runs
+    /// once, and the queries of a `UNION ALL` in turn.
     pub(crate) fn open_driven_source(
         storage: &Storage,
         txid: u32,
@@ -3280,6 +3370,7 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'a>],
         arena: &'a Arena,
         responder: &mut Responder<'_>,
+        deferred: Option<&'a Arena>,
     ) -> Result<Option<Self>, SqlError> {
         Self::open_statement_for(
             storage,
@@ -3289,6 +3380,7 @@ impl<'a> RetainedSelect<'a> {
             arena,
             Some(responder),
             StatementUse::Driven,
+            deferred,
         )
     }
 
@@ -3296,14 +3388,16 @@ impl<'a> RetainedSelect<'a> {
     /// store pulls one row at a time as its readers read past the rows it
     /// holds, as PostgreSQL's `CTE Scan` pulls its query's plan. It sends
     /// nothing to the client and reads through the storage's shared scan
-    /// contexts, as the general executor running its readers does.
+    /// contexts, as the general executor running its readers does. The
+    /// other `WITH` queries it reads keep their stores in `statement`'s
+    /// persistent tail, and it continues their runs as it reads them.
     pub(crate) fn open_pulled_query(
         storage: &Storage,
         txid: u32,
         statement: &'a Select<'a>,
         params: &[Datum<'a>],
         arena: &'a Arena,
-        planning: &Arena,
+        planning: &'a Arena,
     ) -> Result<Option<Self>, SqlError> {
         let mut reader = RetainedSelect::open_mode(
             storage,
@@ -3316,6 +3410,7 @@ impl<'a> RetainedSelect<'a> {
             RetainedMode::Statement,
             RetainedUse::Stream,
             StatementUse::Pulled,
+            Some(planning),
         )?;
         if let Some(reader) = reader.as_mut() {
             reader.discard_description();
@@ -3324,12 +3419,13 @@ impl<'a> RetainedSelect<'a> {
         Ok(reader)
     }
 
-    /// Whether the reader sorts or groups its input itself, which reads the
-    /// whole input before its first row.
-    pub(crate) fn sorts_or_groups(&self) -> bool {
-        self.plan.sort().is_some() || self.plan.group().is_some()
+    /// Whether the reader groups its input itself, which reads the whole
+    /// input before its first group.
+    pub(crate) fn groups(&self) -> bool {
+        self.plan.group().is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_statement_for(
         storage: &Storage,
         txid: u32,
@@ -3338,6 +3434,7 @@ impl<'a> RetainedSelect<'a> {
         arena: &'a Arena,
         responder: Option<&mut Responder<'_>>,
         statement_use: StatementUse,
+        deferred: Option<&'a Arena>,
     ) -> Result<Option<Self>, SqlError> {
         // A statement plans in its own arena, which it reclaims when it
         // ends.
@@ -3352,6 +3449,7 @@ impl<'a> RetainedSelect<'a> {
             RetainedMode::Statement,
             RetainedUse::Stream,
             statement_use,
+            deferred,
         )?;
         if let Some(reader) = reader.as_mut() {
             reader.start_generator(storage, txid, arena, params)?;
@@ -3371,6 +3469,7 @@ impl<'a> RetainedSelect<'a> {
         mode: RetainedMode,
         reader_use: RetainedUse,
         statement_use: StatementUse,
+        deferred_arena: Option<&'a Arena>,
     ) -> Result<Option<Self>, SqlError> {
         // Open a pulled-up subquery on the same join nodes as the general
         // executor, before checking for subqueries that still need a reader.
@@ -3444,10 +3543,26 @@ impl<'a> RetainedSelect<'a> {
             .and_then(|from| from.base.subquery)
             .and_then(literal_source);
         let literals = literal_count.is_some();
-        let appended = if mode == RetainedMode::Cursor {
+        // A driven write reads the queries of a `UNION ALL` over `WITH`
+        // queries in turn, as PostgreSQL's Append under its ModifyTable.
+        let appended = if mode == RetainedMode::Cursor
+            || statement_use == StatementUse::Driven && deferred_arena.is_some()
+        {
             appended_leaves(statement, arena)?
         } else {
             None
+        };
+        // Its `FROM` subquery that is not pulled up (one with a `LIMIT`) is
+        // read in place as one appended query, as PostgreSQL's Subquery
+        // Scan pulls its plan, so the `WITH` queries it reads run as its
+        // rows are written.
+        let appended = match appended {
+            None if deferred_arena.is_some()
+                && (statement_use == StatementUse::Driven || mode == RetainedMode::Branch) =>
+            {
+                derived_leaf(statement, arena)?
+            }
+            appended => appended,
         };
         if appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES) {
             return Ok(None);
@@ -3458,27 +3573,45 @@ impl<'a> RetainedSelect<'a> {
         let generated = from
             .filter(|from| from.joins.is_empty() && from.base.is_function_source())
             .and_then(|from| retained_function_source(&from.base, storage, txid, arena));
-        // A data-modifying `WITH` query a statement reads as it runs.
+        // A data-modifying `WITH` query a statement, or a query a driven
+        // write appends, reads as it runs: a row the query has not returned
+        // yet stops the read with the query's next step pending.
         let produced = from
             .filter(|from| {
                 from.joins.is_empty()
                     && from.base.sample.is_none()
-                    && mode == RetainedMode::Statement
-                    && !matches!(
-                        statement_use,
-                        StatementUse::WriteSource | StatementUse::Pulled
-                    )
+                    && match mode {
+                        RetainedMode::Statement => !matches!(
+                            statement_use,
+                            StatementUse::WriteSource | StatementUse::Pulled
+                        ),
+                        RetainedMode::Branch => statement_use == StatementUse::Driven,
+                        RetainedMode::Cursor => false,
+                    }
             })
             .and_then(|from| from.base.cte)
             .and_then(|cte| match cte.source {
                 crate::sql::ast::MaterializedCteSource::Write(source) => Some(source),
                 _ => None,
             });
+        // An ordinary `WITH` query the statement runs once, read from its
+        // store. One that runs with its reader's enclosing row or names
+        // around its statement keeps the general executor.
+        let deferred = deferred_arena
+            .zip(from.filter(|from| from.joins.is_empty() && from.base.sample.is_none()))
+            .and_then(|(store, from)| match from.base.cte?.source {
+                crate::sql::ast::MaterializedCteSource::Deferred(query)
+                    if !query.correlated && !query.enclosed =>
+                {
+                    Some((query, store))
+                }
+                _ => None,
+            });
         if from.is_some_and(|from| {
             !from.joins.is_empty()
                 || from.base.is_function_source() && generated.is_none()
                 || from.base.subquery.is_some() && !literals && appended.is_none()
-                || from.base.cte.is_some() && produced.is_none()
+                || from.base.cte.is_some() && produced.is_none() && deferred.is_none()
                 || from.base.sample.is_some()
                 || matches!(
                     storage.resolve_relation(from.base.schema, from.base.table, txid),
@@ -3505,6 +3638,7 @@ impl<'a> RetainedSelect<'a> {
                 || literals
                 || generated.is_some()
                 || produced.is_some()
+                || deferred.is_some()
                 || from.is_none())
             || self_sorts && (locks || from.is_none())
         {
@@ -3554,6 +3688,7 @@ impl<'a> RetainedSelect<'a> {
                         && generated.is_none()
                         && appended.is_none()
                         && produced.is_none()
+                        && deferred.is_none()
                         && (scope.derived[0].is_some() || scope.slots[0] == usize::MAX)
                 {
                     return Ok(None);
@@ -3624,7 +3759,11 @@ impl<'a> RetainedSelect<'a> {
         }
         let binding_columns = Some(&columns);
         let table = if let Some(from) = from.filter(|_| {
-            !literals && generated.is_none() && appended.is_none() && produced.is_none()
+            !literals
+                && generated.is_none()
+                && appended.is_none()
+                && produced.is_none()
+                && deferred.is_none()
         }) {
             let table = scope.slots[0];
             let definition = scope.defs.stored(0).expect("resolved physical source");
@@ -3651,7 +3790,7 @@ impl<'a> RetainedSelect<'a> {
         };
         if self_sorts
             && aggregates.is_none()
-            && !sort::sort_admitted(statement, &columns, &catalog, false)?
+            && !sort::sort_admitted(statement, &columns, &catalog)?
         {
             return Ok(None);
         }
@@ -3801,22 +3940,7 @@ impl<'a> RetainedSelect<'a> {
         let predicate = predicate
             .map(|predicate| bind_expression(predicate, arena, binding_columns, None))
             .transpose()?;
-        if handoff_only
-            && !items.iter().any(|item| match item {
-                SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
-                    super::super::eval::routine_input_handoff(expression, Some(&catalog))
-                }
-                SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => false,
-            })
-            && !predicate.is_some_and(|predicate| {
-                super::super::eval::routine_input_handoff(predicate, Some(&catalog))
-            })
-            && !statement.having.is_some_and(|having| {
-                super::super::eval::routine_input_handoff(having, Some(&catalog))
-            })
-        {
-            // Binding can prove a cast/operator cannot suspend. Keep such
-            // queries on the general executor's existing index access paths.
+        if handoff_only && !needs_row_handoff(items, predicate, statement.having, &catalog) {
             return Ok(None);
         }
         if statement_use == StatementUse::WriteSource
@@ -3896,7 +4020,14 @@ impl<'a> RetainedSelect<'a> {
                     responder.as_deref_mut(),
                     RetainedMode::Branch,
                     RetainedUse::Stream,
-                    StatementUse::Handoff,
+                    // A driven write's queries read its data-modifying
+                    // queries as it does.
+                    if statement_use == StatementUse::Driven {
+                        StatementUse::Driven
+                    } else {
+                        StatementUse::Handoff
+                    },
+                    deferred_arena,
                 )?
                 else {
                     return Ok(None);
@@ -3931,6 +4062,14 @@ impl<'a> RetainedSelect<'a> {
             RetainedSource::Produced {
                 source,
                 next: if eliminated { usize::MAX } else { 0 },
+            }
+        } else if let Some((query, store)) = deferred {
+            RetainedSource::Deferred {
+                query,
+                next: if eliminated { usize::MAX } else { 0 },
+                arena: store,
+                txid,
+                params: arena.alloc_slice_copy(params).map_err(|_| arena_full())?,
             }
         } else if literals {
             let rows = scope.derived[0].expect("literal derived source owns encoded rows");
@@ -4195,20 +4334,7 @@ impl<'a> RetainedSelect<'a> {
         let predicate = predicate
             .map(|predicate| bind_expression(predicate, arena, binding_columns, None))
             .transpose()?;
-        if handoff_only
-            && !items.iter().any(|item| match item {
-                SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
-                    super::super::eval::routine_input_handoff(expression, Some(&catalog))
-                }
-                SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => false,
-            })
-            && !predicate.is_some_and(|predicate| {
-                super::super::eval::routine_input_handoff(predicate, Some(&catalog))
-            })
-            && !statement.having.is_some_and(|having| {
-                super::super::eval::routine_input_handoff(having, Some(&catalog))
-            })
-        {
+        if handoff_only && !needs_row_handoff(items, predicate, statement.having, &catalog) {
             return Ok(None);
         }
         // PostgreSQL materializes a join under a scrollable cursor: revisited
@@ -4395,6 +4521,7 @@ impl<'a> RetainedSelect<'a> {
         scratch: CursorScratch<'_>,
         work: &Arena,
         params: &[Datum<'_>],
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<bool, SqlError> {
         assert!(
             matches!(self.plan.bounds(), RowBounds::Active { .. }),
@@ -4441,6 +4568,7 @@ impl<'a> RetainedSelect<'a> {
             work,
             params,
             subqueries: subqueries.as_ref(),
+            sequences,
         })
     }
 
@@ -4496,6 +4624,7 @@ impl<'a> RetainedSelect<'a> {
             work: pull.work,
             params: pull.params,
             subqueries: None,
+            sequences: pull.sequences,
         })
     }
 
@@ -4733,6 +4862,7 @@ impl<'a> RetainedSelect<'a> {
             work,
             params: &[],
             subqueries: None,
+            sequences: None,
         })
     }
 
@@ -4772,6 +4902,7 @@ impl<'a> RetainedSelect<'a> {
             self.plan.set_sort_bound(skip, remaining);
             *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
         }
+        // A cursor reads no `WITH` query's store.
         self.prepare_statement_row(
             storage,
             txid,
@@ -4780,6 +4911,7 @@ impl<'a> RetainedSelect<'a> {
             scratch,
             work,
             params,
+            None,
         )
     }
 }

@@ -1837,7 +1837,7 @@ pub fn derived_name<'a>(expression: &Expr<'a>) -> &'a str {
             ..
         } => "case",
         Expr::WholeRow(t) => t,
-        Expr::Exists(_) => "exists",
+        Expr::Exists(_) | Expr::HashedExists { .. } => "exists",
         Expr::ArraySubquery(_) | Expr::Array(_) => "array",
         // A subscripted scalar subquery keeps the subquery's name, as
         // PostgreSQL names any indirection after its argument.
@@ -6716,7 +6716,7 @@ fn infer_type_unpositioned(
                     (metadata.type_oid, metadata.ctype.typlen())
                 })
         }
-        Expr::Exists(_) => of(ColType::Bool),
+        Expr::Exists(_) | Expr::HashedExists { .. } => of(ColType::Bool),
         // `x IN (subquery)` and `x op ANY (subquery)` resolve their operator
         // from the subquery's declared column type before reading any row. A
         // row operand compares field by field when the subquery runs.

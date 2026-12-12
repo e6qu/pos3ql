@@ -4191,7 +4191,6 @@ fn ranked_knn_candidates<'a>(
     slot: usize,
     txid: u32,
     plan: IndexAccessPlan<'a>,
-    ordered: OrderedIndexAccessPlan<'a>,
     knn: KnnOrder<'a>,
     origin: Datum<'a>,
     window: usize,
@@ -4770,11 +4769,9 @@ fn indexed_candidates_for_plan<'a>(
         None
     };
     if plan.n_constraints == 0
-        && let (Some(window), Some((knn, origin)), Some(ordered)) =
-            (rank_window, knn_origin, ordered_plan)
-        && let Some(candidates) = ranked_knn_candidates(
-            storage, table, slot, txid, plan, ordered, knn, origin, window, arena,
-        )?
+        && let (Some(window), Some((knn, origin))) = (rank_window, knn_origin)
+        && let Some(candidates) =
+            ranked_knn_candidates(storage, table, slot, txid, plan, knn, origin, window, arena)?
     {
         return Ok(Some(candidates));
     }

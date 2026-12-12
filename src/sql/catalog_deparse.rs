@@ -632,6 +632,7 @@ struct StoredCall<'a> {
     inputs: &'a [StoredCallInput<'a>],
 }
 
+#[derive(Clone, Copy)]
 struct StoredCallInput<'a> {
     expression: &'a Expr<'a>,
     type_oid: i32,

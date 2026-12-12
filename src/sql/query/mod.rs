@@ -16222,6 +16222,18 @@ fn enter_scan_context<'a>(
     )
 }
 
+fn select_scan_bounds<'a>(
+    statement: &Select<'a>,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    hooks: &EvalHooks<'_, 'a>,
+) -> Result<(u64, u64), SqlError> {
+    Ok((
+        super::exec::eval_offset_pub(statement.offset, arena, params, hooks, None)?,
+        super::exec::eval_limit_pub(statement.limit, arena, params, hooks, None)?,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_query_resumable<'a>(
     storage: &Storage,
@@ -16248,13 +16260,6 @@ pub(crate) fn select_query_resumable<'a>(
         sequences: seq,
         ..crate::sql::eval::NO_HOOKS
     };
-    let evaluate_bounds = |statement: &Select<'a>| -> Result<(u64, u64), SqlError> {
-        Ok((
-            super::exec::eval_offset_pub(statement.offset, arena, params, &bound_hooks, None)?,
-            super::exec::eval_limit_pub(statement.limit, arena, params, &bound_hooks, None)?,
-        ))
-    };
-
     let from = statement
         .from
         .as_ref()
@@ -16409,7 +16414,7 @@ pub(crate) fn select_query_resumable<'a>(
     // A zero limit starts neither the one-time filter nor its scan.
     let gated_bounds =
         if folded_before_gate && (statement.limit.is_some() || statement.offset.is_some()) {
-            match evaluate_bounds(statement) {
+            match select_scan_bounds(statement, arena, params, &bound_hooks) {
                 Ok(bounds) => Some(bounds),
                 Err(error) => return sql_fail(error),
             }
@@ -16656,9 +16661,12 @@ pub(crate) fn select_query_resumable<'a>(
     }
     responder.row_description(&columns[..n_cols])?;
 
-    let (offset, limit) = match gated_bounds.map_or_else(|| evaluate_bounds(statement), Ok) {
-        Ok(bounds) => bounds,
-        Err(error) => return sql_fail(error),
+    let (offset, limit) = match gated_bounds {
+        Some(bounds) => bounds,
+        None => match select_scan_bounds(statement, arena, params, &bound_hooks) {
+            Ok(bounds) => bounds,
+            Err(error) => return sql_fail(error),
+        },
     };
 
     // LIMIT 0 returns no rows without scanning or projecting anything, as

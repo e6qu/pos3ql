@@ -526,24 +526,26 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   subquery over a scan or grouping stops at its second row. `EXISTS` over a
   multi-column set operation no longer fails, and `(VALUES ...)` and
   `(TABLE t)` parse as subqueries in expressions (`1147`).
-- [ ] An uncorrelated `ANY` or `ALL` subquery PostgreSQL cannot hash (`a <
-  ANY (SELECT ...)`) reads its rows through a `Materialize` only as far as
-  each enclosing row's comparison needs, so a volatile select list runs for
-  fewer rows; pos3ql reads them all at the first evaluation. Needs a
-  resumable reader of a subquery's rows kept across enclosing rows.
+- [x] A non-hashed `ANY` or `ALL` comparison of a `VALUES` list reads
+  only as far as each comparison needs, resuming after the stored prefix.
+  With `enable_material` off it rescans the list. A direct function scan
+  reruns its projection per comparison and stops when the result is known
+  (`1155`).
+- [ ] Other uncorrelated `ANY` and `ALL` subplans that need a
+  `Materialize` still read whole at the first evaluation. Extend the kept
+  row reader beyond `VALUES` lists.
 - [x] An unordered `VALUES` list in a materialized `WITH` query runs
   only as far as its readers ask. A later reader shares the rows already
   read and continues the list, so its remaining calls and errors occur
   when it reaches them. The list's own `LIMIT` and `OFFSET` are evaluated
   once per run, and `EXPLAIN ANALYZE` reports the scan that ran (`1154`).
-- [ ] A FROM subquery is computed whole before its reader starts when it
-  runs inside a subquery, or when its `UNION ALL` branches call routines.
-  PostgreSQL's `Subquery Scan` or `Append` reads only as far as the
-  reader needs.
-  `(SELECT x FROM (SELECT note(g) FROM generate_series(1, 3) g) s(x) LIMIT
-  1)` and `SELECT * FROM (SELECT note(1) UNION ALL SELECT note(2)) s LIMIT
-  1` call `note` more often than PostgreSQL. Needs retained readers of FROM
-  subqueries whose rows call routines, and in subqueries.
+- [x] A plain scan over a sole FROM subquery that calls routines reads it
+  on demand. A scalar subquery and a top-level SELECT both stop at their
+  `LIMIT`, including a derived `UNION ALL` or `VALUES` list. Skipped
+  rows and predicates still run before the first returned row (`1155`).
+- [ ] Other FROM shapes that need a retained reader, including joins that
+  rescan a derived source, can still read the source whole before the
+  consumer reaches its rows.
 - [x] A one-time filter uses the volatility of the selected function and
   its omitted arguments, including defaults that call other functions with
   defaults. A stable filter runs once before the scan, including in a

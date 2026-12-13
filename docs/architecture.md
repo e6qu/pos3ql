@@ -711,7 +711,11 @@ executor):
   is not recursive, data-modifying, `MATERIALIZED` or volatile and is read
   once (or is `NOT MATERIALIZED`); one nothing reads never runs. A query with
   a CTE that must run once, or a view the caller may read only in part,
-  spools for `shape` (`src/sql/query/cte.rs`).
+  spools for `shape` (`src/sql/query/cte.rs`). A materialized CTE that
+  its readers pull on demand keeps one run in the statement arena. Each
+  reader has its own position in the stored rows. A cold table scan can
+  assemble a row across object blocks in a leased input workspace.
+  `EXPLAIN ANALYZE` keeps the producer's counters across routine calls.
 
 **Subqueries.** An uncorrelated scalar, `EXISTS`, `ARRAY`, row or
 `IN`/`ANY`/`ALL` subquery that calls no volatile or user-defined function runs
@@ -737,7 +741,7 @@ branch, a function in `FROM`) has a slot in the persistent tail, so `SELECT
 
 A non-hashed `ANY` or `ALL` can stop as soon as one row decides its result.
 For `VALUES`, eligible local scans and joins, and unordered `UNION ALL`
-queries of up to eight eligible `SELECT` branches, the next comparison
+queries of eligible `SELECT` branches, the next comparison
 reuses the projected rows already read and resumes at the next row. A join
 keeps each active input's position and row. With saved table generations,
 the producer keeps its input workspace and a 64 KiB output buffer in

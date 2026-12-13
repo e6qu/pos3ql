@@ -460,8 +460,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (SELECT sum(x) FROM w)`), continues its one run: each row's calls,
   notices, `nextval` values and errors happen once, when the first reader
   reaches it. The query's shared store holds a producer that pauses between
-  rows: a retained reader in statement mode per `UNION ALL` query (at most
-  eight), each in a block of the statement arena's persistent tail, read in
+  rows: a retained reader in statement mode per `UNION ALL` query, each in a
+  block of the statement arena's persistent tail, read in
   turn as an `Append` reads them. The producer holds leases and read
   positions, so the arena drops it as a finalizer when it resets, and the
   run closes it at its end or error. A top-level set operation other than
@@ -476,6 +476,11 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   the producer keeps, its column types included, is in the persistent tail,
   so a correlated reader whose outer scan waits on storage continues it
   (forced-spill 1144 failed with `cannot cast type integer to boolean[]`).
+  The statement arena limits the number of readers. A branch starts its
+  function scan after evaluating its bounds and reaching its first input.
+  Readers of saved single-table rows share a workspace for assembling
+  rows split across object blocks. Under `EXPLAIN ANALYZE`, the shared
+  producer counts its work across the consumer's routine calls (1159).
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:
@@ -483,9 +488,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   join), or one whose `HAVING` or output list calls such a function once per
   group (`WITH w AS (SELECT k, note(sum(v)) AS t FROM s GROUP BY k)`), a
   window function or set-returning output, a nested `WITH`,
-  more than eight `UNION ALL` queries, readers whose read positions do not
-  fit the statement arena, a run under `EXPLAIN ANALYZE` (retained readers
-  count no plan nodes), a correlated query (`SELECT (WITH w AS
+  readers whose read positions do not fit the statement arena, a
+  correlated query (`SELECT (WITH w AS
   MATERIALIZED (SELECT note(a * 10 + g) AS x FROM generate_series(1, 3) g)
   SELECT (SELECT x FROM w LIMIT 1) + (SELECT sum(x) FROM w)) FROM t`), and
   one inside a routine body, whose names include the routine's variables.
@@ -537,8 +541,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   comparison and stops when the result is known. An empty scan returns
   the quantifier's result without evaluating the operand (`1155`).
 - [x] Scanned comparisons over local tables, including tables backed by
-  object storage, and unordered `UNION ALL` queries of up to eight eligible
-  `SELECT` branches share the rows already read. They resume the reader only
+  object storage, and unordered `UNION ALL` queries of eligible `SELECT`
+  branches share the rows already read. They resume the reader only
   when a comparison needs another row. An input backed by object storage
   keeps a bounded buffer of projected rows and stores completed runs with the
   statement, so a suspended portal can reuse them. Rows spanning several

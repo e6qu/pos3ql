@@ -1,7 +1,7 @@
 # Blocked defects
 
-The 2026-12-13 review covered deferred branch bounds, execution statistics
-for quantified comparisons, portal reads, and inserts under forced spill.
+The 2026-12-13 review covered materialized WITH queries with many branches,
+wide saved rows, and execution statistics across routine calls.
 Host name resolution remains the only recorded blocked defect.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.

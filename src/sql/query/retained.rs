@@ -3419,9 +3419,55 @@ impl<'a> RetainedSelect<'a> {
                 scan.input_rows = Some(input_rows);
             }
             reader.discard_description();
-            reader.start_generator(storage, txid, arena, params)?;
         }
         Ok(reader)
+    }
+
+    /// Bounds run before input, so an unreachable branch or a zero LIMIT
+    /// never starts a function scan.
+    pub(super) fn start_pulled_input(
+        &mut self,
+        read: super::DeferredCteRead<'_, 'a>,
+        state: &'a Arena,
+        work: &Arena,
+    ) -> Result<(), SqlError> {
+        if let Some((skip, remaining)) =
+            self.statement_bounds(read.storage, read.txid, work, read.params, read.sequences)?
+        {
+            if remaining != 0 {
+                self.start_generator(read.storage, read.txid, state, read.params)?;
+            }
+            self.apply_statement_bounds(skip, remaining);
+        }
+        Ok(())
+    }
+
+    fn statement_bounds(
+        &self,
+        storage: &Storage,
+        txid: u32,
+        work: &Arena,
+        params: &[Datum<'_>],
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+    ) -> Result<Option<(u64, u64)>, SqlError> {
+        let RowBounds::Unstarted { limit, offset } = self.plan.bounds() else {
+            return Ok(None);
+        };
+        super::setops::set_query_bounds(
+            storage,
+            txid,
+            (limit, offset),
+            work,
+            params,
+            sequences,
+            None,
+        )
+        .map(Some)
+    }
+
+    fn apply_statement_bounds(&mut self, skip: u64, remaining: u64) {
+        self.plan.set_sort_bound(skip, remaining);
+        *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
     }
 
     /// Whether the reader groups its input itself, which reads the whole
@@ -4573,20 +4619,10 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'_>],
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<bool, SqlError> {
-        if let RowBounds::Unstarted { limit, offset } = self.plan.bounds() {
-            // A pulled branch runs its limit only when its first row is
-            // requested. Earlier branches may decide the comparison.
-            let (skip, remaining) = super::setops::set_query_bounds(
-                storage,
-                txid,
-                (limit, offset),
-                work,
-                params,
-                sequences,
-                None,
-            )?;
-            self.plan.set_sort_bound(skip, remaining);
-            *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
+        if let Some((skip, remaining)) =
+            self.statement_bounds(storage, txid, work, params, sequences)?
+        {
+            self.apply_statement_bounds(skip, remaining);
         }
         if self.filtered_out {
             return Ok(false);

@@ -639,6 +639,7 @@ fn advance<'a>(
                 let hooks = EvalHooks {
                     catalog: Some(&catalog),
                     subs: pull.subqueries,
+                    sequences: pull.sequences,
                     ..crate::sql::eval::NO_HOOKS
                 };
                 where_passes(predicate, work, pull.params, row, &hooks)
@@ -671,6 +672,7 @@ fn advance<'a>(
                         work,
                         pull.params,
                         pull.subqueries,
+                        pull.sequences,
                     )
                 })
                 .and_then(|row| sort.push_encoded(pull.storage, pull.txid, row));

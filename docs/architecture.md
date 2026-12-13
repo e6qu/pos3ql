@@ -744,9 +744,15 @@ assembled input row, and a 64 KiB output buffer in `plan_build_bytes`.
 Projected rows too large for a run's object block use separate leases from
 that pool. Completed runs belong to the statement or portal and survive
 later comparisons and page fetches.
-With `enable_material` off, each comparison reads the source again. A
+With `enable_material` off, an unordered comparison rescans its input. A
 direct function scan reruns its projection for each comparison. An empty scan
 returns `FALSE` for `ANY` and `TRUE` for `ALL` without evaluating the operand.
+An eligible ordered table scan sorts its input once and pulls the output that
+PostgreSQL places above the sort as each comparison reads it. This includes
+`DISTINCT ON` with its distinct keys read from storage. A projected sort key
+uses the value already computed for its output column. With
+`enable_material` off, each comparison rewinds the sort and reruns the
+projection above it, including when the sort uses external runs.
 
 A correlated subquery is bound once per statement against its outer rows'
 types (`SubqueryBinding`); one nested in a per-row query is bound at its first

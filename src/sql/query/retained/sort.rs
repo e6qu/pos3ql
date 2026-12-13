@@ -23,6 +23,7 @@
 //! that owns the reader and are released with it; the sort's leases are
 //! released when it drops, on success, error or cancellation alike.
 
+use super::super::{ResolvedSortKey, SortKeySource};
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::Collation;
@@ -33,6 +34,7 @@ use crate::store::{MAX_PAYLOAD, SstCursor};
 #[derive(Clone, Copy)]
 pub(super) struct SortKey<'a> {
     expression: &'a Expr<'a>,
+    source: SortKeySource,
     descending: bool,
     nulls_first: bool,
     collation: Collation,
@@ -42,6 +44,7 @@ pub(super) struct SortKey<'a> {
 #[derive(Clone, Copy)]
 enum ItemPlace {
     Saved { start: usize, width: usize },
+    Key { start: usize, key: usize },
     Postponed,
 }
 
@@ -486,6 +489,7 @@ impl<'a> SortState<'a> {
         let keys = arena
             .alloc_slice_with(n_order + statement.distinct_on.len(), |_| SortKey {
                 expression: &Expr::Null,
+                source: SortKeySource::Expression,
                 descending: false,
                 nulls_first: false,
                 collation: Collation::None,
@@ -534,6 +538,7 @@ impl<'a> SortState<'a> {
             targets[index] = expression;
             *key = SortKey {
                 expression: bind_expression(expression, arena, Some(columns), None)?,
+                source: target.source,
                 descending,
                 nulls_first,
                 collation: scope.expression_collation(storage, arena, expression)?,
@@ -548,23 +553,56 @@ impl<'a> SortState<'a> {
             .alloc_slice_with(items.len(), |_| ItemPlace::Postponed)
             .map_err(|_| arena_full())?;
         let mut saved_values = keys.len();
+        let mut output_positions = [usize::MAX; MAX_PROJ];
+        let mut output_width = 0;
         let mut keeps_inputs = false;
         for ((place, item), original) in places.iter_mut().zip(items).zip(statement.items) {
-            if let SelectItem::Expr { expression, .. } = original
-                && !targets[..keys.len()]
-                    .iter()
-                    .any(|key| **key == **expression)
-                && postponed_item(statement, expression, columns)?
-            {
-                keeps_inputs = true;
-                continue;
-            }
             let width = item_width(item, scope)?;
+            let end = output_width + width;
+            if end > MAX_PROJ {
+                return Err(sql_err!(sqlstate::TOO_MANY_COLUMNS, "too many columns"));
+            }
+            let keyed = keys.iter().any(|key| {
+                matches!(key.source, SortKeySource::Projection(column)
+                    if (output_width..end).contains(&column))
+            });
+            if let SelectItem::Expr { expression, .. } = original
+                && !keyed
+            {
+                if let Some(key) = targets[..keys.len()]
+                    .iter()
+                    .position(|target| *target == *expression)
+                {
+                    // A matching output expression reuses the saved key.
+                    // Explicit sort targets keep their own values.
+                    *place = ItemPlace::Key {
+                        start: saved_values,
+                        key,
+                    };
+                    saved_values += width;
+                    output_width = end;
+                    continue;
+                }
+                if postponed_item(statement, expression, columns)? {
+                    keeps_inputs = true;
+                    output_width = end;
+                    continue;
+                }
+            }
             *place = ItemPlace::Saved {
                 start: saved_values,
                 width,
             };
+            for (index, position) in output_positions[output_width..end].iter_mut().enumerate() {
+                *position = saved_values - keys.len() + index;
+            }
             saved_values += width;
+            output_width = end;
+        }
+        for key in keys.iter_mut() {
+            if let SortKeySource::Projection(column) = &mut key.source {
+                *column = output_positions[*column];
+            }
         }
         let tuples = if keeps_inputs {
             // Output computed after sorting keeps a different tuple layout.
@@ -625,14 +663,6 @@ impl<'a> SortState<'a> {
         // tuplesort_set_bound declines a bound above INT_MAX / 2.
         if self.unique == 0 && rank > 0 && rank <= (i32::MAX as u64) / 2 {
             self.bound = Some(rank as usize);
-        }
-    }
-
-    /// Values item `index` saves before the sort.
-    pub(super) fn saved_width(&self, index: usize) -> usize {
-        match self.items[index] {
-            ItemPlace::Saved { width, .. } => width,
-            ItemPlace::Postponed => 0,
         }
     }
 
@@ -1144,6 +1174,7 @@ impl<'a> SortState<'a> {
         work: &'work Arena,
         params: &[Datum<'_>],
         subqueries: Option<&crate::sql::eval::SubqueryValues<'_, '_>>,
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<&'work [u8], SqlError> {
         let catalog = StorageCatalog {
             storage,
@@ -1155,20 +1186,17 @@ impl<'a> SortState<'a> {
         let hooks = EvalHooks {
             catalog: Some(&catalog),
             subs: subqueries,
+            sequences,
             ..crate::sql::eval::NO_HOOKS
         };
-        let mut values = crate::mem::arena::ArenaList::new(work);
-        for key in self.keys {
-            let value = eval_full(key.expression, work, params, row, &hooks)?;
-            storage.validate_text_collation(key.collation, &value)?;
-            values.push(value).map_err(|_| arena_full())?;
-        }
+        let mut output = [Datum::Null; MAX_PROJ];
+        let output_width = self.saved_values - self.keys.len();
         for index in 0..self.outputs.len() {
-            if self.postponed(index) {
+            let ItemPlace::Saved { start, width } = self.items[index] else {
                 continue;
-            }
+            };
             let mut projected = [Datum::Null; MAX_PROJ];
-            let width = project_row(
+            let actual = project_row(
                 &self.outputs[index..index + 1],
                 scope,
                 row,
@@ -1178,15 +1206,36 @@ impl<'a> SortState<'a> {
                 &mut projected,
                 None,
             )?;
-            if width != self.saved_width(index) {
+            if width != actual {
                 return Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,
                     "retained sort item width changed"
                 ));
             }
-            for value in &projected[..width] {
-                values.push(*value).map_err(|_| arena_full())?;
+            let start = start - self.keys.len();
+            output[start..start + width].copy_from_slice(&projected[..width]);
+        }
+        let mut keys = [Datum::Null; MAX_PROJ];
+        let mut values = crate::mem::arena::ArenaList::new(work);
+        for (index, key) in self.keys.iter().enumerate() {
+            let target = ResolvedSortKey {
+                expression: key.expression,
+                source: key.source,
+            };
+            let value = target.value(&output[..output_width], &keys[..index], |expression| {
+                eval_full(expression, work, params, row, &hooks)
+            })?;
+            storage.validate_text_collation(key.collation, &value)?;
+            keys[index] = value;
+            values.push(value).map_err(|_| arena_full())?;
+        }
+        for &place in self.items {
+            if let ItemPlace::Key { start, key } = place {
+                output[start - self.keys.len()] = keys[key];
             }
+        }
+        for &value in &output[..output_width] {
+            values.push(value).map_err(|_| arena_full())?;
         }
         if self.keeps_inputs {
             for table in 0..scope.n {
@@ -1250,11 +1299,15 @@ impl<'a> SortState<'a> {
         index: usize,
         frame: &'frame Arena,
     ) -> Result<&'frame [Datum<'frame>], SqlError> {
-        let ItemPlace::Saved { start, width } = self.items[index] else {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "retained sort item is not saved"
-            ));
+        let (start, width) = match self.items[index] {
+            ItemPlace::Saved { start, width } => (start, width),
+            ItemPlace::Key { start, .. } => (start, 1),
+            ItemPlace::Postponed => {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "retained sort item is not saved"
+                ));
+            }
         };
         let row = self.current()?;
         let values = frame

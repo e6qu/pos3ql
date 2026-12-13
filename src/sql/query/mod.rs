@@ -1522,6 +1522,8 @@ struct DeferredProducer<'a> {
     readers: [Option<(RetainedSelect<'a>, &'a Arena)>; DEFERRED_PRODUCER_QUERIES],
     next: usize,
     count: usize,
+    /// An unmaterialized sort rewinds its output for the next comparison.
+    keep_sorted_input: bool,
     /// The query's column types, which each query's values are converted
     /// to; kept in the persistent tail, as everything the producer holds.
     target: &'a [ColType],
@@ -1568,12 +1570,27 @@ impl<'a> DeferredProducer<'a> {
             match row? {
                 Some(row) => return Ok(Some(row)),
                 None => {
-                    self.readers[self.next] = None;
+                    if !self.keep_sorted_input {
+                        self.readers[self.next] = None;
+                    }
                     self.next += 1;
                 }
             }
         }
         Ok(None)
+    }
+
+    fn rewind_sorted(&mut self) -> Result<bool, SqlError> {
+        let [Some((reader, block))] = &mut self.readers[..self.count] else {
+            return Ok(false);
+        };
+        if !reader.rewind_sort_output(block)? {
+            return Ok(false);
+        }
+        self.keep_sorted_input = true;
+        self.next = 0;
+        self.resume = None;
+        Ok(true)
     }
 }
 
@@ -2128,6 +2145,7 @@ fn open_query_producer<'a>(
             readers,
             next: 0,
             count,
+            keep_sorted_input: false,
             target,
             resume: None,
         })
@@ -19272,6 +19290,22 @@ pub(super) fn streaming_pax_columns_ordered<'a>(
     where_clause: Option<&'a Expr<'a>>,
     order_by: &'a [crate::sql::ast::OrderBy<'a>],
 ) -> PaxReadDemand {
+    streaming_pax_columns_with_keys(
+        scope,
+        from,
+        items,
+        where_clause,
+        order_by.iter().map(|order| order.expression),
+    )
+}
+
+fn streaming_pax_columns_with_keys<'a>(
+    scope: &QueryScope<'a>,
+    from: &'a FromClause<'a>,
+    items: &'a [SelectItem<'a>],
+    where_clause: Option<&'a Expr<'a>>,
+    keys: impl Iterator<Item = &'a Expr<'a>>,
+) -> PaxReadDemand {
     let mut expressions: [&Expr; 2 * MAX_PROJ + 1] = [&Expr::Null; 2 * MAX_PROJ + 1];
     let mut count = 0usize;
     for item in items {
@@ -19288,8 +19322,8 @@ pub(super) fn streaming_pax_columns_ordered<'a>(
         expressions[count] = where_clause;
         count += 1;
     }
-    for order in order_by.iter().take(MAX_PROJ) {
-        expressions[count] = order.expression;
+    for key in keys.take(MAX_PROJ) {
+        expressions[count] = key;
         count += 1;
     }
     pax_column_demand(scope, from, &expressions[..count])

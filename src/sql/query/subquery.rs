@@ -6008,6 +6008,7 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             ScannedRows::Rescan => ListRead::Rescan,
             ScannedRows::Retained(_) => ListRead::Inline,
             ScannedRows::External(_) => ListRead::External,
+            ScannedRows::Sorted(_) => ListRead::Sorted,
             ScannedRows::Unread => match list_read(select, storage, txid) {
                 Some(mode) => mode,
                 None => return Ok(None),
@@ -6085,6 +6086,7 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
         let ran = match mode {
             ListRead::Inline => scan_materialized_list(scanned, arena, read, &mut compare)?,
             ListRead::External => scan_external_list(scanned, arena, read, &mut compare)?,
+            ListRead::Sorted => scan_sorted_list(scanned, arena, read, &mut compare)?,
             ListRead::Rescan => unreachable!("rescans use the row callback directly"),
         };
         Ok(ran.then_some(description))
@@ -6095,21 +6097,27 @@ enum ListRead {
     Rescan,
     Inline,
     External,
+    Sorted,
 }
 
 fn list_read(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<ListRead> {
     if direct_function_scan(select, storage, txid) {
         return Some(ListRead::Rescan);
     }
+    let table = table_list_scan(select, storage, txid);
     let reads_saved_rows = if super::setops::unordered_values_body(select).is_some() {
         false
-    } else if let Some(table) = table_list_scan(select, storage, txid) {
+    } else if let Some(table) = table {
         storage.spill_generation_count(table) > 0
     } else {
         append_list_scan(select, storage, txid)?
     };
     Some(if !crate::sql::guc::planner_methods().material {
-        ListRead::Rescan
+        if table.is_some() && (!select.order_by.is_empty() || !select.distinct_on.is_empty()) {
+            ListRead::Sorted
+        } else {
+            ListRead::Rescan
+        }
     } else if reads_saved_rows && storage.spill_attached() {
         ListRead::External
     } else {
@@ -6147,6 +6155,9 @@ fn simple_list_leaf(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
             &Select {
                 limit: None,
                 offset: None,
+                order_by: &[],
+                distinct: select.distinct && select.distinct_on.is_empty(),
+                distinct_on: &[],
                 ..*select
             },
             storage,
@@ -6165,6 +6176,9 @@ fn append_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> Option
     }
     let mut reads_saved_rows = false;
     for leaf in leaves[..count].iter().flatten() {
+        if !leaf.order_by.is_empty() || !leaf.distinct_on.is_empty() {
+            return None;
+        }
         if leaf.from.is_none() {
             if !simple_list_leaf(leaf, storage, txid) {
                 return None;
@@ -6205,7 +6219,7 @@ fn scan_materialized_list<'a>(
     let owner = scanned.owner;
     let store = match scanned.cache.get().scanned_rows {
         ScannedRows::Retained(address) => super::DeferredCteStoreRef(address as *mut _),
-        ScannedRows::Rescan | ScannedRows::External(_) => {
+        ScannedRows::Rescan | ScannedRows::External(_) | ScannedRows::Sorted(_) => {
             unreachable!("an inline store must use its recorded read mode")
         }
         ScannedRows::Unread => {
@@ -6308,7 +6322,7 @@ fn scan_external_list<'a>(
             scanned.cache.set(cached);
             store
         }
-        ScannedRows::Rescan | ScannedRows::Retained(_) => {
+        ScannedRows::Rescan | ScannedRows::Retained(_) | ScannedRows::Sorted(_) => {
             unreachable!("an external store must use its recorded read mode")
         }
     };
@@ -6321,6 +6335,74 @@ fn scan_external_list<'a>(
             )
         })?
         .scan(arena, read, visit)?;
+    Ok(true)
+}
+
+/// With Materialize disabled, a sort keeps its input and applies each
+/// comparison's projection above it again. A resumed sort fill keeps the
+/// input rows already read, and a resumed output probe starts at its first row.
+fn scan_sorted_list<'a>(
+    scanned: crate::sql::eval::ScannedList<'a>,
+    arena: &'a Arena,
+    read: super::DeferredCteRead<'_, 'a>,
+    visit: &mut impl FnMut(&[u8]) -> Result<bool, SqlError>,
+) -> Result<bool, SqlError> {
+    use core::cell::RefCell;
+
+    let store = match scanned.cache.get().scanned_rows {
+        ScannedRows::Sorted(address) => {
+            // SAFETY: the cache and its finalized reader have one arena.
+            unsafe { &*(address as *const RefCell<*mut super::DeferredProducer<'a>>) }
+        }
+        ScannedRows::Unread => {
+            let select = original_list_select(scanned);
+            let memory = if read.storage.spill_attached()
+                && table_list_scan(select, read.storage, read.txid)
+                    .is_some_and(|table| read.storage.spill_generation_count(table) > 0)
+            {
+                super::ProducerMemory::PlanBuild
+            } else {
+                super::ProducerMemory::Statement
+            };
+            let Some(producer) = open_list_producer(select, arena, scanned.owner, read, memory)?
+            else {
+                return Ok(false);
+            };
+            let store = scanned
+                .owner
+                .alloc_finalized(RefCell::new(producer))
+                .map_err(|_| arena_full())?;
+            let mut cached = scanned.cache.get();
+            cached.scanned_rows = ScannedRows::Sorted(core::ptr::from_ref(store) as usize);
+            scanned.cache.set(cached);
+            store
+        }
+        ScannedRows::Rescan | ScannedRows::Retained(_) | ScannedRows::External(_) => {
+            unreachable!("a sorted comparison must use its recorded read mode")
+        }
+    };
+    let guard = store.try_borrow_mut().map_err(|_| {
+        sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "quantified sort was read while producing a row"
+        )
+    })?;
+    let address = *guard;
+    // SAFETY: the producer was finalized before this RefCell and the borrow
+    // keeps another comparison from accessing the same reader.
+    let producer = unsafe { &mut *address };
+    if !producer.rewind_sorted()? {
+        return Ok(false);
+    }
+    let access = read
+        .storage
+        .spill_attached()
+        .then(|| read.storage.external_run_access())
+        .transpose()?;
+    let _rereads = access
+        .as_ref()
+        .map(crate::storage::ExternalRunAccess::rereads);
+    while let Some(true) = producer.next_row_with(arena, read, &mut *visit)? {}
     Ok(true)
 }
 

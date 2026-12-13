@@ -3435,6 +3435,19 @@ impl<'a> RetainedSelect<'a> {
         self.plan.group().is_some()
     }
 
+    /// A quantified comparison without Materialize rewinds the sort's
+    /// output, including any projections above it. A partially filled sort
+    /// keeps its input position after a storage wait.
+    pub(super) fn rewind_sort_output(&mut self, state_arena: &Arena) -> Result<bool, SqlError> {
+        let Some(sort) = self.plan.sort() else {
+            return Ok(false);
+        };
+        if sort.filled() {
+            self.plan.rewind(state_arena)?;
+        }
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_statement_for(
         storage: &Storage,
@@ -3852,12 +3865,16 @@ impl<'a> RetainedSelect<'a> {
             .filter(|_| table.is_some())
             .map(|from| match aggregates {
                 Some(_) => grouping::input_demand(&scope, from, statement, arena),
-                None => Ok(streaming_pax_columns_ordered(
+                None => Ok(super::streaming_pax_columns_with_keys(
                     &scope,
                     from,
                     statement.items,
                     statement.where_clause,
-                    statement.order_by,
+                    statement
+                        .order_by
+                        .iter()
+                        .map(|order| order.expression)
+                        .chain(statement.distinct_on.iter().copied()),
                 )),
             })
             .transpose()?;
@@ -4263,12 +4280,16 @@ impl<'a> RetainedSelect<'a> {
         let from = statement.from.as_ref().unwrap_or(from);
         let demand = match aggregates {
             Some(_) => grouping::input_demand(&scope, from, statement, arena)?,
-            None => streaming_pax_columns_ordered(
+            None => super::streaming_pax_columns_with_keys(
                 &scope,
                 from,
                 statement.items,
                 statement.where_clause,
-                statement.order_by,
+                statement
+                    .order_by
+                    .iter()
+                    .map(|order| order.expression)
+                    .chain(statement.distinct_on.iter().copied()),
             ),
         };
         scan::admit_sources(storage, &scope, txid, demand)?;

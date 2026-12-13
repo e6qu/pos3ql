@@ -546,9 +546,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   runs the projection of each skipped row, and its bounds are evaluated
   when the comparison reaches the branch. With `enable_material` off,
   each comparison rescans and stops once it has an answer (`1156`).
+- [x] Ordered comparisons over an eligible local table sort the input
+  before the first comparison. Output that PostgreSQL places above the
+  sort runs on demand, and a projected sort key is evaluated once per
+  input row. This applies to `DISTINCT ON`, `LIMIT` and `OFFSET`, including
+  when the sort spills to object storage. With `enable_material` off, the
+  comparison rewinds the sort and runs its postponed output again (`1157`).
 - [ ] Other uncorrelated `ANY` and `ALL` subplans that need a
   `Materialize` still read whole at the first evaluation. Extend the kept
-  row reader to joins, ordered queries and plans under `EXPLAIN ANALYZE`.
+  row reader to joins and plans under `EXPLAIN ANALYZE`.
 - [x] An unordered `VALUES` list in a materialized `WITH` query runs
   only as far as its readers ask. A later reader shares the rows already
   read and continues the list, so its remaining calls and errors occur

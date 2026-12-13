@@ -551,7 +551,9 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   sort runs on demand, and a projected sort key is evaluated once per
   input row. This applies to `DISTINCT ON`, `LIMIT` and `OFFSET`, including
   when the sort spills to object storage. With `enable_material` off, the
-  comparison rewinds the sort and runs its postponed output again (`1157`).
+  comparison rewinds the sort and runs its postponed output again. Ordering
+  resolves output aliases locally, and a bound that reads an outer column
+  keeps the comparison correlated (`1157`).
 - [ ] Other uncorrelated `ANY` and `ALL` subplans that need a
   `Materialize` still read whole at the first evaluation. Extend the kept
   row reader to joins and plans under `EXPLAIN ANALYZE`.

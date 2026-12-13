@@ -8334,7 +8334,7 @@ pub(crate) fn routine_input_handoff(
     expression: &Expr<'_>,
     catalog: Option<&dyn CatalogAccess>,
 ) -> bool {
-    input_handoff(expression, catalog, false, false)
+    input_handoff(expression, catalog, false)
 }
 
 /// [`routine_input_handoff`] for a statement whose subqueries a retained
@@ -8344,24 +8344,13 @@ pub(crate) fn routine_input_handoff_kept_subqueries(
     expression: &Expr<'_>,
     catalog: Option<&dyn CatalogAccess>,
 ) -> bool {
-    input_handoff(expression, catalog, true, false)
-}
-
-/// A pulled sort evaluates sequence functions through its statement hooks.
-/// Stored calls and sequence arguments can still require a handoff.
-pub(crate) fn sort_input_handoff(
-    expression: &Expr<'_>,
-    catalog: &dyn CatalogAccess,
-    sequences: bool,
-) -> bool {
-    input_handoff(expression, Some(catalog), true, sequences)
+    input_handoff(expression, catalog, true)
 }
 
 fn input_handoff(
     expression: &Expr<'_>,
     catalog: Option<&dyn CatalogAccess>,
     kept_subqueries: bool,
-    sequences: bool,
 ) -> bool {
     match expression {
         Expr::Call {
@@ -8382,24 +8371,8 @@ fn input_handoff(
             let builtin_aggregate = expression.is_aggregate_use()
                 && bound_oid.is_none()
                 && catalog.is_none_or(|catalog| !catalog.has_routine_candidate(name, args.len()));
-            let builtin_sequence = sequences
-                && *kind == super::ast::CallKind::Routine
-                && match bound_oid {
-                    Some(oid) => {
-                        super::catalog::builtin_callable_by_oid(*oid).is_some_and(|signature| {
-                            signature.schema == "pg_catalog" && is_sequence_function(signature.name)
-                        })
-                    }
-                    None => {
-                        is_sequence_function(name.strip_prefix("pg_catalog.").unwrap_or(name))
-                            && catalog.is_none_or(|catalog| {
-                                !catalog.has_routine_candidate(name, args.len())
-                            })
-                    }
-                };
             if !builtin_operator
                 && !builtin_aggregate
-                && !builtin_sequence
                 && (bound_oid.is_some()
                     || catalog
                         .is_some_and(|catalog| catalog.has_routine_candidate(name, args.len()))
@@ -8452,15 +8425,11 @@ fn input_handoff(
     }
     let mut handoff = false;
     super::query::walk_children(expression, &mut |child| {
-        handoff |= input_handoff(child, catalog, kept_subqueries, sequences);
+        handoff |= input_handoff(child, catalog, kept_subqueries);
         Ok(())
     })
     .expect("input handoff inspection does not evaluate expressions");
     handoff
-}
-
-fn is_sequence_function(name: &str) -> bool {
-    matches!(name, "nextval" | "setval" | "currval" | "lastval")
 }
 
 pub fn eval_full<'a>(
@@ -13334,7 +13303,7 @@ fn call<'a>(
         // A sequence reserves or sets its value in one hold of the sequence
         // catalog's lock, so a writing statement takes values beside other
         // writers; every other volatile call runs exclusively.
-        let sequence = is_sequence_function(name);
+        let sequence = matches!(name, "nextval" | "setval" | "currval" | "lastval");
         if !(sequence && crate::sql::step_gate::in_writer_statement()) {
             crate::sql::step_gate::require_exclusive()?;
         }

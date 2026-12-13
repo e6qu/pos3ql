@@ -2888,8 +2888,8 @@ fn correlation_schema<'a>(
     }
 }
 
-/// Whether any column in this select (WHERE or projection) fails to resolve
-/// within `chain` (which already includes this select's own scope).
+/// Whether any column this query reads fails to resolve within `chain`,
+/// which already includes this query's own scope.
 fn select_has_outer_ref<'a>(
     select: &'a Select<'a>,
     chain: &ScopeChain<'_, 'a>,
@@ -2939,8 +2939,29 @@ fn select_has_outer_ref<'a>(
             return Ok(true);
         }
     }
-    for order in select.order_by {
-        if expr_has_outer_ref(order.expression, chain, storage, txid, arena, outer)? {
+    // Ordering and DISTINCT ON resolve bare output names before input
+    // columns. An ordering on a set operation refers only to its output.
+    if select.set_body.is_none() {
+        for (expression, clause) in select
+            .order_by
+            .iter()
+            .map(|order| (order.expression, "ORDER BY"))
+            .chain(
+                select
+                    .distinct_on
+                    .iter()
+                    .map(|&expression| (expression, "DISTINCT ON")),
+            )
+        {
+            let expression =
+                crate::sql::exec::resolve_output_name(expression, select.items, clause)?;
+            if expr_has_outer_ref(expression, chain, storage, txid, arena, outer)? {
+                return Ok(true);
+            }
+        }
+    }
+    for bound in select.limit.into_iter().chain(select.offset) {
+        if expr_has_outer_ref(bound, chain, storage, txid, arena, outer)? {
             return Ok(true);
         }
     }

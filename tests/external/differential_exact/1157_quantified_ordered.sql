@@ -17,8 +17,8 @@ FROM (VALUES (0), (1), (0)) o(a);
 SELECT currval('ordered_calls');
 
 CREATE SEQUENCE ordered_keys;
-SELECT a, a < ANY (SELECT nextval('ordered_keys') AS k FROM ordered_input ORDER BY k)
-FROM (VALUES (0), (1), (0)) o(a);
+SELECT k, k < ANY (SELECT nextval('ordered_keys') AS k FROM ordered_input ORDER BY k)
+FROM (VALUES (0), (1), (0)) o(k);
 SELECT currval('ordered_keys');
 
 CREATE SEQUENCE ordered_key_slots;
@@ -35,6 +35,11 @@ SELECT a, (a, 0) < ANY (
 FROM (VALUES (0), (1), (0)) o(a);
 SELECT currval('ordered_key_slots');
 RESET enable_material;
+
+SELECT cap, 1 < ANY (SELECT n FROM ordered_input ORDER BY n LIMIT cap)
+FROM (VALUES (0), (1), (2)) o(cap);
+SELECT cap, 1 < ANY (SELECT n FROM ordered_input ORDER BY n LIMIT 1 OFFSET cap)
+FROM (VALUES (0), (1), (2)) o(cap);
 
 CREATE SEQUENCE ordered_bounds;
 SELECT a, a < ANY (SELECT n + nextval('ordered_bounds') * 0 FROM ordered_input

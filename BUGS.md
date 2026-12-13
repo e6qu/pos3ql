@@ -1,7 +1,7 @@
 # Blocked defects
 
 Host name resolution remains the only recorded defect blocked by the
-runtime rules, as reviewed on 2026-12-12.
+runtime rules, as reviewed on 2026-12-13.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

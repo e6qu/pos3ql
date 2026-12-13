@@ -6008,13 +6008,16 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             ScannedRows::Rescan => true,
             ScannedRows::Retained(_) => false,
             ScannedRows::Unread if direct_function_scan(select, storage, txid) => true,
-            ScannedRows::Unread
-                if super::setops::unordered_values_body(select).is_some()
-                    || resident_list_scan(select, storage, txid) =>
-            {
-                !crate::sql::guc::planner_methods().material
+            ScannedRows::Unread => {
+                let material = crate::sql::guc::planner_methods().material;
+                if super::setops::unordered_values_body(select).is_none()
+                    && !table_list_scan(select, storage, txid, material)
+                    && !append_list_scan(select, storage, txid, material)
+                {
+                    return Ok(None);
+                }
+                !material
             }
-            ScannedRows::Unread => return Ok(None),
         };
         if rescan {
             let mut cached = scanned.cache.get();
@@ -6089,11 +6092,11 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
     }
 }
 
-/// A scan over resident rows can hold its read position in the statement
-/// arena. Cold scans keep the external run reader that owns their waits and
-/// files across portal pages.
-fn resident_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
-    super::source_is_simple_subquery(select, storage, txid)
+/// A materialized scan of a table holds its read position in the statement
+/// arena. Cold materialized scans use the external run reader that owns their
+/// waits and files across portal pages. A rescan reads the table directly.
+fn table_list_scan(select: &Select<'_>, storage: &Storage, txid: u32, material: bool) -> bool {
+    simple_list_leaf(select, storage, txid)
         && select.from.is_some_and(|from| {
             let base = &from.base;
             from.joins.is_empty()
@@ -6105,8 +6108,39 @@ fn resident_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bool
                     storage.resolve_relation(base.schema, base.table, txid),
                     Some(crate::storage::ResolvedRelation::Table(slot))
                         if storage.table_def(slot, txid).kind == crate::storage::TableKind::Local
-                            && storage.spill_generation_count(slot) == 0
+                            && (!material || storage.spill_generation_count(slot) == 0)
                 )
+        })
+}
+
+fn simple_list_leaf(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
+    !select.with_ties
+        && super::source_is_simple_subquery(
+            &Select {
+                limit: None,
+                offset: None,
+                ..*select
+            },
+            storage,
+            txid,
+        )
+}
+
+/// The branches of an unordered UNION ALL run in order. Admit leaves whose
+/// projections can be evaluated when that branch's next row is requested.
+fn append_list_scan(select: &Select<'_>, storage: &Storage, txid: u32, material: bool) -> bool {
+    if select.set_body.is_none() {
+        return false;
+    }
+    let mut leaves = [None; super::DEFERRED_PRODUCER_QUERIES];
+    let mut count = 0;
+    super::pulled_queries(&SetTree::Select(select), &mut leaves, &mut count)
+        && leaves[..count].iter().flatten().all(|leaf| {
+            if leaf.from.is_none() {
+                simple_list_leaf(leaf, storage, txid)
+            } else {
+                table_list_scan(leaf, storage, txid, material)
+            }
         })
 }
 

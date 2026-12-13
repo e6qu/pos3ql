@@ -536,9 +536,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   rescans the input. A direct function scan reruns its projection per
   comparison and stops when the result is known. An empty scan returns
   the quantifier's result without evaluating the operand (`1155`).
+- [x] A scanned comparison over an unordered `UNION ALL` of eligible
+  `SELECT` branches shares the rows already read and enters later branches
+  only when it needs them. A branch's `OFFSET` still runs the projection of
+  each skipped row. With `enable_material` off, each comparison rescans the
+  branches or the cold table it reads and stops as soon as it has an answer
+  (`1156`).
 - [ ] Other uncorrelated `ANY` and `ALL` subplans that need a
   `Materialize` still read whole at the first evaluation. Extend the kept
-  row reader to cold table scans and the remaining shapes.
+  row reader to materialized cold table scans and the remaining shapes.
 - [x] An unordered `VALUES` list in a materialized `WITH` query runs
   only as far as its readers ask. A later reader shares the rows already
   read and continues the list, so its remaining calls and errors occur

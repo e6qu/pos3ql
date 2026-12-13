@@ -3567,7 +3567,10 @@ impl<'a> RetainedSelect<'a> {
         if appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES) {
             return Ok(None);
         }
-        if from.is_none() && mode == RetainedMode::Statement {
+        if from.is_none()
+            && mode == RetainedMode::Statement
+            && statement_use != StatementUse::Pulled
+        {
             return Ok(None);
         }
         let generated = from
@@ -4537,7 +4540,6 @@ impl<'a> RetainedSelect<'a> {
         if self.filtered_out {
             return Ok(false);
         }
-        let first = self.first_read.is_none();
         if !self.sublinks.is_empty() && self.first_read.is_none() {
             // Each runs when an expression first reads it, as PostgreSQL's
             // initPlans do, and keeps its value in the reader's allocation.
@@ -4556,13 +4558,13 @@ impl<'a> RetainedSelect<'a> {
         // A grouping still returns its one row over no input, so it filters
         // its input row by row instead. A `LIMIT 0` reads no input, so its
         // filter never runs, as PostgreSQL's Limit never starts its subplan.
-        if first
-            && self.plan.group().is_none()
-            && !self.limit_reached()
-            && !self.one_time_filter_passes(storage, txid, work, params)?
-        {
-            self.filtered_out = true;
-            return Ok(false);
+        if self.one_time.is_some() && self.plan.group().is_none() && !self.limit_reached() {
+            let passes = self.one_time_filter_passes(storage, txid, work, params)?;
+            self.one_time = None;
+            if !passes {
+                self.filtered_out = true;
+                return Ok(false);
+            }
         }
         let subqueries = self.first_read_values(storage, txid, work)?;
         self.plan.advance(&mut Pull {

@@ -1652,8 +1652,7 @@ fn pulled_row_values<'a>(
         read.sequences,
         None,
         arena,
-    )? || reader.skip_statement_row()
-    {
+    )? {
         reader.finish_statement_row(block, false);
         // SAFETY: the rejected row's values were dropped.
         unsafe { arena.rewind_to(mark) };
@@ -1683,6 +1682,14 @@ fn pulled_row_values<'a>(
             width += 1;
         }
     }
+    // LIMIT discards an OFFSET row after its projection has run. Consume
+    // the offset only after a projection that can hand off has completed.
+    if reader.skip_statement_row() {
+        reader.finish_statement_row(block, false);
+        // SAFETY: the skipped row's values were dropped.
+        unsafe { arena.rewind_to(mark) };
+        return Ok(None);
+    }
     if width != target.len() {
         return Err(sql_err!(
             sqlstate::SYNTAX_ERROR,
@@ -1701,7 +1708,7 @@ fn pulled_row_values<'a>(
 /// Append reads them; `None` when its top is another set operation, or a
 /// query that orders or bounds one.
 fn pulled_queries<'a>(
-    tree: &'a super::ast::SetTree<'a>,
+    tree: &super::ast::SetTree<'a>,
     queries: &mut [Option<&'a Select<'a>>; DEFERRED_PRODUCER_QUERIES],
     count: &mut usize,
 ) -> bool {

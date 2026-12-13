@@ -736,11 +736,13 @@ branch, a function in `FROM`) has a slot in the persistent tail, so `SELECT
 `nextval` once.
 
 A non-hashed `ANY` or `ALL` can stop as soon as one row decides its result.
-For `VALUES` and eligible scans of resident tables, the next comparison can reuse
-the rows already read and resume at the next row. With `enable_material`
-off, each comparison reads the source again. A direct function scan reruns
-its projection for each comparison. An empty scan returns `FALSE` for `ANY`
-and `TRUE` for `ALL` without evaluating the operand.
+For `VALUES`, eligible scans of resident tables, and unordered `UNION ALL`
+queries made from eligible branches, the next comparison can reuse the rows
+already read and resume at the next row. With `enable_material` off, each
+comparison reads the source again, including simple scans of cold tables.
+A direct function scan reruns its projection for each comparison. An empty
+scan returns `FALSE` for `ANY` and `TRUE` for `ALL` without evaluating the
+operand.
 
 A correlated subquery is bound once per statement against its outer rows'
 types (`SubqueryBinding`); one nested in a per-row query is bound at its first

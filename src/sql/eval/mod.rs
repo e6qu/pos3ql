@@ -4846,6 +4846,7 @@ pub(crate) enum DeferredRunner<'h> {
 #[derive(Clone, Copy)]
 pub struct DeferredSubquery<'h> {
     pub(crate) node: *const (),
+    pub(crate) origin: *const (),
     pub(crate) executor: DeferredRunner<'h>,
     pub(crate) owner: &'h Arena,
     pub(crate) cache: Option<&'h core::cell::Cell<DeferredSubqueryCache>>,
@@ -5125,6 +5126,23 @@ impl<'a> ColumnLookup<'a> for StatementSubqueryScope<'_, 'a> {
 #[derive(Clone, Copy, Default)]
 pub struct DeferredSubqueryCache {
     saved: Option<SavedSubquery>,
+    pub(crate) scanned_rows: ScannedRows,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ScannedRows {
+    #[default]
+    Unread,
+    Rescan,
+    Retained(usize),
+}
+
+/// Memory and original syntax of an uncorrelated scanned list subquery.
+#[derive(Clone, Copy)]
+pub struct ScannedList<'h> {
+    pub(crate) owner: &'h Arena,
+    pub(crate) cache: &'h core::cell::Cell<DeferredSubqueryCache>,
+    pub(crate) origin: *const (),
 }
 
 #[derive(Clone, Copy)]
@@ -5188,6 +5206,7 @@ impl<'h> DeferredSubquery<'h> {
         if let Some(cache) = self.cache {
             cache.set(DeferredSubqueryCache {
                 saved: Some(save_subquery_result(&result, self.owner)?),
+                ..cache.get()
             });
         }
         Ok(result)
@@ -5544,6 +5563,25 @@ pub trait SubqueryExecution {
             saw_null: false,
             ..list
         })
+    }
+
+    /// Reads an uncorrelated list used by a scanned, rather than hashed,
+    /// comparison. The executor chooses whether to retain or rescan its rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a list read carries its execution and cache scopes"
+    )]
+    fn evaluate_scanned_list<'a>(
+        &self,
+        _expression: &Expr<'a>,
+        _arena: &'a Arena,
+        _params: &[Datum<'a>],
+        _outer: &dyn ColumnLookup<'a>,
+        _sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+        _scanned: ScannedList<'_>,
+        _visit: &mut ListVisitor<'_, 'a>,
+    ) -> Result<Option<SubqueryList<'a>>, SqlError> {
+        Ok(None)
     }
 }
 
@@ -9160,14 +9198,20 @@ fn eval_subquery_list<'a>(
                     |error| crate::sql::error_position::operator_at_node(error, expression),
                 )?;
             }
-            let value = materialize_named_composite(
-                single_column_row_constructor(
-                    operand,
-                    eval_full(operand, arena, params, row, hooks)?,
-                ),
-                hooks,
-                arena,
-            )?;
+            let value = if list.values.is_empty() && list.probe.is_none() {
+                // An empty scan has no row on which to run the test expression.
+                // Resolve its comparison from the declared operand type.
+                quantified_operand_witness(operand, arena, row, hooks)?
+            } else {
+                materialize_named_composite(
+                    single_column_row_constructor(
+                        operand,
+                        eval_full(operand, arena, params, row, hooks)?,
+                    ),
+                    hooks,
+                    arena,
+                )?
+            };
             // A comparison converts an unknown operand to the column's type;
             // a pattern operator resolves on the types as they are.
             let value = if matches!(
@@ -9258,6 +9302,36 @@ fn eval_subquery_list<'a>(
     }
 }
 
+fn quantified_operand_witness<'a>(
+    operand: &Expr<'a>,
+    arena: &'a Arena,
+    row: &impl ColumnLookup<'a>,
+    hooks: &EvalHooks<'_, 'a>,
+) -> Result<Datum<'a>, SqlError> {
+    let field = |expression: &Expr<'a>| {
+        Ok::<_, SqlError>(super::types::RecordField {
+            name: "",
+            type_oid: expression_type_identity(expression, row, hooks)?.record_field_oid(),
+            type_mod: expression_type_mod(expression, row),
+            value: match expression {
+                Expr::Str(text) => Datum::Text(text),
+                _ => Datum::Null,
+            },
+        })
+    };
+    match row_constructor_fields(operand) {
+        Some([single]) => typed_field_value(&field(single)?, hooks.catalog, arena),
+        Some(columns) => {
+            let mut fields = crate::mem::arena::ArenaList::new(arena);
+            for column in columns {
+                fields.push(field(column)?).map_err(|_| arena_full())?;
+            }
+            Ok(Datum::Record(fields.as_slice()))
+        }
+        None => typed_field_value(&field(operand)?, hooks.catalog, arena),
+    }
+}
+
 /// Evaluates the `IN`, `ANY` or `ALL` subquery `expression` over the lists
 /// `executor` hands over, as PostgreSQL's subplan scans its rows: it stops
 /// at the first list that decides the result, and otherwise ends at
@@ -9267,50 +9341,44 @@ fn eval_subquery_list<'a>(
 fn eval_list_subquery<'a>(
     expression: &Expr<'a>,
     exhausted: bool,
-    executor: &dyn SubqueryExecution,
     arena: &'a Arena,
     params: &[Datum<'a>],
-    outer: &dyn ColumnLookup<'a>,
     row: &impl ColumnLookup<'a>,
     hooks: &EvalHooks<'_, 'a>,
-) -> Result<Datum<'a>, SqlError> {
+    run: impl FnOnce(&mut ListVisitor<'_, 'a>) -> Result<Option<SubqueryList<'a>>, SqlError>,
+) -> Result<Option<Datum<'a>>, SqlError> {
     let node = (expression as *const Expr).cast();
     let mut decided = None;
     let mut unknown = false;
     let mut visited = false;
     let sublink = crate::sql::query::enter_sublink_of(expression);
-    let description = executor.evaluate_list(
-        expression,
-        arena,
-        params,
-        outer,
-        hooks.sequences,
-        &mut |list| {
-            visited = true;
-            match eval_subquery_list(
-                expression,
-                SubqueryList { node, ..list },
-                arena,
-                params,
-                row,
-                hooks,
-            )? {
-                Datum::Bool(result) if result == exhausted => Ok(true),
-                Datum::Null => {
-                    unknown = true;
-                    Ok(true)
-                }
-                result => {
-                    decided = Some(result);
-                    Ok(false)
-                }
+    let description = run(&mut |list| {
+        visited = true;
+        match eval_subquery_list(
+            expression,
+            SubqueryList { node, ..list },
+            arena,
+            params,
+            row,
+            hooks,
+        )? {
+            Datum::Bool(result) if result == exhausted => Ok(true),
+            Datum::Null => {
+                unknown = true;
+                Ok(true)
             }
-        },
-    );
+            result => {
+                decided = Some(result);
+                Ok(false)
+            }
+        }
+    });
     drop(sublink);
-    let description = description?;
+    let Some(description) = description? else {
+        return Ok(None);
+    };
     if let Some(result) = decided {
-        return Ok(result);
+        return Ok(Some(result));
     }
     if !visited {
         return eval_subquery_list(
@@ -9323,13 +9391,14 @@ fn eval_list_subquery<'a>(
             params,
             row,
             hooks,
-        );
+        )
+        .map(Some);
     }
-    Ok(if unknown {
+    Ok(Some(if unknown {
         Datum::Null
     } else {
         Datum::Bool(exhausted)
-    })
+    }))
 }
 
 fn eval_full_inner<'a>(
@@ -9372,8 +9441,45 @@ fn eval_full_inner<'a>(
         ) = (deferred.executor, deferred.cache, expression)
         {
             return eval_list_subquery(
-                expression, *exhausted, executor, arena, params, outer, row, hooks,
-            );
+                expression,
+                *exhausted,
+                arena,
+                params,
+                row,
+                hooks,
+                |visit| {
+                    executor
+                        .evaluate_list(expression, arena, params, outer, hooks.sequences, visit)
+                        .map(Some)
+                },
+            )
+            .map(|result| result.expect("a correlated list always returns its description"));
+        }
+        if let (
+            DeferredRunner::Executor(executor),
+            Some(cache),
+            Expr::QuantifiedSubquery { all, operator, .. },
+        ) = (deferred.executor, deferred.cache, expression)
+            && (*all || *operator != BinaryOp::Eq)
+            && cache.get().saved.is_none()
+            && let Some(result) =
+                eval_list_subquery(expression, *all, arena, params, row, hooks, |visit| {
+                    executor.evaluate_scanned_list(
+                        expression,
+                        arena,
+                        params,
+                        outer,
+                        hooks.sequences,
+                        ScannedList {
+                            owner: deferred.owner,
+                            cache,
+                            origin: deferred.origin,
+                        },
+                        visit,
+                    )
+                })?
+        {
+            return Ok(result);
         }
         let sublink = crate::sql::query::enter_sublink_of(expression);
         let evaluated = deferred.evaluate(expression, arena, params, outer, hooks);
@@ -9447,9 +9553,12 @@ fn eval_full_inner<'a>(
         if let Expr::InSubquery { negated, .. } | Expr::QuantifiedSubquery { all: negated, .. } =
             expression
         {
-            return eval_list_subquery(
-                expression, *negated, executor, arena, params, outer, row, hooks,
-            );
+            return eval_list_subquery(expression, *negated, arena, params, row, hooks, |visit| {
+                executor
+                    .evaluate_list(expression, arena, params, outer, hooks.sequences, visit)
+                    .map(Some)
+            })
+            .map(|result| result.expect("a list executor always returns its description"));
         }
         let sublink = crate::sql::query::enter_sublink_of(expression);
         let result = executor.evaluate(expression, arena, params, outer, hooks.sequences);

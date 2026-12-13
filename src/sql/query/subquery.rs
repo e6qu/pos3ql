@@ -10,8 +10,8 @@
 use crate::mem::arena::{Arena, ArenaList};
 use crate::sql::ast::{BinaryOp, Collation, Expr, Select, SelectItem, SetTree};
 use crate::sql::eval::{
-    ColumnLookup, EvalHooks, SqlError, SubqueryList, SubqueryListProbe, SubqueryValues, eval_full,
-    sqlstate,
+    ColumnLookup, EvalHooks, ScannedRows, SqlError, SubqueryList, SubqueryListProbe,
+    SubqueryValues, eval_full, sqlstate,
 };
 use crate::sql::types::{ColType, Datum, RecordField};
 use crate::sql_err;
@@ -1869,8 +1869,10 @@ fn eval_subquery_nodes<'h, 'a: 'h>(
                             }
                         }
                     };
+                    let node = node.map_or(core::ptr::null(), |node| (node as *const Expr).cast());
                     super::super::eval::DeferredSubquery {
-                        node: node.map_or(core::ptr::null(), |node| (node as *const Expr).cast()),
+                        node,
+                        origin: node,
                         executor,
                         owner: arena,
                         cache,
@@ -2412,6 +2414,7 @@ fn subquery_exists<'a>(
         params,
         hooks.sequences,
         outer,
+        Some(select),
     )?;
     let mut found = false;
     let mut skipped = offset.unwrap_or(0);
@@ -2487,7 +2490,12 @@ fn needs_row_source<'a>(
 
 /// Whether the select list or ordering of `select` calls an aggregate of
 /// its own level; one whose calls do not resolve counts.
-fn select_aggregates(select: &Select<'_>, storage: &Storage, txid: u32, arena: &Arena) -> bool {
+pub(super) fn select_aggregates(
+    select: &Select<'_>,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> bool {
     let columns = crate::sql::exec::CatalogCols {
         remote_ctid: false,
         definition: None,
@@ -3195,6 +3203,7 @@ pub(super) fn prepare_outer_subqueries<'h, 'a: 'h>(
                 uncorrelated.get(index).copied().unwrap_or_else(|| {
                     super::super::eval::DeferredSubquery {
                         node: (correlated[index - uncorrelated.len()] as *const Expr).cast(),
+                        origin: (correlated[index - uncorrelated.len()] as *const Expr).cast(),
                         executor: super::super::eval::DeferredRunner::Executor(runner),
                         owner: arena,
                         cache: None,
@@ -3335,6 +3344,7 @@ fn statement_slots<'h>(
     let slot = |executor: &'h dyn super::super::eval::SubqueryExecution| {
         move |index: usize| super::super::eval::DeferredSubquery {
             node: (nodes[index] as *const Expr).cast(),
+            origin: (nodes[index] as *const Expr).cast(),
             executor: super::super::eval::DeferredRunner::Executor(executor),
             owner,
             cache: Some(&caches[index]),
@@ -3592,6 +3602,27 @@ impl super::super::eval::SubqueryExecution for StatementSubqueries<'_> {
             params,
             &crate::sql::eval::NoColumns,
             sequences,
+        )
+    }
+
+    fn evaluate_scanned_list<'a>(
+        &self,
+        expression: &Expr<'a>,
+        arena: &'a Arena,
+        params: &[Datum<'a>],
+        _outer: &dyn ColumnLookup<'a>,
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+        scanned: crate::sql::eval::ScannedList<'_>,
+        visit: &mut crate::sql::eval::ListVisitor<'_, 'a>,
+    ) -> Result<Option<SubqueryList<'a>>, SqlError> {
+        self.0.evaluate_scanned_list(
+            expression,
+            arena,
+            params,
+            &crate::sql::eval::NoColumns,
+            sequences,
+            scanned,
+            visit,
         )
     }
 }
@@ -5121,6 +5152,7 @@ fn run_subquery<'a>(
         params,
         hooks.sequences,
         outer,
+        Some(select),
     )?;
     let select = scope.select_after_gate(select, arena)?;
 
@@ -5954,6 +5986,242 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             )),
         }
     }
+
+    fn evaluate_scanned_list<'a>(
+        &self,
+        expression: &Expr<'a>,
+        arena: &'a Arena,
+        params: &[Datum<'a>],
+        outer: &dyn ColumnLookup<'a>,
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+        scanned: crate::sql::eval::ScannedList<'_>,
+        visit: &mut crate::sql::eval::ListVisitor<'_, 'a>,
+    ) -> Result<Option<SubqueryList<'a>>, SqlError> {
+        let Expr::QuantifiedSubquery {
+            operand, select, ..
+        } = expression
+        else {
+            return Ok(None);
+        };
+        let (storage, txid) = (self.storage, self.txid);
+        let rescan = match scanned.cache.get().scanned_rows {
+            ScannedRows::Rescan => true,
+            ScannedRows::Retained(_) => false,
+            ScannedRows::Unread if direct_function_scan(select, storage, txid) => true,
+            ScannedRows::Unread
+                if super::setops::unordered_values_body(select).is_some()
+                    || resident_list_scan(select, storage, txid) =>
+            {
+                !crate::sql::guc::planner_methods().material
+            }
+            ScannedRows::Unread => return Ok(None),
+        };
+        if rescan {
+            let mut cached = scanned.cache.get();
+            cached.scanned_rows = ScannedRows::Rescan;
+            scanned.cache.set(cached);
+            let result = eval_subquery_nodes(
+                &[expression],
+                storage,
+                txid,
+                arena,
+                params,
+                SUBQUERY_DEPTH,
+                Some(outer),
+                outer.statement_subqueries(),
+                sequences,
+                SubqueryTiming::Now,
+                &[],
+                Some(visit),
+            )?;
+            return Ok(result.lists.first().copied());
+        }
+        let arity = sublink_arity(operand, select)?;
+        let row_witness = (arity > 1)
+            .then(|| row_subquery_witness(select, storage, txid, arena, Some(outer)))
+            .transpose()?;
+        let witness = match row_witness {
+            Some(witness) => witness,
+            None => {
+                let scope = select
+                    .from
+                    .as_ref()
+                    .map(|from| QueryScope::resolve_schema(storage, from, txid, arena, Some(outer)))
+                    .transpose()?;
+                let item = match select.items.first() {
+                    Some(SelectItem::Expr { expression, .. }) => expression,
+                    _ => &Expr::Null,
+                };
+                spooled_column_witness(
+                    select,
+                    storage,
+                    txid,
+                    scope.as_ref(),
+                    arena,
+                    item,
+                    Some(outer),
+                )?
+            }
+        };
+        let description = SubqueryList {
+            node: (expression as *const Expr).cast(),
+            witness,
+            column_types: list_column_types(
+                select,
+                row_witness,
+                storage,
+                txid,
+                arena,
+                Some(outer),
+            )?,
+            collations: subquery_collations(select, storage, txid, arena, Some(outer))?,
+            ..empty_subquery_list()
+        };
+        let read = super::DeferredCteRead {
+            storage,
+            txid,
+            params,
+            sequences,
+            outer: None,
+        };
+        let ran = scan_materialized_list(scanned, arena, read, description, visit)?;
+        Ok(ran.then_some(description))
+    }
+}
+
+/// A scan over resident rows can hold its read position in the statement
+/// arena. Cold scans keep the external run reader that owns their waits and
+/// files across portal pages.
+fn resident_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
+    super::source_is_simple_subquery(select, storage, txid)
+        && select.from.is_some_and(|from| {
+            let base = &from.base;
+            from.joins.is_empty()
+                && base.cte.is_none()
+                && base.subquery.is_none()
+                && !base.is_function_source()
+                && base.sample.is_none()
+                && matches!(
+                    storage.resolve_relation(base.schema, base.table, txid),
+                    Some(crate::storage::ResolvedRelation::Table(slot))
+                        if storage.table_def(slot, txid).kind == crate::storage::TableKind::Local
+                            && storage.spill_generation_count(slot) == 0
+                )
+        })
+}
+
+/// A Function Scan with no operator above it that changes its rescan.
+fn direct_function_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
+    select
+        .from
+        .is_some_and(|from| from.joins.is_empty() && from.base.is_function_source())
+        && super::source_is_simple_subquery(select, storage, txid)
+        && select.where_clause.is_none()
+        && super::cte::select_reads_repeatably(
+            &Select {
+                items: &[],
+                ..*select
+            },
+            storage,
+            txid,
+        )
+}
+
+/// Reads the cached prefix first and fills it only as far as the comparison
+/// scans. The query and encoded rows live in the subplan's statement arena.
+fn scan_materialized_list<'a>(
+    scanned: crate::sql::eval::ScannedList<'_>,
+    arena: &'a Arena,
+    read: super::DeferredCteRead<'_, 'a>,
+    description: SubqueryList<'a>,
+    visit: &mut crate::sql::eval::ListVisitor<'_, 'a>,
+) -> Result<bool, SqlError> {
+    let owner = scanned.owner;
+    let read = super::DeferredCteRead {
+        storage: read.storage,
+        txid: read.txid,
+        params: read.params,
+        sequences: read.sequences,
+        outer: None,
+    };
+    let store = match scanned.cache.get().scanned_rows {
+        ScannedRows::Retained(address) => super::DeferredCteStoreRef(address as *mut _),
+        ScannedRows::Rescan => unreachable!("a rescanned list does not open a retained store"),
+        ScannedRows::Unread => {
+            // SAFETY: the slot's original syntax outlives its cache. A
+            // rewritten copy that reads this slot is only row-local.
+            let original = unsafe { &*scanned.origin.cast::<Expr<'_>>() };
+            let Expr::QuantifiedSubquery { select, .. } = original else {
+                unreachable!("only a quantified comparison opens this store");
+            };
+            let run = if let Some(rows) = super::setops::ValuesRows::open(
+                select,
+                read.storage,
+                read.txid,
+                arena,
+                owner,
+                None,
+            )? {
+                super::DeferredRun::Values(super::DeferredValues::new(rows))
+            } else {
+                let wrapper = owner
+                    .alloc_persistent_slice_with(1, |_| SetTree::Select(select))
+                    .map_err(|_| arena_full())?;
+                let Some(producer) = super::open_query_producer(&wrapper[0], arena, owner, read)?
+                else {
+                    return Ok(false);
+                };
+                super::DeferredRun::Pulled(producer)
+            };
+            let store = super::DeferredCteStoreRef::new(owner, run)?;
+            let mut cached = scanned.cache.get();
+            cached.scanned_rows = ScannedRows::Retained(store.0 as usize);
+            scanned.cache.set(cached);
+            store
+        }
+    };
+    let mut index = 0;
+    while let Some(bytes) =
+        super::pulled_stored_row(store, index, arena, owner, read, "quantified subquery")?
+    {
+        let mark = arena.mark();
+        let compared = (|| {
+            let bytes = arena.alloc_slice_copy(bytes).map_err(|_| arena_full())?;
+            let value = if description.column_types.len() > 1 {
+                let Datum::Record(fields) = description.witness else {
+                    unreachable!("a multi-column subquery has a record witness");
+                };
+                let values = arena
+                    .alloc_slice_with(fields.len(), |index| RecordField {
+                        name: "",
+                        value: Datum::Null,
+                        ..fields[index]
+                    })
+                    .map_err(|_| arena_full())?;
+                for (column, field) in values.iter_mut().enumerate() {
+                    field.value =
+                        crate::sql::exec::decode_projected_col_record(bytes, column, arena)?;
+                }
+                Datum::Record(values)
+            } else {
+                crate::sql::exec::decode_projected_col_record(bytes, 0, arena)?
+            };
+            let values = arena.alloc_slice_copy(&[value]).map_err(|_| arena_full())?;
+            visit(SubqueryList {
+                values,
+                saw_null: value.is_null(),
+                ..description
+            })
+        })();
+        // SAFETY: the visitor compared the row before returning. Only the
+        // owner's encoded rows survive a comparison.
+        unsafe { arena.rewind_to(mark) };
+        if !compared? {
+            break;
+        }
+        index += 1;
+    }
+    Ok(true)
 }
 
 /// PL/pgSQL's own error for a second row of an expression written as a

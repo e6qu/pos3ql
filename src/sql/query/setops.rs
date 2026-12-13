@@ -2834,15 +2834,13 @@ pub(super) struct ValuesRows<'a> {
 
 impl<'a> ValuesRows<'a> {
     pub(super) fn open(
-        query: &'a SetTree<'a>,
+        select: &Select<'a>,
         storage: &Storage,
         txid: u32,
         arena: &'a Arena,
+        owner: &'a Arena,
         outer: Option<&dyn ColumnLookup<'a>>,
     ) -> Result<Option<Self>, SqlError> {
-        let SetTree::Select(select) = query else {
-            return Ok(None);
-        };
         let Some(mut tree) = unordered_values_body(select) else {
             return Ok(None);
         };
@@ -2855,7 +2853,7 @@ impl<'a> ValuesRows<'a> {
         let mark = arena.mark();
         let target =
             set_body_columns(storage, txid, tree, arena, outer).and_then(|(columns, _)| {
-                arena
+                owner
                     .alloc_persistent_slice_with(columns.len(), |index| columns[index])
                     .map_err(|_| arena_full())
             });
@@ -2864,7 +2862,7 @@ impl<'a> ValuesRows<'a> {
         let target = target?;
         // The parser adds each VALUES row to the right of the previous
         // rows. Follow the left spine, then put the rows in reading order.
-        let rows = arena
+        let rows = owner
             .alloc_persistent_slice_with(count, |_| {
                 if let Some((left, right)) = values_link(tree) {
                     tree = left;
@@ -2913,8 +2911,8 @@ impl<'a> ValuesRows<'a> {
         index: usize,
         keep: bool,
         arena: &'a Arena,
+        owner: &'a Arena,
         read: super::DeferredCteRead<'_, 'a>,
-        outer: Option<&dyn ColumnLookup<'a>>,
     ) -> Result<Option<&'a [u8]>, SqlError> {
         let scope = SetStream {
             storage: read.storage,
@@ -2922,7 +2920,7 @@ impl<'a> ValuesRows<'a> {
             arena,
             params: read.params,
             sequences: read.sequences,
-            outer,
+            outer: read.outer,
             target: self.target,
             collations: &[],
             recycle: false,
@@ -2931,7 +2929,7 @@ impl<'a> ValuesRows<'a> {
         let mut row = None;
         stream_set_tree(self.rows[index], &scope, &mut (0, 0), &mut |values| {
             if keep {
-                row = Some(exec::encode_projected_persistent_pub(values, arena)?);
+                row = Some(exec::encode_projected_persistent_pub(values, owner)?);
             }
             Ok(())
         })?;
@@ -2940,7 +2938,7 @@ impl<'a> ValuesRows<'a> {
 }
 
 /// The multi-row VALUES body a WITH query can read without sorting.
-pub(crate) fn unordered_values_body<'a>(select: &'a Select<'a>) -> Option<&'a SetTree<'a>> {
+pub(crate) fn unordered_values_body<'a>(select: &Select<'a>) -> Option<&'a SetTree<'a>> {
     let mut tree = select.set_body.filter(|_| {
         select.order_by.is_empty() && select.with.is_empty() && select.locking.is_empty()
     })?;

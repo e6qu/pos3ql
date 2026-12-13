@@ -9,7 +9,7 @@
 //! describe, and an executing form that also materializes derived tables.
 
 use crate::mem::arena::{Arena, ArenaList};
-use crate::sql::ast::{BinaryOp, Expr, FromClause, MaterializedCte, TableRef};
+use crate::sql::ast::{BinaryOp, Expr, FromClause, MaterializedCte, Select, SetTree, TableRef};
 use crate::sql::eval::{ColumnLookup, SequenceAccess, SqlError, sqlstate};
 use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
@@ -23,6 +23,35 @@ use super::{
     Chained, arena_full, collect_aggs, collect_windows, select_into_rows, table_func_def,
     table_func_def_outer, table_func_rows_outer, using_common_type,
 };
+
+/// A relational source that can wait for a row lock has to finish its
+/// lock-acquisition pass before the consumer starts writing a result.
+fn takes_row_locks(select: &Select<'_>) -> bool {
+    fn set_takes_row_locks(tree: &SetTree<'_>) -> bool {
+        match tree {
+            SetTree::Select(select) => takes_row_locks(select),
+            SetTree::Op { left, right, .. } => {
+                set_takes_row_locks(left) || set_takes_row_locks(right)
+            }
+        }
+    }
+    !select.locking.is_empty()
+        || select.set_body.is_some_and(set_takes_row_locks)
+        || select.from.is_some_and(|from| {
+            core::iter::once(&from.base)
+                .chain(from.joins.iter().map(|join| &join.table))
+                .any(|table| {
+                    table.subquery.is_some_and(takes_row_locks)
+                        || table.cte.is_some_and(|cte| {
+                            matches!(
+                                cte.source,
+                                crate::sql::ast::MaterializedCteSource::Deferred(query)
+                                    if set_takes_row_locks(query.tree)
+                            )
+                        })
+                })
+        })
+}
 
 fn catalog_scan(
     table: &TableRef<'_>,
@@ -704,6 +733,9 @@ pub struct QueryScope<'d> {
     /// as the plan consumes rows. `derived` is `Some` (empty) for it, as for
     /// an external run: a marker, not the rows.
     pub(crate) foreign_streams: &'d mut [Option<crate::sql::foreign::ForeignStream<'d>>],
+    /// The single derived table a plain scan reads directly from its query.
+    /// Its entry in `derived` marks its row representation.
+    pub(crate) streamed_derived: Option<&'d crate::sql::ast::Select<'d>>,
     /// A `WITH` query run once that is its query's only FROM item: the scan
     /// runs it as it reads (`derived` holds an empty placeholder), so a
     /// reader that stops early leaves the query's later rows unrun.
@@ -1764,6 +1796,7 @@ impl<'d> QueryScope<'d> {
             derived,
             external_runs,
             foreign_streams,
+            streamed_derived: None,
             lazy_ctes,
             build: SCOPE_BUILDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
             deferred_joins,
@@ -2283,9 +2316,10 @@ impl<'d> QueryScope<'d> {
         params: &[Datum<'a>],
         sequences: Option<&dyn SequenceAccess>,
         outer: Option<&dyn ColumnLookup<'a>>,
+        consumer: Option<&'a crate::sql::ast::Select<'a>>,
     ) -> Result<QueryScope<'a>, SqlError> {
         Self::resolve_exec_pushed(
-            storage, from, predicate, txid, arena, params, sequences, outer, None, false, None,
+            storage, from, predicate, txid, arena, params, sequences, outer, None, false, consumer,
             true,
         )
     }
@@ -2902,6 +2936,37 @@ impl<'d> QueryScope<'d> {
             self.set_view_access(storage, tref.view_access);
             self.n += 1;
             self.register_join_members(storage, tref, txid, arena)?;
+            return Ok(());
+        }
+        if self.sole_source
+            && !tref.lateral
+            && tref.join_members.is_none()
+            && sub.with.is_empty()
+            && !takes_row_locks(sub)
+            && !super::cte::select_reads_repeatably(sub, storage, txid)
+            && self.consumer.is_some_and(|consumer| {
+                consumer.order_by.is_empty()
+                    && !consumer.groups_rows()
+                    && !consumer.distinct
+                    && consumer.distinct_on.is_empty()
+                    && consumer.windows.is_empty()
+                    && consumer.locking.is_empty()
+                    && !super::subquery::select_aggregates(consumer, storage, txid, arena)
+                    && consumer.items.iter().all(|item| match item {
+                        crate::sql::ast::SelectItem::Expr { expression, .. }
+                        | crate::sql::ast::SelectItem::RecordStar(expression) => {
+                            !super::expr_has_window(expression)
+                        }
+                        _ => true,
+                    })
+            })
+        {
+            self.names[self.n] = exposed;
+            self.derived[self.n] = Some(&[]);
+            self.streamed_derived = Some(sub);
+            self.slots[self.n] = usize::MAX;
+            self.set_view_access(storage, tref.view_access);
+            self.n += 1;
             return Ok(());
         }
         // A reader whose output the derived table's row order cannot change

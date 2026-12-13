@@ -116707,10 +116707,11 @@ fn coerce_column_value<'a>(
         )?;
     }
     let v = cast_to(v, col.ctype, arena).map_err(|e| {
-        // Data errors (out of range, bad input syntax — class 22) keep their
-        // specific message; only a genuine type mismatch is rewritten with the
-        // column context.
-        if e.sqlstate.starts_with("22") || e.sqlstate == sqlstate::FEATURE_NOT_SUPPORTED {
+        // Input errors and capacity limits retain their own diagnostics.
+        if e.sqlstate.starts_with("22")
+            || e.sqlstate == sqlstate::FEATURE_NOT_SUPPORTED
+            || e.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED
+        {
             e
         } else {
             sql_err!(

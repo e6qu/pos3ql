@@ -11218,6 +11218,45 @@ fn scan_source_mode<'a>(
             if !finished {
                 return Ok(false);
             }
+        } else if let Some(select) = scope.streamed_derived {
+            let parent = instrument::current_block();
+            let _derived = instrument::enter(instrument::Segment::Derived(0));
+            let mut index = 0usize;
+            let mut stopped = false;
+            let result = super::select_into_rows(
+                storage,
+                txid,
+                select,
+                arena,
+                params,
+                outer,
+                hooks.sequences,
+                &mut |values| {
+                    let _parent = instrument::enter_block(parent);
+                    let this = index;
+                    index += 1;
+                    let keep_scanning = recycled(arena, recycle_rows, retain_match, || {
+                        let bytes = crate::sql::exec::encode_projected_pub(values, arena)?;
+                        visit_candidate!(this, BoundRow::Encoded(bytes), None)
+                    })?;
+                    if keep_scanning {
+                        return Ok(());
+                    }
+                    stopped = true;
+                    Err(sql_err!(
+                        sqlstate::INTERNAL_QUERY_CONSUMER_COMPLETE,
+                        "derived table reader completed"
+                    ))
+                },
+            );
+            match result {
+                Err(error)
+                    if stopped && error.sqlstate == sqlstate::INTERNAL_QUERY_CONSUMER_COMPLETE =>
+                {
+                    return Ok(false);
+                }
+                result => result?,
+            }
         } else if let Some(rows) = scope.derived[order[depth]] {
             for (index, bytes) in rows.iter().enumerate() {
                 check_timeout()?;

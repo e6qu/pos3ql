@@ -116,10 +116,10 @@ sets. `EXPLAIN` of every `MERGE` prints the join its executor runs, and
 [public interface](#the-public-interface) above retires the rest of that
 goal.
 
-The project's core bet, that commits through object storage give useful
-latency and cost compared with PostgreSQL, is untested: the newest comparison
-(2026-09-23) ran MinIO and SeaweedFS on the benchmark host against an older
-revision, and nothing has been measured on separate machines.
+The December 2026 rehearsal compared the fixture, MinIO and SeaweedFS with
+PostgreSQL on one GitHub runner. The project's core bet, that commits through
+object storage give useful latency and cost in a deployment, still needs the
+[separate-host baseline](#measure-a-first-deployment-baseline).
 
 ## Milestones
 
@@ -156,16 +156,20 @@ needs.
 runner with Docker; it readies the harness so step 2 is a rerun, not a
 debugging session.
 
-1. [ ] `tools/run-performance.sh full` and
+1. [x] `tools/run-performance.sh full` and
    `tools/run-performance-matrix.sh full` complete on the current revision
-   with MinIO and SeaweedFS; fix at the root whatever fails. The last retained
-   matrix is revision `90861f1b` (2026-09-23). The runner rehearsal reserves
-   4 MiB for manifest serialization and the matching object response, so
-   checkpoint setup can retain the analyzed distribution data. Replica setup
+   with the fixture, MinIO and SeaweedFS. The [2026-12-12 runner rehearsal](https://github.com/e6qu/pos3ql/actions/runs/49031851791)
+   completed the 1,000-row matrix at `78c8968f`, using both PostgreSQL
+   controls. The rehearsal reserves 4 MiB for the manifest and matching
+   object response so checkpoint setup can retain statistics. Replica setup
    installs the benchmark schema before creating its replication slot in a
    standalone statement, with fixed row and journal buffers sized for the
-   initial copy transaction. The harness creates and checks the test bucket
-   using signed S3 requests on MinIO and SeaweedFS.
+   initial copy transaction. Subscription apply reuses its statement arena
+   for each COPY row and each replication message, releasing the previous
+   row's routine replay records. Its transaction uses the worker's plan
+   invalidation state when a local default or a trigger prepares a routine
+   plan. A cast that exhausts the arena reports `54000`. The harness creates
+   and checks the test bucket using signed S3 requests on MinIO and SeaweedFS.
 2. [x] Count submitted object-store HTTP requests and body bytes by operation
    in `/metrics`. Report the workload interval per completed autocommit
    transaction on every backend. Compare fixture startup with independent
@@ -526,24 +530,28 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   subquery over a scan or grouping stops at its second row. `EXISTS` over a
   multi-column set operation no longer fails, and `(VALUES ...)` and
   `(TABLE t)` parse as subqueries in expressions (`1147`).
-- [ ] An uncorrelated `ANY` or `ALL` subquery PostgreSQL cannot hash (`a <
-  ANY (SELECT ...)`) reads its rows through a `Materialize` only as far as
-  each enclosing row's comparison needs, so a volatile select list runs for
-  fewer rows; pos3ql reads them all at the first evaluation. Needs a
-  resumable reader of a subquery's rows kept across enclosing rows.
+- [x] A non-hashed `ANY` or `ALL` comparison over a `VALUES` list or
+  an eligible scan of a resident table reads only as far as each comparison
+  needs, resuming after the stored prefix. With `enable_material` off it
+  rescans the input. A direct function scan reruns its projection per
+  comparison and stops when the result is known. An empty scan returns
+  the quantifier's result without evaluating the operand (`1155`).
+- [ ] Other uncorrelated `ANY` and `ALL` subplans that need a
+  `Materialize` still read whole at the first evaluation. Extend the kept
+  row reader to cold table scans and the remaining shapes.
 - [x] An unordered `VALUES` list in a materialized `WITH` query runs
   only as far as its readers ask. A later reader shares the rows already
   read and continues the list, so its remaining calls and errors occur
   when it reaches them. The list's own `LIMIT` and `OFFSET` are evaluated
   once per run, and `EXPLAIN ANALYZE` reports the scan that ran (`1154`).
-- [ ] A FROM subquery is computed whole before its reader starts when it
-  runs inside a subquery, or when its `UNION ALL` branches call routines.
-  PostgreSQL's `Subquery Scan` or `Append` reads only as far as the
-  reader needs.
-  `(SELECT x FROM (SELECT note(g) FROM generate_series(1, 3) g) s(x) LIMIT
-  1)` and `SELECT * FROM (SELECT note(1) UNION ALL SELECT note(2)) s LIMIT
-  1` call `note` more often than PostgreSQL. Needs retained readers of FROM
-  subqueries whose rows call routines, and in subqueries.
+- [x] A plain scan over a sole FROM subquery that calls routines reads it
+  on demand. A scalar subquery and a top-level SELECT both stop at their
+  `LIMIT`, including a derived `UNION ALL` or `VALUES` list. Skipped
+  rows and predicates still run before the first returned row (`1155`).
+  A source with a row-locking pass completes it before emitting results.
+- [ ] Other FROM shapes that need a retained reader, including joins that
+  rescan a derived source, can still read the source whole before the
+  consumer reaches its rows.
 - [x] A one-time filter uses the volatility of the selected function and
   its omitted arguments, including defaults that call other functions with
   defaults. A stable filter runs once before the scan, including in a

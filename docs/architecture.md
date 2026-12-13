@@ -703,7 +703,10 @@ executor):
   caller holds `SELECT` on all of it. Outer `WHERE` conjuncts reading only a
   kept subquery's columns are pushed into it under the view-filter safety
   rules, and `HAVING` conjuncts without aggregates, volatile calls or
-  subqueries move into `WHERE` (`src/sql/query/pullup.rs`).
+  subqueries move into `WHERE` (`src/sql/query/pullup.rs`). A plain scan can
+  read a single kept subquery with routine calls as it produces rows. For
+  example, `SELECT * FROM (SELECT f(1) UNION ALL SELECT f(2)) s LIMIT 1`
+  never calls `f(2)`.
 - *CTEs and views* expand as in the general executor. A CTE is inlined when it
   is not recursive, data-modifying, `MATERIALIZED` or volatile and is read
   once (or is `NOT MATERIALIZED`); one nothing reads never runs. A query with
@@ -731,6 +734,13 @@ query that runs per row (a correlated or `LATERAL` subquery, a set-operation
 branch, a function in `FROM`) has a slot in the persistent tail, so `SELECT
 (SELECT x + (SELECT nextval('s')) FROM z WHERE x <= t.id) FROM t` calls
 `nextval` once.
+
+A non-hashed `ANY` or `ALL` can stop as soon as one row decides its result.
+For `VALUES` and eligible scans of resident tables, the next comparison can reuse
+the rows already read and resume at the next row. With `enable_material`
+off, each comparison reads the source again. A direct function scan reruns
+its projection for each comparison. An empty scan returns `FALSE` for `ANY`
+and `TRUE` for `ALL` without evaluating the operand.
 
 A correlated subquery is bound once per statement against its outer rows'
 types (`SubqueryBinding`); one nested in a per-row query is bound at its first

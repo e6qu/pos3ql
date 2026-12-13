@@ -340,9 +340,13 @@ impl SubscriptionApply {
         // (ORIGIN triggers) leave rows exactly as the publisher sent them.
         guc.set_config("session_replication_role", Some("replica"), false)
             .expect("replica is a valid replication role");
+        let mut txn = TxnState::new_with_config(budget, config)?;
+        let sqlprep = crate::sql::prep::SqlPreparedPool::new(config, budget)?;
+        txn.bind_plan_invalidations(&sqlprep.plan_invalidations)
+            .expect("new subscription transaction can bind its worker's plan owner");
         Ok(Self {
             stream,
-            txn: TxnState::new_with_config(budget, config)?,
+            txn,
             guc,
             relations: RelationMap::new(budget, config.subscription_relation_capacity)?,
             arena: Arena::new(
@@ -351,7 +355,7 @@ impl SubscriptionApply {
                 config.subscription_arena_bytes,
             )?,
             cursors: crate::sql::cursor::CursorPool::new(config, budget)?,
-            sqlprep: crate::sql::prep::SqlPreparedPool::new(config, budget)?,
+            sqlprep,
             trigger_response: FixedBuf::new(
                 budget,
                 "subscription_trigger_response",
@@ -405,6 +409,7 @@ impl SubscriptionApply {
     }
 
     fn commit(&mut self, engine: &mut crate::sql::Engine) -> Result<(), SqlError> {
+        self.arena.reset();
         self.trigger_response.clear();
         let mut responder = Responder::new(&mut self.trigger_response);
         engine.commit_txn_with_triggers(
@@ -561,6 +566,7 @@ impl SubscriptionApply {
         self.with_context(engine, |worker, engine| {
             worker.txn.begin_statement_clock();
             let setup = engine.subscription_copy_setup(schema, table, columns, worker.txn.txid)?;
+            worker.arena.reset();
             worker.copy_transition_scratch.clear();
             worker.trigger_response.clear();
             let mut responder = Responder::new(&mut worker.trigger_response);
@@ -590,11 +596,13 @@ impl SubscriptionApply {
         line_number: u64,
     ) -> Result<(), SqlError> {
         self.with_context(engine, |worker, engine| {
-            let mark = worker.arena.mark();
+            // Each row has its own replay log. The COPY batch and transition
+            // rows keep their data in separately owned storage.
+            worker.arena.reset();
             worker.trigger_response.clear();
             let mut responder = Responder::new(&mut worker.trigger_response);
             let frame = crate::sql::error_context::CopyFrame::new(line_number, false);
-            let result = engine
+            engine
                 .copy_row_line(
                     setup,
                     line,
@@ -610,9 +618,7 @@ impl SubscriptionApply {
                         crate::sql::StreamedAttempt::First,
                     ),
                 )
-                .map(|_| ());
-            unsafe { worker.arena.rewind_to(mark) };
-            result
+                .map(|_| ())
         })
     }
 
@@ -624,11 +630,11 @@ impl SubscriptionApply {
         line_number: u64,
     ) -> Result<(), SqlError> {
         self.with_context(engine, |worker, engine| {
-            let mark = worker.arena.mark();
+            worker.arena.reset();
             worker.trigger_response.clear();
             let mut responder = Responder::new(&mut worker.trigger_response);
             let frame = crate::sql::error_context::CopyFrame::new(line_number, true);
-            let result = engine
+            engine
                 .copy_row_binary(
                     setup,
                     row,
@@ -644,9 +650,7 @@ impl SubscriptionApply {
                         crate::sql::StreamedAttempt::First,
                     ),
                 )
-                .map(|_| ());
-            unsafe { worker.arena.rewind_to(mark) };
-            result
+                .map(|_| ())
         })
     }
 
@@ -769,6 +773,7 @@ impl SubscriptionApply {
             engine.rollback_txn(&mut self.txn, &self.guc);
         }
         self.cursors.on_rollback();
+        self.sqlprep.clear_request_type_inputs();
         self.remote = RemoteTransaction::Idle;
         self.arena.reset();
         self.copy_transition_scratch.clear();
@@ -824,7 +829,6 @@ impl SubscriptionApply {
                         "subscription received BEGIN before the prior transaction committed",
                     ));
                 }
-                self.arena.reset();
                 if final_lsn <= self.confirmed_lsn {
                     self.remote = RemoteTransaction::Skipping {
                         final_lsn,
@@ -1151,7 +1155,6 @@ impl SubscriptionApply {
             Message::StreamStart { xid, first_segment } => {
                 match self.remote {
                     RemoteTransaction::Idle if first_segment => {
-                        self.arena.reset();
                         engine.begin_subscription_apply(
                             self.stream.database_oid(),
                             &mut self.txn,
@@ -1265,7 +1268,12 @@ impl SubscriptionApply {
             let result = match frame {
                 CopyData::XLogData {
                     end_lsn, message, ..
-                } => worker.apply_message(engine, end_lsn, message),
+                } => {
+                    // A failed change aborts the transaction for replay from
+                    // its durable frontier. No change's scratch spans frames.
+                    worker.arena.reset();
+                    worker.apply_message(engine, end_lsn, message)
+                }
                 CopyData::PrimaryKeepalive {
                     end_lsn: _,
                     reply_requested,

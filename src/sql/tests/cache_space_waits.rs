@@ -270,6 +270,32 @@ fn wide_write_waits_for_checkpoint_heap_cleanup() {
         )),
         ["1|114688", "2|151552"]
     );
+
+    drain_maintenance(&mut engine, 4096);
+    let oversized = "INSERT INTO wide_write VALUES \
+                     (3, repeat('c', 114688)), (4, repeat('d', 151552))";
+    assert!(matches!(
+        writer.execute_status(&mut engine, oversized, true),
+        ExecutionStatus::Blocked {
+            wait: StatementWait::ObjectIo,
+            ..
+        }
+    ));
+    for _ in 0..128 {
+        beat_once(&mut engine);
+        if engine.test_publisher().local_cleanup.is_some() {
+            break;
+        }
+    }
+    assert!(engine.test_publisher().local_cleanup.is_some());
+    finish_sliced_cleanup(&mut engine);
+    let rejected = writer.execute(&mut engine, oversized, true);
+    assert_eq!(error_sqlstates(&rejected), ["54000"]);
+    assert!(String::from_utf8_lossy(&rejected).contains("memtable is full"));
+    assert_eq!(
+        data_rows(&writer.success(&mut engine, "SELECT count(*) FROM wide_write", true)),
+        ["2"]
+    );
     drop(writer);
     drop(engine);
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);

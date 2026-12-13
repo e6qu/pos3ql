@@ -118,8 +118,36 @@ enum PendingPublication {
     Wait(u32, &'static str),
 }
 
+/// A row identifier reserved for one insert. No durable version can have this identity.
+pub(crate) struct NewRowId(u64);
+
+impl NewRowId {
+    pub(crate) fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) enum WriteRowIdentity {
+    New(NewRowId),
+    Existing(u64),
+}
+
+impl WriteRowIdentity {
+    pub(crate) fn get(&self) -> u64 {
+        match self {
+            Self::New(row) => row.get(),
+            Self::Existing(rowid) => *rowid,
+        }
+    }
+}
+
 impl Storage {
+    pub(crate) fn reserve_row_for_insert(&self) -> Result<NewRowId, SqlError> {
+        self.next_rowid().map(NewRowId)
+    }
+
     /// The target is selected with the definition used to prepare input values.
+    #[cfg(test)]
     pub(crate) fn write_pending_image(
         &self,
         target: TableDefinitionTarget,
@@ -128,9 +156,27 @@ impl Storage {
         image: Option<super::row_heap::HeapRowRead>,
         statistics: RowWriteStatistics,
     ) -> Result<PendingWriteUndo, SqlError> {
+        self.write_pending_image_at(
+            target,
+            WriteRowIdentity::Existing(rowid),
+            cid,
+            image,
+            statistics,
+        )
+    }
+
+    /// Writes against the definition the executor selected for the input values.
+    pub(crate) fn write_pending_image_at(
+        &self,
+        target: TableDefinitionTarget,
+        row: WriteRowIdentity,
+        cid: u32,
+        image: Option<super::row_heap::HeapRowRead>,
+        statistics: RowWriteStatistics,
+    ) -> Result<PendingWriteUndo, SqlError> {
         self.write_pending_image_inner(
             target,
-            rowid,
+            row,
             cid,
             image,
             matches!(statistics, RowWriteStatistics::Tracked),
@@ -151,7 +197,7 @@ impl Storage {
     ) -> Result<PendingWriteUndo, SqlError> {
         self.write_pending_image_inner(
             target,
-            rowid,
+            WriteRowIdentity::Existing(rowid),
             cid,
             Some(image),
             false,
@@ -172,7 +218,7 @@ impl Storage {
     ) -> Result<PendingWriteUndo, SqlError> {
         self.write_pending_image_inner(
             target,
-            rowid,
+            WriteRowIdentity::Existing(rowid),
             cid,
             Some(image),
             false,
@@ -192,7 +238,7 @@ impl Storage {
     ) -> Result<PendingWriteUndo, SqlError> {
         self.write_pending_image_inner(
             target,
-            rowid,
+            WriteRowIdentity::Existing(rowid),
             cid,
             None,
             matches!(statistics, RowWriteStatistics::Tracked),
@@ -240,7 +286,7 @@ impl Storage {
         let image = loc.map(|location| self.heap.get(location)).transpose()?;
         self.write_pending_image_inner(
             self.select_table_definition(table_index, txid).0,
-            rowid,
+            WriteRowIdentity::Existing(rowid),
             cid,
             image,
             track_statistics,
@@ -253,7 +299,7 @@ impl Storage {
     fn write_pending_image_inner(
         &self,
         target: TableDefinitionTarget,
-        rowid: u64,
+        row: WriteRowIdentity,
         cid: u32,
         mut image: Option<super::row_heap::HeapRowRead>,
         track_statistics: bool,
@@ -279,7 +325,7 @@ impl Storage {
             }
             let prepared = self.prepare_pending_write_image_for(
                 target,
-                rowid,
+                &row,
                 cid,
                 image.as_ref(),
                 track_statistics,
@@ -360,7 +406,7 @@ impl Storage {
         drop(definition);
         self.prepare_pending_write_image_for(
             target,
-            rowid,
+            &WriteRowIdentity::Existing(rowid),
             cid,
             image,
             track_statistics,
@@ -373,7 +419,7 @@ impl Storage {
     fn prepare_pending_write_image_for(
         &self,
         target: TableDefinitionTarget,
-        rowid: u64,
+        row: &WriteRowIdentity,
         cid: u32,
         image: Option<&super::row_heap::HeapRowRead>,
         track_statistics: bool,
@@ -387,6 +433,7 @@ impl Storage {
             ));
         }
         let table = target.table();
+        let rowid = row.get();
         let txid = target.transaction();
         // Copy the decoding schema under the same owner as its version. Cold
         // reads and comparisons retain no live catalog or row-map owner.
@@ -441,7 +488,7 @@ impl Storage {
             None => (None, None, false),
         };
         // No chain/map guard survives into a cold point read or comparison.
-        let spilled = if expected.is_none() {
+        let spilled = if expected.is_none() && matches!(row, WriteRowIdentity::Existing(_)) {
             self.spill_row_state_at(table, rowid, u64::MAX)?
         } else {
             None
@@ -1213,7 +1260,7 @@ mod tests {
             let error = storage
                 .prepare_pending_write_image_for(
                     target,
-                    1,
+                    &WriteRowIdentity::Existing(1),
                     1,
                     Some(&input),
                     true,
@@ -1228,7 +1275,7 @@ mod tests {
             let prepared = storage
                 .prepare_pending_write_image_for(
                     target,
-                    1,
+                    &WriteRowIdentity::Existing(1),
                     1,
                     Some(&input),
                     true,
@@ -1244,7 +1291,7 @@ mod tests {
             let prepared = storage
                 .prepare_pending_write_image_for(
                     target,
-                    1,
+                    &WriteRowIdentity::Existing(1),
                     1,
                     Some(&image),
                     true,
@@ -1827,7 +1874,7 @@ mod tests {
             let undo = storage
                 .write_pending_image_inner(
                     storage.select_table_definition(table, 7).0,
-                    1,
+                    WriteRowIdentity::Existing(1),
                     1,
                     Some(input.clone()),
                     true,
@@ -1877,7 +1924,7 @@ mod tests {
             let undo = storage
                 .write_pending_image_inner(
                     storage.select_table_definition(table, 8).0,
-                    1,
+                    WriteRowIdentity::Existing(1),
                     1,
                     Some(input.clone()),
                     true,
@@ -1928,7 +1975,7 @@ mod tests {
             let error = storage
                 .write_pending_image_inner(
                     storage.select_table_definition(table, 7).0,
-                    1,
+                    WriteRowIdentity::Existing(1),
                     1,
                     Some(input),
                     true,

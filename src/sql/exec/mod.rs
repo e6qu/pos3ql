@@ -23,7 +23,7 @@ use crate::storage::{
     MAX_ROUTINE_OUTPUT_COLUMNS, PartitionBound as StoredPartitionBound, PartitionBoundValue,
     PartitionDef, PartitionStrategy as StoredPartitionStrategy, ROUTINE_SQL_MAX,
     RoutineArgumentDef, RoutineIdentity, RoutineParameterDef, RoutineParameterMode, RoutineSpec,
-    SeqSpec, SeqType, SqlName, Storage, TableDef, TableDefBuilder,
+    SeqSpec, SeqType, SqlName, Storage, TableDef, TableDefBuilder, WriteRowIdentity,
 };
 use crate::util::StackStr;
 use crate::wal::{Wal, WalOp};
@@ -85202,10 +85202,10 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
             check_not_null(storage, txn.txid, physical, values, description)?;
             let mut schema = [ColType::Bool; MAX_COLUMNS];
             physical.schema(&mut schema);
-            let row = if physical.kind == crate::storage::TableKind::Foreign {
-                ConstraintRow::Validation { excluded: None }
+            let new_row = if physical.kind == crate::storage::TableKind::Foreign {
+                None
             } else {
-                ConstraintRow::insert(storage.next_rowid()?)
+                Some(storage.reserve_row_for_insert()?)
             };
             constraints::enforce_row_checks(
                 storage,
@@ -85236,7 +85236,10 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
                 physical,
                 &schema[..physical.n_columns],
                 &values[..physical.n_columns],
-                row,
+                new_row.as_ref().map_or(
+                    ConstraintRow::Validation { excluded: None },
+                    ConstraintRow::insert,
+                ),
                 txn.txid,
                 Some(&mut *txn),
                 checks,
@@ -85301,7 +85304,7 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
                     storage,
                     txn,
                     row_target,
-                    row.stored(),
+                    new_row.map(WriteRowIdentity::New),
                     &values[..physical.n_columns],
                     arena,
                 )?;
@@ -85503,14 +85506,14 @@ fn apply_replication_insert_values<'arena, Definition0: crate::storage::Definiti
             )?;
             let mut schema = [ColType::Bool; MAX_COLUMNS];
             definition.schema(&mut schema);
-            let rowid = storage.next_rowid()?;
+            let new_row = storage.reserve_row_for_insert()?;
             constraints::enforce_row_keys(
                 storage,
                 target_table,
                 definition,
                 &schema[..definition.n_columns],
                 &values[..definition.n_columns],
-                ConstraintRow::insert(rowid),
+                ConstraintRow::insert(&new_row),
                 txn.txid,
                 Some(txn),
                 checks,
@@ -85521,7 +85524,7 @@ fn apply_replication_insert_values<'arena, Definition0: crate::storage::Definiti
                 storage,
                 txn,
                 row_target,
-                Some(rowid),
+                Some(WriteRowIdentity::New(new_row)),
                 &values[..definition.n_columns],
                 arena,
             )?;
@@ -86178,7 +86181,7 @@ pub(crate) fn apply_replication_update(
         storage,
         txn,
         row_target,
-        Some(row.rowid()),
+        Some(WriteRowIdentity::Existing(row.rowid())),
         &new_values[..definition.n_columns],
         arena,
     )?;
@@ -92050,11 +92053,11 @@ fn merge_target<'a>(
                                 ) {
                                     return sql_fail(error);
                                 }
-                                let stored_rowid = if updated_table == target_tables[j] {
-                                    target_ids[j]
+                                let stored_row = if updated_table == target_tables[j] {
+                                    WriteRowIdentity::Existing(target_ids[j])
                                 } else {
-                                    match storage.next_rowid() {
-                                        Ok(rowid) => rowid,
+                                    match storage.reserve_row_for_insert() {
+                                        Ok(row) => WriteRowIdentity::New(row),
                                         Err(error) => return sql_fail(error),
                                     }
                                 };
@@ -92098,7 +92101,7 @@ fn merge_target<'a>(
                                     ConstraintRow::Stored {
                                         excluded: (updated_table == target_tables[j])
                                             .then_some(target_ids[j]),
-                                        rowid: stored_rowid,
+                                        rowid: stored_row.get(),
                                     },
                                     txn.txid,
                                     Some(txn),
@@ -92151,31 +92154,15 @@ fn merge_target<'a>(
                                     Ok(x) => x,
                                     Err(e) => return sql_fail(e),
                                 };
-                                if updated_table == target_tables[j] {
-                                    match txn.write_row(
-                                        storage,
-                                        new_target,
-                                        target_ids[j],
-                                        txn.command_id(),
-                                        Some(image),
-                                        crate::storage::RowWriteStatistics::Tracked,
-                                    ) {
-                                        Ok(_) => {}
-                                        Err(e) => return sql_fail(e),
-                                    }
-                                } else {
-                                    let inserted_rowid = stored_rowid;
-                                    match txn.write_row(
-                                        storage,
-                                        new_target,
-                                        inserted_rowid,
-                                        txn.command_id(),
-                                        Some(image),
-                                        crate::storage::RowWriteStatistics::Tracked,
-                                    ) {
-                                        Ok(_) => {}
-                                        Err(error) => return sql_fail(error),
-                                    };
+                                if let Err(error) = txn.write_row_at(
+                                    storage,
+                                    new_target,
+                                    stored_row,
+                                    txn.command_id(),
+                                    Some(image),
+                                    crate::storage::RowWriteStatistics::Tracked,
+                                ) {
+                                    return sql_fail(error);
                                 }
                                 let mut source_new = [Datum::Null; MAX_COLUMNS];
                                 source_new[..row_definition.n_columns]
@@ -93719,14 +93706,14 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
             )?;
             let mut schema = [ColType::Bool; MAX_COLUMNS];
             def.schema(&mut schema);
-            let row = ConstraintRow::insert(storage.next_rowid()?);
+            let new_row = storage.reserve_row_for_insert()?;
             constraints::enforce_row_keys(
                 storage,
                 target_table,
                 def,
                 &schema[..def.n_columns],
                 &row_arr[..def.n_columns],
-                row,
+                ConstraintRow::insert(&new_row),
                 txn.txid,
                 Some(txn),
                 checks,
@@ -93736,7 +93723,7 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 storage,
                 txn,
                 row_target,
-                row.stored(),
+                Some(WriteRowIdentity::New(new_row)),
                 &row_arr[..def.n_columns],
                 arena,
             )?;
@@ -94112,11 +94099,11 @@ where
                     Err(error) => return Ok(Err(error)),
                 }
             }
-            let row = if definition.kind == crate::storage::TableKind::Foreign {
-                ConstraintRow::Validation { excluded: None }
+            let new_row = if definition.kind == crate::storage::TableKind::Foreign {
+                None
             } else {
-                match storage.next_rowid() {
-                    Ok(rowid) => ConstraintRow::insert(rowid),
+                match storage.reserve_row_for_insert() {
+                    Ok(row) => Some(row),
                     Err(error) => return Ok(Err(error)),
                 }
             };
@@ -94126,7 +94113,10 @@ where
                 definition,
                 &schema[..definition.n_columns],
                 &values[..definition.n_columns],
-                row,
+                new_row.as_ref().map_or(
+                    ConstraintRow::Validation { excluded: None },
+                    ConstraintRow::insert,
+                ),
                 txn.txid,
                 Some(txn),
                 checks,
@@ -94180,7 +94170,7 @@ where
                 storage,
                 txn,
                 row_target,
-                row.stored(),
+                new_row.map(WriteRowIdentity::New),
                 &values[..definition.n_columns],
                 arena,
             ) {
@@ -100043,7 +100033,7 @@ pub(crate) fn update<'a>(
                 return sql_fail(error);
             }
             let mut target_table = row_table;
-            let mut stored_rowid = rowid;
+            let mut stored_row = WriteRowIdentity::Existing(rowid);
             let new_bytes = {
                 let mut values = [Datum::Null; MAX_COLUMNS];
                 row_layout.project(&physical_old, &mut values);
@@ -100364,8 +100354,8 @@ pub(crate) fn update<'a>(
                         Err(error) => return sql_fail(error),
                     };
                     if target_table != row_table {
-                        stored_rowid = match storage.next_rowid() {
-                            Ok(rowid) => rowid,
+                        stored_row = match storage.reserve_row_for_insert() {
+                            Ok(row) => WriteRowIdentity::New(row),
                             Err(error) => return sql_fail(error),
                         };
                     }
@@ -100505,7 +100495,7 @@ pub(crate) fn update<'a>(
                     } else {
                         ConstraintRow::Stored {
                             excluded: (target_table == row_table).then_some(rowid),
-                            rowid: stored_rowid,
+                            rowid: stored_row.get(),
                         }
                     },
                     txn.txid,
@@ -100679,31 +100669,20 @@ pub(crate) fn update<'a>(
                 Ok(x) => x,
                 Err(e) => return sql_fail(e),
             };
-            if target_table == row_table {
-                match txn.write_row(
-                    storage,
-                    row_target,
-                    rowid,
-                    txn.command_id(),
-                    Some(new_image),
-                    crate::storage::RowWriteStatistics::Tracked,
-                ) {
-                    Ok(_) => {}
-                    Err(e) => return sql_fail(e),
-                }
+            let write_target = if target_table == row_table {
+                row_target
             } else {
-                let inserted_rowid = stored_rowid;
-                match txn.write_row(
-                    storage,
-                    new_target,
-                    inserted_rowid,
-                    txn.command_id(),
-                    Some(new_image),
-                    crate::storage::RowWriteStatistics::Tracked,
-                ) {
-                    Ok(_) => {}
-                    Err(error) => return sql_fail(error),
-                };
+                new_target
+            };
+            if let Err(error) = txn.write_row_at(
+                storage,
+                write_target,
+                stored_row,
+                txn.command_id(),
+                Some(new_image),
+                crate::storage::RowWriteStatistics::Tracked,
+            ) {
+                return sql_fail(error);
             }
             // With the new parent row in place, apply each referencing key's
             // ON UPDATE action when a referenced column changed (NO ACTION /
@@ -115608,25 +115587,26 @@ fn encode_row_as<'a>(
     Ok(out)
 }
 
-/// Inserts `values` as a new row of `target`.
+/// Stores `values` under a reserved or existing identity. A bulk write that
+/// does not check row keys can reserve its identity here.
 fn store_row(
     storage: &Storage,
     txn: &mut TxnState,
     target: crate::storage::TableDefinitionTarget,
-    rowid: Option<u64>,
+    row: Option<WriteRowIdentity>,
     values: &[Datum],
     arena: &Arena,
 ) -> Result<(), SqlError> {
-    let rowid = match rowid {
-        Some(rowid) => rowid,
-        None => storage.next_rowid()?,
+    let row = match row {
+        Some(row) => row,
+        None => WriteRowIdentity::New(storage.reserve_row_for_insert()?),
     };
     crate::sql::toast::check_row_size(storage, target.table(), txn.txid, values, arena)?;
     let image = storage.heap.append_row_image(values)?;
-    txn.write_row(
+    txn.write_row_at(
         storage,
         target,
-        rowid,
+        row,
         txn.command_id(),
         Some(image),
         crate::storage::RowWriteStatistics::Tracked,

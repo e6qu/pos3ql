@@ -1989,6 +1989,9 @@ lists the shared pools today.
 - [x] A write that exhausts `memtable_bytes` waits for the checkpoint to
   publish and release saved row bytes before retrying. The cleanup can evict
   saved rows even when the heap was less than half full before a wide write.
+  Inserts, COPY, partition moves, large-object writes and logical replication
+  apply preserve newly reserved row identities through storage, so they skip
+  object reads for those identities.
 
 **Remaining:**
 

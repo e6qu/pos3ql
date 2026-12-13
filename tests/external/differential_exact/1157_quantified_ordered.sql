@@ -34,6 +34,17 @@ SELECT a, (a, 0) < ANY (
     FROM ordered_input ORDER BY k, v)
 FROM (VALUES (0), (1), (0)) o(a);
 SELECT currval('ordered_key_slots');
+
+CREATE SEQUENCE ordered_key_input;
+CREATE SEQUENCE ordered_key_output;
+SELECT (0, 0) < ANY (
+    SELECT nextval('ordered_key_input') AS k, nextval('ordered_key_output') AS v
+    FROM ordered_input ORDER BY k);
+SELECT currval('ordered_key_input'), currval('ordered_key_output');
+
+SELECT setval('ordered_key_slots', 1, false);
+SELECT nextval('ordered_key_slots') AS k, nextval('ordered_key_slots') AS v
+FROM ordered_input ORDER BY k;
 RESET enable_material;
 
 SELECT cap, 1 < ANY (SELECT n FROM ordered_input ORDER BY n LIMIT cap)

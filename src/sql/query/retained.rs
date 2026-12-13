@@ -1607,7 +1607,7 @@ fn retained_join_scope<'a>(
     if !scope_expressions_retained(statement, &columns, &catalog, aggregates.is_some())?
         || aggregates.is_none()
             && sort::sorts(statement)
-            && !sort::sort_admitted(statement, &columns, &catalog)?
+            && !sort::sort_admitted(statement, &columns, &catalog, false)?
     {
         return Ok(None);
     }
@@ -3163,7 +3163,8 @@ impl<'a> RetainedSelect<'a> {
                     return Ok(None);
                 }
             }
-            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog)? {
+            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog, false)?
+            {
                 return Ok(None);
             }
         }
@@ -3818,7 +3819,12 @@ impl<'a> RetainedSelect<'a> {
         };
         if self_sorts
             && aggregates.is_none()
-            && !sort::sort_admitted(statement, &columns, &catalog)?
+            && !sort::sort_admitted(
+                statement,
+                &columns,
+                &catalog,
+                statement_use == StatementUse::Pulled,
+            )?
         {
             return Ok(None);
         }

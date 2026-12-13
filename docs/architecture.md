@@ -750,7 +750,9 @@ returns `FALSE` for `ANY` and `TRUE` for `ALL` without evaluating the operand.
 An eligible ordered table scan sorts its input once and pulls the output that
 PostgreSQL places above the sort as each comparison reads it. This includes
 `DISTINCT ON` with its distinct keys read from storage. A projected sort key
-uses the value already computed for its output column. With
+uses the value already computed for its output column. An output that
+repeats a sort key can reuse its value, and output slots named separately
+as keys keep their own values. With
 `enable_material` off, each comparison rewinds the sort and reruns the
 projection above it, including when the sort uses external runs.
 

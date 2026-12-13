@@ -23,7 +23,7 @@
 //! that owns the reader and are released with it; the sort's leases are
 //! released when it drops, on success, error or cancellation alike.
 
-use super::super::{ResolvedSortKey, SortKeySource};
+use super::super::{ResolvedSortKey, SortKeySource, SortProjection, sort_projection};
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::Collation;
@@ -330,13 +330,14 @@ fn runs_before_sort(
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
     safe_casts: &mut bool,
+    sequences: bool,
 ) -> Result<bool, SqlError> {
     let storage = columns.storage;
     validate_statement_casts(expression, columns, safe_casts)?;
     Ok(
         retained_expression(expression, catalog, Some((storage, columns.txid)))
             && retained_scalar_calls(expression, columns)?
-            && !crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
+            && !crate::sql::eval::sort_input_handoff(expression, catalog, sequences)
             && (key
                 || !super::predicate_safety::expression_properties(
                     expression,
@@ -358,7 +359,7 @@ pub(super) fn key_admitted(
     catalog: &dyn crate::sql::eval::CatalogAccess,
 ) -> Result<bool, SqlError> {
     let mut safe_casts = true;
-    Ok(runs_before_sort(expression, true, columns, catalog, &mut safe_casts)? && safe_casts)
+    Ok(runs_before_sort(expression, true, columns, catalog, &mut safe_casts, false)? && safe_casts)
 }
 
 /// Whether output item `expression`, which is no sort key, runs after the
@@ -402,13 +403,21 @@ pub(super) fn sort_admitted(
     statement: &Select<'_>,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
+    sequences: bool,
 ) -> Result<bool, SqlError> {
     if !sorts(statement) || statement.with_ties || !statement.locking.is_empty() {
         return Ok(false);
     }
     let mut safe_casts = true;
     let mut before_sort = |expression: &Expr<'_>, key: bool| -> Result<bool, SqlError> {
-        runs_before_sort(expression, key, columns, catalog, &mut safe_casts)
+        runs_before_sort(
+            expression,
+            key,
+            columns,
+            catalog,
+            &mut safe_casts,
+            sequences,
+        )
     };
     let keys = statement
         .order_by
@@ -562,31 +571,23 @@ impl<'a> SortState<'a> {
             if end > MAX_PROJ {
                 return Err(sql_err!(sqlstate::TOO_MANY_COLUMNS, "too many columns"));
             }
-            let keyed = keys.iter().any(|key| {
-                matches!(key.source, SortKeySource::Projection(column)
-                    if (output_width..end).contains(&column))
-            });
-            if let SelectItem::Expr { expression, .. } = original
-                && !keyed
-            {
-                if let Some(key) = targets[..keys.len()]
-                    .iter()
-                    .position(|target| *target == *expression)
-                {
-                    // A matching output expression reuses the saved key.
-                    // Explicit sort targets keep their own values.
-                    *place = ItemPlace::Key {
-                        start: saved_values,
-                        key,
-                    };
-                    saved_values += width;
-                    output_width = end;
-                    continue;
-                }
-                if postponed_item(statement, expression, columns)? {
-                    keeps_inputs = true;
-                    output_width = end;
-                    continue;
+            if let SelectItem::Expr { expression, .. } = original {
+                match sort_projection(expression, output_width, &resolved[..keys.len()]) {
+                    SortProjection::Reuse(key) => {
+                        *place = ItemPlace::Key {
+                            start: saved_values,
+                            key,
+                        };
+                        saved_values += width;
+                        output_width = end;
+                        continue;
+                    }
+                    SortProjection::Other if postponed_item(statement, expression, columns)? => {
+                        keeps_inputs = true;
+                        output_width = end;
+                        continue;
+                    }
+                    SortProjection::Key | SortProjection::Other => {}
                 }
             }
             *place = ItemPlace::Saved {

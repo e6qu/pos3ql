@@ -12621,6 +12621,32 @@ pub(super) struct ResolvedSortKey<'a> {
     source: SortKeySource,
 }
 
+enum SortProjection {
+    Key,
+    Reuse(usize),
+    Other,
+}
+
+/// A separate output can reuse an identical sort expression. If this
+/// output itself was named as a key, its own value must be evaluated.
+fn sort_projection(
+    expression: &Expr<'_>,
+    column: usize,
+    keys: &[Option<ResolvedSortKey<'_>>],
+) -> SortProjection {
+    let mut matched = None;
+    for (index, key) in keys.iter().enumerate() {
+        let Some(key) = key else { continue };
+        if matches!(key.source, SortKeySource::Projection(projected) if projected == column) {
+            return SortProjection::Key;
+        }
+        if matched.is_none() && key.expression == expression {
+            matched = Some(index);
+        }
+    }
+    matched.map_or(SortProjection::Other, SortProjection::Reuse)
+}
+
 /// Whether a one-column select list computes its value (an expression, not
 /// a column read from a stored row), which sizes a datum sort's copy.
 pub(super) fn sole_item_computed(items: &[SelectItem<'_>]) -> bool {

@@ -6125,7 +6125,7 @@ fn list_read(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<ListRe
     })
 }
 
-fn table_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<usize> {
+pub(super) fn table_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<usize> {
     if !simple_list_leaf(select, storage, txid) {
         return None;
     }

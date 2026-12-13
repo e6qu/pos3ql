@@ -27,6 +27,9 @@ FROM (VALUES (0), (2), (0)) o(a);
 SELECT 0 < ANY (SELECT append_note(1)
                 UNION ALL (SELECT n FROM append_input OFFSET append_fail(4)));
 
+SELECT a, a < ANY (SELECT 1 UNION ALL (SELECT 2 OFFSET append_note(0)))
+FROM (VALUES (0), (1), (0)) o(a);
+
 SET enable_material = off;
 SELECT a, a < ANY (SELECT append_note(1) UNION ALL SELECT append_note(2)
                   UNION ALL SELECT append_fail(3))

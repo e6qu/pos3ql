@@ -1989,12 +1989,17 @@ fn pulled_query_bytes<'a>(
             storage.spill_generation_capacity(table),
         )
     };
-    let mark = arena.mark();
-    let source =
-        RetainedSelect::stream_source(storage, txid, select, DEFERRED_PRODUCER_HEADROOM, arena);
-    // SAFETY: the probe resolves names in scratch memory only.
-    unsafe { arena.rewind_to(mark) };
-    let bytes = match source? {
+    let source = if let Some(table) = subquery::table_list_scan(select, storage, txid) {
+        Some(StreamSource::Table(table))
+    } else {
+        let mark = arena.mark();
+        let source =
+            RetainedSelect::stream_source(storage, txid, select, DEFERRED_PRODUCER_HEADROOM, arena);
+        // SAFETY: the probe resolves names in scratch memory only.
+        unsafe { arena.rewind_to(mark) };
+        source?
+    };
+    let bytes = match source {
         Some(StreamSource::Table(table)) => positions(table),
         Some(StreamSource::Generated) | None => Some(0),
         Some(

@@ -330,13 +330,14 @@ fn runs_before_sort(
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
     safe_casts: &mut bool,
+    sequences: bool,
 ) -> Result<bool, SqlError> {
     let storage = columns.storage;
     validate_statement_casts(expression, columns, safe_casts)?;
     Ok(
         retained_expression(expression, catalog, Some((storage, columns.txid)))
             && retained_scalar_calls(expression, columns)?
-            && !crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
+            && !crate::sql::eval::sort_input_handoff(expression, catalog, sequences)
             && (key
                 || !super::predicate_safety::expression_properties(
                     expression,
@@ -358,7 +359,7 @@ pub(super) fn key_admitted(
     catalog: &dyn crate::sql::eval::CatalogAccess,
 ) -> Result<bool, SqlError> {
     let mut safe_casts = true;
-    Ok(runs_before_sort(expression, true, columns, catalog, &mut safe_casts)? && safe_casts)
+    Ok(runs_before_sort(expression, true, columns, catalog, &mut safe_casts, false)? && safe_casts)
 }
 
 /// Whether output item `expression`, which is no sort key, runs after the
@@ -402,13 +403,21 @@ pub(super) fn sort_admitted(
     statement: &Select<'_>,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
+    sequences: bool,
 ) -> Result<bool, SqlError> {
     if !sorts(statement) || statement.with_ties || !statement.locking.is_empty() {
         return Ok(false);
     }
     let mut safe_casts = true;
     let mut before_sort = |expression: &Expr<'_>, key: bool| -> Result<bool, SqlError> {
-        runs_before_sort(expression, key, columns, catalog, &mut safe_casts)
+        runs_before_sort(
+            expression,
+            key,
+            columns,
+            catalog,
+            &mut safe_casts,
+            sequences,
+        )
     };
     let keys = statement
         .order_by

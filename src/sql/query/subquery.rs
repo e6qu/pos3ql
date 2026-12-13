@@ -6004,22 +6004,16 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             return Ok(None);
         };
         let (storage, txid) = (self.storage, self.txid);
-        let rescan = match scanned.cache.get().scanned_rows {
-            ScannedRows::Rescan => true,
-            ScannedRows::Retained(_) => false,
-            ScannedRows::Unread if direct_function_scan(select, storage, txid) => true,
-            ScannedRows::Unread => {
-                let material = crate::sql::guc::planner_methods().material;
-                if super::setops::unordered_values_body(select).is_none()
-                    && !table_list_scan(select, storage, txid, material)
-                    && !append_list_scan(select, storage, txid, material)
-                {
-                    return Ok(None);
-                }
-                !material
-            }
+        let mode = match scanned.cache.get().scanned_rows {
+            ScannedRows::Rescan => ListRead::Rescan,
+            ScannedRows::Retained(_) => ListRead::Inline,
+            ScannedRows::External(_) => ListRead::External,
+            ScannedRows::Unread => match list_read(select, storage, txid) {
+                Some(mode) => mode,
+                None => return Ok(None),
+            },
         };
-        if rescan {
+        if matches!(mode, ListRead::Rescan) {
             let mut cached = scanned.cache.get();
             cached.scanned_rows = ScannedRows::Rescan;
             scanned.cache.set(cached);
@@ -6087,15 +6081,43 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             sequences,
             outer: None,
         };
-        let ran = scan_materialized_list(scanned, arena, read, description, visit)?;
+        let mut compare = |bytes: &[u8]| compare_list_row(bytes, arena, description, visit);
+        let ran = match mode {
+            ListRead::Inline => scan_materialized_list(scanned, arena, read, &mut compare)?,
+            ListRead::External => scan_external_list(scanned, arena, read, &mut compare)?,
+            ListRead::Rescan => unreachable!("rescans use the row callback directly"),
+        };
         Ok(ran.then_some(description))
     }
 }
 
-/// A materialized scan of a table holds its read position in the statement
-/// arena. Cold materialized scans use the external run reader that owns their
-/// waits and files across portal pages. A rescan reads the table directly.
-fn table_list_scan(select: &Select<'_>, storage: &Storage, txid: u32, material: bool) -> bool {
+enum ListRead {
+    Rescan,
+    Inline,
+    External,
+}
+
+fn list_read(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<ListRead> {
+    if direct_function_scan(select, storage, txid) {
+        return Some(ListRead::Rescan);
+    }
+    let reads_table = if super::setops::unordered_values_body(select).is_some() {
+        false
+    } else if table_list_scan(select, storage, txid) {
+        true
+    } else {
+        append_list_scan(select, storage, txid)?
+    };
+    Some(if !crate::sql::guc::planner_methods().material {
+        ListRead::Rescan
+    } else if reads_table && storage.spill_attached() {
+        ListRead::External
+    } else {
+        ListRead::Inline
+    })
+}
+
+fn table_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
     simple_list_leaf(select, storage, txid)
         && select.from.is_some_and(|from| {
             let base = &from.base;
@@ -6108,7 +6130,6 @@ fn table_list_scan(select: &Select<'_>, storage: &Storage, txid: u32, material: 
                     storage.resolve_relation(base.schema, base.table, txid),
                     Some(crate::storage::ResolvedRelation::Table(slot))
                         if storage.table_def(slot, txid).kind == crate::storage::TableKind::Local
-                            && (!material || storage.spill_generation_count(slot) == 0)
                 )
         })
 }
@@ -6128,20 +6149,27 @@ fn simple_list_leaf(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
 
 /// The branches of an unordered UNION ALL run in order. Admit leaves whose
 /// projections can be evaluated when that branch's next row is requested.
-fn append_list_scan(select: &Select<'_>, storage: &Storage, txid: u32, material: bool) -> bool {
-    if select.set_body.is_none() {
-        return false;
-    }
+fn append_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<bool> {
+    select.set_body?;
     let mut leaves = [None; super::DEFERRED_PRODUCER_QUERIES];
     let mut count = 0;
-    super::pulled_queries(&SetTree::Select(select), &mut leaves, &mut count)
-        && leaves[..count].iter().flatten().all(|leaf| {
-            if leaf.from.is_none() {
-                simple_list_leaf(leaf, storage, txid)
-            } else {
-                table_list_scan(leaf, storage, txid, material)
+    if !super::pulled_queries(&SetTree::Select(select), &mut leaves, &mut count) {
+        return None;
+    }
+    let mut reads_table = false;
+    for leaf in leaves[..count].iter().flatten() {
+        if leaf.from.is_none() {
+            if !simple_list_leaf(leaf, storage, txid) {
+                return None;
             }
-        })
+        } else {
+            if !table_list_scan(leaf, storage, txid) {
+                return None;
+            }
+            reads_table = true;
+        }
+    }
+    Some(reads_table)
 }
 
 /// A Function Scan with no operator above it that changes its rescan.
@@ -6167,27 +6195,16 @@ fn scan_materialized_list<'a>(
     scanned: crate::sql::eval::ScannedList<'_>,
     arena: &'a Arena,
     read: super::DeferredCteRead<'_, 'a>,
-    description: SubqueryList<'a>,
-    visit: &mut crate::sql::eval::ListVisitor<'_, 'a>,
+    visit: &mut impl FnMut(&[u8]) -> Result<bool, SqlError>,
 ) -> Result<bool, SqlError> {
     let owner = scanned.owner;
-    let read = super::DeferredCteRead {
-        storage: read.storage,
-        txid: read.txid,
-        params: read.params,
-        sequences: read.sequences,
-        outer: None,
-    };
     let store = match scanned.cache.get().scanned_rows {
         ScannedRows::Retained(address) => super::DeferredCteStoreRef(address as *mut _),
-        ScannedRows::Rescan => unreachable!("a rescanned list does not open a retained store"),
+        ScannedRows::Rescan | ScannedRows::External(_) => {
+            unreachable!("an inline store must use its recorded read mode")
+        }
         ScannedRows::Unread => {
-            // SAFETY: the slot's original syntax outlives its cache. A
-            // rewritten copy that reads this slot is only row-local.
-            let original = unsafe { &*scanned.origin.cast::<Expr<'_>>() };
-            let Expr::QuantifiedSubquery { select, .. } = original else {
-                unreachable!("only a quantified comparison opens this store");
-            };
+            let select = original_list_select(scanned);
             let run = if let Some(rows) = super::setops::ValuesRows::open(
                 select,
                 read.storage,
@@ -6198,10 +6215,13 @@ fn scan_materialized_list<'a>(
             )? {
                 super::DeferredRun::Values(super::DeferredValues::new(rows))
             } else {
-                let wrapper = owner
-                    .alloc_persistent_slice_with(1, |_| SetTree::Select(select))
-                    .map_err(|_| arena_full())?;
-                let Some(producer) = super::open_query_producer(&wrapper[0], arena, owner, read)?
+                let Some(producer) = open_list_producer(
+                    select,
+                    arena,
+                    owner,
+                    read,
+                    super::ProducerMemory::Statement,
+                )?
                 else {
                     return Ok(false);
                 };
@@ -6218,44 +6238,125 @@ fn scan_materialized_list<'a>(
     while let Some(bytes) =
         super::pulled_stored_row(store, index, arena, owner, read, "quantified subquery")?
     {
-        let mark = arena.mark();
-        let compared = (|| {
-            let bytes = arena.alloc_slice_copy(bytes).map_err(|_| arena_full())?;
-            let value = if description.column_types.len() > 1 {
-                let Datum::Record(fields) = description.witness else {
-                    unreachable!("a multi-column subquery has a record witness");
-                };
-                let values = arena
-                    .alloc_slice_with(fields.len(), |index| RecordField {
-                        name: "",
-                        value: Datum::Null,
-                        ..fields[index]
-                    })
-                    .map_err(|_| arena_full())?;
-                for (column, field) in values.iter_mut().enumerate() {
-                    field.value =
-                        crate::sql::exec::decode_projected_col_record(bytes, column, arena)?;
-                }
-                Datum::Record(values)
-            } else {
-                crate::sql::exec::decode_projected_col_record(bytes, 0, arena)?
-            };
-            let values = arena.alloc_slice_copy(&[value]).map_err(|_| arena_full())?;
-            visit(SubqueryList {
-                values,
-                saw_null: value.is_null(),
-                ..description
-            })
-        })();
-        // SAFETY: the visitor compared the row before returning. Only the
-        // owner's encoded rows survive a comparison.
-        unsafe { arena.rewind_to(mark) };
-        if !compared? {
+        if !visit(bytes)? {
             break;
         }
         index += 1;
     }
     Ok(true)
+}
+
+fn original_list_select<'a>(scanned: crate::sql::eval::ScannedList<'a>) -> &'a Select<'a> {
+    // SAFETY: the slot's original syntax outlives its cache. A rewritten
+    // copy that reads this slot is only row-local.
+    let original = unsafe { &*scanned.origin.cast::<Expr<'_>>() };
+    let Expr::QuantifiedSubquery { select, .. } = original else {
+        unreachable!("only a quantified comparison opens this store");
+    };
+    select
+}
+
+fn open_list_producer<'a>(
+    select: &'a Select<'a>,
+    arena: &'a Arena,
+    owner: &'a Arena,
+    read: super::DeferredCteRead<'_, 'a>,
+    memory: super::ProducerMemory,
+) -> Result<Option<*mut super::DeferredProducer<'a>>, SqlError> {
+    let wrapper = owner
+        .alloc_persistent_slice_with(1, |_| SetTree::Select(select))
+        .map_err(|_| arena_full())?;
+    super::open_query_producer(&wrapper[0], arena, owner, read, memory)
+}
+
+fn scan_external_list<'a>(
+    scanned: crate::sql::eval::ScannedList<'a>,
+    arena: &'a Arena,
+    read: super::DeferredCteRead<'_, 'a>,
+    visit: &mut impl FnMut(&[u8]) -> Result<bool, SqlError>,
+) -> Result<bool, SqlError> {
+    use super::quantified_store::ColdQuantified;
+    use core::cell::RefCell;
+
+    let store = match scanned.cache.get().scanned_rows {
+        ScannedRows::External(address) => {
+            // SAFETY: the cache and its finalized store share one arena.
+            unsafe { &*(address as *const RefCell<ColdQuantified<'a>>) }
+        }
+        ScannedRows::Unread => {
+            let Some(producer) = open_list_producer(
+                original_list_select(scanned),
+                arena,
+                scanned.owner,
+                read,
+                super::ProducerMemory::PlanBuild,
+            )?
+            else {
+                return Ok(false);
+            };
+            let store = scanned
+                .owner
+                .alloc_finalized(RefCell::new(ColdQuantified::new(read.storage, producer)?))
+                .map_err(|_| arena_full())?;
+            let mut cached = scanned.cache.get();
+            cached.scanned_rows = ScannedRows::External(core::ptr::from_ref(store) as usize);
+            scanned.cache.set(cached);
+            store
+        }
+        ScannedRows::Rescan | ScannedRows::Retained(_) => {
+            unreachable!("an external store must use its recorded read mode")
+        }
+    };
+    store
+        .try_borrow_mut()
+        .map_err(|_| {
+            sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "quantified subquery was read while producing a row"
+            )
+        })?
+        .scan(arena, read, visit)?;
+    Ok(true)
+}
+
+fn compare_list_row<'a>(
+    bytes: &[u8],
+    arena: &'a Arena,
+    description: SubqueryList<'a>,
+    visit: &mut crate::sql::eval::ListVisitor<'_, 'a>,
+) -> Result<bool, SqlError> {
+    let mark = arena.mark();
+    let compared = (|| {
+        let bytes = arena.alloc_slice_copy(bytes).map_err(|_| arena_full())?;
+        let value = if description.column_types.len() > 1 {
+            let Datum::Record(fields) = description.witness else {
+                unreachable!("a multi-column subquery has a record witness");
+            };
+            let values = arena
+                .alloc_slice_with(fields.len(), |index| RecordField {
+                    name: "",
+                    value: Datum::Null,
+                    ..fields[index]
+                })
+                .map_err(|_| arena_full())?;
+            for (column, field) in values.iter_mut().enumerate() {
+                field.value = crate::sql::exec::decode_projected_col_record(bytes, column, arena)?;
+            }
+            Datum::Record(values)
+        } else {
+            crate::sql::exec::decode_projected_col_record(bytes, 0, arena)?
+        };
+        let values = arena.alloc_slice_copy(&[value]).map_err(|_| arena_full())?;
+        visit(SubqueryList {
+            values,
+            saw_null: value.is_null(),
+            ..description
+        })
+    })();
+    // SAFETY: the visitor compared the row before returning. Only the
+    // store's encoded rows survive a comparison.
+    unsafe { arena.rewind_to(mark) };
+    compared
 }
 
 /// PL/pgSQL's own error for a second row of an expression written as a

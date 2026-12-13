@@ -1,0 +1,169 @@
+//! The retained prefix of a scanned subplan reading durable rows. Producers
+//! append in scan order. Comparisons start at the beginning of the prefix
+//! and pull another input row only after reaching its end.
+
+use crate::mem::{arena::Arena, lease_pool::MutableSlice};
+use crate::sql::eval::{SqlError, sqlstate};
+use crate::sql::external::{ExternalRun, ORDINAL_BYTES};
+use crate::sql_err;
+use crate::storage::Storage;
+
+use super::{DeferredCteRead, DeferredProducer};
+
+// Small, unfinished prefixes need no object writes. A full buffer becomes
+// one immutable run. Existing run readers can probe it between portal pages.
+const PREFIX_BYTES: usize = 64 << 10;
+
+pub(super) fn pool_full(error: crate::mem::lease_pool::LeaseError) -> SqlError {
+    sql_err!(
+        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+        "quantified subquery exceeds plan build memory: {}",
+        error
+    )
+}
+
+pub(super) struct ColdQuantified<'a> {
+    producer: *mut DeferredProducer<'a>,
+    runs: MutableSlice<ExternalRun>,
+    pending: MutableSlice<u8>,
+    complete: bool,
+}
+
+impl<'a> ColdQuantified<'a> {
+    pub(super) fn new(
+        storage: &Storage,
+        producer: *mut DeferredProducer<'a>,
+    ) -> Result<Self, SqlError> {
+        let pool = storage.plan_build();
+        Ok(Self {
+            producer,
+            runs: pool.lease(0).map_err(pool_full)?,
+            pending: pool.lease(0).map_err(pool_full)?,
+            complete: false,
+        })
+    }
+
+    pub(super) fn scan(
+        &mut self,
+        arena: &'a Arena,
+        read: DeferredCteRead<'_, 'a>,
+        visit: &mut impl FnMut(&[u8]) -> Result<bool, SqlError>,
+    ) -> Result<(), SqlError> {
+        let storage = read.storage;
+        if !self.read_prefix(storage, visit)? {
+            return Ok(());
+        }
+        while !self.complete {
+            // SAFETY: the statement arena drops this store before its
+            // producer. The caller holds its exclusive RefCell borrow.
+            let producer = unsafe { &mut *self.producer };
+            match producer.next_row_with(arena, read, |row| {
+                self.append(storage, row)?;
+                visit(row)
+            })? {
+                Some(true) => {}
+                Some(false) => break,
+                None => {
+                    self.flush(storage)?;
+                    self.pending.clear();
+                    self.complete = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_prefix(
+        &self,
+        storage: &Storage,
+        visit: &mut impl FnMut(&[u8]) -> Result<bool, SqlError>,
+    ) -> Result<bool, SqlError> {
+        if !self.runs.is_empty() {
+            let access = storage.external_run_access()?;
+            let _rereads = access.rereads();
+            let mut reader = access.reader()?;
+            for &run in self.runs.iter() {
+                access.with_blocks(|blocks| reader.start(blocks, run))?;
+                while let Some(row) = reader.row() {
+                    super::check_timeout()?;
+                    if !visit(row)? {
+                        return Ok(false);
+                    }
+                    access.with_blocks(|blocks| reader.advance(blocks))?;
+                }
+            }
+        }
+        for row in pending_rows(&self.pending) {
+            super::check_timeout()?;
+            if !visit(row)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn append(&mut self, storage: &Storage, row: &[u8]) -> Result<(), SqlError> {
+        let size = row.len() + ORDINAL_BYTES;
+        if self.pending.len() + size > PREFIX_BYTES {
+            self.flush(storage)?;
+        }
+        if size > PREFIX_BYTES {
+            return write_run(storage, &mut self.runs, core::iter::once(row));
+        }
+        self.pending
+            .reserve_exact(PREFIX_BYTES)
+            .map_err(pool_full)?;
+        self.pending
+            .extend_from_slice(&(row.len() as u64).to_le_bytes())
+            .map_err(pool_full)?;
+        self.pending.extend_from_slice(row).map_err(pool_full)
+    }
+
+    fn flush(&mut self, storage: &Storage) -> Result<(), SqlError> {
+        if !self.pending.is_empty() {
+            write_run(storage, &mut self.runs, pending_rows(&self.pending))?;
+            self.pending.truncate(0);
+        }
+        Ok(())
+    }
+}
+
+fn pending_rows(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    core::iter::from_fn(move || {
+        let (length, rest) = bytes.split_first_chunk::<ORDINAL_BYTES>()?;
+        let (row, next) = rest.split_at(u64::from_le_bytes(*length) as usize);
+        bytes = next;
+        Some(row)
+    })
+}
+
+fn write_run<'r>(
+    storage: &Storage,
+    runs: &mut MutableSlice<ExternalRun>,
+    rows: impl Iterator<Item = &'r [u8]>,
+) -> Result<(), SqlError> {
+    let mut writer = storage.external_sorter()?;
+    writer.reset();
+    // The pending buffer is smaller than the writer's byte and tuple
+    // capacities. A large row is written alone. Both cases seal one run.
+    if runs.len() == runs.capacity_entries() {
+        let capacity = runs
+            .len()
+            .saturating_mul(2)
+            .min(runs.max_entries())
+            .max(runs.len() + 1);
+        runs.reserve_exact(capacity).map_err(pool_full)?;
+    }
+    storage
+        .with_block_store(|blocks| {
+            writer.write_unmerged_runs(
+                blocks,
+                &mut |_, _| Ok(core::cmp::Ordering::Equal),
+                0,
+                rows,
+                &mut |run| runs.push_reserved(run).map_err(pool_full),
+            )
+        })
+        .expect("a durable subquery store has a block store")?;
+    Ok(())
+}

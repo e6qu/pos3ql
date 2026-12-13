@@ -317,6 +317,35 @@ impl Arena {
         }
     }
 
+    /// Keeps a separately budgeted arena block until this root resets. Keep
+    /// values that reference the block after opening it, so they drop first.
+    pub(crate) fn keep_leased_block(
+        &self,
+        what: &'static str,
+        mut backing: super::lease_pool::MutableSlice<u8>,
+    ) -> Result<&Arena, ArenaFull> {
+        let (base, capacity) = backing.arena_backing();
+        let block = ManuallyDrop::new(Arena {
+            what,
+            base,
+            capacity,
+            offset: Cell::new(0),
+            tail_offset: Cell::new(capacity),
+            high_water: Cell::new(0),
+            region_active: Cell::new(false),
+            borrowed: None,
+            retained_front: Cell::new(0),
+            retention_identity: retention_identity(),
+            interned: Cell::new(None),
+            root: false,
+            finalizers: Cell::new(None),
+        });
+        // The aligned lease exclusively owns these bytes. Its finalizer
+        // releases the range to the pool. The borrowed header never frees it.
+        let kept = self.alloc_finalized((block, backing))?;
+        Ok(&kept.0)
+    }
+
     /// Bytes still available to front allocations.
     pub(crate) fn remaining(&self) -> usize {
         self.allocation_limit().saturating_sub(self.offset.get())
@@ -1894,6 +1923,36 @@ mod tests {
         assert!(!arena.alloc_front_block(64).unwrap().keeps_finalized());
         let full = arena.alloc_finalized([0u8; 2048]).unwrap_err();
         assert_eq!(full.what, "finalized");
+    }
+
+    #[test]
+    fn leased_arena_blocks_survive_rewinds_and_drop_after_their_readers() {
+        use super::super::lease_pool::{LeasePool, Purpose};
+
+        struct Reader<'a>(&'a u64);
+        impl Drop for Reader<'_> {
+            fn drop(&mut self) {
+                assert_eq!(*self.0, 81);
+            }
+        }
+
+        let mut budget = Budget::new(2048 + LeasePool::budget_bytes(256, 1));
+        let pool = LeasePool::new(&mut budget, Purpose::PLAN_BUILD, 256, 1).unwrap();
+        let mut arena = Arena::new(&mut budget, "statement", 2048).unwrap();
+        crate::mem::guard::forbid_alloc(|| {
+            let mark = arena.mark();
+            let block = arena
+                .keep_leased_block("input reader", pool.lease(256).unwrap())
+                .unwrap();
+            let value = block.alloc(81u64).unwrap();
+            arena.alloc_finalized(Reader(value)).unwrap();
+            // SAFETY: the reader and its block are finalized tail values.
+            unsafe { arena.rewind_to(mark) };
+            assert_eq!(*value, 81);
+            assert!(pool.lease::<u8>(256).is_err());
+        });
+        arena.reset();
+        assert!(pool.lease::<u8>(256).is_ok());
     }
 
     #[test]

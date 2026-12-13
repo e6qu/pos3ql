@@ -2961,7 +2961,7 @@ fn values_link<'a>(tree: &'a SetTree<'a>) -> Option<(&'a SetTree<'a>, &'a SetTre
     }
 }
 
-fn set_query_bounds<'a>(
+pub(super) fn set_query_bounds<'a>(
     storage: &Storage,
     txid: u32,
     bounds: (Option<&'a Expr<'a>>, Option<&'a Expr<'a>>),

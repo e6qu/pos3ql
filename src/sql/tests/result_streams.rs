@@ -610,6 +610,67 @@ fn list_probes_yield_on_uncached_run_blocks_and_reuse_the_cache() {
             .any(|message| message.0 == b'C' && message.1 == b"SELECT 270\0")
     );
     assert_eq!(engine.result_stream_metrics().opened, opened + 1);
+
+    let owners = engine.storage.test_run_owners();
+    let leases_free = |engine: &Engine| {
+        engine
+            .storage
+            .plan_build()
+            .lease::<u8>(config.plan_build_bytes)
+            .is_ok()
+    };
+    assert!(leases_free(&engine));
+
+    // Each suspended page needs just one more right-hand row. Reading the
+    // whole subquery in advance would fail before producing either page.
+    let mut request = parse_and_bind(
+        "SELECT id, id <= ANY (SELECT CASE WHEN id = 3 THEN 10 / (id - 3) ELSE id END \
+         FROM cold_orders) FROM cold_orders",
+    );
+    let one = message(b'E', b"\0\0\0\0\x01");
+    for wanted in [b"1", b"2"] {
+        request.extend_from_slice(&one);
+        request.extend_from_slice(&message(b'H', b""));
+        let (page, _) = drive_until(
+            &mut engine,
+            &mut conn,
+            &mut client,
+            &request,
+            b's',
+            &objects,
+        );
+        let rows: Vec<_> = messages(&page)
+            .into_iter()
+            .filter(|message| message.0 == b'D')
+            .map(|message| fields(message.1))
+            .collect();
+        assert_eq!(rows, [vec![wanted.as_slice(), b"t".as_slice()]]);
+        assert!(!leases_free(&engine));
+        assert_eq!(engine.storage.test_run_owners(), owners + 1);
+        request.clear();
+    }
+    request.extend_from_slice(&one);
+    request.extend_from_slice(&message(b'S', b""));
+    let (page, _) = drive_until(
+        &mut engine,
+        &mut conn,
+        &mut client,
+        &request,
+        b'Z',
+        &objects,
+    );
+    let response = messages(&page);
+    assert!(response.iter().all(|message| message.0 != b'D'));
+    let error = response.iter().find(|message| message.0 == b'E').unwrap();
+    assert!(
+        error
+            .1
+            .split(|byte| *byte == 0)
+            .any(|field| field == b"C22012")
+    );
+    assert_eq!(engine.result_stream_metrics().opened, opened + 2);
+    assert!(leases_free(&engine));
+    assert_eq!(engine.storage.test_run_owners(), owners);
     drop(conn.close());
     drop((engine, objects));
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);

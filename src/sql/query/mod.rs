@@ -1072,6 +1072,7 @@ mod plan;
 pub(crate) use plan::join_order;
 use plan::{reorder_qual, simplify_qual, where_passes};
 
+mod quantified_store;
 mod subquery;
 #[cfg(test)]
 pub(crate) use subquery::subquery_analyses;
@@ -1547,30 +1548,22 @@ impl<'a> DeferredProducer<'a> {
         self.resume = None;
     }
 
-    /// Runs the query's next row into `owner`'s persistent tail; `None` at
-    /// its end. Each row's scratch is reclaimed before it returns.
-    fn next_row(
+    /// Runs the next row and gives its encoded image to the store. Only the
+    /// bytes the store copies survive the row's scratch rewind.
+    fn next_row_with<T>(
         &mut self,
         arena: &'a Arena,
-        owner: &'a Arena,
         read: DeferredCteRead<'_, 'a>,
-    ) -> Result<Option<&'a [u8]>, SqlError> {
+        mut keep: impl FnMut(&[u8]) -> Result<T, SqlError>,
+    ) -> Result<Option<T>, SqlError> {
         while self.next < self.count {
             let (reader, block) = self.readers[self.next]
                 .as_mut()
                 .expect("an unfinished query keeps its reader");
             let mark = arena.mark();
-            let row = pulled_row(
-                reader,
-                block,
-                self.target,
-                &mut self.resume,
-                arena,
-                owner,
-                read,
-            );
-            // SAFETY: the row kept is encoded in the persistent tail; the
-            // values it was built from are scratch.
+            let row = pulled_row(reader, block, self.target, &mut self.resume, arena, read)
+                .and_then(|row| row.map(&mut keep).transpose());
+            // SAFETY: the callback keeps its own copy of an emitted row.
             unsafe { arena.rewind_to(mark) };
             match row? {
                 Some(row) => return Ok(Some(row)),
@@ -1585,15 +1578,14 @@ impl<'a> DeferredProducer<'a> {
 }
 
 /// One row of a pulled query's reader, filtered, projected, converted to the
-/// query's column types and encoded in `owner`'s persistent tail. A row
-/// whose evaluation hands a call off stays prepared in `resume`.
+/// query's column types and encoded in scratch. A row whose evaluation hands
+/// a call off or waits for storage stays prepared in `resume`.
 fn pulled_row<'a>(
     reader: &mut RetainedSelect<'a>,
     block: &'a Arena,
     target: &[ColType],
     resume: &mut Option<Option<InvocationPosition>>,
     arena: &'a Arena,
-    owner: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
 ) -> Result<Option<&'a [u8]>, SqlError> {
     let storage = read.storage;
@@ -1620,8 +1612,11 @@ fn pulled_row<'a>(
                 active_invocation_position()
             }
         };
-        match pulled_row_values(reader, block, target, arena, owner, read) {
-            Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {
+        match pulled_row_values(reader, block, target, arena, read) {
+            Err(error)
+                if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION
+                    || error.sqlstate == sqlstate::INTERNAL_IO_WAIT =>
+            {
                 *resume = Some(start);
                 return Err(error);
             }
@@ -1639,7 +1634,6 @@ fn pulled_row_values<'a>(
     block: &'a Arena,
     target: &[ColType],
     arena: &'a Arena,
-    owner: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
 ) -> Result<Option<&'a [u8]>, SqlError> {
     let (storage, txid, params) = (read.storage, read.txid, read.params);
@@ -1699,7 +1693,7 @@ fn pulled_row_values<'a>(
     for (value, &column) in values[..width].iter_mut().zip(target) {
         *value = setops::coerce_set_value(*value, column, arena)?;
     }
-    let row = super::exec::encode_projected_persistent_pub(&values[..width], owner)?;
+    let row = super::exec::encode_projected_pub(&values[..width], arena)?;
     reader.finish_statement_row(block, true);
     Ok(Some(row))
 }
@@ -2019,7 +2013,13 @@ fn open_deferred_producer<'a>(
         return Ok(None);
     }
     let _cte = instrument::enter_block(deferred.block);
-    open_query_producer(deferred.tree, arena, arena, read)
+    open_query_producer(deferred.tree, arena, arena, read, ProducerMemory::Statement)
+}
+
+#[derive(Clone, Copy)]
+enum ProducerMemory {
+    Statement,
+    PlanBuild,
 }
 
 fn open_query_producer<'a>(
@@ -2027,6 +2027,7 @@ fn open_query_producer<'a>(
     arena: &'a Arena,
     owner: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
+    memory: ProducerMemory,
 ) -> Result<Option<*mut DeferredProducer<'a>>, SqlError> {
     if !owner.keeps_finalized() || instrument::active() {
         return Ok(None);
@@ -2041,7 +2042,11 @@ fn open_query_producer<'a>(
     for (size, query) in sizes.iter_mut().zip(&queries[..count]) {
         let query = query.expect("collected query");
         match pulled_query_bytes(query, storage, txid, arena)? {
-            Some(bytes) if bytes <= owner.remaining() => *size = bytes,
+            Some(bytes)
+                if matches!(memory, ProducerMemory::PlanBuild) || bytes <= owner.remaining() =>
+            {
+                *size = bytes
+            }
             _ => return Ok(None),
         }
     }
@@ -2067,9 +2072,25 @@ fn open_query_producer<'a>(
         Default::default();
     for (index, query) in queries[..count].iter().enumerate() {
         let query = query.expect("collected query");
-        // The blocks taken stay in the tail, unused, until the arena resets.
-        let Ok(block) = owner.alloc_persistent_block(sizes[index]) else {
-            return Ok(None);
+        let block = match memory {
+            ProducerMemory::Statement => {
+                // These blocks stay in the tail until the arena resets.
+                let Ok(block) = owner.alloc_persistent_block(sizes[index]) else {
+                    return Ok(None);
+                };
+                block
+            }
+            ProducerMemory::PlanBuild => {
+                // An immutable input row can occupy a whole object block.
+                // Its pending bytes must outlive a portal's row workspace.
+                let backing = storage
+                    .plan_build()
+                    .lease(sizes[index].saturating_add(crate::store::MAX_PAYLOAD))
+                    .map_err(quantified_store::pool_full)?;
+                owner
+                    .keep_leased_block("quantified input reader", backing)
+                    .map_err(|_| arena_full())?
+            }
         };
         let mark = arena.mark();
         let opened =
@@ -2153,7 +2174,12 @@ fn pulled_stored_row<'a>(
                 DeferredRun::Pulled(producer) => {
                     // SAFETY: the producer lives in the store's arena, and the
                     // producing flag keeps a reader from borrowing it again.
-                    unsafe { &mut *producer }.next_row(arena, owner, read)
+                    unsafe { &mut *producer }.next_row_with(arena, read, |row| {
+                        owner
+                            .alloc_persistent_slice_with(row.len(), |index| row[index])
+                            .map(|bytes| &*bytes)
+                            .map_err(|_| arena_full())
+                    })
                 }
                 DeferredRun::Values(mut values) => {
                     let row = values.next_row(arena, owner, read);

@@ -750,6 +750,16 @@ impl<T> MutableSlice<T> {
         self.reservation.map(|r| r.slot)
     }
 }
+
+impl MutableSlice<u8> {
+    /// The reserved, uninitialized bytes of a lease being transferred to an
+    /// arena. The arena owner keeps the lease without resizing it.
+    pub(super) fn arena_backing(&mut self) -> (*mut u8, usize) {
+        assert_eq!(self.len, 0, "arena backing needs an uninitialized lease");
+        let reservation = self.reservation.expect("a nonempty arena reservation");
+        (self.pool.pointer::<u8>(reservation.range), self.capacity)
+    }
+}
 impl<T> Deref for MutableSlice<T> {
     type Target = [T];
     fn deref(&self) -> &Self::Target {

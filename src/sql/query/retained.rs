@@ -3970,7 +3970,7 @@ impl<'a> RetainedSelect<'a> {
                 .map(|bound| bind_expression(bound, arena, binding_columns, None))
                 .transpose()?,
         };
-        let bounds = if mode != RetainedMode::Cursor {
+        let bounds = if mode != RetainedMode::Cursor && statement_use != StatementUse::Pulled {
             RowBounds::Active {
                 skip: super::super::exec::eval_offset_pub(
                     statement.offset,
@@ -4533,10 +4533,21 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'_>],
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<bool, SqlError> {
-        assert!(
-            matches!(self.plan.bounds(), RowBounds::Active { .. }),
-            "statement bounds must be prepared"
-        );
+        if let RowBounds::Unstarted { limit, offset } = self.plan.bounds() {
+            // A pulled branch runs its limit only when its first row is
+            // requested. Earlier branches may decide the comparison.
+            let (skip, remaining) = super::setops::set_query_bounds(
+                storage,
+                txid,
+                (limit, offset),
+                work,
+                params,
+                sequences,
+                None,
+            )?;
+            self.plan.set_sort_bound(skip, remaining);
+            *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
+        }
         if self.filtered_out {
             return Ok(false);
         }
@@ -4559,7 +4570,7 @@ impl<'a> RetainedSelect<'a> {
         // its input row by row instead. A `LIMIT 0` reads no input, so its
         // filter never runs, as PostgreSQL's Limit never starts its subplan.
         if self.one_time.is_some() && self.plan.group().is_none() && !self.limit_reached() {
-            let passes = self.one_time_filter_passes(storage, txid, work, params)?;
+            let passes = self.one_time_filter_passes(storage, txid, work, params, sequences)?;
             self.one_time = None;
             if !passes {
                 self.filtered_out = true;
@@ -4604,6 +4615,7 @@ impl<'a> RetainedSelect<'a> {
         txid: u32,
         work: &'w Arena,
         params: &[Datum<'w>],
+        sequences: Option<&dyn SequenceAccess>,
     ) -> Result<bool, SqlError> {
         let catalog = StorageCatalog {
             storage,
@@ -4616,6 +4628,7 @@ impl<'a> RetainedSelect<'a> {
         let hooks = EvalHooks {
             catalog: Some(&catalog),
             subs: subqueries.as_ref(),
+            sequences,
             ..super::super::eval::NO_HOOKS
         };
         super::scan::one_time_filter_passes(self.one_time, &self.scope, work, params, &hooks, None)

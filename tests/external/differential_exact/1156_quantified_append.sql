@@ -24,6 +24,9 @@ SELECT a, a < ANY ((SELECT append_note(n) FROM append_input LIMIT 2 OFFSET 1)
                   UNION ALL SELECT append_fail(4))
 FROM (VALUES (0), (2), (0)) o(a);
 
+SELECT 0 < ANY (SELECT append_note(1)
+                UNION ALL (SELECT n FROM append_input OFFSET append_fail(4)));
+
 SET enable_material = off;
 SELECT a, a < ANY (SELECT append_note(1) UNION ALL SELECT append_note(2)
                   UNION ALL SELECT append_fail(3))
@@ -33,3 +36,24 @@ SELECT a, a < ANY (SELECT CASE WHEN n = 3 THEN append_fail(n) ELSE append_note(n
                   FROM append_input)
 FROM (VALUES (0), (1), (0)) o(a);
 RESET enable_material;
+
+-- In the object-store run, the checkpoint leaves this input in an SST.
+-- Each comparison resumes the producer after the saved prefix.
+SELECT a, a < ANY (SELECT CASE WHEN n = 3 THEN append_fail(n) ELSE append_note(n) END
+                  FROM append_input)
+FROM (VALUES (0), (1), (0)) o(a);
+
+CREATE TABLE append_wide_input(n int);
+INSERT INTO append_wide_input SELECT g FROM generate_series(1, 80) g;
+CREATE SEQUENCE append_wide_calls;
+CHECKPOINT;
+
+-- The first comparison fills more than one prefix buffer. The second
+-- extends that prefix and the third reads its first row again.
+SELECT a, a < ANY (
+    SELECT CASE WHEN n = 80 THEN (1 / (n - 80))::text
+                ELSE lpad(nextval('append_wide_calls')::text, 4, '0') || repeat('x', 1024)
+           END
+    FROM append_wide_input)
+FROM (VALUES ('0070'::text), ('0075'), ('0001')) o(a);
+SELECT currval('append_wide_calls');

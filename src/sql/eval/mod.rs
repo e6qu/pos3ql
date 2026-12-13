@@ -5135,6 +5135,7 @@ pub(crate) enum ScannedRows {
     Unread,
     Rescan,
     Retained(usize),
+    External(usize),
 }
 
 /// Memory and original syntax of an uncorrelated scanned list subquery.

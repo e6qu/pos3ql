@@ -479,14 +479,17 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   The statement arena limits the number of readers. A branch starts its
   function scan after evaluating its bounds and reaching its first input.
   Readers of saved single-table rows share a workspace for assembling
-  rows split across object blocks. Under `EXPLAIN ANALYZE`, the shared
+  rows split across object blocks. An ordinary producer keeps that workspace
+  in the statement arena so its readers can still lease sort memory (1149).
+  Under `EXPLAIN ANALYZE`, the shared
   producer counts its work across the consumer's routine calls, including a
   `VALUES` producer with a calling bound (1159). A materialized `WITH`
   query can join another shared query through a retained nested loop. A
   sorted `GroupAggregate` over one unordered input sorts its input at the
   first read and computes the transitions and `HAVING` of each group as it
   is requested. An error in a later group's aggregate argument stays unrun
-  if all readers stop first (1160).
+  if all readers stop first (1160). A hash aggregate followed by a final
+  sort can still run whole before its first row (1144).
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:

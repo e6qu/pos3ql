@@ -1901,8 +1901,7 @@ fn reads_whole_at_first_row(tree: &super::ast::SetTree<'_>, storage: &Storage, t
                     materialize::expression_has_aggregate_use(expression, storage, txid)
                 })));
     one_row
-        || (!select.groups_rows()
-            && !select.order_by.is_empty()
+        || (!select.order_by.is_empty()
             && !expressions()
                 .any(|expression| expression_contains_volatile(expression, storage, txid, false)))
 }
@@ -2188,10 +2187,13 @@ fn open_pulled_queries<'a>(
         *size = bytes;
         cold_scan |= cold;
     }
+    let input_bytes = crate::store::MAX_ASSEMBLED + DEFERRED_PRODUCER_HEADROOM;
     if matches!(memory, ProducerMemory::Statement)
         && sizes
             .iter()
-            .try_fold(0usize, |total, &size| total.checked_add(size))
+            .try_fold(if cold_scan { input_bytes } else { 0 }, |total, &size| {
+                total.checked_add(size)
+            })
             .is_none_or(|total| total > owner.remaining())
     {
         return Ok(None);
@@ -2217,34 +2219,6 @@ fn open_pulled_queries<'a>(
     let mut readers = owner
         .alloc_owned_slice_with(queries.len(), |_| None)
         .map_err(|_| arena_full())?;
-    let input_rows = if cold_scan
-        || matches!(memory, ProducerMemory::PlanBuild)
-            && queries.iter().any(|query| {
-                query
-                    .from
-                    .as_ref()
-                    .is_some_and(|from| from.joins.is_empty())
-            }) {
-        // Only the current branch can have a pending row. Allow a full
-        // chain of object blocks and its decoded column metadata once.
-        let backing = storage
-            .plan_build()
-            .lease(crate::store::MAX_ASSEMBLED + DEFERRED_PRODUCER_HEADROOM)
-            .map_err(|error| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "pulled query input exceeds plan_build_bytes: {}",
-                    error
-                )
-            })?;
-        Some(
-            owner
-                .keep_leased_block("pulled input row", backing)
-                .map_err(|_| arena_full())?,
-        )
-    } else {
-        None
-    };
     for (index, &query) in queries.iter().enumerate() {
         let _branch =
             appended.then(|| instrument::enter(instrument::Segment::Branch(index as u16)));
@@ -2267,20 +2241,52 @@ fn open_pulled_queries<'a>(
             }
         };
         let mark = arena.mark();
-        let opened = RetainedSelect::open_pulled_query(
-            storage,
-            txid,
-            query,
-            read.params,
-            block,
-            arena,
-            input_rows,
-        );
+        let opened =
+            RetainedSelect::open_pulled_query(storage, txid, query, read.params, block, arena);
         // SAFETY: planning keeps nothing the reader holds in `arena`.
         unsafe { arena.rewind_to(mark) };
         match opened? {
             Some(select) => readers[index] = Some(ProducerReader { select, block }),
             _ => return Ok(None),
+        }
+    }
+    // Only the current branch can have a pending row. Ordinary CTEs keep
+    // that workspace with their statement so opening one from a sort does
+    // not consume the leases the sort needs to finish.
+    let input_rows = match memory {
+        ProducerMemory::Statement if cold_scan => {
+            let Ok(block) = owner.alloc_persistent_block(input_bytes) else {
+                return Ok(None);
+            };
+            Some(block)
+        }
+        ProducerMemory::PlanBuild
+            if cold_scan
+                || queries.iter().any(|query| {
+                    query
+                        .from
+                        .as_ref()
+                        .is_some_and(|from| from.joins.is_empty())
+                }) =>
+        {
+            let backing = storage.plan_build().lease(input_bytes).map_err(|error| {
+                sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "pulled query input exceeds plan_build_bytes: {}",
+                    error
+                )
+            })?;
+            Some(
+                owner
+                    .keep_leased_block("pulled input row", backing)
+                    .map_err(|_| arena_full())?,
+            )
+        }
+        _ => None,
+    };
+    if let Some(input_rows) = input_rows {
+        for reader in readers.iter_mut().flatten() {
+            reader.select.share_pulled_input_rows(input_rows);
         }
     }
     let producer = owner
@@ -2439,10 +2445,16 @@ fn deferred_run<'a>(
     // A query without calls to repeat runs again without notice, so it is
     // only read whole where PostgreSQL's plan reads it whole.
     let repeats_calls = deferred.volatile || deferred.calls_routines;
+    let reads_whole =
+        repeats_calls && reads_whole_at_first_row(deferred.tree, read.storage, read.txid);
+    // Ordering by the group keys can be supplied by GroupAggregate itself.
+    // Try that retained path before the whole-query path for a final sort.
+    let may_pull_groups = matches!(deferred.tree, super::ast::SetTree::Select(select)
+        if !select.group_by.is_empty());
     let run = if let Some(rows) = values {
         DeferredRun::values(rows, arena)?
     } else if runs_whole(deferred.tree)
-        || (repeats_calls && reads_whole_at_first_row(deferred.tree, read.storage, read.txid))
+        || (reads_whole && !may_pull_groups)
         || (repeats_calls
             && hashed_grouping_reads_whole(deferred.tree, read.storage, read.txid, arena)?)
     {
@@ -2450,6 +2462,7 @@ fn deferred_run<'a>(
     } else {
         match open_deferred_producer(deferred, arena, read)? {
             Some(producer) => DeferredRun::Pulled(producer),
+            None if reads_whole => DeferredRun::Whole,
             None => DeferredRun::Pushed,
         }
     };

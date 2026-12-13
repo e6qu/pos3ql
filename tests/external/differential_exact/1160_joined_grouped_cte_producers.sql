@@ -1,5 +1,6 @@
 CREATE TABLE cte_join_side(k int);
 INSERT INTO cte_join_side VALUES (1), (2);
+CHECKPOINT;
 CREATE TABLE cte_join_sink(v int);
 CREATE TABLE cte_join_trace(n int);
 
@@ -47,6 +48,7 @@ SELECT n FROM cte_join_trace ORDER BY n;
 
 CREATE TABLE cte_groups(k int, v int);
 INSERT INTO cte_groups VALUES (2, 3), (1, 1), (1, 2), (3, 4);
+CHECKPOINT;
 
 -- The sort reads the whole input, but the next group's transitions and
 -- HAVING expression run only when a consumer needs another group.
@@ -60,6 +62,21 @@ SET enable_hashagg = off;
 WITH w AS MATERIALIZED (
     SELECT k, sum(v) AS total
     FROM cte_groups GROUP BY k HAVING cte_join_note(k) > 0 ORDER BY k
+)
+SELECT (SELECT total FROM w LIMIT 1), cte_join_note(10),
+       (SELECT total FROM w LIMIT 1 OFFSET 1);
+
+-- GroupAggregate supplies the requested order directly. Even a stable
+-- projection runs one group at a time when no final sort needs its rows.
+CREATE FUNCTION cte_group_note(n int) RETURNS int LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RAISE NOTICE 'cte group %', n;
+    RETURN n;
+END
+$$;
+WITH w AS MATERIALIZED (
+    SELECT k, cte_group_note(sum(v)::int + k) AS total
+    FROM cte_groups GROUP BY k ORDER BY k
 )
 SELECT (SELECT total FROM w LIMIT 1), cte_join_note(10),
        (SELECT total FROM w LIMIT 1 OFFSET 1);

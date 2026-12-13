@@ -3403,7 +3403,6 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'a>],
         arena: &'a Arena,
         planning: &'a Arena,
-        input_rows: Option<&'a Arena>,
     ) -> Result<Option<Self>, SqlError> {
         let mut reader = RetainedSelect::open_mode(
             storage,
@@ -3436,16 +3435,18 @@ impl<'a> RetainedSelect<'a> {
                 }
                 group.pull_sorted_groups();
             }
-            // Joins retain each input in their own node's row storage.
-            if let Some(input_rows) = input_rows
-                && let Some(scan) = reader.plan.scan_mut()
-                && matches!(&scan.source, RetainedSource::Physical(_))
-            {
-                scan.input_rows = Some(input_rows);
-            }
             reader.discard_description();
         }
         Ok(reader)
+    }
+
+    /// Joins retain each input in the join reader's own row storage.
+    pub(super) fn share_pulled_input_rows(&mut self, input_rows: &'a Arena) {
+        if let Some(scan) = self.plan.scan_mut()
+            && matches!(&scan.source, RetainedSource::Physical(_))
+        {
+            scan.input_rows = Some(input_rows);
+        }
     }
 
     /// Bounds run before input, so an unreachable branch or a zero LIMIT

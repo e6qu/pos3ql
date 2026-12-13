@@ -26,7 +26,7 @@ pub(super) struct ScanNode<'a> {
     pub(super) pending: Option<PendingRow<'a>>,
     /// The source columns the query reads; `None` decodes all of them.
     pub(super) decoded_columns: Option<&'a [bool; MAX_COLUMNS]>,
-    /// Optional workspace shared by the branches of a quantified subplan.
+    /// Optional workspace shared by the branches of a pulled query.
     pub(super) input_rows: Option<&'a Arena>,
 }
 

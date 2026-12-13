@@ -6211,7 +6211,7 @@ fn direct_function_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bo
 /// Reads the cached prefix first and fills it only as far as the comparison
 /// scans. The query and encoded rows live in the subplan's statement arena.
 fn scan_materialized_list<'a>(
-    scanned: crate::sql::eval::ScannedList<'_>,
+    scanned: crate::sql::eval::ScannedList<'a>,
     arena: &'a Arena,
     read: super::DeferredCteRead<'_, 'a>,
     visit: &mut impl FnMut(&[u8]) -> Result<bool, SqlError>,

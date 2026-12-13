@@ -1822,13 +1822,12 @@ fn next_source_row<'a>(
     storage: &Storage,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     state_arena: &'a Arena,
-    input_rows: &'a Arena,
     scratch: CursorScratch<'_>,
     decoded_columns: Option<&[bool; MAX_COLUMNS]>,
 ) -> Result<Option<RetainedRow<'a>>, SqlError> {
     match source {
         RetainedSource::Physical(source) => source
-            .next(scratch, state_arena, input_rows, decoded_columns)
+            .next(scratch, state_arena, state_arena, decoded_columns)
             .map(|row| row.map(RetainedRow::Physical)),
         RetainedSource::Singleton { available } => {
             Ok(core::mem::replace(available, false).then_some(RetainedRow::Singleton))
@@ -3421,7 +3420,9 @@ impl<'a> RetainedSelect<'a> {
                 let Some(scan) = reader.plan.scan_mut() else {
                     return Ok(None);
                 };
-                scan.input_rows = Some(input_rows);
+                if matches!(&scan.source, RetainedSource::Physical(_)) {
+                    scan.input_rows = Some(input_rows);
+                }
             }
             reader.discard_description();
             reader.start_generator(storage, txid, arena, params)?;
@@ -4180,12 +4181,7 @@ impl<'a> RetainedSelect<'a> {
             .map(|mask| arena.alloc(mask).map(|mask| &*mask))
             .transpose()
             .map_err(|_| arena_full())?;
-        let leaf = PlanNode::Scan(ScanNode {
-            source,
-            pending: None,
-            decoded_columns,
-            input_rows: None,
-        });
+        let leaf = PlanNode::Scan(ScanNode::new(source, decoded_columns));
         let above = sort.map(PlanNode::Sort).or(grouping.map(PlanNode::Group));
         let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;
         Ok(Some(Self {

@@ -1191,13 +1191,13 @@ impl<'a> SortState<'a> {
         };
         let mut output = [Datum::Null; MAX_PROJ];
         let output_width = self.saved_values - self.keys.len();
-        for index in 0..self.outputs.len() {
-            let ItemPlace::Saved { start, width } = self.items[index] else {
+        for (item, &place) in self.outputs.iter().zip(self.items) {
+            let ItemPlace::Saved { start, width } = place else {
                 continue;
             };
             let mut projected = [Datum::Null; MAX_PROJ];
             let actual = project_row(
-                &self.outputs[index..index + 1],
+                core::slice::from_ref(item),
                 scope,
                 row,
                 work,

@@ -769,11 +769,7 @@ pub(super) fn open_levels<'a>(
             };
             JoinLevel {
                 table,
-                scan: ScanNode {
-                    source,
-                    pending: None,
-                    decoded_columns: masks[depth],
-                },
+                scan: ScanNode::new(source, masks[depth]),
                 join: match outer_join(table) {
                     _ if shape.hash.is_some() && depth == 1 => hash_join,
                     _ if shape.hash.is_some() => LevelJoin::Inner,

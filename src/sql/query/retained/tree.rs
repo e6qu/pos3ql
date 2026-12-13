@@ -30,6 +30,18 @@ pub(super) struct ScanNode<'a> {
 }
 
 impl<'a> ScanNode<'a> {
+    pub(super) fn new(
+        source: RetainedSource<'a>,
+        decoded_columns: Option<&'a [bool; MAX_COLUMNS]>,
+    ) -> Self {
+        Self {
+            source,
+            pending: None,
+            decoded_columns,
+            input_rows: None,
+        }
+    }
+
     /// Reads the next row into `state_arena` unless one is pending.
     /// `Ok(false)` is the end of the source. A failed read keeps the source
     /// position and releases its scratch bytes.
@@ -45,15 +57,20 @@ impl<'a> ScanNode<'a> {
         }
         let input_rows = self.input_rows.unwrap_or(state_arena);
         let mark = input_rows.mark();
-        match next_source_row(
-            &mut self.source,
-            storage,
-            sequences,
-            state_arena,
-            input_rows,
-            scratch,
-            self.decoded_columns,
-        ) {
+        let row = match (&mut self.source, self.input_rows) {
+            (RetainedSource::Physical(cursor), Some(input_rows)) => cursor
+                .next(scratch, state_arena, input_rows, self.decoded_columns)
+                .map(|row| row.map(RetainedRow::Physical)),
+            (source, _) => next_source_row(
+                source,
+                storage,
+                sequences,
+                state_arena,
+                scratch,
+                self.decoded_columns,
+            ),
+        };
+        match row {
             Ok(Some(row)) => {
                 self.pending = Some(PendingRow {
                     row,

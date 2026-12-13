@@ -744,7 +744,8 @@ the producer keeps its input workspace and a 64 KiB output buffer in
 `plan_build_bytes`.
 Projected rows too large for a run's object block use separate leases from
 that pool. Completed runs belong to the statement or portal and survive
-later comparisons and page fetches.
+later comparisons and page fetches. A branch evaluates its `LIMIT` and
+`OFFSET` the first time a comparison reaches it, including branches that sort.
 With `enable_material` off, an unordered comparison rescans its input. A
 direct function scan reruns its projection for each comparison. An empty scan
 returns `FALSE` for `ANY` and `TRUE` for `ALL` without evaluating the operand.
@@ -757,9 +758,11 @@ as keys keep their own values. With
 `enable_material` off, each comparison rewinds the sort and reruns the
 projection above it, including when the sort uses external runs.
 `EXPLAIN ANALYZE` uses these same readers. A `Materialize` node counts the
-rows each comparison reads from the saved prefix or asks it to produce. Only
-the latter advance its child plan. A branch the comparison never reaches
-does not run, and the analysis reports that in its plan.
+rows each comparison reads. Its child plan advances when the comparison
+reaches the end of the saved prefix. A projection below `Limit` counts work
+done for `OFFSET` rows, and a sort reports its method and space even when
+its final projection runs above it. An unused branch is marked
+`never executed`.
 
 A correlated subquery is bound once per statement against its outer rows'
 types (`SubqueryBinding`); one nested in a per-row query is bound at its first

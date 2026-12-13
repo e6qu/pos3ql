@@ -557,10 +557,11 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] Joined `ANY` and `ALL` subplans that the retained join planner can
   read share a prefix across comparisons, including joins with saved table
   generations, ordered joins, and branches of `UNION ALL`. Their bounds
-  start when a comparison reaches the branch. `EXPLAIN ANALYZE` uses the
-  same readers for these subplans and for single-table and append inputs. Its
-  `Materialize` counts each comparison's reads, while child nodes count the
-  rows the producer actually requested (`1158`).
+  start when a comparison reaches the branch, including an ordered branch's
+  `OFFSET`. `EXPLAIN ANALYZE` uses the same readers for these subplans and for
+  single-table and append inputs. It reports the rows requested from each
+  input, the rows a projection computed before `OFFSET`, and the method and
+  space of a sort, including when its projection runs after it (`1158`).
 - [x] An unordered `VALUES` list in a materialized `WITH` query runs
   only as far as its readers ask. A later reader shares the rows already
   read and continues the list, so its remaining calls and errors occur

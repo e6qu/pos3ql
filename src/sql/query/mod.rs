@@ -1623,7 +1623,6 @@ fn pulled_row<'a>(
     let storage = read.storage;
     let limit = instrument::node(instrument::Role::Limit);
     let _limit = limit.step();
-    let projection = instrument::node(instrument::Role::SortedProjection);
     loop {
         check_timeout()?;
         let start = match resume.take() {
@@ -1647,7 +1646,6 @@ fn pulled_row<'a>(
                 active_invocation_position()
             }
         };
-        let _projection = projection.step();
         match pulled_row_values(reader, block, target, arena, read) {
             Err(error)
                 if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION
@@ -1658,7 +1656,6 @@ fn pulled_row<'a>(
             }
             Ok(None) => continue,
             Ok(Some(row)) => {
-                projection.row();
                 limit.row();
                 return Ok(Some(row));
             }
@@ -1692,6 +1689,8 @@ fn pulled_row_values<'a>(
         unsafe { arena.rewind_to(mark) };
         return Ok(None);
     }
+    let projection = instrument::node(instrument::Role::SortedProjection);
+    let _projection = projection.step();
     let mut values = [Datum::Null; MAX_PROJ];
     let mut width = 0usize;
     for index in 0..reader.statement_items_len() {
@@ -1716,6 +1715,7 @@ fn pulled_row_values<'a>(
             width += 1;
         }
     }
+    projection.row();
     // LIMIT discards an OFFSET row after its projection has run. Consume
     // the offset only after a projection that can hand off has completed.
     if reader.skip_statement_row() {

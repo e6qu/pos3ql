@@ -12,6 +12,7 @@ use super::*;
 use crate::mem::arena::OwnedArenaSlice;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::{Collation, JoinKind};
+use crate::sql::query::instrument::{self, Loop, Node, Role};
 
 /// Most FROM items a retained join reads; a larger join runs in the general
 /// executor and its large output queues in the result spool.
@@ -139,6 +140,111 @@ struct HashEntry {
     next: u32,
     start: u32,
     len: u32,
+}
+
+/// The counters for one level and the scan or saved prefix it reads.
+struct LevelAnalysis {
+    scan: Node,
+    material: Node,
+    join: Node,
+    hash: Node,
+    scan_loop: Option<Loop>,
+    material_loop: Option<Loop>,
+    /// Positions in the source, including rows rejected by its filter.
+    position: u64,
+    read_prefix: u64,
+}
+
+impl LevelAnalysis {
+    fn new(table: u16, depth: u16) -> Self {
+        Self {
+            scan: instrument::node(Role::Scan(table)),
+            material: instrument::node(Role::Materialize(table)),
+            join: instrument::node(Role::Join(depth)),
+            hash: instrument::node(Role::Hash(table)),
+            scan_loop: None,
+            material_loop: None,
+            position: 0,
+            read_prefix: 0,
+        }
+    }
+
+    fn start(&mut self) {
+        self.finish();
+        self.position = 0;
+        if self.material.measured() {
+            self.material_loop = Some(self.material.start());
+            self.material.store_opened();
+        } else {
+            self.scan_loop = Some(self.scan.start());
+        }
+    }
+
+    fn finish(&mut self) {
+        self.scan_loop = None;
+        self.material_loop = None;
+    }
+
+    /// An inner scan below Materialize counts only the newly reached
+    /// portion of its source across the nested loop's rescans.
+    fn read(&self) -> Option<instrument::Step> {
+        (self.material.measured() && self.position >= self.read_prefix).then(|| self.scan.step())
+    }
+
+    fn candidate(
+        &mut self,
+        result: Candidate,
+        scope: &QueryScope<'_>,
+        level: &JoinLevel<'_>,
+    ) -> Result<(), SqlError> {
+        if level.hash.is_none() {
+            self.position += 1;
+            let fresh = !self.material.measured() || self.position > self.read_prefix;
+            self.read_prefix = self.read_prefix.max(self.position);
+            if result == Candidate::ScanFiltered {
+                if fresh {
+                    self.scan.filtered();
+                }
+                return Ok(());
+            }
+            if fresh {
+                self.scan.row();
+            }
+            if self.material.measured() {
+                self.material.row();
+                if fresh && let Some(columns) = self.material.hash_columns() {
+                    let mut values = [Datum::Null; MAX_COLUMNS];
+                    let row = level.scan.pending.as_ref().expect("join candidate");
+                    row.decode_table(scope, level.table, &mut values)?;
+                    let definition = scope.defs.get(level.table).expect("join input definition");
+                    let width = definition.n_columns;
+                    let mut schema = [ColType::Bool; MAX_COLUMNS];
+                    for (kind, column) in schema.iter_mut().zip(&definition.columns[..width]) {
+                        *kind = column.ctype;
+                    }
+                    self.material.store_row(instrument::minimal_tuple_len(
+                        columns.as_slice(),
+                        &values[..width],
+                        &schema[..width],
+                    ));
+                }
+            }
+        }
+        match result {
+            Candidate::JoinFiltered => self.join.join_filtered(),
+            Candidate::Filtered => self.join.filtered(),
+            Candidate::Included | Candidate::ScanFiltered => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Candidate {
+    Included,
+    ScanFiltered,
+    JoinFiltered,
+    Filtered,
 }
 
 /// A hash join's build rows, in `plan_build_bytes` leases owned by the level.
@@ -326,6 +432,7 @@ pub(super) struct JoinState<'a> {
     /// Execution order: the scope index read at each depth.
     order: &'a [usize],
     levels: OwnedArenaSlice<'a, JoinLevel<'a>>,
+    analysis: Option<OwnedArenaSlice<'a, LevelAnalysis>>,
     depth: usize,
     right: RightPass,
 }
@@ -795,6 +902,14 @@ pub(super) fn open_levels<'a>(
     Ok(JoinState {
         order: shape.order,
         levels,
+        analysis: instrument::active()
+            .then(|| {
+                arena.alloc_owned_slice_with(scope.n, |depth| {
+                    LevelAnalysis::new(shape.order[depth] as u16, depth as u16)
+                })
+            })
+            .transpose()
+            .map_err(|_| arena_full())?,
         depth: 0,
         right: if right_join {
             RightPass::Joining
@@ -828,6 +943,11 @@ impl<'a> JoinState<'a> {
         for level in self.levels.iter_mut() {
             level.scan.source.close();
         }
+        if let Some(analysis) = self.analysis.as_mut() {
+            for level in analysis.iter_mut() {
+                level.finish();
+            }
+        }
     }
 
     /// Returns every level to its first row under the same snapshot. The
@@ -842,6 +962,11 @@ impl<'a> JoinState<'a> {
         }
         for level in self.levels.iter_mut().rev() {
             level.scan.release(state_arena);
+        }
+        if let Some(analysis) = self.analysis.as_mut() {
+            for level in analysis.iter_mut() {
+                level.finish();
+            }
         }
         for level in self.levels.iter_mut() {
             if level.hash.is_none() {
@@ -913,6 +1038,11 @@ impl<'a> JoinState<'a> {
             }
             let pass = self.right;
             let depth = self.depth;
+            let join = self
+                .analysis
+                .as_ref()
+                .map_or(Node::NONE, |levels| levels[depth].join);
+            let _join = (depth + 1 < self.levels.len()).then(|| join.step());
             if self.levels[depth].restart {
                 if self.levels[depth].hash.is_some() {
                     self.build_hash(
@@ -945,6 +1075,9 @@ impl<'a> JoinState<'a> {
                             .selected_relation()
                             .record_scan(storage, txid, observed_at)?;
                     }
+                    if let Some(analysis) = self.analysis.as_mut() {
+                        analysis[depth].start();
+                    }
                 }
                 let level = &mut self.levels[depth];
                 level.restart = false;
@@ -961,11 +1094,18 @@ impl<'a> JoinState<'a> {
                 // A semi join's row joined, or an anti join's row passed or
                 // its NULL row joined: the level ends for the row above.
                 level.restart = true;
+                if let Some(analysis) = self.analysis.as_mut() {
+                    analysis[depth].finish();
+                }
                 self.depth -= 1;
                 self.finish_row(state_arena);
                 continue;
             }
             if level.scan.pending.is_none() {
+                let _scan = self
+                    .analysis
+                    .as_ref()
+                    .and_then(|levels| levels[depth].read());
                 let mark = state_arena.mark();
                 // A hash level's entry, which indexes its match flags.
                 let mut entry = None;
@@ -1059,6 +1199,9 @@ impl<'a> JoinState<'a> {
                         level.checked = true;
                     }
                     None => {
+                        if let Some(analysis) = self.analysis.as_mut() {
+                            analysis[depth].finish();
+                        }
                         unsafe { state_arena.rewind_to(mark) };
                         if depth == 0 && pass == RightPass::Joining {
                             // The outer rows are done: the inner level is
@@ -1095,9 +1238,13 @@ impl<'a> JoinState<'a> {
                 }
             }
             if !self.levels[depth].checked {
-                let passes = self.row_passes(scope, storage, txid, work, params, subqueries)?;
+                let candidate =
+                    self.row_candidate(scope, storage, txid, work, params, subqueries)?;
                 let level = &mut self.levels[depth];
-                if !passes {
+                if let Some(analysis) = self.analysis.as_mut() {
+                    analysis[depth].candidate(candidate, scope, level)?;
+                }
+                if candidate != Candidate::Included {
                     let pending = level.scan.pending.take().expect("checked join row");
                     unsafe { state_arena.rewind_to(pending.mark) };
                     continue;
@@ -1129,6 +1276,7 @@ impl<'a> JoinState<'a> {
                 }
             }
             if depth + 1 < self.levels.len() {
+                join.row();
                 self.depth += 1;
                 self.levels[self.depth].restart = true;
             }
@@ -1186,6 +1334,14 @@ impl<'a> JoinState<'a> {
         if table.built {
             return Ok(());
         }
+        let (hash, scan) = self
+            .analysis
+            .as_ref()
+            .map_or((Node::NONE, Node::NONE), |levels| {
+                (levels[depth].hash, levels[depth].scan)
+            });
+        let _hash = hash.step();
+        let _scan = scan.step();
         if !table.started {
             if let RetainedSource::Physical(cursor) = &level.scan.source {
                 cursor
@@ -1211,6 +1367,15 @@ impl<'a> JoinState<'a> {
                     unsafe { state_arena.rewind_to(mark) };
                     table.built = true;
                     level.scan.source.close();
+                    let tuples = table.entries.len() as u64;
+                    hash.rows(tuples);
+                    hash.hash_table(instrument::HashTable {
+                        tuples,
+                        own_bytes: table.rows.len()
+                            + core::mem::size_of_val(table.entries.as_slice())
+                            + core::mem::size_of_val(table.buckets.as_slice()),
+                        ..instrument::HashTable::default()
+                    });
                     return Ok(());
                 }
                 Err(error) => {
@@ -1248,6 +1413,7 @@ impl<'a> JoinState<'a> {
             // SAFETY: the row was copied into the hash table or rejected.
             unsafe { state_arena.rewind_to(mark) };
             inserted?;
+            scan.row();
         }
     }
 
@@ -1288,7 +1454,7 @@ impl<'a> JoinState<'a> {
 
     /// Evaluates the ON condition and pushed-down conjuncts of the deepest
     /// row read so far against the rows above it.
-    fn row_passes(
+    fn row_candidate(
         &self,
         scope: &QueryScope<'a>,
         storage: &Storage,
@@ -1296,10 +1462,10 @@ impl<'a> JoinState<'a> {
         work: &Arena,
         params: &[Datum<'_>],
         subqueries: Option<&crate::sql::eval::SubqueryValues<'_, '_>>,
-    ) -> Result<bool, SqlError> {
+    ) -> Result<Candidate, SqlError> {
         let level = &self.levels[self.depth];
         if level.on.is_none() && level.pushdown.is_empty() && level.hash.is_none() {
-            return Ok(true);
+            return Ok(Candidate::Included);
         }
         let mark = work.mark();
         let result = self.with_row(scope, work, self.depth + 1, |row| {
@@ -1321,7 +1487,7 @@ impl<'a> JoinState<'a> {
                     )?
                     .is_eq()
                     {
-                        return Ok(false);
+                        return Ok(Candidate::JoinFiltered);
                     }
                 }
             }
@@ -1334,7 +1500,7 @@ impl<'a> JoinState<'a> {
             if let Some(on) = level.on {
                 match eval_full(on, work, params, row, &hooks)? {
                     Datum::Bool(true) => {}
-                    Datum::Bool(false) | Datum::Null => return Ok(false),
+                    Datum::Bool(false) | Datum::Null => return Ok(Candidate::JoinFiltered),
                     _ => {
                         return Err(sql_err!(
                             sqlstate::DATATYPE_MISMATCH,
@@ -1345,10 +1511,18 @@ impl<'a> JoinState<'a> {
             }
             for conjunct in level.pushdown {
                 if !crate::sql::query::plan::conjunct_passes(conjunct, work, params, row, &hooks)? {
-                    return Ok(false);
+                    return Ok(
+                        if self.analysis.is_none()
+                            || super::plan::expr_tables(conjunct, scope) == Some(1 << level.table)
+                        {
+                            Candidate::ScanFiltered
+                        } else {
+                            Candidate::Filtered
+                        },
+                    );
                 }
             }
-            Ok(true)
+            Ok(Candidate::Included)
         });
         // SAFETY: evaluation values were dropped with the row above.
         unsafe { work.rewind_to(mark) };

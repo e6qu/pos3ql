@@ -1,8 +1,8 @@
 # Blocked defects
 
-The 2026-12-13 review of joined and analyzed comparisons, portal reads, and
-inserts under forced spill found no additional blocked defects. Host name
-resolution remains blocked by the runtime rules.
+The 2026-12-13 review covered deferred branch bounds, execution statistics
+for quantified comparisons, portal reads, and inserts under forced spill.
+Host name resolution remains the only recorded blocked defect.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

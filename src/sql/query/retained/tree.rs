@@ -686,8 +686,10 @@ fn advance<'a>(
         PlanNode::Sort(sort) if sort.has_current() => Ok(true),
         PlanNode::Group(group) if group.has_current() => Ok(true),
         PlanNode::Sort(sort) => {
-            let node = instrument::node(Role::Sort);
-            let _sort = node.step();
+            let unique = instrument::node(Role::Unique);
+            let _unique = unique.step();
+            let sorted = instrument::node(Role::Sort);
+            let _sort = sorted.step();
             while !sort.filled() {
                 if !advance(below, state, keep_finished, pull)? {
                     sort.finish_fill(pull.storage, pull.txid)?;
@@ -713,11 +715,8 @@ fn advance<'a>(
                 pushed?;
                 release(below, pull.state_arena);
             }
-            let ready = sort.advance(pull.storage, pull.txid)?;
+            let ready = sort.advance(pull.storage, pull.txid, sorted)?;
             if ready {
-                node.row();
-                let unique = instrument::node(Role::Unique);
-                let _unique = unique.step();
                 unique.row();
             }
             Ok(ready)

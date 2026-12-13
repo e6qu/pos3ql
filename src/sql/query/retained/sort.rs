@@ -664,9 +664,8 @@ impl<'a> SortState<'a> {
     pub(super) fn set_bound(&mut self, skip: u64, remaining: u64) {
         let rank = skip.saturating_add(remaining);
         // tuplesort_set_bound declines a bound above INT_MAX / 2.
-        if self.unique == 0 && rank > 0 && rank <= (i32::MAX as u64) / 2 {
-            self.bound = Some(rank as usize);
-        }
+        self.bound = (self.unique == 0 && rank > 0 && rank <= (i32::MAX as u64) / 2)
+            .then_some(rank as usize);
     }
 
     /// Whether item `index` runs after the sort.
@@ -1047,6 +1046,13 @@ impl<'a> SortState<'a> {
                     bounded,
                 ));
             }
+        } else if sort.measured() {
+            sort.sorted(super::instrument::SortSpace {
+                method: super::instrument::SortMethod::Quicksort,
+                bytes: bytes.len()
+                    + core::mem::size_of_val(entries)
+                    + core::mem::size_of_val(self.order.as_slice()),
+            });
         }
         let kept = pg_tuplesort(self.order.as_mut_slice(), heap_bound, &mut compare)?;
         self.order.truncate(kept);
@@ -1058,15 +1064,21 @@ impl<'a> SortState<'a> {
     /// Makes the next sorted row current; `false` at the end. Under
     /// `DISTINCT ON`, a row whose expressions equal its predecessor's is
     /// skipped.
-    pub(super) fn advance(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+    pub(super) fn advance(
+        &mut self,
+        storage: &Storage,
+        txid: u32,
+        sort: super::instrument::Node,
+    ) -> Result<bool, SqlError> {
         if self.spill.is_some() {
-            return self.advance_spilled(storage, txid);
+            return self.advance_spilled(storage, txid, sort);
         }
         while self.next < self.order.len() {
             let index = self.next;
             let duplicate =
                 index > 0 && self.unique > 0 && self.same_distinct(storage, txid, index)?;
             self.next += 1;
+            sort.row();
             if duplicate {
                 continue;
             }
@@ -1080,7 +1092,12 @@ impl<'a> SortState<'a> {
     /// Reads the last merge's next row to the start of `bytes`, past rows
     /// that repeat the last one's `DISTINCT ON` values. A wait keeps every
     /// input's position and the last row, so the same call resumes.
-    fn advance_spilled(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+    fn advance_spilled(
+        &mut self,
+        storage: &Storage,
+        txid: u32,
+        sort: super::instrument::Node,
+    ) -> Result<bool, SqlError> {
         loop {
             let keys = self.keys;
             let spill = self.spill.as_mut().expect("spill state");
@@ -1123,10 +1140,11 @@ impl<'a> SortState<'a> {
                 .map_err(sort_full)?;
             self.bytes.extend_from_slice(row).map_err(sort_full)?;
             let bytes = self.bytes.as_slice();
-            if self.unique > 0
+            let duplicate = self.unique > 0
                 && !first
-                && self.equal_distinct(storage, txid, &bytes[..kept], &bytes[kept..])?
-            {
+                && self.equal_distinct(storage, txid, &bytes[..kept], &bytes[kept..])?;
+            sort.row();
+            if duplicate {
                 self.bytes.truncate(kept);
                 let merge = self.merge_mut();
                 merge.inputs[best].state = InputState::Needs;

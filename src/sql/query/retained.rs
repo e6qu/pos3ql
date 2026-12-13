@@ -3685,7 +3685,8 @@ impl<'a> RetainedSelect<'a> {
         {
             return Ok(None);
         }
-        if (statement_use != StatementUse::Pulled || self_sorts)
+        if (statement_use != StatementUse::Pulled
+            || self_sorts && !crate::sql::guc::planner_methods().material)
             && [statement.limit, statement.offset]
                 .into_iter()
                 .flatten()
@@ -4236,7 +4237,8 @@ impl<'a> RetainedSelect<'a> {
             return Ok(None);
         };
         let catalog = storage_catalog(storage, arena, txid);
-        if (statement_use != StatementUse::Pulled || self_sorts)
+        if (statement_use != StatementUse::Pulled
+            || self_sorts && !crate::sql::guc::planner_methods().material)
             && [statement.limit, statement.offset]
                 .into_iter()
                 .flatten()

@@ -32,6 +32,11 @@ SELECT 0 < ANY (
         SELECT l.n FROM quantified_join_left l JOIN quantified_join_right r USING (n)
         OFFSET 1 / (currval('quantified_join_calls') - 2)));
 
+SELECT 0 < ANY (
+    SELECT 1 UNION ALL (
+        SELECT l.n FROM quantified_join_left l JOIN quantified_join_right r USING (n)
+        ORDER BY l.n OFFSET 1 / (currval('quantified_join_calls') - 2)));
+
 SELECT 3 > ANY ((SELECT l.n FROM quantified_join_left l JOIN quantified_join_right r USING (n)
                  ORDER BY l.n DESC)
                 UNION ALL SELECT 1 / (currval('quantified_join_calls') - 2));

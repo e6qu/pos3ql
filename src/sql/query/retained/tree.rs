@@ -333,6 +333,13 @@ impl<'a> PlanTree<'a> {
         })
     }
 
+    pub(super) fn group_mut(&mut self) -> Option<&mut grouping::GroupState<'a>> {
+        self.nodes_mut().iter_mut().find_map(|node| match node {
+            PlanNode::Group(group) => Some(group),
+            _ => None,
+        })
+    }
+
     pub(super) fn items(&self) -> &'a [SelectItem<'a>] {
         self.nodes()
             .iter()
@@ -618,6 +625,7 @@ fn advance<'a>(
                 pull.work,
                 pull.params,
                 pull.subqueries,
+                pull.sequences,
             )?;
             if !ready {
                 *state = ReaderState::Complete;

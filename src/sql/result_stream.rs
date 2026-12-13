@@ -148,6 +148,7 @@ impl Engine {
                                 select,
                                 reader_bytes,
                                 &self.work,
+                                false,
                             )
                         })
                     }),
@@ -175,6 +176,7 @@ impl Engine {
                                 select,
                                 reader_bytes,
                                 &self.work,
+                                false,
                             )
                         })
                     }),
@@ -204,6 +206,7 @@ impl Engine {
                             select,
                             reader_bytes,
                             &self.work,
+                            false,
                         )
                         .map(|source| (source, text.len()))
                     }) {

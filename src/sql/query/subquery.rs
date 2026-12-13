@@ -6290,7 +6290,7 @@ fn scan_materialized_list<'a>(
                 owner,
                 None,
             )? {
-                super::DeferredRun::Values(super::DeferredValues::new(rows))
+                super::DeferredRun::values(rows, owner)?
             } else {
                 let Some(producer) = open_list_producer(
                     select,

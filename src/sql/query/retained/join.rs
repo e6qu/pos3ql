@@ -24,6 +24,8 @@ pub(super) enum ItemShape<'a> {
     Table,
     Literals(usize),
     Generated(&'a [(crate::sql::query::generator::GeneratorKind, i32)]),
+    Deferred(&'a crate::sql::ast::DeferredCteQuery<'a>),
+    Produced(&'a crate::sql::ast::WriteQuerySource<'a>),
 }
 
 /// One FROM item of a retained join at its execution depth.
@@ -445,16 +447,29 @@ fn source_ref<'a>(from: &'a FromClause<'a>, table: usize) -> &'a TableRef<'a> {
     }
 }
 
-/// Classifies one FROM item of a join before its scope is resolved: a table,
-/// a literal VALUES list or builtin generator calls with constant arguments.
+/// Classifies a FROM item before its scope is resolved. A retained CTE must
+/// have its statement's store available when the join opens.
 pub(super) fn item_shape<'a>(
     tref: &'a TableRef<'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
 ) -> Option<ItemShape<'a>> {
-    if tref.lateral || tref.sample.is_some() || tref.cte.is_some() {
+    if tref.lateral || tref.sample.is_some() {
         return None;
+    }
+    if let Some(cte) = tref.cte {
+        return match &cte.source {
+            crate::sql::ast::MaterializedCteSource::Deferred(query)
+                if !query.correlated && !query.enclosed =>
+            {
+                Some(ItemShape::Deferred(query))
+            }
+            crate::sql::ast::MaterializedCteSource::Write(source) => {
+                Some(ItemShape::Produced(source))
+            }
+            _ => None,
+        };
     }
     if let Some(query) = tref.subquery {
         return literal_source(query).map(ItemShape::Literals);
@@ -744,6 +759,8 @@ pub(super) fn open_levels<'a>(
     columns: &CatalogScopeCols<'_, 'a, '_, '_>,
     eliminated: bool,
     arena: &'a Arena,
+    params: &[Datum<'a>],
+    deferred: Option<&'a Arena>,
 ) -> Result<JoinState<'a>, SqlError> {
     let mut on = [None; MAX_RETAINED_SOURCES];
     let mut pushdown: [&[&Expr]; MAX_RETAINED_SOURCES] = [&[]; MAX_RETAINED_SOURCES];
@@ -848,6 +865,15 @@ pub(super) fn open_levels<'a>(
     } else {
         None
     };
+    let cte_params: &[Datum<'a>] = if shape
+        .items
+        .iter()
+        .any(|item| matches!(item, Some(ItemShape::Deferred(_))))
+    {
+        arena.alloc_slice_copy(params).map_err(|_| arena_full())?
+    } else {
+        &[]
+    };
     let mut failure = None;
     let levels = arena
         .alloc_owned_slice_with(scope.n, |depth| {
@@ -872,6 +898,17 @@ pub(super) fn open_levels<'a>(
                     function: source_ref(from, table),
                     kinds,
                     generator: None,
+                },
+                ItemShape::Deferred(query) => RetainedSource::Deferred {
+                    query: *query,
+                    next: 0,
+                    arena: deferred.expect("a retained CTE has a store owner"),
+                    txid,
+                    params: cte_params,
+                },
+                ItemShape::Produced(source) => RetainedSource::Produced {
+                    source: *source,
+                    next: 0,
                 },
             };
             JoinLevel {
@@ -1027,6 +1064,7 @@ impl<'a> JoinState<'a> {
         work: &Arena,
         params: &[Datum<'_>],
         subqueries: Option<&crate::sql::eval::SubqueryValues<'_, '_>>,
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<bool, SqlError> {
         loop {
             check_timeout()?;
@@ -1130,7 +1168,7 @@ impl<'a> JoinState<'a> {
                     None => next_source_row(
                         &mut level.scan.source,
                         storage,
-                        None,
+                        sequences,
                         state_arena,
                         scratch.reborrow(),
                         level.scan.decoded_columns,

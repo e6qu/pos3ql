@@ -1412,6 +1412,13 @@ enum DeferredRun<'a> {
 }
 
 impl<'a> DeferredRun<'a> {
+    fn values(rows: setops::ValuesRows<'a>, owner: &'a Arena) -> Result<Self, SqlError> {
+        owner
+            .retain(DeferredValues::new(rows))
+            .map(Self::Values)
+            .map_err(|_| arena_full())
+    }
+
     fn resumable(self) -> bool {
         matches!(self, Self::Pulled(_) | Self::Values(_))
     }
@@ -1469,7 +1476,7 @@ impl<'a> DeferredValues<'a> {
         let _branch = instrument::enter(instrument::Segment::Branch(0));
         let limit = instrument::node(instrument::Role::Limit);
         let values = instrument::node(instrument::Role::Values);
-        let _loop = self.window.is_none().then(|| limit.start());
+        let _limit = limit.step();
         loop {
             check_timeout()?;
             if self.window.is_some_and(|(_, end)| self.next == end) {
@@ -1484,7 +1491,7 @@ impl<'a> DeferredValues<'a> {
             };
             let mark = arena.mark();
             let row = if let Some((first, _)) = self.window {
-                let _scan = (self.next == 0).then(|| values.start());
+                let _scan = values.step();
                 self.rows
                     .row(self.next, self.next >= first, arena, owner, read)
                     .inspect(|_| {
@@ -1894,7 +1901,8 @@ fn reads_whole_at_first_row(tree: &super::ast::SetTree<'_>, storage: &Storage, t
                     materialize::expression_has_aggregate_use(expression, storage, txid)
                 })));
     one_row
-        || (!select.order_by.is_empty()
+        || (!select.groups_rows()
+            && !select.order_by.is_empty()
             && !expressions()
                 .any(|expression| expression_contains_volatile(expression, storage, txid, false)))
 }
@@ -2063,6 +2071,7 @@ fn pulled_query_space<'a>(
             select,
             DEFERRED_JOIN_PLANNING_BYTES,
             arena,
+            true,
         );
         // SAFETY: the probe resolves names in scratch memory only.
         unsafe { arena.rewind_to(mark) };
@@ -2101,7 +2110,7 @@ fn pulled_query_space<'a>(
 /// Opens the producer of a deferred query whose every `UNION ALL` query a
 /// retained reader runs row by row, each in a block of `arena`'s persistent
 /// tail. `None` when one does not: a correlated query, one analysed with
-/// names around its statement, a grouping, another shape the readers do not
+/// names around its statement, another shape the readers do not
 /// run, or readers whose read positions the arena cannot hold.
 /// The query then pushes its rows, and a read past
 /// a stop that would repeat its calls fails. A sort reads its whole input at
@@ -2270,9 +2279,7 @@ fn open_pulled_queries<'a>(
         // SAFETY: planning keeps nothing the reader holds in `arena`.
         unsafe { arena.rewind_to(mark) };
         match opened? {
-            Some(select) if !select.groups() => {
-                readers[index] = Some(ProducerReader { select, block })
-            }
+            Some(select) => readers[index] = Some(ProducerReader { select, block }),
             _ => return Ok(None),
         }
     }
@@ -2433,11 +2440,7 @@ fn deferred_run<'a>(
     // only read whole where PostgreSQL's plan reads it whole.
     let repeats_calls = deferred.volatile || deferred.calls_routines;
     let run = if let Some(rows) = values {
-        DeferredRun::Values(
-            arena
-                .retain(DeferredValues::new(rows))
-                .map_err(|_| arena_full())?,
-        )
+        DeferredRun::values(rows, arena)?
     } else if runs_whole(deferred.tree)
         || (repeats_calls && reads_whole_at_first_row(deferred.tree, read.storage, read.txid))
         || (repeats_calls

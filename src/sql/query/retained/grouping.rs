@@ -587,6 +587,8 @@ pub(super) struct GroupState<'a> {
     /// aggregate results.
     groups: MutableSlice<(u32, u32)>,
     group_bytes: MutableSlice<u8>,
+    /// A CTE using sorted grouping only folds the group its reader needs.
+    pull_groups: bool,
     phase: Phase,
     current: Option<usize>,
     pending: Option<PendingTransitions>,
@@ -791,6 +793,7 @@ impl<'a> GroupState<'a> {
             order: pool.lease(0).map_err(group_full)?,
             groups: pool.lease(0).map_err(group_full)?,
             group_bytes: pool.lease(0).map_err(group_full)?,
+            pull_groups: false,
             phase: Phase::Filling,
             current: None,
             pending: None,
@@ -822,6 +825,20 @@ impl<'a> GroupState<'a> {
 
     pub(super) fn finish_row(&mut self) {
         self.current = None;
+    }
+
+    pub(super) fn pull_sorted_groups(&mut self) {
+        // Keep the sorted inputs and advance transitions only for the
+        // current group, including transitions that may return an error.
+        self.method = Method::Inputs;
+        self.pull_groups = true;
+    }
+
+    pub(super) fn requires_sorted_aggregation(&self) -> bool {
+        self.aggregates.iter().any(|&(_, aggregate)| {
+            matches!(aggregate, Expr::Call { distinct, order_by, .. }
+                if *distinct || !order_by.is_empty())
+        })
     }
 
     /// Takes one passing input row: folds it into its group's fixed states,
@@ -1130,8 +1147,8 @@ impl<'a> GroupState<'a> {
         Ok(replayed)
     }
 
-    /// Folds every group not yet folded; a failure keeps the groups folded
-    /// so far. The saved input is released once every group is folded.
+    /// Folds the next requested group or fills the grouped output for an
+    /// eager reader. A failure keeps the last completed group boundary.
     pub(super) fn fold<'w>(
         &mut self,
         scope: &QueryScope<'_>,
@@ -1151,6 +1168,10 @@ impl<'a> GroupState<'a> {
             return Ok(());
         }
         let total = self.inputs.len();
+        if self.pull_groups {
+            self.groups.truncate(0);
+            self.group_bytes.truncate(0);
+        }
         // A query without GROUP BY has one group, even over no rows.
         let global = self.keys.is_empty();
         while next < total || global && self.groups.is_empty() {
@@ -1192,6 +1213,9 @@ impl<'a> GroupState<'a> {
             folded?;
             next = end;
             self.phase = Phase::Folding { next };
+            if self.pull_groups {
+                return Ok(());
+            }
         }
         let pool = storage.plan_build();
         self.inputs = pool.lease(0).map_err(group_full)?;
@@ -1202,6 +1226,10 @@ impl<'a> GroupState<'a> {
 
     /// Makes the next group current; `false` at the end.
     pub(super) fn advance(&mut self) -> bool {
+        if self.pull_groups {
+            self.current = (!self.groups.is_empty()).then_some(0);
+            return self.current.is_some();
+        }
         let Phase::Output { next } = &mut self.phase else {
             return false;
         };

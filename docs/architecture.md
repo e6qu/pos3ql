@@ -716,6 +716,11 @@ executor):
   reader has its own position in the stored rows. A cold table scan can
   assemble a row across object blocks in a leased input workspace.
   `EXPLAIN ANALYZE` keeps the producer's counters across routine calls.
+  A retained nested loop can rescan a shared store on either input. In a
+  driven insert it can also pull `RETURNING` rows from a data-modifying
+  CTE, running each write step when its next row is needed. A retained
+  sorted grouping over one unordered input holds the ordered input in
+  plan-build leases and folds one group as the CTE's readers reach it.
 
 **Subqueries.** An uncorrelated scalar, `EXISTS`, `ARRAY`, row or
 `IN`/`ANY`/`ALL` subquery that calls no volatile or user-defined function runs

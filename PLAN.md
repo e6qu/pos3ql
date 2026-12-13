@@ -480,13 +480,19 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   function scan after evaluating its bounds and reaching its first input.
   Readers of saved single-table rows share a workspace for assembling
   rows split across object blocks. Under `EXPLAIN ANALYZE`, the shared
-  producer counts its work across the consumer's routine calls (1159).
+  producer counts its work across the consumer's routine calls, including a
+  `VALUES` producer with a calling bound (1159). A materialized `WITH`
+  query can join another shared query through a retained nested loop. A
+  sorted `GroupAggregate` over one unordered input sorts its input at the
+  first read and computes the transitions and `HAVING` of each group as it
+  is requested. An error in a later group's aggregate argument stays unrun
+  if all readers stop first (1160).
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:
-  a grouping PostgreSQL does not hash (`GroupAggregate`, grouping sets, a
-  join), or one whose `HAVING` or output list calls such a function once per
-  group (`WITH w AS (SELECT k, note(sum(v)) AS t FROM s GROUP BY k)`), a
+  remaining grouping shapes, including grouping sets, sorted grouping over
+  joins or ordered inputs and grouped producer analysis, a `HashAggregate`
+  whose `HAVING` or output list calls such a function once per group, a
   window function or set-returning output, a nested `WITH`,
   readers whose read positions do not fit the statement arena, a
   correlated query (`SELECT (WITH w AS
@@ -699,11 +705,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   first), and a `FROM` subquery that is not pulled up (`SELECT n FROM
   (SELECT n FROM c LIMIT 2) x`) is read in place, so the rows after its
   `LIMIT` stay unrun (1151).
+- [x] A driven `INSERT` can pull a shared `WITH` query on either side of a
+  retained nested loop. The first read evaluates each row's calls after
+  earlier inserts, and a rescan reads the same row from the shared store.
+  A data-modifying query's `RETURNING` rows likewise advance as the joined
+  write requests them (1160).
 - [ ] A write's `WITH` query still runs whole, or runs again, before the
-  first row is written in these shapes: a join that does not hash the
-  query (`SELECT c.n * 10 + s.k FROM c, s`, a nested loop with `c` outer),
-  which needs the retained join reader to take a deferred store as a leaf
-  and rescan it; a call in an appended query's expressions (`SELECT n FROM
+  first row is written in these shapes: a join that the retained reader
+  cannot hold, including a hash build of an ordinary `WITH` query; a call
+  in an appended query's expressions (`SELECT n FROM
   c UNION ALL SELECT sum(n) + lcnt() FROM c`), which evaluates below the
   statement driver where no call can hand off, so the appended row's output
   must move up to the driver's call log; a routine body's statement, whose
@@ -1680,7 +1690,9 @@ worker instead of the server.
    cold waits and use leased sort runs, bounded heaps and incremental batches.
    Modeled sequential `LATERAL` scans retain their qualification and constant
    bounds for each outer row. Grouped joins with a defined output order retain
-   count, integer and Boolean transition states. Early input release in
+   count, integer and Boolean transition states. Sorted grouping over a
+   single unordered input keeps the sorted rows and folds as requested
+   (1160). Early input release in
    incremental and top-N sorts, hash aggregation with variable transition
    states, `GROUP BY` state that streams instead of materializing, and other
    `LATERAL` plans remain open. In object-store mode a retained sort past

@@ -3011,6 +3011,7 @@ impl<'a> RetainedSelect<'a> {
         statement: &'a Select<'a>,
         reader_bytes: usize,
         arena: &'a Arena,
+        has_cte_store: bool,
     ) -> Result<Option<StreamSource>, SqlError> {
         let Some(from) = statement.from.as_ref() else {
             return Ok(None);
@@ -3022,6 +3023,12 @@ impl<'a> RetainedSelect<'a> {
             return Ok(None);
         }
         if !from.joins.is_empty() {
+            if !has_cte_store
+                && (from.base.cte.is_some()
+                    || from.joins.iter().any(|join| join.table.cte.is_some()))
+            {
+                return Ok(None);
+            }
             let Some((scope, reader, statement, _)) = retained_join_scope(
                 storage, txid, statement, from, None, true, true, arena, arena,
             )?
@@ -3232,20 +3239,21 @@ impl<'a> RetainedSelect<'a> {
             {
                 return Ok(None);
             }
-            let leaf_tables = match Self::stream_source(storage, txid, leaf, reader_bytes, arena)? {
-                Some(StreamSource::Table(table)) => {
-                    [Some(table), None, None, None, None, None, None, None]
-                }
-                Some(StreamSource::Generated) => [None; MAX_RETAINED_SOURCES],
-                Some(StreamSource::Join {
-                    tables,
-                    plan_bytes: bytes,
-                }) => {
-                    plan_bytes = plan_bytes.saturating_add(bytes);
-                    tables
-                }
-                Some(StreamSource::Appended { .. }) | None => return Ok(None),
-            };
+            let leaf_tables =
+                match Self::stream_source(storage, txid, leaf, reader_bytes, arena, false)? {
+                    Some(StreamSource::Table(table)) => {
+                        [Some(table), None, None, None, None, None, None, None]
+                    }
+                    Some(StreamSource::Generated) => [None; MAX_RETAINED_SOURCES],
+                    Some(StreamSource::Join {
+                        tables,
+                        plan_bytes: bytes,
+                    }) => {
+                        plan_bytes = plan_bytes.saturating_add(bytes);
+                        tables
+                    }
+                    Some(StreamSource::Appended { .. }) | None => return Ok(None),
+                };
             for table in leaf_tables.into_iter().flatten() {
                 let Some(target) = tables.get_mut(count) else {
                     return Ok(None);
@@ -3411,6 +3419,23 @@ impl<'a> RetainedSelect<'a> {
             Some(planning),
         )?;
         if let Some(reader) = reader.as_mut() {
+            if let Some(group) = reader.plan.group_mut() {
+                // A sort over a single unordered input finishes reading
+                // before GroupAggregate starts its first transition. An
+                // index or hash plan has a different input boundary.
+                let table = reader.scope.slots[0];
+                if instrument::active()
+                    || statement.group_by.is_empty()
+                    || reader.scope.n != 1
+                    || (crate::sql::guc::planner_methods().hashagg
+                        && !group.requires_sorted_aggregation())
+                    || (table != usize::MAX
+                        && storage.indexes_for_slot(table, txid).next().is_some())
+                {
+                    return Ok(None);
+                }
+                group.pull_sorted_groups();
+            }
             // Joins retain each input in their own node's row storage.
             if let Some(input_rows) = input_rows
                 && let Some(scan) = reader.plan.scan_mut()
@@ -3468,12 +3493,6 @@ impl<'a> RetainedSelect<'a> {
     fn apply_statement_bounds(&mut self, skip: u64, remaining: u64) {
         self.plan.set_sort_bound(skip, remaining);
         *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
-    }
-
-    /// Whether the reader groups its input itself, which reads the whole
-    /// input before its first group.
-    pub(crate) fn groups(&self) -> bool {
-        self.plan.group().is_some()
     }
 
     /// A quantified comparison without Materialize rewinds the sort's
@@ -3601,6 +3620,7 @@ impl<'a> RetainedSelect<'a> {
                 sublinks,
                 handoff_only,
                 statement_use,
+                deferred_arena,
             );
         }
         let from = statement.from.as_ref();
@@ -4267,7 +4287,24 @@ impl<'a> RetainedSelect<'a> {
         sublinks: &'a [&'a Expr<'a>],
         handoff_only: bool,
         statement_use: StatementUse,
+        deferred_arena: Option<&'a Arena>,
     ) -> Result<Option<Self>, SqlError> {
+        for source in core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table))
+        {
+            match source.cte.map(|cte| cte.source) {
+                Some(crate::sql::ast::MaterializedCteSource::Deferred(_))
+                    if deferred_arena.is_none() =>
+                {
+                    return Ok(None);
+                }
+                Some(crate::sql::ast::MaterializedCteSource::Write(_))
+                    if statement_use != StatementUse::Driven =>
+                {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
         let Some((scope, reader, statement, aggregates)) = retained_join_scope(
             storage,
             txid,
@@ -4511,7 +4548,17 @@ impl<'a> RetainedSelect<'a> {
                 }
                 (
                     PlanNode::Join(join::open_levels(
-                        storage, txid, from, &scope, &shape, demand, &columns, eliminated, arena,
+                        storage,
+                        txid,
+                        from,
+                        &scope,
+                        &shape,
+                        demand,
+                        &columns,
+                        eliminated,
+                        arena,
+                        params,
+                        deferred_arena,
                     )?),
                     Some(&[][..]),
                     None,

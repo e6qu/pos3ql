@@ -82,3 +82,12 @@ WITH w(v) AS MATERIALIZED (
 )
 SELECT (SELECT v FROM w LIMIT 1), (SELECT v FROM w OFFSET 1 LIMIT 1);
 SELECT currval('cte_calls');
+
+-- The VALUES scan and its LIMIT each count as one loop after both the
+-- bound and the first row hand off. The second row stays unread.
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+WITH w(v) AS MATERIALIZED (
+    VALUES (cte_note(5)), (cte_note(6)) LIMIT cte_offset(nextval('cte_calls')) + 1
+)
+SELECT (SELECT v FROM w);
+SELECT currval('cte_calls');

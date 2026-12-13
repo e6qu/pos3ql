@@ -736,11 +736,33 @@ branch, a function in `FROM`) has a slot in the persistent tail, so `SELECT
 `nextval` once.
 
 A non-hashed `ANY` or `ALL` can stop as soon as one row decides its result.
-For `VALUES` and eligible scans of resident tables, the next comparison can reuse
-the rows already read and resume at the next row. With `enable_material`
-off, each comparison reads the source again. A direct function scan reruns
-its projection for each comparison. An empty scan returns `FALSE` for `ANY`
-and `TRUE` for `ALL` without evaluating the operand.
+For `VALUES`, eligible local scans and joins, and unordered `UNION ALL`
+queries of up to eight eligible `SELECT` branches, the next comparison
+reuses the projected rows already read and resumes at the next row. A join
+keeps each active input's position and row. With saved table generations,
+the producer keeps its input workspace and a 64 KiB output buffer in
+`plan_build_bytes`.
+Projected rows too large for a run's object block use separate leases from
+that pool. Completed runs belong to the statement or portal and survive
+later comparisons and page fetches. A branch evaluates its `LIMIT` and
+`OFFSET` the first time a comparison reaches it, including branches that sort.
+With `enable_material` off, an unordered comparison rescans its input. A
+direct function scan reruns its projection for each comparison. An empty scan
+returns `FALSE` for `ANY` and `TRUE` for `ALL` without evaluating the operand.
+An eligible ordered scan or join sorts its input once and pulls the output that
+PostgreSQL places above the sort as each comparison reads it. This includes
+`DISTINCT ON` with its distinct keys read from storage. A projected sort key
+uses the value already computed for its output column. An output that
+repeats a sort key can reuse its value, and output slots named separately
+as keys keep their own values. With
+`enable_material` off, each comparison rewinds the sort and reruns the
+projection above it, including when the sort uses external runs.
+`EXPLAIN ANALYZE` uses these same readers. A `Materialize` node counts the
+rows each comparison reads. Its child plan advances when the comparison
+reaches the end of the saved prefix. A projection below `Limit` counts work
+done for `OFFSET` rows, and a sort reports its method and space even when
+its final projection runs above it. An unused branch is marked
+`never executed`.
 
 A correlated subquery is bound once per statement against its outer rows'
 types (`SubqueryBinding`); one nested in a per-row query is bound at its first

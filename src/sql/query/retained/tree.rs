@@ -16,6 +16,7 @@
 //! hands off on its row; a filter under a sort or grouping runs as that
 //! node reads its input.
 
+use super::super::instrument::{self, Role};
 use super::*;
 
 /// One table position, literal list, generator call or FROM-less row, and
@@ -25,9 +26,23 @@ pub(super) struct ScanNode<'a> {
     pub(super) pending: Option<PendingRow<'a>>,
     /// The source columns the query reads; `None` decodes all of them.
     pub(super) decoded_columns: Option<&'a [bool; MAX_COLUMNS]>,
+    /// Optional workspace shared by the branches of a quantified subplan.
+    pub(super) input_rows: Option<&'a Arena>,
 }
 
 impl<'a> ScanNode<'a> {
+    pub(super) fn new(
+        source: RetainedSource<'a>,
+        decoded_columns: Option<&'a [bool; MAX_COLUMNS]>,
+    ) -> Self {
+        Self {
+            source,
+            pending: None,
+            decoded_columns,
+            input_rows: None,
+        }
+    }
+
     /// Reads the next row into `state_arena` unless one is pending.
     /// `Ok(false)` is the end of the source. A failed read keeps the source
     /// position and releases its scratch bytes.
@@ -41,15 +56,22 @@ impl<'a> ScanNode<'a> {
         if self.pending.is_some() {
             return Ok(true);
         }
-        let mark = state_arena.mark();
-        match next_source_row(
-            &mut self.source,
-            storage,
-            sequences,
-            state_arena,
-            scratch,
-            self.decoded_columns,
-        ) {
+        let input_rows = self.input_rows.unwrap_or(state_arena);
+        let mark = input_rows.mark();
+        let row = match (&mut self.source, self.input_rows) {
+            (RetainedSource::Physical(cursor), Some(input_rows)) => cursor
+                .next(scratch, state_arena, input_rows, self.decoded_columns)
+                .map(|row| row.map(RetainedRow::Physical)),
+            (source, _) => next_source_row(
+                source,
+                storage,
+                sequences,
+                state_arena,
+                scratch,
+                self.decoded_columns,
+            ),
+        };
+        match row {
             Ok(Some(row)) => {
                 self.pending = Some(PendingRow {
                     row,
@@ -61,7 +83,7 @@ impl<'a> ScanNode<'a> {
             }
             result => {
                 // SAFETY: nothing borrows the bytes of a row not returned.
-                unsafe { state_arena.rewind_to(mark) };
+                unsafe { input_rows.rewind_to(mark) };
                 result.map(|_| false)
             }
         }
@@ -72,7 +94,11 @@ impl<'a> ScanNode<'a> {
     pub(super) fn release(&mut self, state_arena: &Arena) {
         if let Some(pending) = self.pending.take() {
             // SAFETY: rows nest in the arena; this is the latest one.
-            unsafe { state_arena.rewind_to(pending.mark) };
+            unsafe {
+                self.input_rows
+                    .unwrap_or(state_arena)
+                    .rewind_to(pending.mark)
+            };
         }
     }
 
@@ -496,6 +522,11 @@ fn advance<'a>(
             if !start_leaf(state, Some(scan), pull)? {
                 return Ok(false);
             }
+            let source = instrument::node(match &scan.source {
+                RetainedSource::Singleton { .. } => Role::Result,
+                _ => Role::Scan(0),
+            });
+            let _scan = source.step();
             check_timeout()?;
             if scan
                 .pending
@@ -542,6 +573,7 @@ fn advance<'a>(
                     counted: true,
                     saved: None,
                 });
+                source.row();
                 return Ok(true);
             }
             if !scan.read(
@@ -566,6 +598,7 @@ fn advance<'a>(
                         .record_tuple(pull.storage, pull.txid)?;
                 }
                 pending.counted = true;
+                source.row();
             }
             Ok(true)
         }
@@ -573,6 +606,8 @@ fn advance<'a>(
             if !start_leaf(state, None, pull)? {
                 return Ok(false);
             }
+            let node = instrument::node(Role::Join((pull.scope.n - 1) as u16));
+            let _join = node.step();
             let ready = join.prepare_row(
                 pull.scope,
                 pull.storage,
@@ -589,6 +624,8 @@ fn advance<'a>(
                 if !keep_finished {
                     join.close();
                 }
+            } else {
+                node.row();
             }
             Ok(ready)
         }
@@ -631,6 +668,7 @@ fn advance<'a>(
                 let hooks = EvalHooks {
                     catalog: Some(&catalog),
                     subs: pull.subqueries,
+                    sequences: pull.sequences,
                     ..crate::sql::eval::NO_HOOKS
                 };
                 where_passes(predicate, work, pull.params, row, &hooks)
@@ -640,6 +678,7 @@ fn advance<'a>(
             if passes? {
                 return Ok(true);
             }
+            instrument::ScanOutput::current(pull.scope.n).refiltered();
             release(below, pull.state_arena);
         },
         // A row a wait interrupted before it was released is evaluated
@@ -647,6 +686,10 @@ fn advance<'a>(
         PlanNode::Sort(sort) if sort.has_current() => Ok(true),
         PlanNode::Group(group) if group.has_current() => Ok(true),
         PlanNode::Sort(sort) => {
+            let unique = instrument::node(Role::Unique);
+            let _unique = unique.step();
+            let sorted = instrument::node(Role::Sort);
+            let _sort = sorted.step();
             while !sort.filled() {
                 if !advance(below, state, keep_finished, pull)? {
                     sort.finish_fill(pull.storage, pull.txid)?;
@@ -663,6 +706,7 @@ fn advance<'a>(
                         work,
                         pull.params,
                         pull.subqueries,
+                        pull.sequences,
                     )
                 })
                 .and_then(|row| sort.push_encoded(pull.storage, pull.txid, row));
@@ -671,7 +715,11 @@ fn advance<'a>(
                 pushed?;
                 release(below, pull.state_arena);
             }
-            sort.advance(pull.storage, pull.txid)
+            let ready = sort.advance(pull.storage, pull.txid, sorted)?;
+            if ready {
+                unique.row();
+            }
+            Ok(ready)
         }
         PlanNode::Group(group) => {
             while group.filling() {

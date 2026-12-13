@@ -7051,6 +7051,10 @@ fn plan_sublink<'a>(
                     width: nodes[0].width,
                     output: nodes[0].output,
                     output_unprintable: nodes[0].output_unprintable,
+                    key: Some(NodeKey::new(
+                        block.child(Segment::Sublink(select.instrument_identity())),
+                        Role::SublinkMaterialize,
+                    )),
                     ..PlanNode::EMPTY
                 },
                 _ => PlanNode {

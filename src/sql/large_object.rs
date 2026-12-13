@@ -11,7 +11,7 @@ use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
 use crate::storage::{
     AccessClass, AccessObject, LARGE_OBJECT_BLOCK_SIZE, LargeObjectOid, MAX_COLUMNS, PrivilegeSet,
-    Storage, rowenc,
+    Storage, WriteRowIdentity, rowenc,
 };
 
 const INV_WRITE: i32 = 0x0002_0000;
@@ -713,16 +713,16 @@ fn write_page(
         Datum::Int4(page as i32),
         Datum::Bytea(data),
     ];
-    let rowid = match rowid {
-        Some(rowid) => rowid,
-        None => storage.next_rowid()?,
+    let row = match rowid {
+        Some(rowid) => WriteRowIdentity::Existing(rowid),
+        None => WriteRowIdentity::New(storage.reserve_row_for_insert()?),
     };
     let image = storage.heap.append_row_image(&values)?;
 
-    txn.write_row(
+    txn.write_row_at(
         storage,
         write_target,
-        rowid,
+        row,
         txn.command_id(),
         Some(image),
         crate::storage::RowWriteStatistics::Tracked,

@@ -169,7 +169,7 @@ pub(crate) use type_identities::{CACHED_ARRAY_ELEMENT_BYTES, CachedArrayElement,
 mod type_references;
 use crate::mem::mutex::{Mutex, MutexGuard};
 use enum_images::{EnumImageRead, EnumImageReservation, EnumMemberImages};
-pub(crate) use row_publication::RowWriteStatistics;
+pub(crate) use row_publication::{NewRowId, RowWriteStatistics, WriteRowIdentity};
 pub(crate) use table_definitions::TableDefinitionRead;
 pub(crate) use table_definitions::TableDefinitionRevision;
 use table_definitions::{

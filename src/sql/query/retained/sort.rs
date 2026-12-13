@@ -23,6 +23,7 @@
 //! that owns the reader and are released with it; the sort's leases are
 //! released when it drops, on success, error or cancellation alike.
 
+use super::super::{ResolvedSortKey, SortKeySource, SortProjection, sort_projection};
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::Collation;
@@ -33,6 +34,7 @@ use crate::store::{MAX_PAYLOAD, SstCursor};
 #[derive(Clone, Copy)]
 pub(super) struct SortKey<'a> {
     expression: &'a Expr<'a>,
+    source: SortKeySource,
     descending: bool,
     nulls_first: bool,
     collation: Collation,
@@ -42,6 +44,7 @@ pub(super) struct SortKey<'a> {
 #[derive(Clone, Copy)]
 enum ItemPlace {
     Saved { start: usize, width: usize },
+    Key { start: usize, key: usize },
     Postponed,
 }
 
@@ -78,6 +81,8 @@ const MERGE_FAN_IN: usize = 8;
 struct Spill {
     /// The ordinal of the next row written, so equal keys keep input order.
     ordinal: u64,
+    /// Encoded input bytes written to the runs.
+    bytes_written: usize,
     /// Sorted sequences in the order written, each one or more segments
     /// read in turn: a run of saved rows, or a merge's output that pauses
     /// split.
@@ -327,13 +332,14 @@ fn runs_before_sort(
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
     safe_casts: &mut bool,
+    sequences: bool,
 ) -> Result<bool, SqlError> {
     let storage = columns.storage;
     validate_statement_casts(expression, columns, safe_casts)?;
     Ok(
         retained_expression(expression, catalog, Some((storage, columns.txid)))
             && retained_scalar_calls(expression, columns)?
-            && !crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
+            && !crate::sql::eval::sort_input_handoff(expression, catalog, sequences)
             && (key
                 || !super::predicate_safety::expression_properties(
                     expression,
@@ -355,7 +361,7 @@ pub(super) fn key_admitted(
     catalog: &dyn crate::sql::eval::CatalogAccess,
 ) -> Result<bool, SqlError> {
     let mut safe_casts = true;
-    Ok(runs_before_sort(expression, true, columns, catalog, &mut safe_casts)? && safe_casts)
+    Ok(runs_before_sort(expression, true, columns, catalog, &mut safe_casts, false)? && safe_casts)
 }
 
 /// Whether output item `expression`, which is no sort key, runs after the
@@ -399,13 +405,21 @@ pub(super) fn sort_admitted(
     statement: &Select<'_>,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
+    sequences: bool,
 ) -> Result<bool, SqlError> {
     if !sorts(statement) || statement.with_ties || !statement.locking.is_empty() {
         return Ok(false);
     }
     let mut safe_casts = true;
     let mut before_sort = |expression: &Expr<'_>, key: bool| -> Result<bool, SqlError> {
-        runs_before_sort(expression, key, columns, catalog, &mut safe_casts)
+        runs_before_sort(
+            expression,
+            key,
+            columns,
+            catalog,
+            &mut safe_casts,
+            sequences,
+        )
     };
     let keys = statement
         .order_by
@@ -486,6 +500,7 @@ impl<'a> SortState<'a> {
         let keys = arena
             .alloc_slice_with(n_order + statement.distinct_on.len(), |_| SortKey {
                 expression: &Expr::Null,
+                source: SortKeySource::Expression,
                 descending: false,
                 nulls_first: false,
                 collation: Collation::None,
@@ -534,6 +549,7 @@ impl<'a> SortState<'a> {
             targets[index] = expression;
             *key = SortKey {
                 expression: bind_expression(expression, arena, Some(columns), None)?,
+                source: target.source,
                 descending,
                 nulls_first,
                 collation: scope.expression_collation(storage, arena, expression)?,
@@ -548,23 +564,48 @@ impl<'a> SortState<'a> {
             .alloc_slice_with(items.len(), |_| ItemPlace::Postponed)
             .map_err(|_| arena_full())?;
         let mut saved_values = keys.len();
+        let mut output_positions = [usize::MAX; MAX_PROJ];
+        let mut output_width = 0;
         let mut keeps_inputs = false;
         for ((place, item), original) in places.iter_mut().zip(items).zip(statement.items) {
-            if let SelectItem::Expr { expression, .. } = original
-                && !targets[..keys.len()]
-                    .iter()
-                    .any(|key| **key == **expression)
-                && postponed_item(statement, expression, columns)?
-            {
-                keeps_inputs = true;
-                continue;
-            }
             let width = item_width(item, scope)?;
+            let end = output_width + width;
+            if end > MAX_PROJ {
+                return Err(sql_err!(sqlstate::TOO_MANY_COLUMNS, "too many columns"));
+            }
+            if let SelectItem::Expr { expression, .. } = original {
+                match sort_projection(expression, output_width, &resolved[..keys.len()]) {
+                    SortProjection::Reuse(key) => {
+                        *place = ItemPlace::Key {
+                            start: saved_values,
+                            key,
+                        };
+                        saved_values += width;
+                        output_width = end;
+                        continue;
+                    }
+                    SortProjection::Other if postponed_item(statement, expression, columns)? => {
+                        keeps_inputs = true;
+                        output_width = end;
+                        continue;
+                    }
+                    SortProjection::Key | SortProjection::Other => {}
+                }
+            }
             *place = ItemPlace::Saved {
                 start: saved_values,
                 width,
             };
+            for (index, position) in output_positions[output_width..end].iter_mut().enumerate() {
+                *position = saved_values - keys.len() + index;
+            }
             saved_values += width;
+            output_width = end;
+        }
+        for key in keys.iter_mut() {
+            if let SortKeySource::Projection(column) = &mut key.source {
+                *column = output_positions[*column];
+            }
         }
         let tuples = if keeps_inputs {
             // Output computed after sorting keeps a different tuple layout.
@@ -623,17 +664,8 @@ impl<'a> SortState<'a> {
     pub(super) fn set_bound(&mut self, skip: u64, remaining: u64) {
         let rank = skip.saturating_add(remaining);
         // tuplesort_set_bound declines a bound above INT_MAX / 2.
-        if self.unique == 0 && rank > 0 && rank <= (i32::MAX as u64) / 2 {
-            self.bound = Some(rank as usize);
-        }
-    }
-
-    /// Values item `index` saves before the sort.
-    pub(super) fn saved_width(&self, index: usize) -> usize {
-        match self.items[index] {
-            ItemPlace::Saved { width, .. } => width,
-            ItemPlace::Postponed => 0,
-        }
+        self.bound = (self.unique == 0 && rank > 0 && rank <= (i32::MAX as u64) / 2)
+            .then_some(rank as usize);
     }
 
     /// Whether item `index` runs after the sort.
@@ -731,6 +763,7 @@ impl<'a> SortState<'a> {
         if self.spill.is_none() {
             self.spill = Some(Spill {
                 ordinal: 0,
+                bytes_written: 0,
                 segments: storage.plan_build().lease(16).map_err(sort_full)?,
                 sequences: 0,
                 next_sequence: 0,
@@ -778,6 +811,10 @@ impl<'a> SortState<'a> {
             })
             .ok_or_else(detached)??;
         drop(sorter);
+        spill.bytes_written = spill
+            .bytes_written
+            .saturating_add(bytes.len())
+            .saturating_add(entries.len().saturating_mul(ORDINAL_BYTES));
         entries.truncate(0);
         bytes.truncate(0);
         Ok(())
@@ -905,6 +942,12 @@ impl<'a> SortState<'a> {
             self.order.clear();
         }
         self.merge_spilled(storage, txid)?;
+        super::instrument::node(super::instrument::Role::Sort).sorted(
+            super::instrument::SortSpace {
+                method: super::instrument::SortMethod::ExternalMerge,
+                bytes: self.spill.as_ref().expect("filled spill").bytes_written,
+            },
+        );
         self.filled = true;
         self.next = 0;
         Ok(())
@@ -950,6 +993,7 @@ impl<'a> SortState<'a> {
             Ok(core::cmp::Ordering::Equal)
         };
         let pool = storage.plan_build();
+        let sort = super::instrument::node(super::instrument::Role::Sort);
         if !self.presorted.is_empty() {
             let count = entries.len();
             let mut scratch = pool.lease::<u32>(3 * count).map_err(sort_full)?;
@@ -975,6 +1019,10 @@ impl<'a> SortState<'a> {
             )?;
             self.order.as_mut_slice()[..kept].copy_from_slice(&output[..kept]);
             self.order.truncate(kept);
+            sort.sorted(super::instrument::SortSpace {
+                method: super::instrument::SortMethod::Quicksort,
+                bytes: bytes.len() + core::mem::size_of_val(entries),
+            });
             self.filled = true;
             self.next = 0;
             return Ok(());
@@ -991,6 +1039,20 @@ impl<'a> SortState<'a> {
             if model.bounded() {
                 heap_bound = self.bound;
             }
+            if sort.measured() {
+                let bounded = model.bounded();
+                sort.sorted(super::instrument::SortSpace::from_postgres(
+                    model.space(None),
+                    bounded,
+                ));
+            }
+        } else if sort.measured() {
+            sort.sorted(super::instrument::SortSpace {
+                method: super::instrument::SortMethod::Quicksort,
+                bytes: bytes.len()
+                    + core::mem::size_of_val(entries)
+                    + core::mem::size_of_val(self.order.as_slice()),
+            });
         }
         let kept = pg_tuplesort(self.order.as_mut_slice(), heap_bound, &mut compare)?;
         self.order.truncate(kept);
@@ -1002,15 +1064,21 @@ impl<'a> SortState<'a> {
     /// Makes the next sorted row current; `false` at the end. Under
     /// `DISTINCT ON`, a row whose expressions equal its predecessor's is
     /// skipped.
-    pub(super) fn advance(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+    pub(super) fn advance(
+        &mut self,
+        storage: &Storage,
+        txid: u32,
+        sort: super::instrument::Node,
+    ) -> Result<bool, SqlError> {
         if self.spill.is_some() {
-            return self.advance_spilled(storage, txid);
+            return self.advance_spilled(storage, txid, sort);
         }
         while self.next < self.order.len() {
             let index = self.next;
             let duplicate =
                 index > 0 && self.unique > 0 && self.same_distinct(storage, txid, index)?;
             self.next += 1;
+            sort.row();
             if duplicate {
                 continue;
             }
@@ -1024,7 +1092,12 @@ impl<'a> SortState<'a> {
     /// Reads the last merge's next row to the start of `bytes`, past rows
     /// that repeat the last one's `DISTINCT ON` values. A wait keeps every
     /// input's position and the last row, so the same call resumes.
-    fn advance_spilled(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+    fn advance_spilled(
+        &mut self,
+        storage: &Storage,
+        txid: u32,
+        sort: super::instrument::Node,
+    ) -> Result<bool, SqlError> {
         loop {
             let keys = self.keys;
             let spill = self.spill.as_mut().expect("spill state");
@@ -1067,10 +1140,11 @@ impl<'a> SortState<'a> {
                 .map_err(sort_full)?;
             self.bytes.extend_from_slice(row).map_err(sort_full)?;
             let bytes = self.bytes.as_slice();
-            if self.unique > 0
+            let duplicate = self.unique > 0
                 && !first
-                && self.equal_distinct(storage, txid, &bytes[..kept], &bytes[kept..])?
-            {
+                && self.equal_distinct(storage, txid, &bytes[..kept], &bytes[kept..])?;
+            sort.row();
+            if duplicate {
                 self.bytes.truncate(kept);
                 let merge = self.merge_mut();
                 merge.inputs[best].state = InputState::Needs;
@@ -1144,6 +1218,7 @@ impl<'a> SortState<'a> {
         work: &'work Arena,
         params: &[Datum<'_>],
         subqueries: Option<&crate::sql::eval::SubqueryValues<'_, '_>>,
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<&'work [u8], SqlError> {
         let catalog = StorageCatalog {
             storage,
@@ -1155,21 +1230,18 @@ impl<'a> SortState<'a> {
         let hooks = EvalHooks {
             catalog: Some(&catalog),
             subs: subqueries,
+            sequences,
             ..crate::sql::eval::NO_HOOKS
         };
-        let mut values = crate::mem::arena::ArenaList::new(work);
-        for key in self.keys {
-            let value = eval_full(key.expression, work, params, row, &hooks)?;
-            storage.validate_text_collation(key.collation, &value)?;
-            values.push(value).map_err(|_| arena_full())?;
-        }
-        for index in 0..self.outputs.len() {
-            if self.postponed(index) {
+        let mut output = [Datum::Null; MAX_PROJ];
+        let output_width = self.saved_values - self.keys.len();
+        for (item, &place) in self.outputs.iter().zip(self.items) {
+            let ItemPlace::Saved { start, width } = place else {
                 continue;
-            }
+            };
             let mut projected = [Datum::Null; MAX_PROJ];
-            let width = project_row(
-                &self.outputs[index..index + 1],
+            let actual = project_row(
+                core::slice::from_ref(item),
                 scope,
                 row,
                 work,
@@ -1178,15 +1250,36 @@ impl<'a> SortState<'a> {
                 &mut projected,
                 None,
             )?;
-            if width != self.saved_width(index) {
+            if width != actual {
                 return Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,
                     "retained sort item width changed"
                 ));
             }
-            for value in &projected[..width] {
-                values.push(*value).map_err(|_| arena_full())?;
+            let start = start - self.keys.len();
+            output[start..start + width].copy_from_slice(&projected[..width]);
+        }
+        let mut keys = [Datum::Null; MAX_PROJ];
+        let mut values = crate::mem::arena::ArenaList::new(work);
+        for (index, key) in self.keys.iter().enumerate() {
+            let target = ResolvedSortKey {
+                expression: key.expression,
+                source: key.source,
+            };
+            let value = target.value(&output[..output_width], &keys[..index], |expression| {
+                eval_full(expression, work, params, row, &hooks)
+            })?;
+            storage.validate_text_collation(key.collation, &value)?;
+            keys[index] = value;
+            values.push(value).map_err(|_| arena_full())?;
+        }
+        for &place in self.items {
+            if let ItemPlace::Key { start, key } = place {
+                output[start - self.keys.len()] = keys[key];
             }
+        }
+        for &value in &output[..output_width] {
+            values.push(value).map_err(|_| arena_full())?;
         }
         if self.keeps_inputs {
             for table in 0..scope.n {
@@ -1250,11 +1343,15 @@ impl<'a> SortState<'a> {
         index: usize,
         frame: &'frame Arena,
     ) -> Result<&'frame [Datum<'frame>], SqlError> {
-        let ItemPlace::Saved { start, width } = self.items[index] else {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "retained sort item is not saved"
-            ));
+        let (start, width) = match self.items[index] {
+            ItemPlace::Saved { start, width } => (start, width),
+            ItemPlace::Key { start, .. } => (start, 1),
+            ItemPlace::Postponed => {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "retained sort item is not saved"
+                ));
+            }
         };
         let row = self.current()?;
         let values = frame

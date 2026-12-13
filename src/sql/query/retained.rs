@@ -1393,8 +1393,8 @@ fn join_clauses_retained(statement: &Select<'_>, self_sorts: bool, groups_itself
         && !statement.with_ties
 }
 
-/// The output, WHERE and bound expressions a retained reader evaluates
-/// itself, checked before its scope is resolved.
+/// The output and WHERE expressions a retained reader evaluates itself,
+/// checked before its scope is resolved.
 fn expressions_retained(
     statement: &Select<'_>,
     catalog: &dyn super::super::eval::CatalogAccess,
@@ -1412,10 +1412,6 @@ fn expressions_retained(
     }) && statement
         .where_clause
         .is_none_or(|predicate| retained_expression(predicate, catalog, expression_mode))
-        && [statement.limit, statement.offset]
-            .into_iter()
-            .flatten()
-            .all(|bound| retained_bound(bound, catalog))
 }
 
 /// The scope-dependent half of [`expressions_retained`]: scalar calls only,
@@ -1607,7 +1603,7 @@ fn retained_join_scope<'a>(
     if !scope_expressions_retained(statement, &columns, &catalog, aggregates.is_some())?
         || aggregates.is_none()
             && sort::sorts(statement)
-            && !sort::sort_admitted(statement, &columns, &catalog)?
+            && !sort::sort_admitted(statement, &columns, &catalog, false)?
     {
         return Ok(None);
     }
@@ -3163,7 +3159,8 @@ impl<'a> RetainedSelect<'a> {
                     return Ok(None);
                 }
             }
-            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog)? {
+            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog, false)?
+            {
                 return Ok(None);
             }
         }
@@ -3398,6 +3395,7 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'a>],
         arena: &'a Arena,
         planning: &'a Arena,
+        input_rows: Option<&'a Arena>,
     ) -> Result<Option<Self>, SqlError> {
         let mut reader = RetainedSelect::open_mode(
             storage,
@@ -3413,6 +3411,13 @@ impl<'a> RetainedSelect<'a> {
             Some(planning),
         )?;
         if let Some(reader) = reader.as_mut() {
+            // Joins retain each input in their own node's row storage.
+            if let Some(input_rows) = input_rows
+                && let Some(scan) = reader.plan.scan_mut()
+                && matches!(&scan.source, RetainedSource::Physical(_))
+            {
+                scan.input_rows = Some(input_rows);
+            }
             reader.discard_description();
             reader.start_generator(storage, txid, arena, params)?;
         }
@@ -3423,6 +3428,19 @@ impl<'a> RetainedSelect<'a> {
     /// input before its first group.
     pub(crate) fn groups(&self) -> bool {
         self.plan.group().is_some()
+    }
+
+    /// A quantified comparison without Materialize rewinds the sort's
+    /// output, including any projections above it. A partially filled sort
+    /// keeps its input position after a storage wait.
+    pub(super) fn rewind_sort_output(&mut self, state_arena: &Arena) -> Result<bool, SqlError> {
+        let Some(sort) = self.plan.sort() else {
+            return Ok(false);
+        };
+        if sort.filled() {
+            self.plan.rewind(state_arena)?;
+        }
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3536,6 +3554,7 @@ impl<'a> RetainedSelect<'a> {
                 groups_itself,
                 sublinks,
                 handoff_only,
+                statement_use,
             );
         }
         let from = statement.from.as_ref();
@@ -3567,7 +3586,10 @@ impl<'a> RetainedSelect<'a> {
         if appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES) {
             return Ok(None);
         }
-        if from.is_none() && mode == RetainedMode::Statement {
+        if from.is_none()
+            && mode == RetainedMode::Statement
+            && statement_use != StatementUse::Pulled
+        {
             return Ok(None);
         }
         let generated = from
@@ -3663,10 +3685,12 @@ impl<'a> RetainedSelect<'a> {
         {
             return Ok(None);
         }
-        if [statement.limit, statement.offset]
-            .into_iter()
-            .flatten()
-            .any(|bound| !retained_bound(bound, &catalog))
+        if (statement_use != StatementUse::Pulled
+            || self_sorts && !crate::sql::guc::planner_methods().material)
+            && [statement.limit, statement.offset]
+                .into_iter()
+                .flatten()
+                .any(|bound| !retained_bound(bound, &catalog))
         {
             return Ok(None);
         }
@@ -3790,7 +3814,12 @@ impl<'a> RetainedSelect<'a> {
         };
         if self_sorts
             && aggregates.is_none()
-            && !sort::sort_admitted(statement, &columns, &catalog)?
+            && !sort::sort_admitted(
+                statement,
+                &columns,
+                &catalog,
+                statement_use == StatementUse::Pulled,
+            )?
         {
             return Ok(None);
         }
@@ -3839,12 +3868,16 @@ impl<'a> RetainedSelect<'a> {
             .filter(|_| table.is_some())
             .map(|from| match aggregates {
                 Some(_) => grouping::input_demand(&scope, from, statement, arena),
-                None => Ok(streaming_pax_columns_ordered(
+                None => Ok(super::streaming_pax_columns_with_keys(
                     &scope,
                     from,
                     statement.items,
                     statement.where_clause,
-                    statement.order_by,
+                    statement
+                        .order_by
+                        .iter()
+                        .map(|order| order.expression)
+                        .chain(statement.distinct_on.iter().copied()),
                 )),
             })
             .transpose()?;
@@ -3967,7 +4000,7 @@ impl<'a> RetainedSelect<'a> {
                 .map(|bound| bind_expression(bound, arena, binding_columns, None))
                 .transpose()?,
         };
-        let bounds = if mode != RetainedMode::Cursor {
+        let bounds = if mode != RetainedMode::Cursor && statement_use != StatementUse::Pulled {
             RowBounds::Active {
                 skip: super::super::exec::eval_offset_pub(
                     statement.offset,
@@ -4150,11 +4183,7 @@ impl<'a> RetainedSelect<'a> {
             .map(|mask| arena.alloc(mask).map(|mask| &*mask))
             .transpose()
             .map_err(|_| arena_full())?;
-        let leaf = PlanNode::Scan(ScanNode {
-            source,
-            pending: None,
-            decoded_columns,
-        });
+        let leaf = PlanNode::Scan(ScanNode::new(source, decoded_columns));
         let above = sort.map(PlanNode::Sort).or(grouping.map(PlanNode::Group));
         let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;
         Ok(Some(Self {
@@ -4191,6 +4220,7 @@ impl<'a> RetainedSelect<'a> {
         groups_itself: bool,
         sublinks: &'a [&'a Expr<'a>],
         handoff_only: bool,
+        statement_use: StatementUse,
     ) -> Result<Option<Self>, SqlError> {
         let Some((scope, reader, statement, aggregates)) = retained_join_scope(
             storage,
@@ -4207,6 +4237,15 @@ impl<'a> RetainedSelect<'a> {
             return Ok(None);
         };
         let catalog = storage_catalog(storage, arena, txid);
+        if (statement_use != StatementUse::Pulled
+            || self_sorts && !crate::sql::guc::planner_methods().material)
+            && [statement.limit, statement.offset]
+                .into_iter()
+                .flatten()
+                .any(|bound| !retained_bound(bound, &catalog))
+        {
+            return Ok(None);
+        }
         let columns = CatalogScopeCols {
             scope: &scope,
             outer: None,
@@ -4249,12 +4288,16 @@ impl<'a> RetainedSelect<'a> {
         let from = statement.from.as_ref().unwrap_or(from);
         let demand = match aggregates {
             Some(_) => grouping::input_demand(&scope, from, statement, arena)?,
-            None => streaming_pax_columns_ordered(
+            None => super::streaming_pax_columns_with_keys(
                 &scope,
                 from,
                 statement.items,
                 statement.where_clause,
-                statement.order_by,
+                statement
+                    .order_by
+                    .iter()
+                    .map(|order| order.expression)
+                    .chain(statement.distinct_on.iter().copied()),
             ),
         };
         scan::admit_sources(storage, &scope, txid, demand)?;
@@ -4379,7 +4422,7 @@ impl<'a> RetainedSelect<'a> {
                 .map(|bound| bind_expression(bound, arena, binding_columns, None))
                 .transpose()?,
         };
-        let bounds = if mode != RetainedMode::Cursor {
+        let bounds = if mode != RetainedMode::Cursor && statement_use != StatementUse::Pulled {
             RowBounds::Active {
                 skip: super::super::exec::eval_offset_pub(
                     statement.offset,
@@ -4530,14 +4573,24 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'_>],
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<bool, SqlError> {
-        assert!(
-            matches!(self.plan.bounds(), RowBounds::Active { .. }),
-            "statement bounds must be prepared"
-        );
+        if let RowBounds::Unstarted { limit, offset } = self.plan.bounds() {
+            // A pulled branch runs its limit only when its first row is
+            // requested. Earlier branches may decide the comparison.
+            let (skip, remaining) = super::setops::set_query_bounds(
+                storage,
+                txid,
+                (limit, offset),
+                work,
+                params,
+                sequences,
+                None,
+            )?;
+            self.plan.set_sort_bound(skip, remaining);
+            *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
+        }
         if self.filtered_out {
             return Ok(false);
         }
-        let first = self.first_read.is_none();
         if !self.sublinks.is_empty() && self.first_read.is_none() {
             // Each runs when an expression first reads it, as PostgreSQL's
             // initPlans do, and keeps its value in the reader's allocation.
@@ -4556,13 +4609,13 @@ impl<'a> RetainedSelect<'a> {
         // A grouping still returns its one row over no input, so it filters
         // its input row by row instead. A `LIMIT 0` reads no input, so its
         // filter never runs, as PostgreSQL's Limit never starts its subplan.
-        if first
-            && self.plan.group().is_none()
-            && !self.limit_reached()
-            && !self.one_time_filter_passes(storage, txid, work, params)?
-        {
-            self.filtered_out = true;
-            return Ok(false);
+        if self.one_time.is_some() && self.plan.group().is_none() && !self.limit_reached() {
+            let passes = self.one_time_filter_passes(storage, txid, work, params, sequences)?;
+            self.one_time = None;
+            if !passes {
+                self.filtered_out = true;
+                return Ok(false);
+            }
         }
         let subqueries = self.first_read_values(storage, txid, work)?;
         self.plan.advance(&mut Pull {
@@ -4602,6 +4655,7 @@ impl<'a> RetainedSelect<'a> {
         txid: u32,
         work: &'w Arena,
         params: &[Datum<'w>],
+        sequences: Option<&dyn SequenceAccess>,
     ) -> Result<bool, SqlError> {
         let catalog = StorageCatalog {
             storage,
@@ -4614,6 +4668,7 @@ impl<'a> RetainedSelect<'a> {
         let hooks = EvalHooks {
             catalog: Some(&catalog),
             subs: subqueries.as_ref(),
+            sequences,
             ..super::super::eval::NO_HOOKS
         };
         super::scan::one_time_filter_passes(self.one_time, &self.scope, work, params, &hooks, None)
@@ -4689,9 +4744,13 @@ impl<'a> RetainedSelect<'a> {
             subs: subqueries.as_ref(),
             ..super::super::eval::NO_HOOKS
         };
-        self.plan.with_row(&self.scope, work, |row| {
+        let passes = self.plan.with_row(&self.scope, work, |row| {
             where_passes(predicate, work, params, row, &hooks)
-        })
+        })?;
+        if !passes {
+            super::instrument::ScanOutput::current(self.scope.n).refiltered();
+        }
+        Ok(passes)
     }
 
     pub(crate) fn statement_items_len(&self) -> usize {

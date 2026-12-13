@@ -19,7 +19,7 @@ use crate::sql::query::index_key_calls::KeyEvaluation;
 use crate::sql::txn::TxnState;
 use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
-use crate::storage::{ColumnMeta, MAX_COLUMNS, SqlName, Storage, ValidationRead, rowenc};
+use crate::storage::{ColumnMeta, MAX_COLUMNS, NewRowId, SqlName, Storage, ValidationRead, rowenc};
 
 use super::{RowCtx, check_not_null};
 
@@ -3584,10 +3584,10 @@ pub(crate) enum ConstraintRow {
 }
 
 impl ConstraintRow {
-    pub(crate) fn insert(rowid: u64) -> Self {
+    pub(crate) fn insert(row: &NewRowId) -> Self {
         Self::Stored {
             excluded: None,
-            rowid,
+            rowid: row.get(),
         }
     }
 

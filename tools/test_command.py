@@ -24,8 +24,12 @@ def run(command):
             if match is None:
                 continue
             binary = Path(match[1])
-            cargo_binary = (binary.parent.name == "deps"
-                and re.fullmatch(r"pos3ql-[0-9a-f]+", binary.name) is not None)
+            parent = binary.parent
+            cargo_name = r"pos3ql-[0-9a-f]+"
+            build_output = (parent.name == "out" and parent.parent.parent.name == "build"
+                            and re.fullmatch(cargo_name, parent.parent.name) is not None)
+            cargo_binary = (re.fullmatch(cargo_name, binary.name) is not None
+                            and (parent.name == "deps" or build_output))
             if not cargo_binary and binary.name != "pos3ql-native-tests":
                 continue
             addresses = frames.setdefault(binary, [])

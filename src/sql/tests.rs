@@ -104451,6 +104451,10 @@ fn atomic_block_reads_function_and_sequence_effects_survive_cold_http_reads_once
             BEGIN
               EXECUTE 'PREPARE effect_plan(integer) AS SELECT $1 + 1';
               EXECUTE 'EXECUTE effect_plan(41)' INTO STRICT result_value;
+              EXECUTE 'SELECT sum(value) FROM effect_rows' INTO STRICT result_value;
+              IF result_value <> 3 THEN
+                RAISE EXCEPTION 'expected the two cold input rows';
+              END IF;
               EXECUTE 'INSERT INTO effect_rows VALUES (3) RETURNING value' INTO STRICT result_value;
               RETURN result_value;
             END $$;

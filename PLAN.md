@@ -536,9 +536,32 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   rescans the input. A direct function scan reruns its projection per
   comparison and stops when the result is known. An empty scan returns
   the quantifier's result without evaluating the operand (`1155`).
-- [ ] Other uncorrelated `ANY` and `ALL` subplans that need a
-  `Materialize` still read whole at the first evaluation. Extend the kept
-  row reader to cold table scans and the remaining shapes.
+- [x] Scanned comparisons over local tables, including tables backed by
+  object storage, and unordered `UNION ALL` queries of up to eight eligible
+  `SELECT` branches share the rows already read. They resume the reader only
+  when a comparison needs another row. An input backed by object storage
+  keeps a bounded buffer of projected rows and stores completed runs with the
+  statement, so a suspended portal can reuse them. Rows spanning several
+  object blocks can still be read and compared. A branch's `OFFSET` still
+  runs the projection of each skipped row, and its bounds are evaluated
+  when the comparison reaches the branch. With `enable_material` off,
+  each comparison rescans and stops once it has an answer (`1156`).
+- [x] Ordered comparisons over an eligible local table sort the input
+  before the first comparison. Output that PostgreSQL places above the
+  sort runs on demand, and a projected sort key is evaluated once per
+  input row. This applies to `DISTINCT ON`, `LIMIT` and `OFFSET`, including
+  when the sort spills to object storage. With `enable_material` off, the
+  comparison rewinds the sort and runs its postponed output again. Ordering
+  resolves output aliases locally, and a bound that reads an outer column
+  keeps the comparison correlated (`1157`).
+- [x] Joined `ANY` and `ALL` subplans that the retained join planner can
+  read share a prefix across comparisons, including joins with saved table
+  generations, ordered joins, and branches of `UNION ALL`. Their bounds
+  start when a comparison reaches the branch, including an ordered branch's
+  `OFFSET`. `EXPLAIN ANALYZE` uses the same readers for these subplans and for
+  single-table and append inputs. It reports the rows requested from each
+  input, the rows a projection computed before `OFFSET`, and the method and
+  space of a sort, including when its projection runs after it (`1158`).
 - [x] An unordered `VALUES` list in a materialized `WITH` query runs
   only as far as its readers ask. A later reader shares the rows already
   read and continues the list, so its remaining calls and errors occur
@@ -1967,6 +1990,13 @@ regression schedule pass on every native target.
 **Goal:** fixed startup pools of memory and disk follow current demand instead
 of private per-table reservations. [Architecture](docs/architecture.md#shared-memory-pools)
 lists the shared pools today.
+
+- [x] A write that exhausts `memtable_bytes` waits for the checkpoint to
+  publish and release saved row bytes before retrying. The cleanup can evict
+  saved rows even when the heap was less than half full before a wide write.
+  Inserts, COPY, partition moves, large-object writes and logical replication
+  apply preserve newly reserved row identities through storage, so they skip
+  object reads for those identities.
 
 **Remaining:**
 

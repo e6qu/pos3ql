@@ -457,6 +457,15 @@ COMMIT;
 SELECT id,length(payload) FROM cursor_wide_input;
 DROP TABLE cursor_wide_input;
 
+-- Each insert fits the 256 KiB forced-spill memtable on its own. The first
+-- row uses less than half of it, so the second insert must demand eviction.
+CHECKPOINT;
+CREATE TABLE cursor_spill_input(id integer, payload text);
+INSERT INTO cursor_spill_input VALUES (1,repeat('a',114688));
+INSERT INTO cursor_spill_input VALUES (2,repeat('b',151552));
+SELECT id,length(payload) FROM cursor_spill_input ORDER BY id;
+DROP TABLE cursor_spill_input;
+
 CREATE TABLE cursor_forward_input(id integer);
 INSERT INTO cursor_forward_input SELECT g FROM generate_series(1,8) AS g;
 BEGIN;

@@ -3777,14 +3777,34 @@ impl TxnState {
         image: Option<crate::storage::HeapRowRead>,
         statistics: crate::storage::RowWriteStatistics,
     ) -> Result<crate::storage::PendingWriteUndo, SqlError> {
+        self.write_row_at(
+            storage,
+            target,
+            crate::storage::WriteRowIdentity::Existing(rowid),
+            command,
+            image,
+            statistics,
+        )
+    }
+
+    pub(crate) fn write_row_at(
+        &mut self,
+        storage: &crate::storage::Storage,
+        target: crate::storage::TableDefinitionTarget,
+        row: crate::storage::WriteRowIdentity,
+        command: u32,
+        image: Option<crate::storage::HeapRowRead>,
+        statistics: crate::storage::RowWriteStatistics,
+    ) -> Result<crate::storage::PendingWriteUndo, SqlError> {
         if target.transaction() != self.txid {
             return Err(sql_err!(
                 crate::sql::eval::sqlstate::SERIALIZATION_FAILURE,
                 "row definition selection belongs to another transaction"
             ));
         }
+        let rowid = row.get();
         let stores_image = image.is_some();
-        let written = storage.write_pending_image(target, rowid, command, image, statistics);
+        let written = storage.write_pending_image_at(target, row, command, image, statistics);
         self.record_row_write(storage, target, rowid, stores_image, written)
     }
 

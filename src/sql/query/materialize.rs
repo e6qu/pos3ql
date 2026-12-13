@@ -265,6 +265,7 @@ fn for_each_materialized_projection<'a>(
     order_exprs: &[Option<super::ResolvedSortKey<'a>>; MAX_PROJ],
     n_keys: usize,
     postponed: Option<&[bool; MAX_PROJ]>,
+    reused_keys: &[ReusedSortKey],
     has_srf: bool,
     outer: Option<&dyn ColumnLookup<'a>>,
     consume: &mut impl FnMut(&JoinRow<'_, 'a, '_>, &[Datum<'a>], &[Datum<'a>]) -> Result<(), SqlError>,
@@ -298,6 +299,16 @@ fn for_each_materialized_projection<'a>(
     } else {
         super::srf::ProjectSet::single()
     };
+    let mut skipped;
+    let skip = if reused_keys.is_empty() {
+        postponed
+    } else {
+        skipped = postponed.copied().unwrap_or([false; MAX_PROJ]);
+        for reuse in reused_keys {
+            skipped[reuse.item] = true;
+        }
+        Some(&skipped)
+    };
     for expansion in 1..=project_set.calls() {
         let srf_hooks;
         let use_hooks: &EvalHooks = if project_set.any || has_srf {
@@ -313,7 +324,7 @@ fn for_each_materialized_projection<'a>(
         let ProjectionBuffers { projected, keys } = &mut *buffers;
         let width = project_row_skipping(
             statement.items,
-            postponed,
+            skip,
             scope,
             row,
             arena,
@@ -333,6 +344,9 @@ fn for_each_materialized_projection<'a>(
                 |expression| eval_full(expression, arena, params, &chained_row, use_hooks),
             )?;
             keys[key] = value;
+        }
+        for reuse in reused_keys {
+            projected[reuse.column] = keys[reuse.key];
         }
         consume(row, &projected[..width], &keys[..n_keys])?;
     }
@@ -1180,6 +1194,7 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
             } else {
                 None
             },
+            self.plan.reused_keys,
             self.plan.has_srf,
             self.outer,
             &mut |row, projected, keys| {
@@ -1699,6 +1714,13 @@ fn decode_formed_output<'a>(
 type ExternalRowEmitter<'a> =
     dyn for<'row> FnMut(&[Datum<'row>], &[Option<u64>]) -> Result<bool, SqlError> + 'a;
 
+#[derive(Clone, Copy)]
+struct ReusedSortKey {
+    item: usize,
+    column: usize,
+    key: usize,
+}
+
 pub(super) struct MaterializationPlan<'a> {
     n_order: usize,
     n_on: usize,
@@ -1714,6 +1736,7 @@ pub(super) struct MaterializationPlan<'a> {
     key_collations: [Collation; MAX_PROJ],
     postponed: [bool; MAX_PROJ],
     any_postponed: bool,
+    reused_keys: &'a [ReusedSortKey],
     has_srf: bool,
     /// Set-returning outputs run after the sort, a `ProjectSet` above it.
     postponed_srf: bool,
@@ -2126,8 +2149,25 @@ pub(super) fn prepare_materialization<'a>(
         }
     }
 
+    let listed_srf = has_project_set(statement.items, storage, txid);
+    let mut reused_keys = ArenaList::new(arena);
     let mut width = 0usize;
-    for item in statement.items {
+    for (index, item) in statement.items.iter().enumerate() {
+        if !listed_srf
+            && statement.items.len() <= MAX_PROJ
+            && (!statement.distinct || n_on > 0)
+            && let SelectItem::Expr { expression, .. } = item
+            && let super::SortProjection::Reuse(key) =
+                super::sort_projection(expression, width, &order_exprs[..n_keys])
+        {
+            reused_keys
+                .push(ReusedSortKey {
+                    item: index,
+                    column: width,
+                    key,
+                })
+                .map_err(|_| arena_full())?;
+        }
         width += match item {
             SelectItem::Wildcard(_) => scope.star_columns(),
             SelectItem::TableWildcard(qualifier) => scope.qualified_star_columns(qualifier)?,
@@ -2138,7 +2178,6 @@ pub(super) fn prepare_materialization<'a>(
         };
     }
 
-    let listed_srf = has_project_set(statement.items, storage, txid);
     // `make_sort_input_target`: an output with no sort-group reference (not
     // an `ORDER BY` or `DISTINCT ON` key) may run after the sort, and after
     // `DISTINCT ON` keeps each first row. Set-returning outputs run there,
@@ -2265,6 +2304,7 @@ pub(super) fn prepare_materialization<'a>(
         key_collations,
         postponed,
         any_postponed,
+        reused_keys: reused_keys.as_slice(),
         has_srf,
         postponed_srf,
     })
@@ -2381,6 +2421,7 @@ pub(crate) fn materialized_rows<'a>(
         key_collations,
         postponed,
         any_postponed,
+        reused_keys,
         has_srf,
         postponed_srf,
     } = plan;
@@ -2572,6 +2613,7 @@ pub(crate) fn materialized_rows<'a>(
             } else {
                 None
             },
+            reused_keys,
             has_srf,
             outer,
             &mut |row, projected, keys| {
@@ -3534,6 +3576,7 @@ pub(crate) fn external_materialized_into<'a>(
                     &plan.order_exprs,
                     plan.n_keys,
                     None,
+                    plan.reused_keys,
                     false,
                     outer,
                     &mut |_row, projected, _keys| {
@@ -3681,6 +3724,7 @@ pub(crate) fn external_materialized_into<'a>(
             } else {
                 None
             },
+            plan.reused_keys,
             plan.has_srf,
             outer,
             &mut |row, projected, keys| {

@@ -28,6 +28,9 @@ class TestCommandTests(unittest.TestCase):
     def test_symbolizes_guard_frames_and_keeps_the_failure(self):
         self.check_symbolization("deps/pos3ql-abcd")
 
+    def test_symbolizes_cargo_build_output_and_keeps_the_failure(self):
+        self.check_symbolization("build/pos3ql-abcd/out/pos3ql-ef01")
+
     def test_symbolizes_verified_native_artifact_and_keeps_the_failure(self):
         self.check_symbolization("native-test-artifact/pos3ql-native-tests")
 
@@ -35,7 +38,7 @@ class TestCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / relative
-            binary.parent.mkdir()
+            binary.parent.mkdir(parents=True)
             binary.touch()
             tool = root / "addr2line"
             tool.write_text(f"#!{sys.executable}\nimport sys\n"

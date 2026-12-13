@@ -1271,6 +1271,8 @@ pub(crate) struct Publisher {
     /// A durable, installed manifest whose heap and journal cleanup remains.
     /// Cleanup retries preserve the publication's captured log boundary.
     local_cleanup: Option<LocalCleanup>,
+    /// The newest checkpoint request that needs saved rows evicted.
+    memtable_cleanup_request: Option<crate::checkpoint::CheckpointRequest>,
     checkpoint_failure: Option<(u64, SqlError)>,
     cache_capacity_failure: Option<(u64, SqlError)>,
     inflight_publication: Option<InflightPublication>,
@@ -6095,6 +6097,10 @@ impl Engine {
             "post-publication cleanup controls",
         )?;
         budget.draw(
+            size_of::<Option<crate::checkpoint::CheckpointRequest>>(),
+            "memtable cleanup request",
+        )?;
+        budget.draw(
             size_of::<commit::PublicationState>(),
             "transaction publication owner",
         )?;
@@ -6103,6 +6109,7 @@ impl Engine {
             ckpt,
             temporary_spiller,
             local_cleanup: None,
+            memtable_cleanup_request: None,
             checkpoint_failure: None,
             cache_capacity_failure: None,
             inflight_publication: None,
@@ -25346,9 +25353,8 @@ impl Engine {
 
     /// A write found the memtable full. PostgreSQL has no such limit, so a
     /// statement does not fail while a checkpoint can spill committed rows:
-    /// it rolls back, waits for one the reactor drives, and runs again. Once
-    /// a checkpoint has published and the statement still does not fit, only
-    /// uncommitted rows fill the memtable and the error stands.
+    /// it rolls back, waits for publication and local cleanup, and runs again.
+    /// If it still cannot fit after the cleanup, report the capacity error.
     fn wait_for_memtable_room(&mut self, txn: &mut TxnState, full: SqlError) -> SqlError {
         if self.commit_progress() != CommitProgressMode::Reactor {
             return full;
@@ -25357,6 +25363,8 @@ impl Engine {
         let Publisher {
             ckpt: Some(checkpointer),
             checkpoint_failure,
+            local_cleanup,
+            memtable_cleanup_request,
             ..
         } = &mut *publisher
         else {
@@ -25367,6 +25375,7 @@ impl Engine {
             None => match checkpointer.request_checkpoint() {
                 Ok(request) => {
                     txn.set_memtable_wait(Some(request));
+                    *memtable_cleanup_request = Some(request);
                     request
                 }
                 Err(error) => return error,
@@ -25382,6 +25391,11 @@ impl Engine {
             };
         }
         if checkpointer.checkpoint_request_satisfied(request) {
+            if local_cleanup.is_some() {
+                return SqlError::cache_space_wait(format_args!(
+                    "checkpoint heap cleanup is pending"
+                ));
+            }
             txn.set_memtable_wait(None);
             return full;
         }
@@ -33541,8 +33555,11 @@ impl Maintenance<'_> {
                         RowCleanup::new(RowCleanupTask::SnapshotHistory, cleanup.source.target()),
                     ),
                     RowCleanupTask::DurableHistory => {
-                        let selection = if self.shared.storage.heap.used() * 100
-                            >= self.shared.storage.heap.capacity() * 50
+                        // A large row can exhaust the heap even below the
+                        // normal threshold for evicting saved row images.
+                        let selection = if self.publisher.memtable_cleanup_request.is_some()
+                            || self.shared.storage.heap.used() * 100
+                                >= self.shared.storage.heap.capacity() * 50
                         {
                             HeapCleanup::Durable
                         } else {
@@ -33582,6 +33599,14 @@ impl Maintenance<'_> {
                 LocalCleanupPhase::Rows(cleanup.source.entries())
             }
             LocalCleanupPhase::Finish => {
+                if matches!(cleanup.source, LocalCleanupSource::Checkpoint)
+                    && let Some(request) = self.publisher.memtable_cleanup_request
+                    && self.publisher.ckpt.as_ref().is_some_and(|checkpointer| {
+                        checkpointer.checkpoint_request_satisfied(request)
+                    })
+                {
+                    self.publisher.memtable_cleanup_request = None;
+                }
                 self.publisher.local_cleanup = None;
                 return Ok(MaintenanceStep::Complete);
             }

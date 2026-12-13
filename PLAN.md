@@ -1986,6 +1986,10 @@ regression schedule pass on every native target.
 of private per-table reservations. [Architecture](docs/architecture.md#shared-memory-pools)
 lists the shared pools today.
 
+- [x] A write that exhausts `memtable_bytes` waits for the checkpoint to
+  publish and release saved row bytes before retrying. The cleanup can evict
+  saved rows even when the heap was less than half full before a wide write.
+
 **Remaining:**
 
 - [ ] A transaction writes more rows than `row_overlay_slots`, `txn_rows` or

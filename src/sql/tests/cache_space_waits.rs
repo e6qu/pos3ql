@@ -218,6 +218,64 @@ fn cache_space_waiter_wakes_when_maintenance_ends_without_freeing_space() {
 }
 
 #[test]
+fn wide_write_waits_for_checkpoint_heap_cleanup() {
+    let mut config = test_config("wide-write-checkpoint-cleanup");
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("wide-write-checkpoint-cleanup-{}", std::process::id());
+    config.memtable_bytes = 256 << 10;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
+    writer.success(
+        &mut engine,
+        "CREATE TABLE wide_write(id integer, payload text); \
+         INSERT INTO wide_write VALUES (1, repeat('a', 114688))",
+        true,
+    );
+    assert!(engine.storage.heap.used() < config.memtable_bytes / 2);
+
+    engine.enable_async_durability();
+    let insert = "INSERT INTO wide_write VALUES (2, repeat('b', 151552))";
+    assert!(matches!(
+        writer.execute_status(&mut engine, insert, true),
+        ExecutionStatus::Blocked {
+            wait: StatementWait::ObjectIo,
+            ..
+        }
+    ));
+    for _ in 0..128 {
+        beat_once(&mut engine);
+        if engine.test_publisher().local_cleanup.is_some() {
+            break;
+        }
+    }
+    assert!(engine.test_publisher().local_cleanup.is_some());
+    assert!(matches!(
+        writer.execute_status(&mut engine, insert, true),
+        ExecutionStatus::Blocked {
+            wait: StatementWait::CacheCapacity,
+            ..
+        }
+    ));
+    assert!(writer.send.readable().is_empty());
+    assert!(beat_until_complete(&mut engine, &mut writer, insert, 128).is_some());
+    assert!(error_sqlstates(writer.send.readable()).is_empty());
+    assert_eq!(
+        data_rows(&writer.success(
+            &mut engine,
+            "SELECT id, length(payload) FROM wide_write ORDER BY id",
+            true,
+        )),
+        ["1|114688", "2|151552"]
+    );
+    drop(writer);
+    drop(engine);
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+#[test]
 fn row_write_waits_for_checkpoint_to_free_overlay_slots() {
     let (mut engine, mut budget, config) = durable_fixture("cache-space-overlay", Some(64));
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);

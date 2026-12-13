@@ -75,3 +75,10 @@ WITH w AS MATERIALIZED (
 )
 SELECT (SELECT n FROM w LIMIT 1), (SELECT n FROM w OFFSET 1 LIMIT 1);
 SELECT currval('cte_calls');
+
+-- VALUES keeps the same pair of replay positions across a routine handoff.
+WITH w(v) AS MATERIALIZED (
+    VALUES (nextval('cte_calls') + cte_note(3)), (nextval('cte_calls') + cte_note(4))
+)
+SELECT (SELECT v FROM w LIMIT 1), (SELECT v FROM w OFFSET 1 LIMIT 1);
+SELECT currval('cte_calls');

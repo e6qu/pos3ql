@@ -1408,7 +1408,7 @@ enum DeferredRun<'a> {
     /// A producer that pauses between rows runs the query once
     /// ([`DeferredProducer`]); it lives in the store's arena, which drops it.
     Pulled(*mut DeferredProducer<'a>),
-    Values(DeferredValues<'a>),
+    Values(crate::mem::arena::ArenaHandle<DeferredValues<'a>>),
 }
 
 impl<'a> DeferredRun<'a> {
@@ -1424,11 +1424,17 @@ impl<'a> DeferredRun<'a> {
         }
     }
 
-    fn restart(self) -> Self {
+    fn restart(self, owner: &'a Arena) -> Result<Self, SqlError> {
         self.close();
         match self {
-            Self::Values(values) => Self::Values(DeferredValues::new(values.rows)),
-            _ => Self::Undecided,
+            Self::Values(handle) => {
+                let values = owner.retained(handle).ok_or_else(inactive_pending_call)?;
+                owner
+                    .replace_retained(handle, DeferredValues::new(values.rows))
+                    .then_some(self)
+                    .ok_or_else(inactive_pending_call)
+            }
+            _ => Ok(Self::Undecided),
         }
     }
 }
@@ -2356,12 +2362,12 @@ fn pulled_stored_row<'a>(
                             .map_err(|_| arena_full())
                     })
                 }
-                DeferredRun::Values(mut values) => {
+                DeferredRun::Values(handle) => {
+                    let mut values = owner.retained(handle).ok_or_else(inactive_pending_call)?;
                     let row = values.next_row(arena, owner, read);
-                    store.set(DeferredCteStore {
-                        run: DeferredRun::Values(values),
-                        ..store.get()
-                    });
+                    if !owner.replace_retained(handle, values) {
+                        return Err(inactive_pending_call());
+                    }
                     row
                 }
                 _ => unreachable!("a pulled row needs a resumable producer"),
@@ -2393,7 +2399,7 @@ fn pulled_stored_row<'a>(
                 store.set(DeferredCteStore {
                     count: 0,
                     done: false,
-                    run: current.run.restart(),
+                    run: current.run.restart(owner)?,
                     ..current
                 });
                 return Err(error);
@@ -2427,7 +2433,11 @@ fn deferred_run<'a>(
     // only read whole where PostgreSQL's plan reads it whole.
     let repeats_calls = deferred.volatile || deferred.calls_routines;
     let run = if let Some(rows) = values {
-        DeferredRun::Values(DeferredValues::new(rows))
+        DeferredRun::Values(
+            arena
+                .retain(DeferredValues::new(rows))
+                .map_err(|_| arena_full())?,
+        )
     } else if runs_whole(deferred.tree)
         || (repeats_calls && reads_whole_at_first_row(deferred.tree, read.storage, read.txid))
         || (repeats_calls
@@ -2602,7 +2612,7 @@ pub(crate) fn restart_correlated_cte<'a>(
         count: 0,
         done: false,
         generation: run,
-        run: current.run.restart(),
+        run: current.run.restart(arena)?,
         ..current
     });
     Ok(())

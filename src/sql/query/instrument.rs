@@ -106,6 +106,8 @@ pub(crate) enum Role {
     Hash(u16),
     /// The materialized copy of the FROM position a nested loop rescans.
     Materialize(u16),
+    /// The saved prefix probed by a non-hashed comparison subplan.
+    SublinkMaterialize,
     /// The cache over a parameterized scan a nested loop reads.
     Memoize(u16),
     /// The sort of a merge join's outer (0) or inner (1) input.
@@ -1324,6 +1326,7 @@ impl Slot {
 }
 
 struct Registry {
+    identity: u64,
     slots: NonNull<[Slot]>,
     timing: bool,
     /// `BUFFERS`: nodes count the block reads made while they run.
@@ -1344,6 +1347,8 @@ struct Registry {
 
 thread_local! {
     static ACTIVE: Cell<Option<NonNull<Registry>>> = const { Cell::new(None) };
+    static NEXT_ANALYSIS: Cell<u64> = const { Cell::new(1) };
+    static ACTIVE_ANALYSIS: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
     static BLOCK: Cell<BlockId> = const { Cell::new(BlockId::ROOT) };
     /// The [`rerun`] whose nodes are counting, or zero.
     static RERUN: Cell<u32> = const { Cell::new(0) };
@@ -1382,12 +1387,14 @@ impl Drop for Rerun {
 
 struct Restore {
     active: Option<NonNull<Registry>>,
+    analysis: (u64, u32),
     block: BlockId,
 }
 
 impl Drop for Restore {
     fn drop(&mut self) {
         ACTIVE.with(|active| active.set(self.active));
+        ACTIVE_ANALYSIS.with(|active| active.set(self.analysis));
         BLOCK.with(|block| block.set(self.block));
     }
 }
@@ -1422,7 +1429,17 @@ fn install<R>(
     next_query: Option<u16>,
     execute: impl FnOnce() -> R,
 ) -> R {
+    let identity = NEXT_ANALYSIS.with(|next| {
+        let identity = next.get();
+        next.set(
+            identity
+                .checked_add(1)
+                .expect("analysis identities exhausted"),
+        );
+        identity
+    });
     let mut registry = Registry {
+        identity,
         slots: NonNull::from(slots),
         timing,
         buffers,
@@ -1434,12 +1451,17 @@ fn install<R>(
     };
     let _restore = Restore {
         active: ACTIVE.with(|active| active.replace(Some(NonNull::from(&mut registry)))),
+        analysis: ACTIVE_ANALYSIS.with(|active| active.replace((identity, 0))),
         block: BLOCK.with(|block| block.replace(BlockId::ROOT)),
     };
     let result = execute();
-    if let Some(mut registry) = ACTIVE.with(Cell::get) {
-        // SAFETY: see `node`; the statement has finished running.
-        settle_blocks(unsafe { registry.as_mut() });
+    settle_blocks(&mut registry);
+    // SAFETY: execution is over, and the registry still owns the slots.
+    for slot in unsafe { registry.slots.as_mut() } {
+        if slot.open != 0 && slot.attempt == registry.attempt {
+            slot.open = 0;
+            finish_loop(slot);
+        }
     }
     result
 }
@@ -1473,6 +1495,7 @@ pub(crate) fn restart() {
     let registry = unsafe { registry.as_mut() };
     settle_blocks(registry);
     registry.attempt = registry.attempt.wrapping_add(1);
+    ACTIVE_ANALYSIS.with(|active| active.set((registry.identity, registry.attempt)));
     registry.open = [None; OPEN_NODES];
     if registry.next_query.is_some() {
         registry.next_query = Some(0);
@@ -1486,6 +1509,7 @@ pub(crate) fn restart() {
 pub(crate) fn suspend() -> Suspended {
     Suspended(Restore {
         active: ACTIVE.with(|active| active.replace(None)),
+        analysis: ACTIVE_ANALYSIS.with(|active| active.replace((0, 0))),
         block: BLOCK.with(|block| block.replace(BlockId::ROOT)),
     })
 }
@@ -1578,6 +1602,7 @@ fn settle_blocks(registry: &mut Registry) {
         slot,
         timing: registry.timing,
         attempt: registry.attempt,
+        analysis: registry.identity,
     };
     target.with(|slot, _| slot.counters.buffers = slot.counters.buffers.plus(usage));
 }
@@ -1688,18 +1713,26 @@ pub(crate) fn node(role: Role) -> Node {
         slot: slot_of(registry, role),
         timing: registry.timing,
         attempt: registry.attempt,
+        analysis: registry.identity,
     }
 }
 
 /// The slot of the node with `role` in the current block.
 fn slot_of(registry: &Registry, role: Role) -> Option<NonNull<Slot>> {
     let key = NodeKey::new(BLOCK.with(Cell::get), role);
-    // SAFETY: see `node`.
-    let slots = unsafe { &mut *registry.slots.as_ptr() };
-    slots
-        .iter_mut()
-        .find(|slot| slot.key == Some(key))
-        .map(NonNull::from)
+    let first = registry.slots.cast::<Slot>();
+    for index in 0..registry.slots.len() {
+        // SAFETY: the registry owns these slots. The node only borrows its
+        // own slot during an operation, so sibling handles can coexist.
+        let (slot, held) = unsafe {
+            let slot = first.add(index);
+            (slot, (&raw const (*slot.as_ptr()).key).read())
+        };
+        if held == Some(key) {
+            return Some(slot);
+        }
+    }
+    None
 }
 
 /// An operator's counters, or nothing outside `EXPLAIN ANALYZE`.
@@ -1709,6 +1742,8 @@ pub(crate) struct Node {
     timing: bool,
     /// The attempt the node counts for.
     attempt: u32,
+    /// Retained readers can be dropped after the analyzed statement ends.
+    analysis: u64,
 }
 
 impl Node {
@@ -1716,12 +1751,15 @@ impl Node {
         slot: None,
         timing: false,
         attempt: 0,
+        analysis: 0,
     };
 
     fn with(self, update: impl FnOnce(&mut Slot, bool)) {
-        if let Some(mut slot) = self.slot {
-            // SAFETY: see `node`; the executor is single-threaded and no
-            // reference into a slot is held across calls.
+        if let Some(mut slot) = self.slot
+            && ACTIVE_ANALYSIS.with(Cell::get) == (self.analysis, self.attempt)
+        {
+            // SAFETY: the matching analysis keeps the slot alive on this
+            // thread. No reference into its slots is held across calls.
             let slot = unsafe { slot.as_mut() };
             if slot.attempt != self.attempt {
                 slot.restart(self.attempt);
@@ -2129,20 +2167,24 @@ impl Node {
                 return;
             }
             closed = true;
-            slot.end_bitmap_loop();
-            slot.counters.loops += 1;
-            if let Some(started) = slot.started.take() {
-                let total = elapsed_nanos(started);
-                slot.counters.total_nanos = slot.counters.total_nanos.saturating_add(total);
-                slot.counters.startup_nanos = slot
-                    .counters
-                    .startup_nanos
-                    .saturating_add(slot.first_row.take().unwrap_or(total));
-            }
+            finish_loop(slot);
         });
         if let Some(slot) = self.slot.filter(|_| closed) {
             track_open(slot, false);
         }
+    }
+}
+
+fn finish_loop(slot: &mut Slot) {
+    slot.end_bitmap_loop();
+    slot.counters.loops += 1;
+    if let Some(started) = slot.started.take() {
+        let total = elapsed_nanos(started);
+        slot.counters.total_nanos = slot.counters.total_nanos.saturating_add(total);
+        slot.counters.startup_nanos = slot
+            .counters
+            .startup_nanos
+            .saturating_add(slot.first_row.take().unwrap_or(total));
     }
 }
 
@@ -2415,6 +2457,35 @@ mod tests {
         let inner = slots[1].counters();
         assert_eq!((inner.loops, inner.rows), (1, 3));
         assert_eq!(slots[2].counters().loops, 0);
+    }
+
+    #[test]
+    fn a_retained_loop_cannot_change_slots_after_its_analysis() {
+        let scan = NodeKey::new(BlockId::ROOT, Role::Scan(0));
+        let mut slots = [Slot::new(Some(scan))];
+        let (old, held) = analyze(&mut slots, false, false, || {
+            let scan = node(Role::Scan(0));
+            let held = scan.start();
+            scan.row();
+            (scan, held)
+        });
+        assert_eq!(
+            (slots[0].counters().loops, slots[0].counters().rows),
+            (1, 1)
+        );
+
+        slots[0] = Slot::new(Some(scan));
+        analyze(&mut slots, false, false, || {
+            let scan = node(Role::Scan(0));
+            let _current = scan.start();
+            old.row();
+            drop(held);
+            scan.rows(2);
+        });
+        assert_eq!(
+            (slots[0].counters().loops, slots[0].counters().rows),
+            (1, 2)
+        );
     }
 
     #[test]

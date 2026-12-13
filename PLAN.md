@@ -554,9 +554,13 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   comparison rewinds the sort and runs its postponed output again. Ordering
   resolves output aliases locally, and a bound that reads an outer column
   keeps the comparison correlated (`1157`).
-- [ ] Other uncorrelated `ANY` and `ALL` subplans that need a
-  `Materialize` still read whole at the first evaluation. Extend the kept
-  row reader to joins and plans under `EXPLAIN ANALYZE`.
+- [x] Joined `ANY` and `ALL` subplans that the retained join planner can
+  read share a prefix across comparisons, including joins with saved table
+  generations, ordered joins, and branches of `UNION ALL`. Their bounds
+  start when a comparison reaches the branch. `EXPLAIN ANALYZE` uses the
+  same readers for these subplans and for single-table and append inputs. Its
+  `Materialize` counts each comparison's reads, while child nodes count the
+  rows the producer actually requested (`1158`).
 - [x] An unordered `VALUES` list in a materialized `WITH` query runs
   only as far as its readers ask. A later reader shares the rows already
   read and continues the list, so its remaining calls and errors occur

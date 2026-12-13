@@ -16,6 +16,7 @@
 //! hands off on its row; a filter under a sort or grouping runs as that
 //! node reads its input.
 
+use super::super::instrument::{self, Role};
 use super::*;
 
 /// One table position, literal list, generator call or FROM-less row, and
@@ -521,6 +522,11 @@ fn advance<'a>(
             if !start_leaf(state, Some(scan), pull)? {
                 return Ok(false);
             }
+            let source = instrument::node(match &scan.source {
+                RetainedSource::Singleton { .. } => Role::Result,
+                _ => Role::Scan(0),
+            });
+            let _scan = source.step();
             check_timeout()?;
             if scan
                 .pending
@@ -567,6 +573,7 @@ fn advance<'a>(
                     counted: true,
                     saved: None,
                 });
+                source.row();
                 return Ok(true);
             }
             if !scan.read(
@@ -591,6 +598,7 @@ fn advance<'a>(
                         .record_tuple(pull.storage, pull.txid)?;
                 }
                 pending.counted = true;
+                source.row();
             }
             Ok(true)
         }
@@ -598,6 +606,8 @@ fn advance<'a>(
             if !start_leaf(state, None, pull)? {
                 return Ok(false);
             }
+            let node = instrument::node(Role::Join((pull.scope.n - 1) as u16));
+            let _join = node.step();
             let ready = join.prepare_row(
                 pull.scope,
                 pull.storage,
@@ -614,6 +624,8 @@ fn advance<'a>(
                 if !keep_finished {
                     join.close();
                 }
+            } else {
+                node.row();
             }
             Ok(ready)
         }
@@ -666,6 +678,7 @@ fn advance<'a>(
             if passes? {
                 return Ok(true);
             }
+            instrument::ScanOutput::current(pull.scope.n).refiltered();
             release(below, pull.state_arena);
         },
         // A row a wait interrupted before it was released is evaluated
@@ -673,6 +686,8 @@ fn advance<'a>(
         PlanNode::Sort(sort) if sort.has_current() => Ok(true),
         PlanNode::Group(group) if group.has_current() => Ok(true),
         PlanNode::Sort(sort) => {
+            let node = instrument::node(Role::Sort);
+            let _sort = node.step();
             while !sort.filled() {
                 if !advance(below, state, keep_finished, pull)? {
                     sort.finish_fill(pull.storage, pull.txid)?;
@@ -698,7 +713,14 @@ fn advance<'a>(
                 pushed?;
                 release(below, pull.state_arena);
             }
-            sort.advance(pull.storage, pull.txid)
+            let ready = sort.advance(pull.storage, pull.txid)?;
+            if ready {
+                node.row();
+                let unique = instrument::node(Role::Unique);
+                let _unique = unique.step();
+                unique.row();
+            }
+            Ok(ready)
         }
         PlanNode::Group(group) => {
             while group.filling() {

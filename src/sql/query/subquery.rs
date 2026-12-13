@@ -6103,13 +6103,22 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
             sequences,
             outer: None,
         };
-        let mut compare = |bytes: &[u8]| compare_list_row(bytes, arena, description, visit);
+        let material = super::instrument::node(super::instrument::Role::SublinkMaterialize);
+        let mut material_run = None;
+        let mut compare = |bytes: &[u8]| {
+            material_run.get_or_insert_with(|| material.start());
+            material.row();
+            compare_list_row(bytes, arena, description, visit)
+        };
         let ran = match mode {
             ListRead::Inline => scan_materialized_list(scanned, arena, read, &mut compare)?,
             ListRead::External => scan_external_list(scanned, arena, read, &mut compare)?,
             ListRead::Sorted => scan_sorted_list(scanned, arena, read, &mut compare)?,
             ListRead::Rescan => unreachable!("rescans use the row callback directly"),
         };
+        if ran && material_run.is_none() {
+            let _empty = material.start();
+        }
         Ok(ran.then_some(description))
     }
 }
@@ -6125,16 +6134,16 @@ fn list_read(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<ListRe
     if direct_function_scan(select, storage, txid) {
         return Some(ListRead::Rescan);
     }
-    let table = table_list_scan(select, storage, txid);
+    let sources = local_list_sources(select, storage, txid);
     let reads_saved_rows = if super::setops::unordered_values_body(select).is_some() {
         false
-    } else if let Some(table) = table {
-        storage.spill_generation_count(table) > 0
+    } else if let Some(reads_saved_rows) = sources {
+        reads_saved_rows
     } else {
         append_list_scan(select, storage, txid)?
     };
     Some(if !crate::sql::guc::planner_methods().material {
-        if table.is_some() && (!select.order_by.is_empty() || !select.distinct_on.is_empty()) {
+        if sources.is_some() && (!select.order_by.is_empty() || !select.distinct_on.is_empty()) {
             ListRead::Sorted
         } else {
             ListRead::Rescan
@@ -6144,6 +6153,40 @@ fn list_read(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<ListRe
     } else {
         ListRead::Inline
     })
+}
+
+/// Whether any of this leaf's local sources can read from object storage.
+/// The retained join planner checks the join's operators when opening it.
+fn local_list_sources(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<bool> {
+    if !simple_list_leaf(select, storage, txid) {
+        return None;
+    }
+    let from = select.from.as_ref()?;
+    let mut reads_saved_rows = false;
+    for source in core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table)) {
+        if source.cte.is_some() || source.sample.is_some() {
+            return None;
+        }
+        if source.subquery.is_some() || source.is_function_source() {
+            if from.joins.is_empty() {
+                return None;
+            }
+            // The retained planner admits literal, function and eligible
+            // lateral inputs. A lateral reader can itself read saved rows.
+            reads_saved_rows |= source.lateral && storage.spill_attached();
+            continue;
+        }
+        let crate::storage::ResolvedRelation::Table(table) =
+            storage.resolve_relation(source.schema, source.table, txid)?
+        else {
+            return None;
+        };
+        if storage.table_def(table, txid).kind != crate::storage::TableKind::Local {
+            return None;
+        }
+        reads_saved_rows |= storage.spill_generation_count(table) > 0;
+    }
+    Some(reads_saved_rows)
 }
 
 pub(super) fn table_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<usize> {
@@ -6197,16 +6240,15 @@ fn append_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> Option
     }
     let mut reads_saved_rows = false;
     for leaf in leaves[..count].iter().flatten() {
-        if !leaf.order_by.is_empty() || !leaf.distinct_on.is_empty() {
-            return None;
-        }
         if leaf.from.is_none() {
-            if !simple_list_leaf(leaf, storage, txid) {
+            if !leaf.order_by.is_empty()
+                || !leaf.distinct_on.is_empty()
+                || !simple_list_leaf(leaf, storage, txid)
+            {
                 return None;
             }
         } else {
-            let table = table_list_scan(leaf, storage, txid)?;
-            reads_saved_rows |= storage.spill_generation_count(table) > 0;
+            reads_saved_rows |= local_list_sources(leaf, storage, txid)?;
         }
     }
     Some(reads_saved_rows)
@@ -6275,9 +6317,17 @@ fn scan_materialized_list<'a>(
         }
     };
     let mut index = 0;
+    let resident = store.rows().len();
+    let material = super::instrument::node(super::instrument::Role::SublinkMaterialize);
+    material.store_opened();
     while let Some(bytes) =
         super::pulled_stored_row(store, index, arena, owner, read, "quantified subquery")?
     {
+        if material.measured() && index >= resident {
+            material.store_row(Some(super::postgres_memory::projected_tuple_len(
+                None, bytes, None,
+            )));
+        }
         if !visit(bytes)? {
             break;
         }
@@ -6378,8 +6428,7 @@ fn scan_sorted_list<'a>(
         ScannedRows::Unread => {
             let select = original_list_select(scanned);
             let memory = if read.storage.spill_attached()
-                && table_list_scan(select, read.storage, read.txid)
-                    .is_some_and(|table| read.storage.spill_generation_count(table) > 0)
+                && local_list_sources(select, read.storage, read.txid) == Some(true)
             {
                 super::ProducerMemory::PlanBuild
             } else {

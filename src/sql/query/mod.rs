@@ -1522,6 +1522,7 @@ struct DeferredProducer<'a> {
     readers: [Option<(RetainedSelect<'a>, &'a Arena)>; DEFERRED_PRODUCER_QUERIES],
     next: usize,
     count: usize,
+    appended: bool,
     /// An unmaterialized sort rewinds its output for the next comparison.
     keep_sorted_input: bool,
     /// The query's column types, which each query's values are converted
@@ -1541,6 +1542,8 @@ const DEFERRED_PRODUCER_QUERIES: usize = 8;
 /// The fixed bytes a producer's query reader holds besides each scanned
 /// table's read position: its plan, scope and current row.
 const DEFERRED_PRODUCER_HEADROOM: usize = 64 << 10;
+/// Scratch used to measure a chosen join plan before allocating its reader.
+const DEFERRED_JOIN_PLANNING_BYTES: usize = 256 << 10;
 
 impl<'a> DeferredProducer<'a> {
     /// Drops every reader, returning their leases and read positions.
@@ -1558,7 +1561,16 @@ impl<'a> DeferredProducer<'a> {
         read: DeferredCteRead<'_, 'a>,
         mut keep: impl FnMut(&[u8]) -> Result<T, SqlError>,
     ) -> Result<Option<T>, SqlError> {
+        let append = if self.appended {
+            instrument::node(instrument::Role::SetOperation(0))
+        } else {
+            instrument::Node::NONE
+        };
+        let _append = append.step();
         while self.next < self.count {
+            let _branch = self
+                .appended
+                .then(|| instrument::enter(instrument::Segment::Branch(self.next as u16)));
             let (reader, block) = self.readers[self.next]
                 .as_mut()
                 .expect("an unfinished query keeps its reader");
@@ -1568,7 +1580,10 @@ impl<'a> DeferredProducer<'a> {
             // SAFETY: the callback keeps its own copy of an emitted row.
             unsafe { arena.rewind_to(mark) };
             match row? {
-                Some(row) => return Ok(Some(row)),
+                Some(row) => {
+                    append.row();
+                    return Ok(Some(row));
+                }
                 None => {
                     if !self.keep_sorted_input {
                         self.readers[self.next] = None;
@@ -1606,6 +1621,9 @@ fn pulled_row<'a>(
     read: DeferredCteRead<'_, 'a>,
 ) -> Result<Option<&'a [u8]>, SqlError> {
     let storage = read.storage;
+    let limit = instrument::node(instrument::Role::Limit);
+    let _limit = limit.step();
+    let projection = instrument::node(instrument::Role::SortedProjection);
     loop {
         check_timeout()?;
         let start = match resume.take() {
@@ -1629,6 +1647,7 @@ fn pulled_row<'a>(
                 active_invocation_position()
             }
         };
+        let _projection = projection.step();
         match pulled_row_values(reader, block, target, arena, read) {
             Err(error)
                 if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION
@@ -1638,7 +1657,11 @@ fn pulled_row<'a>(
                 return Err(error);
             }
             Ok(None) => continue,
-            Ok(Some(row)) => return Ok(Some(row)),
+            Ok(Some(row)) => {
+                projection.row();
+                limit.row();
+                return Ok(Some(row));
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1993,8 +2016,13 @@ fn pulled_query_bytes<'a>(
         Some(StreamSource::Table(table))
     } else {
         let mark = arena.mark();
-        let source =
-            RetainedSelect::stream_source(storage, txid, select, DEFERRED_PRODUCER_HEADROOM, arena);
+        let source = RetainedSelect::stream_source(
+            storage,
+            txid,
+            select,
+            DEFERRED_JOIN_PLANNING_BYTES,
+            arena,
+        );
         // SAFETY: the probe resolves names in scratch memory only.
         unsafe { arena.rewind_to(mark) };
         source?
@@ -2002,15 +2030,27 @@ fn pulled_query_bytes<'a>(
     let bytes = match source {
         Some(StreamSource::Table(table)) => positions(table),
         Some(StreamSource::Generated) | None => Some(0),
-        Some(
-            StreamSource::Join { tables, plan_bytes }
-            | StreamSource::Appended { tables, plan_bytes },
-        ) => tables
+        Some(StreamSource::Appended { tables, plan_bytes }) => tables
             .iter()
             .flatten()
             .try_fold(plan_bytes, |total, &table| {
                 positions(table).and_then(|bytes| total.checked_add(bytes))
             }),
+        Some(StreamSource::Join { tables, plan_bytes }) => {
+            tables
+                .iter()
+                .flatten()
+                .try_fold(plan_bytes, |total, &table| {
+                    // Every joined input may hold a decoded row while its
+                    // siblings advance. Cold scans can assemble an overflow chain.
+                    let row = if storage.spill_generation_count(table) > 0 {
+                        crate::store::MAX_ASSEMBLED
+                    } else {
+                        0
+                    };
+                    total.checked_add(positions(table)?)?.checked_add(row)
+                })
+        }
     };
     Ok(bytes.and_then(|bytes| bytes.checked_add(DEFERRED_PRODUCER_HEADROOM)))
 }
@@ -2031,7 +2071,7 @@ fn open_deferred_producer<'a>(
 ) -> Result<Option<*mut DeferredProducer<'a>>, SqlError> {
     // Retained readers count no plan nodes, so under `EXPLAIN ANALYZE` the
     // query's own nodes run it.
-    if deferred.correlated || deferred.enclosed {
+    if deferred.correlated || deferred.enclosed || instrument::active() {
         return Ok(None);
     }
     let _cte = instrument::enter_block(deferred.block);
@@ -2051,7 +2091,7 @@ fn open_query_producer<'a>(
     read: DeferredCteRead<'_, 'a>,
     memory: ProducerMemory,
 ) -> Result<Option<*mut DeferredProducer<'a>>, SqlError> {
-    if !owner.keeps_finalized() || instrument::active() {
+    if !owner.keeps_finalized() {
         return Ok(None);
     }
     let mut queries = [None; DEFERRED_PRODUCER_QUERIES];
@@ -2059,11 +2099,17 @@ fn open_query_producer<'a>(
     if !pulled_queries(tree, &mut queries, &mut count) {
         return Ok(None);
     }
+    let appended =
+        !matches!(tree, super::ast::SetTree::Select(select) if select.set_body.is_none());
     let (storage, txid) = (read.storage, read.txid);
     let mut sizes = [0usize; DEFERRED_PRODUCER_QUERIES];
     for (size, query) in sizes.iter_mut().zip(&queries[..count]) {
         let query = query.expect("collected query");
-        match pulled_query_bytes(query, storage, txid, arena)? {
+        let bytes = {
+            let _planning = instrument::suspend();
+            pulled_query_bytes(query, storage, txid, arena)?
+        };
+        match bytes {
             Some(bytes)
                 if matches!(memory, ProducerMemory::PlanBuild) || bytes <= owner.remaining() =>
             {
@@ -2093,8 +2139,14 @@ fn open_query_producer<'a>(
     let mut readers: [Option<(RetainedSelect<'a>, &'a Arena)>; DEFERRED_PRODUCER_QUERIES] =
         Default::default();
     let input_rows = match memory {
-        ProducerMemory::Statement => None,
-        ProducerMemory::PlanBuild => {
+        ProducerMemory::PlanBuild
+            if queries[..count].iter().flatten().any(|query| {
+                query
+                    .from
+                    .as_ref()
+                    .is_some_and(|from| from.joins.is_empty())
+            }) =>
+        {
             // Only the current branch can have a pending row. Allow a full
             // chain of object blocks and its decoded column metadata once.
             let backing = storage
@@ -2107,9 +2159,12 @@ fn open_query_producer<'a>(
                     .map_err(|_| arena_full())?,
             )
         }
+        ProducerMemory::Statement | ProducerMemory::PlanBuild => None,
     };
     for (index, query) in queries[..count].iter().enumerate() {
         let query = query.expect("collected query");
+        let _branch =
+            appended.then(|| instrument::enter(instrument::Segment::Branch(index as u16)));
         let block = match memory {
             ProducerMemory::Statement => {
                 // These blocks stay in the tail until the arena resets.
@@ -2150,6 +2205,7 @@ fn open_query_producer<'a>(
             readers,
             next: 0,
             count,
+            appended,
             keep_sorted_input: false,
             target,
             resume: None,
@@ -2250,10 +2306,11 @@ fn pulled_stored_row<'a>(
                 current.done = true;
                 store.set(current);
             }
-            // The row stays prepared: a reader that completes the call
-            // reads it again, as a write driven row by row does. An attempt
-            // that stops for the call instead runs in a fresh arena.
-            Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {
+            // A wait keeps the prepared row and the prefix already read.
+            Err(error)
+                if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION
+                    || error.sqlstate == sqlstate::INTERNAL_IO_WAIT =>
+            {
                 return Err(error);
             }
             Err(error) => {

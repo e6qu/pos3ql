@@ -55,6 +55,8 @@ impl<'a> ColdQuantified<'a> {
         visit: &mut impl FnMut(&[u8]) -> Result<bool, SqlError>,
     ) -> Result<(), SqlError> {
         let storage = read.storage;
+        let material = super::instrument::node(super::instrument::Role::SublinkMaterialize);
+        material.store_opened();
         if !self.read_prefix(storage, visit)? {
             return Ok(());
         }
@@ -64,6 +66,11 @@ impl<'a> ColdQuantified<'a> {
             let producer = unsafe { &mut *self.producer };
             match producer.next_row_with(arena, read, |row| {
                 self.append(storage, row)?;
+                if material.measured() {
+                    material.store_row(Some(super::postgres_memory::projected_tuple_len(
+                        None, row, None,
+                    )));
+                }
                 visit(row)
             })? {
                 Some(true) => {}

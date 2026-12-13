@@ -496,6 +496,42 @@ fn explain_analyze_runs_plpgsql_calls_and_counts_their_rows() {
 }
 
 #[test]
+fn explain_analyze_counts_only_rows_pulled_by_quantified_comparisons() {
+    let (mut session, mut engine) = setup("explain_analyze_quantified_comparisons");
+    let analyzed = "ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF";
+    let first = "CASE WHEN pn_t.b = 1 THEN pn_t.b ELSE 1 / (pn_t.b - pn_t.b) END";
+    for (query, measured) in [
+        (
+            format!("SELECT {first} FROM pn_t"),
+            "Materialize (actual rows=1.00 loops=1)",
+        ),
+        (
+            format!("SELECT {first} FROM pn_t CROSS JOIN pn_u WHERE pn_u.a = 1"),
+            "Nested Loop (actual rows=1.00 loops=1)",
+        ),
+        (
+            format!("SELECT {first} FROM pn_t ORDER BY pn_t.b"),
+            "Sort (actual rows=1.00 loops=1)",
+        ),
+        (
+            "SELECT b FROM pn_t WHERE b = 1 UNION ALL SELECT 1 / (b - b) FROM pn_t".into(),
+            "Append (actual rows=1.00 loops=1)",
+        ),
+    ] {
+        let lines = plan(
+            &mut session,
+            &mut engine,
+            analyzed,
+            &format!("SELECT 0 < ANY ({query})"),
+        );
+        assert!(
+            lines.iter().any(|line| line.contains(measured)),
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
 fn explain_plans_the_folded_statement() {
     let (mut session, mut engine) = setup("explain_plans_the_folded_statement");
     let costs = "COSTS OFF";

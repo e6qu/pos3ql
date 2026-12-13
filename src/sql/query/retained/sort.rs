@@ -81,6 +81,8 @@ const MERGE_FAN_IN: usize = 8;
 struct Spill {
     /// The ordinal of the next row written, so equal keys keep input order.
     ordinal: u64,
+    /// Encoded input bytes written to the runs.
+    bytes_written: usize,
     /// Sorted sequences in the order written, each one or more segments
     /// read in turn: a run of saved rows, or a merge's output that pauses
     /// split.
@@ -762,6 +764,7 @@ impl<'a> SortState<'a> {
         if self.spill.is_none() {
             self.spill = Some(Spill {
                 ordinal: 0,
+                bytes_written: 0,
                 segments: storage.plan_build().lease(16).map_err(sort_full)?,
                 sequences: 0,
                 next_sequence: 0,
@@ -809,6 +812,10 @@ impl<'a> SortState<'a> {
             })
             .ok_or_else(detached)??;
         drop(sorter);
+        spill.bytes_written = spill
+            .bytes_written
+            .saturating_add(bytes.len())
+            .saturating_add(entries.len().saturating_mul(ORDINAL_BYTES));
         entries.truncate(0);
         bytes.truncate(0);
         Ok(())
@@ -936,6 +943,12 @@ impl<'a> SortState<'a> {
             self.order.clear();
         }
         self.merge_spilled(storage, txid)?;
+        super::instrument::node(super::instrument::Role::Sort).sorted(
+            super::instrument::SortSpace {
+                method: super::instrument::SortMethod::ExternalMerge,
+                bytes: self.spill.as_ref().expect("filled spill").bytes_written,
+            },
+        );
         self.filled = true;
         self.next = 0;
         Ok(())
@@ -981,6 +994,7 @@ impl<'a> SortState<'a> {
             Ok(core::cmp::Ordering::Equal)
         };
         let pool = storage.plan_build();
+        let sort = super::instrument::node(super::instrument::Role::Sort);
         if !self.presorted.is_empty() {
             let count = entries.len();
             let mut scratch = pool.lease::<u32>(3 * count).map_err(sort_full)?;
@@ -1006,6 +1020,10 @@ impl<'a> SortState<'a> {
             )?;
             self.order.as_mut_slice()[..kept].copy_from_slice(&output[..kept]);
             self.order.truncate(kept);
+            sort.sorted(super::instrument::SortSpace {
+                method: super::instrument::SortMethod::Quicksort,
+                bytes: bytes.len() + core::mem::size_of_val(entries),
+            });
             self.filled = true;
             self.next = 0;
             return Ok(());
@@ -1021,6 +1039,13 @@ impl<'a> SortState<'a> {
             }
             if model.bounded() {
                 heap_bound = self.bound;
+            }
+            if sort.measured() {
+                let bounded = model.bounded();
+                sort.sorted(super::instrument::SortSpace::from_postgres(
+                    model.space(None),
+                    bounded,
+                ));
             }
         }
         let kept = pg_tuplesort(self.order.as_mut_slice(), heap_bound, &mut compare)?;

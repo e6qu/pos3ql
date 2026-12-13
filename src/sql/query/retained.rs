@@ -1393,8 +1393,8 @@ fn join_clauses_retained(statement: &Select<'_>, self_sorts: bool, groups_itself
         && !statement.with_ties
 }
 
-/// The output, WHERE and bound expressions a retained reader evaluates
-/// itself, checked before its scope is resolved.
+/// The output and WHERE expressions a retained reader evaluates itself,
+/// checked before its scope is resolved.
 fn expressions_retained(
     statement: &Select<'_>,
     catalog: &dyn super::super::eval::CatalogAccess,
@@ -1412,10 +1412,6 @@ fn expressions_retained(
     }) && statement
         .where_clause
         .is_none_or(|predicate| retained_expression(predicate, catalog, expression_mode))
-        && [statement.limit, statement.offset]
-            .into_iter()
-            .flatten()
-            .all(|bound| retained_bound(bound, catalog))
 }
 
 /// The scope-dependent half of [`expressions_retained`]: scalar calls only,
@@ -3415,15 +3411,12 @@ impl<'a> RetainedSelect<'a> {
             Some(planning),
         )?;
         if let Some(reader) = reader.as_mut() {
-            if let Some(input_rows) = input_rows {
-                // A filter with a subquery can be planned as a join. Only
-                // the single-input scan uses this shared workspace.
-                let Some(scan) = reader.plan.scan_mut() else {
-                    return Ok(None);
-                };
-                if matches!(&scan.source, RetainedSource::Physical(_)) {
-                    scan.input_rows = Some(input_rows);
-                }
+            // Joins retain each input in their own node's row storage.
+            if let Some(input_rows) = input_rows
+                && let Some(scan) = reader.plan.scan_mut()
+                && matches!(&scan.source, RetainedSource::Physical(_))
+            {
+                scan.input_rows = Some(input_rows);
             }
             reader.discard_description();
             reader.start_generator(storage, txid, arena, params)?;
@@ -3561,6 +3554,7 @@ impl<'a> RetainedSelect<'a> {
                 groups_itself,
                 sublinks,
                 handoff_only,
+                statement_use,
             );
         }
         let from = statement.from.as_ref();
@@ -4225,6 +4219,7 @@ impl<'a> RetainedSelect<'a> {
         groups_itself: bool,
         sublinks: &'a [&'a Expr<'a>],
         handoff_only: bool,
+        statement_use: StatementUse,
     ) -> Result<Option<Self>, SqlError> {
         let Some((scope, reader, statement, aggregates)) = retained_join_scope(
             storage,
@@ -4241,6 +4236,14 @@ impl<'a> RetainedSelect<'a> {
             return Ok(None);
         };
         let catalog = storage_catalog(storage, arena, txid);
+        if (statement_use != StatementUse::Pulled || self_sorts)
+            && [statement.limit, statement.offset]
+                .into_iter()
+                .flatten()
+                .any(|bound| !retained_bound(bound, &catalog))
+        {
+            return Ok(None);
+        }
         let columns = CatalogScopeCols {
             scope: &scope,
             outer: None,
@@ -4417,7 +4420,7 @@ impl<'a> RetainedSelect<'a> {
                 .map(|bound| bind_expression(bound, arena, binding_columns, None))
                 .transpose()?,
         };
-        let bounds = if mode != RetainedMode::Cursor {
+        let bounds = if mode != RetainedMode::Cursor && statement_use != StatementUse::Pulled {
             RowBounds::Active {
                 skip: super::super::exec::eval_offset_pub(
                     statement.offset,
@@ -4739,9 +4742,13 @@ impl<'a> RetainedSelect<'a> {
             subs: subqueries.as_ref(),
             ..super::super::eval::NO_HOOKS
         };
-        self.plan.with_row(&self.scope, work, |row| {
+        let passes = self.plan.with_row(&self.scope, work, |row| {
             where_passes(predicate, work, params, row, &hooks)
-        })
+        })?;
+        if !passes {
+            super::instrument::ScanOutput::current(self.scope.n).refiltered();
+        }
+        Ok(passes)
     }
 
     pub(crate) fn statement_items_len(&self) -> usize {

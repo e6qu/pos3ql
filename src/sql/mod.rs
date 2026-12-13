@@ -20549,9 +20549,9 @@ impl Engine {
             Ok(replay) => replay,
             Err(error) => return Ok(Err(error)),
         };
-        loop {
+        let outcome = loop {
             if let Err(error) = sequence::rewind_replay_cursor(replay) {
-                return Ok(Err(error));
+                break Ok(Err(error));
             }
             self.work.reset();
             self.shared.storage.set_read_snapshot(source_snapshot);
@@ -20567,24 +20567,22 @@ impl Engine {
                 guc,
                 Some(&invocations),
                 responder,
-            )?;
-            let Err(error) = outcome else {
-                return Ok(outcome);
-            };
-            if error.sqlstate != sqlstate::INTERNAL_ROUTINE_INVOCATION {
-                return Ok(Err(error));
+            );
+            if !matches!(&outcome, Ok(Err(error)) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION)
+            {
+                break outcome;
             }
             if let Err(error) = responder.restart_attempt(output_mark) {
                 // Rows already sent cannot be withdrawn for another attempt.
-                return Ok(Err(error));
+                break Ok(Err(error));
             }
             let Some(pending) = invocations.take_pending() else {
-                return Ok(Err(sql_err!(
+                break Ok(Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,
                     "routine invocation yielded without a pending call"
                 )));
             };
-            if let Err(error) = self.complete_pending_routine(
+            match self.complete_pending_routine(
                 pending,
                 &invocations,
                 arena,
@@ -20594,10 +20592,15 @@ impl Engine {
                 cursors,
                 guc,
                 responder,
-            )? {
-                return Ok(Err(error));
+            ) {
+                Ok(Ok(())) => {}
+                finished => break finished,
             }
-        }
+        };
+        // The attempt has emitted its rows or been abandoned. Return any
+        // shared plan leases before this workspace goes idle.
+        self.work.reset();
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]

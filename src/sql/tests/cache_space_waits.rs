@@ -228,18 +228,20 @@ fn wide_write_waits_for_checkpoint_heap_cleanup() {
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
+    // The simulator allocates as it records checkpoint traffic. This test
+    // controls when publication and cleanup run on the SQL path.
     writer.success(
         &mut engine,
         "CREATE TABLE wide_write(id integer, payload text); \
          INSERT INTO wide_write VALUES (1, repeat('a', 114688))",
-        true,
+        false,
     );
     assert!(engine.storage.heap.used() < config.memtable_bytes / 2);
 
     engine.enable_async_durability();
     let insert = "INSERT INTO wide_write VALUES (2, repeat('b', 151552))";
     assert!(matches!(
-        writer.execute_status(&mut engine, insert, true),
+        writer.execute_status(&mut engine, insert, false),
         ExecutionStatus::Blocked {
             wait: StatementWait::ObjectIo,
             ..
@@ -253,7 +255,7 @@ fn wide_write_waits_for_checkpoint_heap_cleanup() {
     }
     assert!(engine.test_publisher().local_cleanup.is_some());
     assert!(matches!(
-        writer.execute_status(&mut engine, insert, true),
+        writer.execute_status(&mut engine, insert, false),
         ExecutionStatus::Blocked {
             wait: StatementWait::CacheCapacity,
             ..
@@ -266,7 +268,7 @@ fn wide_write_waits_for_checkpoint_heap_cleanup() {
         data_rows(&writer.success(
             &mut engine,
             "SELECT id, length(payload) FROM wide_write ORDER BY id",
-            true,
+            false,
         )),
         ["1|114688", "2|151552"]
     );
@@ -275,7 +277,7 @@ fn wide_write_waits_for_checkpoint_heap_cleanup() {
     let oversized = "INSERT INTO wide_write VALUES \
                      (3, repeat('c', 114688)), (4, repeat('d', 151552))";
     assert!(matches!(
-        writer.execute_status(&mut engine, oversized, true),
+        writer.execute_status(&mut engine, oversized, false),
         ExecutionStatus::Blocked {
             wait: StatementWait::ObjectIo,
             ..
@@ -288,12 +290,12 @@ fn wide_write_waits_for_checkpoint_heap_cleanup() {
         }
     }
     assert!(engine.test_publisher().local_cleanup.is_some());
-    finish_sliced_cleanup(&mut engine);
-    let rejected = writer.execute(&mut engine, oversized, true);
+    drain_maintenance(&mut engine, 4096);
+    let rejected = writer.execute(&mut engine, oversized, false);
     assert_eq!(error_sqlstates(&rejected), ["54000"]);
     assert!(String::from_utf8_lossy(&rejected).contains("memtable is full"));
     assert_eq!(
-        data_rows(&writer.success(&mut engine, "SELECT count(*) FROM wide_write", true)),
+        data_rows(&writer.success(&mut engine, "SELECT count(*) FROM wide_write", false)),
         ["2"]
     );
     drop(writer);

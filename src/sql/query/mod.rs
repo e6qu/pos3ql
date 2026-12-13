@@ -2070,6 +2070,22 @@ fn open_query_producer<'a>(
     };
     let mut readers: [Option<(RetainedSelect<'a>, &'a Arena)>; DEFERRED_PRODUCER_QUERIES] =
         Default::default();
+    let input_rows = match memory {
+        ProducerMemory::Statement => None,
+        ProducerMemory::PlanBuild => {
+            // Only the current branch can have a pending row. Allow a full
+            // chain of object blocks and its decoded column metadata once.
+            let backing = storage
+                .plan_build()
+                .lease(crate::store::MAX_ASSEMBLED + DEFERRED_PRODUCER_HEADROOM)
+                .map_err(quantified_store::pool_full)?;
+            Some(
+                owner
+                    .keep_leased_block("quantified input row", backing)
+                    .map_err(|_| arena_full())?,
+            )
+        }
+    };
     for (index, query) in queries[..count].iter().enumerate() {
         let query = query.expect("collected query");
         let block = match memory {
@@ -2081,11 +2097,9 @@ fn open_query_producer<'a>(
                 block
             }
             ProducerMemory::PlanBuild => {
-                // An immutable input row can occupy a whole object block.
-                // Its pending bytes must outlive a portal's row workspace.
                 let backing = storage
                     .plan_build()
-                    .lease(sizes[index].saturating_add(crate::store::MAX_PAYLOAD))
+                    .lease(sizes[index])
                     .map_err(quantified_store::pool_full)?;
                 owner
                     .keep_leased_block("quantified input reader", backing)
@@ -2093,8 +2107,15 @@ fn open_query_producer<'a>(
             }
         };
         let mark = arena.mark();
-        let opened =
-            RetainedSelect::open_pulled_query(storage, txid, query, read.params, block, arena);
+        let opened = RetainedSelect::open_pulled_query(
+            storage,
+            txid,
+            query,
+            read.params,
+            block,
+            arena,
+            input_rows,
+        );
         // SAFETY: planning keeps nothing the reader holds in `arena`.
         unsafe { arena.rewind_to(mark) };
         match opened? {

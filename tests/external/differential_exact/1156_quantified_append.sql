@@ -57,3 +57,9 @@ SELECT a, a < ANY (
     FROM append_wide_input)
 FROM (VALUES ('0070'::text), ('0075'), ('0001')) o(a);
 SELECT currval('append_wide_calls');
+
+-- A projected value can be larger than an object block even when the
+-- source row is small. A later comparison can still reuse it.
+SELECT encode(a, 'hex'), a < ANY (
+    SELECT decode(repeat(n::text, 600000), 'hex') FROM append_input WHERE n <= 2)
+FROM (VALUES (decode('00', 'hex')), (decode('11', 'hex')), (decode('33', 'hex'))) o(a);

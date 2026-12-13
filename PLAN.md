@@ -541,7 +541,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `SELECT` branches share the rows already read. They resume the reader only
   when a comparison needs another row. An input backed by object storage
   keeps a bounded buffer of projected rows and stores completed runs with the
-  statement, so a suspended portal can reuse them. A branch's `OFFSET` still
+  statement, so a suspended portal can reuse them. Rows spanning several
+  object blocks can still be read and compared. A branch's `OFFSET` still
   runs the projection of each skipped row, and its bounds are evaluated
   when the comparison reaches the branch. With `enable_material` off,
   each comparison rescans and stops once it has an answer (`1156`).

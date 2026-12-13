@@ -497,7 +497,10 @@ fn list_probes_yield_on_uncached_run_blocks_and_reuse_the_cache() {
         &mut engine,
         "CREATE TABLE cold_orders(id integer, code text); \
          INSERT INTO cold_orders SELECT g, repeat(md5(g::text), 32) \
-         FROM generate_series(1, 320) g",
+         FROM generate_series(1, 320) g; \
+         CREATE TABLE cold_wide(code bytea); \
+         INSERT INTO cold_wide VALUES (decode(repeat('11', 300000), 'hex')), \
+         (decode(repeat('22', 300000), 'hex'))",
         false,
     );
     assert!(engine.checkpoint().unwrap());
@@ -669,6 +672,37 @@ fn list_probes_yield_on_uncached_run_blocks_and_reuse_the_cache() {
             .any(|field| field == b"C22012")
     );
     assert_eq!(engine.result_stream_metrics().opened, opened + 2);
+    assert!(leases_free(&engine));
+    assert_eq!(engine.storage.test_run_owners(), owners);
+
+    let (wide, _) = drive_until(
+        &mut engine,
+        &mut conn,
+        &mut client,
+        &query(
+            "SELECT encode(a, 'hex'), a < ANY (SELECT code FROM cold_wide) \
+             FROM (VALUES (decode('00', 'hex')), (decode('11', 'hex')), \
+             (decode('33', 'hex'))) v(a)",
+        ),
+        b'Z',
+        &objects,
+    );
+    let response = messages(&wide);
+    assert!(
+        response.iter().all(|message| message.0 != b'E'),
+        "{response:?}"
+    );
+    let rows: Vec<_> = response
+        .into_iter()
+        .filter(|message| message.0 == b'D')
+        .map(|message| fields(message.1))
+        .collect();
+    let expected = [
+        vec![b"00".as_slice(), b"t".as_slice()],
+        vec![b"11".as_slice(), b"t".as_slice()],
+        vec![b"33".as_slice(), b"f".as_slice()],
+    ];
+    assert_eq!(rows, expected);
     assert!(leases_free(&engine));
     assert_eq!(engine.storage.test_run_owners(), owners);
     drop(conn.close());

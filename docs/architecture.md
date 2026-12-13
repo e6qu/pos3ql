@@ -739,9 +739,11 @@ A non-hashed `ANY` or `ALL` can stop as soon as one row decides its result.
 For `VALUES`, eligible scans of local tables, and unordered `UNION ALL`
 queries of up to eight eligible `SELECT` branches, the next comparison
 reuses the projected rows already read and resumes at the next row. With
-object storage attached, a table scan keeps its input position and a 64 KiB
-output buffer in `plan_build_bytes`. Completed runs belong to the statement
-or portal, which keeps them through later comparisons and page fetches.
+saved table generations, the scan keeps its input position, space for one
+assembled input row, and a 64 KiB output buffer in `plan_build_bytes`.
+Projected rows too large for a run's object block use separate leases from
+that pool. Completed runs belong to the statement or portal and survive
+later comparisons and page fetches.
 With `enable_material` off, each comparison reads the source again. A
 direct function scan reruns its projection for each comparison. An empty scan
 returns `FALSE` for `ANY` and `TRUE` for `ALL` without evaluating the operand.

@@ -1822,12 +1822,13 @@ fn next_source_row<'a>(
     storage: &Storage,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     state_arena: &'a Arena,
+    input_rows: &'a Arena,
     scratch: CursorScratch<'_>,
     decoded_columns: Option<&[bool; MAX_COLUMNS]>,
 ) -> Result<Option<RetainedRow<'a>>, SqlError> {
     match source {
         RetainedSource::Physical(source) => source
-            .next(scratch, state_arena, state_arena, decoded_columns)
+            .next(scratch, state_arena, input_rows, decoded_columns)
             .map(|row| row.map(RetainedRow::Physical)),
         RetainedSource::Singleton { available } => {
             Ok(core::mem::replace(available, false).then_some(RetainedRow::Singleton))
@@ -3398,6 +3399,7 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'a>],
         arena: &'a Arena,
         planning: &'a Arena,
+        input_rows: Option<&'a Arena>,
     ) -> Result<Option<Self>, SqlError> {
         let mut reader = RetainedSelect::open_mode(
             storage,
@@ -3413,6 +3415,14 @@ impl<'a> RetainedSelect<'a> {
             Some(planning),
         )?;
         if let Some(reader) = reader.as_mut() {
+            if let Some(input_rows) = input_rows {
+                // A filter with a subquery can be planned as a join. Only
+                // the single-input scan uses this shared workspace.
+                let Some(scan) = reader.plan.scan_mut() else {
+                    return Ok(None);
+                };
+                scan.input_rows = Some(input_rows);
+            }
             reader.discard_description();
             reader.start_generator(storage, txid, arena, params)?;
         }
@@ -4157,6 +4167,7 @@ impl<'a> RetainedSelect<'a> {
             source,
             pending: None,
             decoded_columns,
+            input_rows: None,
         });
         let above = sort.map(PlanNode::Sort).or(grouping.map(PlanNode::Group));
         let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;

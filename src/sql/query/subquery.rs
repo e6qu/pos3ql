@@ -6101,37 +6101,44 @@ fn list_read(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<ListRe
     if direct_function_scan(select, storage, txid) {
         return Some(ListRead::Rescan);
     }
-    let reads_table = if super::setops::unordered_values_body(select).is_some() {
+    let reads_saved_rows = if super::setops::unordered_values_body(select).is_some() {
         false
-    } else if table_list_scan(select, storage, txid) {
-        true
+    } else if let Some(table) = table_list_scan(select, storage, txid) {
+        storage.spill_generation_count(table) > 0
     } else {
         append_list_scan(select, storage, txid)?
     };
     Some(if !crate::sql::guc::planner_methods().material {
         ListRead::Rescan
-    } else if reads_table && storage.spill_attached() {
+    } else if reads_saved_rows && storage.spill_attached() {
         ListRead::External
     } else {
         ListRead::Inline
     })
 }
 
-fn table_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
-    simple_list_leaf(select, storage, txid)
-        && select.from.is_some_and(|from| {
-            let base = &from.base;
-            from.joins.is_empty()
-                && base.cte.is_none()
-                && base.subquery.is_none()
-                && !base.is_function_source()
-                && base.sample.is_none()
-                && matches!(
-                    storage.resolve_relation(base.schema, base.table, txid),
-                    Some(crate::storage::ResolvedRelation::Table(slot))
-                        if storage.table_def(slot, txid).kind == crate::storage::TableKind::Local
-                )
-        })
+fn table_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<usize> {
+    if !simple_list_leaf(select, storage, txid) {
+        return None;
+    }
+    let from = select.from.as_ref()?;
+    let base = &from.base;
+    if !from.joins.is_empty()
+        || base.cte.is_some()
+        || base.subquery.is_some()
+        || base.is_function_source()
+        || base.sample.is_some()
+    {
+        return None;
+    }
+    match storage.resolve_relation(base.schema, base.table, txid)? {
+        crate::storage::ResolvedRelation::Table(slot)
+            if storage.table_def(slot, txid).kind == crate::storage::TableKind::Local =>
+        {
+            Some(slot)
+        }
+        _ => None,
+    }
 }
 
 fn simple_list_leaf(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
@@ -6156,20 +6163,18 @@ fn append_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> Option
     if !super::pulled_queries(&SetTree::Select(select), &mut leaves, &mut count) {
         return None;
     }
-    let mut reads_table = false;
+    let mut reads_saved_rows = false;
     for leaf in leaves[..count].iter().flatten() {
         if leaf.from.is_none() {
             if !simple_list_leaf(leaf, storage, txid) {
                 return None;
             }
         } else {
-            if !table_list_scan(leaf, storage, txid) {
-                return None;
-            }
-            reads_table = true;
+            let table = table_list_scan(leaf, storage, txid)?;
+            reads_saved_rows |= storage.spill_generation_count(table) > 0;
         }
     }
-    Some(reads_table)
+    Some(reads_saved_rows)
 }
 
 /// A Function Scan with no operator above it that changes its rescan.

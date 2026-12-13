@@ -25,6 +25,8 @@ pub(super) struct ScanNode<'a> {
     pub(super) pending: Option<PendingRow<'a>>,
     /// The source columns the query reads; `None` decodes all of them.
     pub(super) decoded_columns: Option<&'a [bool; MAX_COLUMNS]>,
+    /// Optional workspace shared by the branches of a quantified subplan.
+    pub(super) input_rows: Option<&'a Arena>,
 }
 
 impl<'a> ScanNode<'a> {
@@ -41,12 +43,14 @@ impl<'a> ScanNode<'a> {
         if self.pending.is_some() {
             return Ok(true);
         }
-        let mark = state_arena.mark();
+        let input_rows = self.input_rows.unwrap_or(state_arena);
+        let mark = input_rows.mark();
         match next_source_row(
             &mut self.source,
             storage,
             sequences,
             state_arena,
+            input_rows,
             scratch,
             self.decoded_columns,
         ) {
@@ -61,7 +65,7 @@ impl<'a> ScanNode<'a> {
             }
             result => {
                 // SAFETY: nothing borrows the bytes of a row not returned.
-                unsafe { state_arena.rewind_to(mark) };
+                unsafe { input_rows.rewind_to(mark) };
                 result.map(|_| false)
             }
         }
@@ -72,7 +76,11 @@ impl<'a> ScanNode<'a> {
     pub(super) fn release(&mut self, state_arena: &Arena) {
         if let Some(pending) = self.pending.take() {
             // SAFETY: rows nest in the arena; this is the latest one.
-            unsafe { state_arena.rewind_to(pending.mark) };
+            unsafe {
+                self.input_rows
+                    .unwrap_or(state_arena)
+                    .rewind_to(pending.mark)
+            };
         }
     }
 

@@ -24,9 +24,14 @@ pub(super) fn pool_full(error: crate::mem::lease_pool::LeaseError) -> SqlError {
 
 pub(super) struct ColdQuantified<'a> {
     producer: *mut DeferredProducer<'a>,
-    runs: MutableSlice<ExternalRun>,
+    segments: MutableSlice<PrefixSegment>,
     pending: MutableSlice<u8>,
     complete: bool,
+}
+
+enum PrefixSegment {
+    Run(ExternalRun),
+    WideRow(MutableSlice<u8>),
 }
 
 impl<'a> ColdQuantified<'a> {
@@ -37,7 +42,7 @@ impl<'a> ColdQuantified<'a> {
         let pool = storage.plan_build();
         Ok(Self {
             producer,
-            runs: pool.lease(0).map_err(pool_full)?,
+            segments: pool.lease(0).map_err(pool_full)?,
             pending: pool.lease(0).map_err(pool_full)?,
             complete: false,
         })
@@ -78,18 +83,26 @@ impl<'a> ColdQuantified<'a> {
         storage: &Storage,
         visit: &mut impl FnMut(&[u8]) -> Result<bool, SqlError>,
     ) -> Result<bool, SqlError> {
-        if !self.runs.is_empty() {
-            let access = storage.external_run_access()?;
-            let _rereads = access.rereads();
-            let mut reader = access.reader()?;
-            for &run in self.runs.iter() {
-                access.with_blocks(|blocks| reader.start(blocks, run))?;
-                while let Some(row) = reader.row() {
+        for segment in self.segments.iter() {
+            match segment {
+                PrefixSegment::Run(run) => {
+                    let access = storage.external_run_access()?;
+                    let _rereads = access.rereads();
+                    let mut reader = access.reader()?;
+                    access.with_blocks(|blocks| reader.start(blocks, *run))?;
+                    while let Some(row) = reader.row() {
+                        super::check_timeout()?;
+                        if !visit(row)? {
+                            return Ok(false);
+                        }
+                        access.with_blocks(|blocks| reader.advance(blocks))?;
+                    }
+                }
+                PrefixSegment::WideRow(row) => {
                     super::check_timeout()?;
                     if !visit(row)? {
                         return Ok(false);
                     }
-                    access.with_blocks(|blocks| reader.advance(blocks))?;
                 }
             }
         }
@@ -107,8 +120,18 @@ impl<'a> ColdQuantified<'a> {
         if self.pending.len() + size > PREFIX_BYTES {
             self.flush(storage)?;
         }
+        // A run row must fit one object block. Keep wider projections in
+        // the plan build pool so a scan can still compare them in order.
+        if size > crate::store::MAX_INLINE_ROW {
+            let mut bytes = storage.plan_build().lease(row.len()).map_err(pool_full)?;
+            bytes.extend_from_slice(row).map_err(pool_full)?;
+            return self
+                .segments
+                .push(PrefixSegment::WideRow(bytes))
+                .map_err(pool_full);
+        }
         if size > PREFIX_BYTES {
-            return write_run(storage, &mut self.runs, core::iter::once(row));
+            return write_run(storage, &mut self.segments, core::iter::once(row));
         }
         self.pending
             .reserve_exact(PREFIX_BYTES)
@@ -121,7 +144,7 @@ impl<'a> ColdQuantified<'a> {
 
     fn flush(&mut self, storage: &Storage) -> Result<(), SqlError> {
         if !self.pending.is_empty() {
-            write_run(storage, &mut self.runs, pending_rows(&self.pending))?;
+            write_run(storage, &mut self.segments, pending_rows(&self.pending))?;
             self.pending.truncate(0);
         }
         Ok(())
@@ -139,20 +162,20 @@ fn pending_rows(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 fn write_run<'r>(
     storage: &Storage,
-    runs: &mut MutableSlice<ExternalRun>,
+    segments: &mut MutableSlice<PrefixSegment>,
     rows: impl Iterator<Item = &'r [u8]>,
 ) -> Result<(), SqlError> {
     let mut writer = storage.external_sorter()?;
     writer.reset();
     // The pending buffer is smaller than the writer's byte and tuple
     // capacities. A large row is written alone. Both cases seal one run.
-    if runs.len() == runs.capacity_entries() {
-        let capacity = runs
+    if segments.len() == segments.capacity_entries() {
+        let capacity = segments
             .len()
             .saturating_mul(2)
-            .min(runs.max_entries())
-            .max(runs.len() + 1);
-        runs.reserve_exact(capacity).map_err(pool_full)?;
+            .min(segments.max_entries())
+            .max(segments.len() + 1);
+        segments.reserve_exact(capacity).map_err(pool_full)?;
     }
     storage
         .with_block_store(|blocks| {
@@ -161,7 +184,11 @@ fn write_run<'r>(
                 &mut |_, _| Ok(core::cmp::Ordering::Equal),
                 0,
                 rows,
-                &mut |run| runs.push_reserved(run).map_err(pool_full),
+                &mut |run| {
+                    segments
+                        .push_reserved(PrefixSegment::Run(run))
+                        .map_err(pool_full)
+                },
             )
         })
         .expect("a durable subquery store has a block store")?;

@@ -844,6 +844,9 @@ struct LocalCleanup {
     heap_changed: bool,
 }
 
+const CHECKPOINT_CLEANUP_CONTROL_BYTES: usize =
+    size_of::<Option<LocalCleanup>>() + size_of::<Option<crate::checkpoint::CheckpointRequest>>();
+
 /// SKIP_LOCKED's warning for a named relation it passes over.
 fn warn_maintenance_skipped(
     responder: &mut Responder,
@@ -5734,7 +5737,7 @@ impl Engine {
             crate::storage::HeapRelocationWorkspace::budget_bytes(
                 crate::storage::row_heap_image_capacity(config),
             ),
-            size_of::<Option<LocalCleanup>>(),
+            CHECKPOINT_CLEANUP_CONTROL_BYTES,
             size_of::<commit::PublicationState>(),
             config.wal_buffer_bytes,
             config.wal_upload_buffer_bytes,
@@ -6093,12 +6096,8 @@ impl Engine {
                 .expect("sized to max_ddl_per_transaction");
         }
         budget.draw(
-            size_of::<Option<LocalCleanup>>(),
+            CHECKPOINT_CLEANUP_CONTROL_BYTES,
             "post-publication cleanup controls",
-        )?;
-        budget.draw(
-            size_of::<Option<crate::checkpoint::CheckpointRequest>>(),
-            "memtable cleanup request",
         )?;
         budget.draw(
             size_of::<commit::PublicationState>(),

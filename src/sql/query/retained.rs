@@ -175,9 +175,10 @@ enum RetainedSource<'a> {
     /// The queries of a `UNION ALL`, read one after another as PostgreSQL's
     /// Append node does; each row is coerced to the combined column types.
     Append {
-        branches: crate::mem::arena::OwnedArenaSlice<'a, RetainedSelect<'a>>,
+        branches: crate::mem::arena::OwnedArenaSlice<'a, Option<RetainedSelect<'a>>>,
         next: usize,
         targets: &'a [ColType],
+        params: &'a [Datum<'a>],
     },
 }
 
@@ -196,7 +197,7 @@ impl<'a> RetainedSource<'a> {
             }
             Self::Produced { next, .. } | Self::Deferred { next, .. } => *next = 0,
             Self::Append { branches, next, .. } => {
-                for branch in branches.iter_mut().take(*next + 1) {
+                for branch in branches.iter_mut().take(*next + 1).flatten() {
                     branch.rewind(state_arena)?;
                 }
                 *next = 0;
@@ -215,7 +216,7 @@ impl<'a> RetainedSource<'a> {
             }
             Self::Produced { next, .. } | Self::Deferred { next, .. } => *next = usize::MAX,
             Self::Append { branches, next, .. } => {
-                for branch in branches.iter_mut().skip(*next) {
+                for branch in branches.iter_mut().skip(*next).flatten() {
                     branch.plan.finish_input();
                 }
                 *next = branches.len();
@@ -2209,16 +2210,18 @@ pub(crate) fn set_query_select<'a>(
 /// row in `state_arena` until its output is encoded, so a wait leaves that
 /// row pending and the same call resumes it.
 fn next_appended_row<'a, 'w>(
-    branches: &mut [RetainedSelect<'a>],
+    branches: &mut [Option<RetainedSelect<'a>>],
     next: &mut usize,
     targets: &[ColType],
+    params: &[Datum<'a>],
     pull: &mut Pull<'_, 'a>,
     work: &'w Arena,
 ) -> Result<Option<&'w [u8]>, SqlError> {
     while let Some(branch) = branches.get_mut(*next) {
+        let branch = branch.as_mut().expect("an appended query has a reader");
         let state_arena = pull.state_arena;
         let mark = work.mark();
-        if !branch.prepare_branch_row(pull)? {
+        if !branch.prepare_branch_row(pull, params)? {
             // SAFETY: this branch returned no row.
             unsafe { work.rewind_to(mark) };
             *next += 1;
@@ -2520,7 +2523,7 @@ impl<'a> RetainedSelect<'a> {
             && self.locking.is_empty()
             && !self.saves_scroll_output
             && self.plan.group().is_none()
-            && self.branches().iter().all(Self::rewindable)
+            && self.branches().iter().flatten().all(Self::rewindable)
     }
 
     /// Keeps the input readable after its last row, so a scrollable cursor
@@ -2530,7 +2533,7 @@ impl<'a> RetainedSelect<'a> {
         if let Some(scan) = self.plan.scan_mut()
             && let RetainedSource::Append { branches, .. } = &mut scan.source
         {
-            for branch in branches.iter_mut() {
+            for branch in branches.iter_mut().flatten() {
                 branch.keep_finished_input();
             }
         }
@@ -2957,6 +2960,7 @@ impl<'a> RetainedSelect<'a> {
                 let mut held = self
                     .branches()
                     .iter()
+                    .flatten()
                     .flat_map(|branch| branch.source_tables())
                     .flatten();
                 for target in &mut tables {
@@ -2985,11 +2989,12 @@ impl<'a> RetainedSelect<'a> {
                 || self
                     .branches()
                     .iter()
+                    .flatten()
                     .any(|branch| branch.uses_table(table)))
     }
 
     /// The queries an appending reader reads, in order.
-    fn branches(&self) -> &[RetainedSelect<'a>] {
+    fn branches(&self) -> &[Option<RetainedSelect<'a>>] {
         match self.plan.scan().map(|scan| &scan.source) {
             Some(RetainedSource::Append { branches, .. }) => branches,
             _ => &[],
@@ -3011,6 +3016,7 @@ impl<'a> RetainedSelect<'a> {
         statement: &'a Select<'a>,
         reader_bytes: usize,
         arena: &'a Arena,
+        has_cte_store: bool,
     ) -> Result<Option<StreamSource>, SqlError> {
         let Some(from) = statement.from.as_ref() else {
             return Ok(None);
@@ -3022,6 +3028,12 @@ impl<'a> RetainedSelect<'a> {
             return Ok(None);
         }
         if !from.joins.is_empty() {
+            if !has_cte_store
+                && (from.base.cte.is_some()
+                    || from.joins.iter().any(|join| join.table.cte.is_some()))
+            {
+                return Ok(None);
+            }
             let Some((scope, reader, statement, _)) = retained_join_scope(
                 storage, txid, statement, from, None, true, true, arena, arena,
             )?
@@ -3232,20 +3244,21 @@ impl<'a> RetainedSelect<'a> {
             {
                 return Ok(None);
             }
-            let leaf_tables = match Self::stream_source(storage, txid, leaf, reader_bytes, arena)? {
-                Some(StreamSource::Table(table)) => {
-                    [Some(table), None, None, None, None, None, None, None]
-                }
-                Some(StreamSource::Generated) => [None; MAX_RETAINED_SOURCES],
-                Some(StreamSource::Join {
-                    tables,
-                    plan_bytes: bytes,
-                }) => {
-                    plan_bytes = plan_bytes.saturating_add(bytes);
-                    tables
-                }
-                Some(StreamSource::Appended { .. }) | None => return Ok(None),
-            };
+            let leaf_tables =
+                match Self::stream_source(storage, txid, leaf, reader_bytes, arena, false)? {
+                    Some(StreamSource::Table(table)) => {
+                        [Some(table), None, None, None, None, None, None, None]
+                    }
+                    Some(StreamSource::Generated) => [None; MAX_RETAINED_SOURCES],
+                    Some(StreamSource::Join {
+                        tables,
+                        plan_bytes: bytes,
+                    }) => {
+                        plan_bytes = plan_bytes.saturating_add(bytes);
+                        tables
+                    }
+                    Some(StreamSource::Appended { .. }) | None => return Ok(None),
+                };
             for table in leaf_tables.into_iter().flatten() {
                 let Some(target) = tables.get_mut(count) else {
                     return Ok(None);
@@ -3395,7 +3408,6 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'a>],
         arena: &'a Arena,
         planning: &'a Arena,
-        input_rows: Option<&'a Arena>,
     ) -> Result<Option<Self>, SqlError> {
         let mut reader = RetainedSelect::open_mode(
             storage,
@@ -3411,23 +3423,82 @@ impl<'a> RetainedSelect<'a> {
             Some(planning),
         )?;
         if let Some(reader) = reader.as_mut() {
-            // Joins retain each input in their own node's row storage.
-            if let Some(input_rows) = input_rows
-                && let Some(scan) = reader.plan.scan_mut()
-                && matches!(&scan.source, RetainedSource::Physical(_))
-            {
-                scan.input_rows = Some(input_rows);
+            if let Some(group) = reader.plan.group_mut() {
+                // A sort over a single unordered input finishes reading
+                // before GroupAggregate starts its first transition. An
+                // index or hash plan has a different input boundary.
+                let table = reader.scope.slots[0];
+                if instrument::active()
+                    || statement.group_by.is_empty()
+                    || reader.scope.n != 1
+                    || (crate::sql::guc::planner_methods().hashagg
+                        && !group.requires_sorted_aggregation())
+                    || (table != usize::MAX
+                        && storage.indexes_for_slot(table, txid).next().is_some())
+                {
+                    return Ok(None);
+                }
+                group.pull_sorted_groups();
             }
             reader.discard_description();
-            reader.start_generator(storage, txid, arena, params)?;
         }
         Ok(reader)
     }
 
-    /// Whether the reader groups its input itself, which reads the whole
-    /// input before its first group.
-    pub(crate) fn groups(&self) -> bool {
-        self.plan.group().is_some()
+    /// Joins retain each input in the join reader's own row storage.
+    pub(super) fn share_pulled_input_rows(&mut self, input_rows: &'a Arena) {
+        if let Some(scan) = self.plan.scan_mut()
+            && matches!(&scan.source, RetainedSource::Physical(_))
+        {
+            scan.input_rows = Some(input_rows);
+        }
+    }
+
+    /// Bounds run before input, so an unreachable branch or a zero LIMIT
+    /// never starts a function scan.
+    pub(super) fn start_pulled_input(
+        &mut self,
+        read: super::DeferredCteRead<'_, 'a>,
+        state: &'a Arena,
+        work: &Arena,
+    ) -> Result<(), SqlError> {
+        if let Some((skip, remaining)) =
+            self.statement_bounds(read.storage, read.txid, work, read.params, read.sequences)?
+        {
+            if remaining != 0 {
+                self.start_generator(read.storage, read.txid, state, read.params)?;
+            }
+            self.apply_statement_bounds(skip, remaining);
+        }
+        Ok(())
+    }
+
+    fn statement_bounds(
+        &self,
+        storage: &Storage,
+        txid: u32,
+        work: &Arena,
+        params: &[Datum<'_>],
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+    ) -> Result<Option<(u64, u64)>, SqlError> {
+        let RowBounds::Unstarted { limit, offset } = self.plan.bounds() else {
+            return Ok(None);
+        };
+        super::setops::set_query_bounds(
+            storage,
+            txid,
+            (limit, offset),
+            work,
+            params,
+            sequences,
+            None,
+        )
+        .map(Some)
+    }
+
+    fn apply_statement_bounds(&mut self, skip: u64, remaining: u64) {
+        self.plan.set_sort_bound(skip, remaining);
+        *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
     }
 
     /// A quantified comparison without Materialize rewinds the sort's
@@ -3555,6 +3626,7 @@ impl<'a> RetainedSelect<'a> {
                 sublinks,
                 handoff_only,
                 statement_use,
+                deferred_arena,
             );
         }
         let from = statement.from.as_ref();
@@ -3583,7 +3655,9 @@ impl<'a> RetainedSelect<'a> {
             }
             appended => appended,
         };
-        if appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES) {
+        if statement_use != StatementUse::Driven
+            && appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES)
+        {
             return Ok(None);
         }
         if from.is_none()
@@ -4041,8 +4115,10 @@ impl<'a> RetainedSelect<'a> {
             let targets = arena
                 .alloc_slice_copy(&schema[..definition.n_columns])
                 .map_err(|_| arena_full())?;
-            let mut opened: [Option<RetainedSelect<'a>>; MAX_RETAINED_SOURCES] = Default::default();
-            for (slot, leaf) in opened.iter_mut().zip(leaves) {
+            let mut branches = arena
+                .alloc_owned_slice_with(leaves.len(), |_| None)
+                .map_err(|_| arena_full())?;
+            for (slot, leaf) in branches.iter_mut().zip(leaves) {
                 let mark = planning.mark();
                 let admitted = branch_admitted(storage, txid, leaf, planning);
                 // SAFETY: admission returns only a boolean.
@@ -4050,7 +4126,7 @@ impl<'a> RetainedSelect<'a> {
                 if !admitted? {
                     return Ok(None);
                 }
-                let Some(mut branch) = Self::open_mode(
+                let Some(branch) = Self::open_mode(
                     storage,
                     txid,
                     leaf,
@@ -4072,18 +4148,13 @@ impl<'a> RetainedSelect<'a> {
                 else {
                     return Ok(None);
                 };
-                branch.start_generator(storage, txid, arena, params)?;
                 *slot = Some(branch);
             }
-            let branches = arena
-                .alloc_owned_slice_with(leaves.len(), |index| {
-                    opened[index].take().expect("opened appended query")
-                })
-                .map_err(|_| arena_full())?;
             RetainedSource::Append {
                 branches,
                 next: 0,
                 targets,
+                params: arena.alloc_slice_copy(params).map_err(|_| arena_full())?,
             }
         } else if let Some(table) = table {
             let mut source = RowCursor::closed();
@@ -4221,7 +4292,24 @@ impl<'a> RetainedSelect<'a> {
         sublinks: &'a [&'a Expr<'a>],
         handoff_only: bool,
         statement_use: StatementUse,
+        deferred_arena: Option<&'a Arena>,
     ) -> Result<Option<Self>, SqlError> {
+        for source in core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table))
+        {
+            match source.cte.map(|cte| cte.source) {
+                Some(crate::sql::ast::MaterializedCteSource::Deferred(_))
+                    if deferred_arena.is_none() =>
+                {
+                    return Ok(None);
+                }
+                Some(crate::sql::ast::MaterializedCteSource::Write(_))
+                    if statement_use != StatementUse::Driven =>
+                {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
         let Some((scope, reader, statement, aggregates)) = retained_join_scope(
             storage,
             txid,
@@ -4465,7 +4553,17 @@ impl<'a> RetainedSelect<'a> {
                 }
                 (
                     PlanNode::Join(join::open_levels(
-                        storage, txid, from, &scope, &shape, demand, &columns, eliminated, arena,
+                        storage,
+                        txid,
+                        from,
+                        &scope,
+                        &shape,
+                        demand,
+                        &columns,
+                        eliminated,
+                        arena,
+                        params,
+                        deferred_arena,
                     )?),
                     Some(&[][..]),
                     None,
@@ -4573,20 +4671,10 @@ impl<'a> RetainedSelect<'a> {
         params: &[Datum<'_>],
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<bool, SqlError> {
-        if let RowBounds::Unstarted { limit, offset } = self.plan.bounds() {
-            // A pulled branch runs its limit only when its first row is
-            // requested. Earlier branches may decide the comparison.
-            let (skip, remaining) = super::setops::set_query_bounds(
-                storage,
-                txid,
-                (limit, offset),
-                work,
-                params,
-                sequences,
-                None,
-            )?;
-            self.plan.set_sort_bound(skip, remaining);
-            *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
+        if let Some((skip, remaining)) =
+            self.statement_bounds(storage, txid, work, params, sequences)?
+        {
+            self.apply_statement_bounds(skip, remaining);
         }
         if self.filtered_out {
             return Ok(false);
@@ -4675,7 +4763,14 @@ impl<'a> RetainedSelect<'a> {
     }
 
     /// Moves an appended query to its next row.
-    fn prepare_branch_row(&mut self, pull: &mut Pull<'_, 'a>) -> Result<bool, SqlError> {
+    fn prepare_branch_row(
+        &mut self,
+        pull: &mut Pull<'_, 'a>,
+        params: &[Datum<'a>],
+    ) -> Result<bool, SqlError> {
+        if !self.limit_reached() {
+            self.start_generator(pull.storage, pull.txid, pull.state_arena, params)?;
+        }
         self.plan.advance(&mut Pull {
             scope: &self.scope,
             storage: pull.storage,

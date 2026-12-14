@@ -870,6 +870,7 @@ impl SqlExecution {
                 arena,
                 (self.policy == query::RoutineExecution::Retained)
                     .then_some(&mut self.pending_query),
+                None,
                 snapshot,
                 self.source.catalog_reads,
                 context.txn,

@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 14 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (the checklist tracks the remaining executor, message and catalog gaps) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -460,8 +460,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (SELECT sum(x) FROM w)`), continues its one run: each row's calls,
   notices, `nextval` values and errors happen once, when the first reader
   reaches it. The query's shared store holds a producer that pauses between
-  rows: a retained reader in statement mode per `UNION ALL` query (at most
-  eight), each in a block of the statement arena's persistent tail, read in
+  rows: a retained reader in statement mode per `UNION ALL` query, each in a
+  block of the statement arena's persistent tail, read in
   turn as an `Append` reads them. The producer holds leases and read
   positions, so the arena drops it as a finalizer when it resets, and the
   run closes it at its end or error. A top-level set operation other than
@@ -476,16 +476,38 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   the producer keeps, its column types included, is in the persistent tail,
   so a correlated reader whose outer scan waits on storage continues it
   (forced-spill 1144 failed with `cannot cast type integer to boolean[]`).
+  The statement arena limits the number of readers. A branch starts its
+  function scan after evaluating its bounds and reaching its first input.
+  Readers of saved single-table rows share a workspace for assembling
+  rows split across object blocks. An ordinary producer keeps that workspace
+  in the statement arena so its readers can still lease sort memory (1149).
+  Under `EXPLAIN ANALYZE`, the shared
+  producer counts its work across the consumer's routine calls, including a
+  `VALUES` producer with a calling bound (1159). A materialized `WITH`
+  query can join another shared query through a retained nested loop or
+  hash join. The hash join can pause on either input and builds before
+  probing when it preserves unmatched build rows. An empty build leaves
+  unread probe rows unstarted when the join needs no unmatched probe rows
+  (1162). Analysis measures stored rows even when only retained readers
+  reach them (1161). Plain `EXPLAIN` on a simple function scan or query
+  without `FROM` plans wide values and long names without formatting its
+  `VERBOSE` output list and still prints expressions used as sort keys.
+  Grouping during normal execution estimates row width for long projection
+  names without formatting a plan output list (1161). A sorted `GroupAggregate`
+  over one unordered input sorts its input at the first read and computes
+  each group's transitions and `HAVING` as readers request it. An error in
+  a later group's aggregate argument stays unrun if all readers stop first
+  (1160). A hash aggregate followed by a final sort can still run whole
+  before its first row (1144).
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:
-  a grouping PostgreSQL does not hash (`GroupAggregate`, grouping sets, a
-  join), or one whose `HAVING` or output list calls such a function once per
-  group (`WITH w AS (SELECT k, note(sum(v)) AS t FROM s GROUP BY k)`), a
+  remaining grouping shapes, including grouping sets, sorted grouping over
+  joins or ordered inputs and grouped producer analysis, a `HashAggregate`
+  whose `HAVING` or output list calls such a function once per group, a
   window function or set-returning output, a nested `WITH`,
-  more than eight `UNION ALL` queries, readers whose read positions do not
-  fit the statement arena, a run under `EXPLAIN ANALYZE` (retained readers
-  count no plan nodes), a correlated query (`SELECT (WITH w AS
+  readers whose read positions do not fit the statement arena, a
+  correlated query (`SELECT (WITH w AS
   MATERIALIZED (SELECT note(a * 10 + g) AS x FROM generate_series(1, 3) g)
   SELECT (SELECT x FROM w LIMIT 1) + (SELECT sum(x) FROM w)) FROM t`), and
   one inside a routine body, whose names include the routine's variables.
@@ -537,8 +559,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   comparison and stops when the result is known. An empty scan returns
   the quantifier's result without evaluating the operand (`1155`).
 - [x] Scanned comparisons over local tables, including tables backed by
-  object storage, and unordered `UNION ALL` queries of up to eight eligible
-  `SELECT` branches share the rows already read. They resume the reader only
+  object storage, and unordered `UNION ALL` queries of eligible `SELECT`
+  branches share the rows already read. They resume the reader only
   when a comparison needs another row. An input backed by object storage
   keeps a bounded buffer of projected rows and stores completed runs with the
   statement, so a suspended portal can reuse them. Rows spanning several
@@ -695,11 +717,24 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   first), and a `FROM` subquery that is not pulled up (`SELECT n FROM
   (SELECT n FROM c LIMIT 2) x`) is read in place, so the rows after its
   `LIMIT` stay unrun (1151).
+- [x] A driven `INSERT` can pull a shared `WITH` query on either side of a
+  retained nested loop. The first read evaluates each row's calls after
+  earlier inserts, and a rescan reads the same row from the shared store.
+  A data-modifying query's `RETURNING` rows likewise advance as the joined
+  write requests them (1160).
+- [x] A retained hash join can read ordinary or data-modifying `WITH`
+  queries on both sides. Each source can advance across `RETURNING` rows,
+  including while the other one is paused. A scalar subquery in the write's
+  output reads the same `RETURNING` store as the join and can finish an
+  unfinished producer. A right outer nested loop can revisit a shared store
+  and return its unmatched rows (1161, 1162).
+  The statement arena limits the branches of a driven `UNION ALL`.
+  Unreached branches and branches with a zero limit leave their function
+  scans unstarted (1161).
 - [ ] A write's `WITH` query still runs whole, or runs again, before the
-  first row is written in these shapes: a join that does not hash the
-  query (`SELECT c.n * 10 + s.k FROM c, s`, a nested loop with `c` outer),
-  which needs the retained join reader to take a deferred store as a leaf
-  and rescan it; a call in an appended query's expressions (`SELECT n FROM
+  first row is written in these shapes: a join that the retained reader
+  cannot hold, such as a `LATERAL` body over a writing query; a call
+  in an appended query's expressions (`SELECT n FROM
   c UNION ALL SELECT sum(n) + lcnt() FROM c`), which evaluates below the
   statement driver where no call can hand off, so the appended row's output
   must move up to the driver's call log; a routine body's statement, whose
@@ -1676,7 +1711,9 @@ worker instead of the server.
    cold waits and use leased sort runs, bounded heaps and incremental batches.
    Modeled sequential `LATERAL` scans retain their qualification and constant
    bounds for each outer row. Grouped joins with a defined output order retain
-   count, integer and Boolean transition states. Early input release in
+   count, integer and Boolean transition states. Sorted grouping over a
+   single unordered input keeps the sorted rows and folds as requested
+   (1160). Early input release in
    incremental and top-N sorts, hash aggregation with variable transition
    states, `GROUP BY` state that streams instead of materializing, and other
    `LATERAL` plans remain open. In object-store mode a retained sort past

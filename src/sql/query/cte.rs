@@ -7280,9 +7280,8 @@ pub(crate) fn select_streams_with_calls(select: &Select<'_>, storage: &Storage, 
     !select_contains_function(&rest, &calls)
 }
 
-/// Whether a write reads an ordinary query of its `WITH` list more than
-/// once, directly or through later queries of the list, and that query
-/// calls a user routine, itself or through a `WITH` query it reads.
+/// Whether a write needs one shared run of an ordinary `WITH` query with
+/// effects. Multiple readers and joins that rescan one input can both need it.
 /// PostgreSQL runs such a query once, computing each row when a reader
 /// first pulls it: one reader can read it row by row between the rows the
 /// write changes, and a later reader read on from there, so the routine
@@ -7303,7 +7302,7 @@ pub(crate) fn write_shares_query_with_calls(
         for (index, cte) in ctes.iter().enumerate() {
             calls[index] = cte.dml.is_none()
                 && !cte.recursive
-                && (select_calls_user_routines(cte.query, storage, txid)
+                && (!select_reads_repeatably(cte.query, storage, txid)
                     || ctes[..index]
                         .iter()
                         .zip(calls.iter())
@@ -7312,18 +7311,30 @@ pub(crate) fn write_shares_query_with_calls(
                         }));
         }
         // Its readers are the statement's and the later queries'.
+        let joined = match statement {
+            Stmt::Insert(insert) => insert
+                .select
+                .and_then(|select| select.from.as_ref())
+                .filter(|from| !from.joins.is_empty()),
+            _ => None,
+        };
         Ok(ctes
             .iter()
             .zip(calls.iter())
             .enumerate()
             .any(|(index, (cte, &calls))| {
                 calls
-                    && statement_references(statement, cte.name)
+                    && (statement_references(statement, cte.name)
                         + ctes[index + 1..]
                             .iter()
                             .map(|reader| cte_references(reader, cte.name))
                             .sum::<usize>()
                         > 1
+                        || joined.is_some_and(|from| {
+                            core::iter::once(&from.base)
+                                .chain(from.joins.iter().map(|join| &join.table))
+                                .any(|source| unqualified_reference(source, cte.name) != 0)
+                        }))
             }))
     })();
     // SAFETY: the flags allocated after `mark` are not read past here.

@@ -969,6 +969,46 @@ thread_local! {
     /// and the rows their plans estimate, latest last.
     static CTE_ROWS: core::cell::RefCell<([(StackStr<64>, f64); MAX_SUBPLANS], usize)> =
         const { core::cell::RefCell::new(([(StackStr::new(), 0.0); MAX_SUBPLANS], 0)) };
+    /// The current EXPLAIN's output demand and the materialized CTE it is
+    /// planning. Both are scoped because EXPLAIN can run inside a routine.
+    static TARGET_DISPLAY: core::cell::Cell<(bool, Option<BlockId>)> =
+        const { core::cell::Cell::new((true, None)) };
+}
+
+pub(super) struct TargetDisplay((bool, Option<BlockId>));
+
+impl TargetDisplay {
+    pub(super) fn explain(verbose: bool) -> Self {
+        Self(TARGET_DISPLAY.with(|display| display.replace((verbose, None))))
+    }
+
+    fn cte(block: BlockId) -> Self {
+        Self(TARGET_DISPLAY.with(|display| display.replace((display.get().0, Some(block)))))
+    }
+
+    /// A top-level or materialized CTE's function scan (or FROM-less
+    /// result) has no consumer that substitutes its output expressions.
+    /// With no keys or group projections, only VERBOSE reads its target list.
+    fn hides_projection(block: BlockId, statement: &Select<'_>) -> bool {
+        let (verbose, cte) = TARGET_DISPLAY.with(core::cell::Cell::get);
+        !verbose
+            && (block == BlockId::ROOT || cte == Some(block))
+            && statement
+                .from
+                .as_ref()
+                .is_none_or(|from| from.joins.is_empty() && from.base.is_function_source())
+            && statement.order_by.is_empty()
+            && !statement.distinct
+            && statement.distinct_on.is_empty()
+            && !statement.groups_rows()
+            && !has_window(statement)
+    }
+}
+
+impl Drop for TargetDisplay {
+    fn drop(&mut self) {
+        TARGET_DISPLAY.with(|display| display.set(self.0));
+    }
 }
 
 /// The rows the plan of the `WITH` query `cte` named `name` estimates,
@@ -4350,6 +4390,7 @@ fn projected_shape<'a>(
     outer: Option<&dyn ColumnLookup<'_>>,
     storage: &Storage,
     txid: u32,
+    display_names: bool,
     arena: &'a Arena,
 ) -> Result<(u32, StackStr<256>), SqlError> {
     let mut columns = [ColDesc::new("", 0, 0); crate::sql::exec::MAX_PROJ];
@@ -4413,10 +4454,12 @@ fn projected_shape<'a>(
         } else {
             32
         });
-        if !output.as_str().is_empty() {
-            let _ = write!(output, ", ");
+        if display_names {
+            if !output.as_str().is_empty() {
+                let _ = write!(output, ", ");
+            }
+            let _ = write!(output, "{}", column.name);
         }
-        let _ = write!(output, "{}", column.name);
     }
     if output.is_truncated() {
         return Err(sql_err!(
@@ -4906,7 +4949,7 @@ pub(crate) fn grouped_scan_context<'a>(
     )>,
     SqlError,
 > {
-    let (width, _) = projected_shape(statement, Some(scope), None, storage, txid, arena)?;
+    let (width, _) = projected_shape(statement, Some(scope), None, storage, txid, false, arena)?;
     Ok(grouped_scan_path(
         storage, txid, statement, distinct, scope, from, columns, width, arena,
     )?
@@ -4940,7 +4983,7 @@ pub(crate) fn grouping_strategy<'a>(
     columns: &dyn crate::sql::exec::ColTypeResolver,
     arena: &'a Arena,
 ) -> Result<Option<HashedGrouping>, SqlError> {
-    let (width, _) = projected_shape(statement, Some(scope), None, storage, txid, arena)?;
+    let (width, _) = projected_shape(statement, Some(scope), None, storage, txid, false, arena)?;
     let Some(grouped) = grouped_scan_path(
         storage, txid, statement, distinct, scope, from, columns, width, arena,
     )?
@@ -7090,6 +7133,7 @@ fn plan_ctes<'a>(
             // its constants folded (`subquery_planner`).
             query::PlannedCteQuery::Select(select) => {
                 let block = cte_block.child(Segment::Branch(0));
+                let _display = TargetDisplay::cte(block);
                 let plan = plan_derived(
                     storage,
                     txid,
@@ -7593,8 +7637,16 @@ fn plan_pulled_select<'a>(
         scope.n * 3 + MAX_EXPLAIN_STAGES + members
     });
     let mut plan = Plan::new(arena, capacity)?;
-    let (mut width, mut output) =
-        projected_shape(statement, scope.as_ref(), outer, storage, txid, arena)?;
+    let hide_projection = TargetDisplay::hides_projection(block, statement);
+    let (mut width, mut output) = projected_shape(
+        statement,
+        scope.as_ref(),
+        outer,
+        storage,
+        txid,
+        !hide_projection,
+        arena,
+    )?;
     if let (Some(scope), Some(from)) = (scope.as_ref(), statement.from.as_ref())
         && scope.n == 1
         && let Some(list) = from.base.subquery.and_then(values_list)
@@ -9605,20 +9657,24 @@ fn plan_pulled_select<'a>(
         || shares_range_table(written)
         || nested_block()
         || pulled_relations(written);
-    let block_targets = targets::BlockTargets::new(
-        storage,
-        txid,
-        statement,
-        scope.as_ref(),
-        qualify_outputs,
-        shapes,
-        &table_order[..n],
-        window_names,
-        aggregate,
-        n > 1 || fromless,
-        nameless,
-        arena,
-    )?;
+    let block_targets = if !aggregate && hide_projection {
+        None
+    } else {
+        targets::BlockTargets::new(
+            storage,
+            txid,
+            statement,
+            scope.as_ref(),
+            qualify_outputs,
+            shapes,
+            &table_order[..n],
+            window_names,
+            aggregate,
+            n > 1 || fromless,
+            nameless,
+            arena,
+        )?
+    };
     let stage_output = |index: usize| -> targets::Output {
         block_targets
             .as_ref()

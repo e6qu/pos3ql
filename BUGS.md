@@ -1,7 +1,11 @@
 # Blocked defects
 
-The 2026-12-13 review covered deferred branch bounds, execution statistics
-for quantified comparisons, portal reads, and inserts under forced spill.
+The 2026-12-14 review covered materialized WITH queries with many branches,
+wide saved rows, joins between shared producers, writing CTEs shared with
+scalar subqueries, sorted grouping, retained store statistics, and display
+limits affecting plain EXPLAIN and grouping during execution. Coverage
+debugger setup uses the Ubuntu archive after a runner's third-party
+repository failed.
 Host name resolution remains the only recorded blocked defect.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.

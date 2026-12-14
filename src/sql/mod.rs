@@ -343,9 +343,8 @@ impl ReturningSink for RecordingSink<'_, '_> {
 }
 
 /// Whether `statement` is an `INSERT ... SELECT` whose source reads one of
-/// `ctes`' data-modifying queries as its only relation: the engine drives
-/// it row by row, each row's step of the query running before the row is
-/// written, as PostgreSQL's ModifyTable pulls its source.
+/// `ctes`' data-modifying queries directly. The engine can drive a supported
+/// source row by row, taking each query step as ModifyTable needs its row.
 pub(crate) fn insert_reads_write_query(ctes: &[ast::Cte<'_>], statement: &Stmt<'_>) -> bool {
     let Stmt::Insert(ast::Insert {
         select: Some(select),
@@ -355,11 +354,16 @@ pub(crate) fn insert_reads_write_query(ctes: &[ast::Cte<'_>], statement: &Stmt<'
         return false;
     };
     select.from.as_ref().is_some_and(|from| {
-        from.joins.is_empty()
-            && from.base.subquery.is_none()
-            && ctes
-                .iter()
-                .any(|cte| cte.dml.is_some() && cte.name.eq_ignore_ascii_case(from.base.table))
+        core::iter::once(&from.base)
+            .chain(from.joins.iter().map(|join| &join.table))
+            .any(|table| {
+                table.schema.is_none()
+                    && table.subquery.is_none()
+                    && !table.is_function_source()
+                    && ctes
+                        .iter()
+                        .any(|cte| cte.dml.is_some() && cte.name == table.table)
+            })
     })
 }
 
@@ -17127,6 +17131,7 @@ impl Engine {
                     .execute_retained_expression(
                         scratch,
                         restart.then_some(&mut log),
+                        None,
                         source_snapshot,
                         query::CatalogReads::Statement,
                         txn,
@@ -20614,6 +20619,7 @@ impl Engine {
         &mut self,
         frame: &Arena,
         mut continuation: Option<&mut Option<query::RoutineInvocationState>>,
+        write_queries: Option<(&query::RoutineInvocationState, &Arena)>,
         source_snapshot: u32,
         catalog_reads: query::CatalogReads,
         txn: &mut TxnState,
@@ -20661,7 +20667,7 @@ impl Engine {
             Ok(replay) => replay,
             Err(error) => return Ok(Err(error)),
         };
-        let result = (|| {
+        let mut run = || {
             let unfinished = invocations.suspended.borrow().is_some();
             if unfinished
                 && let Err(error) = self.resume_pending_function(
@@ -20731,7 +20737,11 @@ impl Engine {
                     return Ok(Err(error));
                 }
             }
-        })();
+        };
+        let result = match write_queries {
+            Some((statement, arena)) => invocations.with_write_queries(statement, arena, run),
+            None => run(),
+        };
         if continuation.is_none()
             && txn.retains_write_frame()
             && result.as_ref().is_ok_and(|outcome| {
@@ -20902,6 +20912,7 @@ impl Engine {
                 let passes = self.execute_retained_expression(
                     frame,
                     None,
+                    writes.map(|writes| (writes, arena)),
                     source_snapshot,
                     query::CatalogReads::Statement,
                     txn,
@@ -20934,6 +20945,7 @@ impl Engine {
                     let values = self.execute_retained_expression(
                         frame,
                         None,
+                        writes.map(|writes| (writes, arena)),
                         source_snapshot,
                         query::CatalogReads::Statement,
                         txn,
@@ -21573,7 +21585,7 @@ impl Engine {
                     write,
                     invocations.take_pending_replay(),
                     invocations,
-                    arena,
+                    invocations.write_queries_arena(arena),
                     work,
                     txn,
                     sqlprep,
@@ -23929,9 +23941,8 @@ impl Engine {
         let Some(select) = insert.select else {
             return Ok(None);
         };
-        // A query of the `WITH` list read more than once whose calls run
-        // between the written rows is read from the statement arena's
-        // stores, so each of its rows runs when a reader first reads it.
+        // A shared query with calls, including a join input that can be
+        // rescanned, keeps each row in the statement arena's store when first read.
         // `EXPLAIN ANALYZE` counts its nodes in the general executor, and
         // only a root arena keeps the runs paused between rows.
         let shared = match with {
@@ -26844,6 +26855,7 @@ impl Engine {
                 }
                 // A statement a rewrite rule changes is explained as the
                 // queries the rule produces.
+                let display = explain::TargetDisplay::explain(options.verbose);
                 let mut rewritten = match explain::rewritten_queries(
                     &self.shared.storage,
                     txn.txid,
@@ -26890,6 +26902,7 @@ impl Engine {
                         }
                     }
                 };
+                drop(display);
                 let actual = if options.analyze {
                     let (before_wal_records, before_wal_bytes) =
                         self.shared.wal.stage_stats(txn.txid);
@@ -31602,6 +31615,7 @@ impl Engine {
             self.execute_retained_expression(
                 frame,
                 None,
+                None,
                 command,
                 query::CatalogReads::Statement,
                 txn,
@@ -31945,6 +31959,7 @@ impl Engine {
                     let passes = self.execute_retained_expression(
                         frame,
                         None,
+                        None,
                         source_snapshot,
                         query::CatalogReads::Statement,
                         txn,
@@ -31981,6 +31996,7 @@ impl Engine {
                 for index in 0..count {
                     let values = self.execute_retained_expression(
                         frame,
+                        None,
                         None,
                         source_snapshot,
                         query::CatalogReads::Statement,

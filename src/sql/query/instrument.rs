@@ -1217,8 +1217,9 @@ pub(crate) struct Slot {
     /// Rows a write's change loop finished qualifying or removing, which a
     /// later attempt does not see again: a restarted slot keeps them.
     carried: Option<(u64, u64)>,
-    /// The attempt whose work the counters hold.
-    attempt: u32,
+    /// The attempt whose work the counters hold, or none for a retained
+    /// producer that continues the same run across attempts.
+    attempt: Option<u32>,
     /// The run of a `WITH` query run again from its first row whose work
     /// the counters hold (see [`rerun`]); zero outside such runs.
     rerun: u32,
@@ -1274,7 +1275,7 @@ impl Slot {
             started: None,
             first_row: None,
             carried: None,
-            attempt: 0,
+            attempt: Some(0),
             rerun: 0,
         }
     }
@@ -1297,14 +1298,17 @@ impl Slot {
         self
     }
 
-    fn restart(&mut self, attempt: u32) {
+    fn restart(&mut self, attempt: Option<u32>) {
         let (carried, rerun, bitmap_pages) = (self.carried, self.rerun, self.bitmap_pages);
+        let cte_stored = self.counters.cte_stored;
         *self = Self::new(self.key)
             .with_hash_columns(self.hash_columns)
             .with_hash_agg(self.hash_agg);
         self.bitmap_pages = bitmap_pages;
         self.attempt = attempt;
         self.rerun = rerun;
+        // The producer's store outlives consumer attempts.
+        self.counters.cte_stored = cte_stored;
         if let Some((rows, filtered)) = carried {
             self.carried = carried;
             self.counters.rows = rows;
@@ -1352,6 +1356,28 @@ thread_local! {
     static BLOCK: Cell<BlockId> = const { Cell::new(BlockId::ROOT) };
     /// The [`rerun`] whose nodes are counting, or zero.
     static RERUN: Cell<u32> = const { Cell::new(0) };
+    static KEPT_PRODUCER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Counts a producer that keeps its position when its consumer restarts.
+/// A producer run from scratch uses the current attempt's counters.
+#[must_use]
+pub(super) fn producer_counts(kept: bool) -> ProducerCounts {
+    ProducerCounts(KEPT_PRODUCER.with(|current| current.replace(kept)))
+}
+
+pub(super) struct ProducerCounts(bool);
+
+impl ProducerCounts {
+    pub(super) fn consumer(&self) -> Self {
+        producer_counts(self.0)
+    }
+}
+
+impl Drop for ProducerCounts {
+    fn drop(&mut self) {
+        KEPT_PRODUCER.with(|current| current.set(self.0));
+    }
 }
 
 /// Counts a `WITH` query run again from its first row, to reach rows past
@@ -1389,6 +1415,7 @@ struct Restore {
     active: Option<NonNull<Registry>>,
     analysis: (u64, u32),
     block: BlockId,
+    _producer: ProducerCounts,
 }
 
 impl Drop for Restore {
@@ -1453,12 +1480,17 @@ fn install<R>(
         active: ACTIVE.with(|active| active.replace(Some(NonNull::from(&mut registry)))),
         analysis: ACTIVE_ANALYSIS.with(|active| active.replace((identity, 0))),
         block: BLOCK.with(|block| block.replace(BlockId::ROOT)),
+        _producer: producer_counts(false),
     };
     let result = execute();
     settle_blocks(&mut registry);
     // SAFETY: execution is over, and the registry still owns the slots.
     for slot in unsafe { registry.slots.as_mut() } {
-        if slot.open != 0 && slot.attempt == registry.attempt {
+        if slot.open != 0
+            && slot
+                .attempt
+                .is_none_or(|attempt| attempt == registry.attempt)
+        {
             slot.open = 0;
             finish_loop(slot);
         }
@@ -1511,6 +1543,7 @@ pub(crate) fn suspend() -> Suspended {
         active: ACTIVE.with(|active| active.replace(None)),
         analysis: ACTIVE_ANALYSIS.with(|active| active.replace((0, 0))),
         block: BLOCK.with(|block| block.replace(BlockId::ROOT)),
+        _producer: producer_counts(false),
     })
 }
 
@@ -1594,14 +1627,18 @@ fn settle_blocks(registry: &mut Registry) {
     if usage.is_zero() {
         return;
     }
-    let slot = match registry.open.iter().rev().flatten().next() {
-        Some(&slot) => Some(slot),
-        None => slot_of(registry, Role::Modify),
+    let (slot, attempt) = match registry.open.iter().rev().flatten().next() {
+        // SAFETY: the installed registry owns the open slot, and only its
+        // attempt metadata is read here.
+        Some(&slot) => (Some(slot), unsafe {
+            (&raw const (*slot.as_ptr()).attempt).read()
+        }),
+        None => (slot_of(registry, Role::Modify), Some(registry.attempt)),
     };
     let target = Node {
         slot,
         timing: registry.timing,
-        attempt: registry.attempt,
+        attempt,
         analysis: registry.identity,
     };
     target.with(|slot, _| slot.counters.buffers = slot.counters.buffers.plus(usage));
@@ -1712,7 +1749,7 @@ pub(crate) fn node(role: Role) -> Node {
     Node {
         slot: slot_of(registry, role),
         timing: registry.timing,
-        attempt: registry.attempt,
+        attempt: (!KEPT_PRODUCER.with(Cell::get)).then_some(registry.attempt),
         analysis: registry.identity,
     }
 }
@@ -1740,8 +1777,8 @@ fn slot_of(registry: &Registry, role: Role) -> Option<NonNull<Slot>> {
 pub(crate) struct Node {
     slot: Option<NonNull<Slot>>,
     timing: bool,
-    /// The attempt the node counts for.
-    attempt: u32,
+    /// The attempt the node counts for, or none if the same run continues.
+    attempt: Option<u32>,
     /// Retained readers can be dropped after the analyzed statement ends.
     analysis: u64,
 }
@@ -1750,14 +1787,16 @@ impl Node {
     pub(crate) const NONE: Self = Self {
         slot: None,
         timing: false,
-        attempt: 0,
+        attempt: Some(0),
         analysis: 0,
     };
 
     fn with(self, update: impl FnOnce(&mut Slot, bool)) {
-        if let Some(mut slot) = self.slot
-            && ACTIVE_ANALYSIS.with(Cell::get) == (self.analysis, self.attempt)
-        {
+        if let Some(mut slot) = self.slot {
+            let (analysis, attempt) = ACTIVE_ANALYSIS.with(Cell::get);
+            if analysis != self.analysis || self.attempt.is_some_and(|held| held != attempt) {
+                return;
+            }
             // SAFETY: the matching analysis keeps the slot alive on this
             // thread. No reference into its slots is held across calls.
             let slot = unsafe { slot.as_mut() };
@@ -1765,7 +1804,7 @@ impl Node {
                 slot.restart(self.attempt);
             }
             let rerun = RERUN.with(Cell::get);
-            if rerun != 0 && slot.rerun != rerun {
+            if self.attempt.is_some() && rerun != 0 && slot.rerun != rerun {
                 slot.restart(slot.attempt);
                 slot.rerun = rerun;
             }
@@ -2486,6 +2525,38 @@ mod tests {
             (slots[0].counters().loops, slots[0].counters().rows),
             (1, 2)
         );
+    }
+
+    #[test]
+    fn a_kept_producer_counts_across_consumer_attempts() {
+        let scan = NodeKey::new(BlockId::ROOT, Role::Scan(0));
+        let cte = BlockId::ROOT.child(Segment::Cte(0));
+        let cte_scan = NodeKey::new(cte, Role::Scan(0));
+        let mut slots = [Slot::new(Some(scan)), Slot::new(Some(cte_scan))];
+        analyze(&mut slots, false, false, || {
+            let consumer = node(Role::Scan(0));
+            {
+                let _loop = consumer.start();
+                consumer.row();
+            }
+            let (producer, held) = {
+                let _block = enter_block(cte);
+                let _counts = producer_counts(true);
+                let producer = node(Role::Scan(0));
+                let held = producer.start();
+                producer.row();
+                (producer, held)
+            };
+            restart();
+            let consumer = node(Role::Scan(0));
+            let _loop = consumer.start();
+            consumer.rows(2);
+            producer.row();
+            drop(held);
+        });
+        for slot in slots {
+            assert_eq!((slot.counters().loops, slot.counters().rows), (1, 2));
+        }
     }
 
     #[test]

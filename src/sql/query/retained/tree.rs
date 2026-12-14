@@ -26,7 +26,7 @@ pub(super) struct ScanNode<'a> {
     pub(super) pending: Option<PendingRow<'a>>,
     /// The source columns the query reads; `None` decodes all of them.
     pub(super) decoded_columns: Option<&'a [bool; MAX_COLUMNS]>,
-    /// Optional workspace shared by the branches of a quantified subplan.
+    /// Optional workspace shared by the branches of a pulled query.
     pub(super) input_rows: Option<&'a Arena>,
 }
 
@@ -333,6 +333,13 @@ impl<'a> PlanTree<'a> {
         })
     }
 
+    pub(super) fn group_mut(&mut self) -> Option<&mut grouping::GroupState<'a>> {
+        self.nodes_mut().iter_mut().find_map(|node| match node {
+            PlanNode::Group(group) => Some(group),
+            _ => None,
+        })
+    }
+
     pub(super) fn items(&self) -> &'a [SelectItem<'a>] {
         self.nodes()
             .iter()
@@ -461,15 +468,7 @@ impl<'a> PlanTree<'a> {
             return Ok(());
         }
         match self.leaf_mut() {
-            PlanNode::Join(join) => join.build_hashes(
-                pull.scope,
-                pull.storage,
-                pull.txid,
-                pull.observed_at,
-                pull.state_arena,
-                pull.scratch.reborrow(),
-                pull.work,
-            ),
+            PlanNode::Join(join) => join.build_hashes(pull),
             _ => Ok(()),
         }
     }
@@ -542,6 +541,7 @@ fn advance<'a>(
                 branches,
                 next,
                 targets,
+                params,
             } = &mut scan.source
             {
                 if scan.pending.is_some() {
@@ -549,18 +549,20 @@ fn advance<'a>(
                 }
                 let work = pull.work;
                 let mark = work.mark();
-                let read = next_appended_row(branches, next, targets, pull, work).and_then(|row| {
-                    // The query released its own row: this one starts
-                    // where that one began.
-                    let start = pull.state_arena.mark();
-                    row.map(|bytes| {
-                        pull.state_arena
-                            .alloc_slice_copy(bytes)
-                            .map(|bytes| (start, &*bytes))
-                            .map_err(|_| arena_full())
-                    })
-                    .transpose()
-                });
+                let read = next_appended_row(branches, next, targets, params, pull, work).and_then(
+                    |row| {
+                        // The query released its own row: this one starts
+                        // where that one began.
+                        let start = pull.state_arena.mark();
+                        row.map(|bytes| {
+                            pull.state_arena
+                                .alloc_slice_copy(bytes)
+                                .map(|bytes| (start, &*bytes))
+                                .map_err(|_| arena_full())
+                        })
+                        .transpose()
+                    },
+                );
                 // SAFETY: the encoded row was copied into the state arena.
                 unsafe { work.rewind_to(mark) };
                 let Some((start, bytes)) = read? else {
@@ -608,17 +610,7 @@ fn advance<'a>(
             }
             let node = instrument::node(Role::Join((pull.scope.n - 1) as u16));
             let _join = node.step();
-            let ready = join.prepare_row(
-                pull.scope,
-                pull.storage,
-                pull.txid,
-                pull.observed_at,
-                pull.state_arena,
-                pull.scratch.reborrow(),
-                pull.work,
-                pull.params,
-                pull.subqueries,
-            )?;
+            let ready = join.prepare_row(pull)?;
             if !ready {
                 *state = ReaderState::Complete;
                 if !keep_finished {

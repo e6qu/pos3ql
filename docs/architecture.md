@@ -711,7 +711,24 @@ executor):
   is not recursive, data-modifying, `MATERIALIZED` or volatile and is read
   once (or is `NOT MATERIALIZED`); one nothing reads never runs. A query with
   a CTE that must run once, or a view the caller may read only in part,
-  spools for `shape` (`src/sql/query/cte.rs`).
+  spools for `shape` (`src/sql/query/cte.rs`). A materialized CTE that
+  its readers pull on demand keeps one run in the statement arena. Each
+  reader has its own position in the stored rows. A cold table scan can
+  assemble a row across object blocks in the producer's statement arena.
+  `EXPLAIN ANALYZE` keeps the producer's counters across routine calls.
+  A retained nested loop can rescan a shared store on either input. In a
+  driven insert it can also pull `RETURNING` rows from a data-modifying
+  CTE, running each write step when its next row is needed. A retained hash
+  join can read shared CTEs on both sides. A full hash join fills its build
+  before probing, and the build keeps its position across waits. The row's
+  scalar expressions read writing CTEs from the same statement stores as
+  the join.
+  Analyzed CTE stores count each saved row once, including rows reached by
+  a retained reader. Driven inserts can append as many branches as the
+  statement arena holds. A branch starts its function scan at its first
+  read after its bounds. A retained
+  sorted grouping over one unordered input holds the ordered input in
+  plan-build leases and folds one group as the CTE's readers reach it.
 
 **Subqueries.** An uncorrelated scalar, `EXISTS`, `ARRAY`, row or
 `IN`/`ANY`/`ALL` subquery that calls no volatile or user-defined function runs
@@ -737,7 +754,7 @@ branch, a function in `FROM`) has a slot in the persistent tail, so `SELECT
 
 A non-hashed `ANY` or `ALL` can stop as soon as one row decides its result.
 For `VALUES`, eligible local scans and joins, and unordered `UNION ALL`
-queries of up to eight eligible `SELECT` branches, the next comparison
+queries of eligible `SELECT` branches, the next comparison
 reuses the projected rows already read and resumes at the next row. A join
 keeps each active input's position and row. With saved table generations,
 the producer keeps its input workspace and a 64 KiB output buffer in

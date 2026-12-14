@@ -1391,6 +1391,24 @@ struct DeferredCteStore<'a> {
     generation: u64,
     /// How rows past `rows[..count]` are run.
     run: DeferredRun<'a>,
+    /// Analysis of this producer's stored rows, independent of how each
+    /// consumer scans, rescans or stops.
+    measured: Option<(instrument::BlockId, postgres_memory::Tuplestore)>,
+}
+
+impl<'a> DeferredCteStore<'a> {
+    fn cleared(mut self, run: DeferredRun<'a>) -> Self {
+        self.count = 0;
+        self.done = false;
+        self.run = run;
+        if let Some((block, _)) = self.measured {
+            let usage = postgres_memory::Tuplestore::new();
+            let (disk, bytes) = usage.finish();
+            instrument::cte_stored(block, instrument::StoredSpace { disk, bytes });
+            self.measured = Some((block, usage));
+        }
+        self
+    }
 }
 
 /// How a deferred query's store runs the rows its readers read past.
@@ -1408,10 +1426,17 @@ enum DeferredRun<'a> {
     /// A producer that pauses between rows runs the query once
     /// ([`DeferredProducer`]); it lives in the store's arena, which drops it.
     Pulled(*mut DeferredProducer<'a>),
-    Values(DeferredValues<'a>),
+    Values(crate::mem::arena::ArenaHandle<DeferredValues<'a>>),
 }
 
 impl<'a> DeferredRun<'a> {
+    fn values(rows: setops::ValuesRows<'a>, owner: &'a Arena) -> Result<Self, SqlError> {
+        owner
+            .retain(DeferredValues::new(rows))
+            .map(Self::Values)
+            .map_err(|_| arena_full())
+    }
+
     fn resumable(self) -> bool {
         matches!(self, Self::Pulled(_) | Self::Values(_))
     }
@@ -1424,11 +1449,17 @@ impl<'a> DeferredRun<'a> {
         }
     }
 
-    fn restart(self) -> Self {
+    fn restart(self, owner: &'a Arena) -> Result<Self, SqlError> {
         self.close();
         match self {
-            Self::Values(values) => Self::Values(DeferredValues::new(values.rows)),
-            _ => Self::Undecided,
+            Self::Values(handle) => {
+                let values = owner.retained(handle).ok_or_else(inactive_pending_call)?;
+                owner
+                    .replace_retained(handle, DeferredValues::new(values.rows))
+                    .then_some(self)
+                    .ok_or_else(inactive_pending_call)
+            }
+            _ => Ok(Self::Undecided),
         }
     }
 }
@@ -1441,7 +1472,7 @@ struct DeferredValues<'a> {
     window: Option<(usize, usize)>,
     next: usize,
     /// Bounds or a row can hand off a routine call before advancing.
-    resume: Option<Option<InvocationPosition>>,
+    resume: Option<PulledCheckpoint>,
 }
 
 impl<'a> DeferredValues<'a> {
@@ -1463,7 +1494,7 @@ impl<'a> DeferredValues<'a> {
         let _branch = instrument::enter(instrument::Segment::Branch(0));
         let limit = instrument::node(instrument::Role::Limit);
         let values = instrument::node(instrument::Role::Values);
-        let _loop = self.window.is_none().then(|| limit.start());
+        let _limit = limit.step();
         loop {
             check_timeout()?;
             if self.window.is_some_and(|(_, end)| self.next == end) {
@@ -1471,14 +1502,14 @@ impl<'a> DeferredValues<'a> {
             }
             let start = match self.resume.take() {
                 Some(start) => {
-                    seek_active_invocations(start)?;
+                    start.restore()?;
                     start
                 }
-                None => active_invocation_position(),
+                None => PulledCheckpoint::capture()?,
             };
             let mark = arena.mark();
             let row = if let Some((first, _)) = self.window {
-                let _scan = (self.next == 0).then(|| values.start());
+                let _scan = values.step();
                 self.rows
                     .row(self.next, self.next >= first, arena, owner, read)
                     .inspect(|_| {
@@ -1493,18 +1524,9 @@ impl<'a> DeferredValues<'a> {
             };
             // SAFETY: only the persistently encoded row escapes.
             unsafe { arena.rewind_to(mark) };
-            match row {
-                Ok(None) => continue,
-                Ok(Some(row)) => {
-                    limit.row();
-                    return Ok(Some(row));
-                }
-                Err(error) => {
-                    if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION {
-                        self.resume = Some(start);
-                    }
-                    return Err(error);
-                }
+            if let Some(row) = continue_pulled_step(row, start, &mut self.resume)? {
+                limit.row();
+                return Ok(Some(row));
             }
         }
     }
@@ -1519,25 +1541,51 @@ impl<'a> DeferredValues<'a> {
 struct DeferredProducer<'a> {
     /// The queries not yet finished, first the one being read; each with
     /// the block its reader lives in.
-    readers: [Option<(RetainedSelect<'a>, &'a Arena)>; DEFERRED_PRODUCER_QUERIES],
+    readers: crate::mem::arena::OwnedArenaSlice<'a, Option<ProducerReader<'a>>>,
     next: usize,
-    count: usize,
     appended: bool,
     /// An unmaterialized sort rewinds its output for the next comparison.
     keep_sorted_input: bool,
     /// The query's column types, which each query's values are converted
     /// to; kept in the persistent tail, as everything the producer holds.
     target: &'a [ColType],
-    /// The current query's row whose evaluation handed a routine call to
-    /// the engine, with the invocation log position it started at: the next
-    /// read evaluates that row again from there, replaying the finished
-    /// call, as a write driven row by row completes the call and reads on.
-    resume: Option<Option<InvocationPosition>>,
+    /// The step that paused, and the invocation log position it started at.
+    resume: Option<(PulledStep, PulledCheckpoint)>,
 }
 
-/// The `UNION ALL` queries one producer reads, as a retained stream's
-/// appended queries.
-const DEFERRED_PRODUCER_QUERIES: usize = 8;
+struct ProducerReader<'a> {
+    select: RetainedSelect<'a>,
+    block: &'a Arena,
+}
+
+/// Expression evaluation can pause after both a routine call and a journaled
+/// effect such as nextval. Both inputs must resume at the same step boundary.
+#[derive(Clone, Copy)]
+struct PulledCheckpoint {
+    invocation: Option<InvocationPosition>,
+    replay: Option<super::sequence::StatementReplayStart>,
+}
+
+impl PulledCheckpoint {
+    fn capture() -> Result<Self, SqlError> {
+        Ok(Self {
+            invocation: active_invocation_position(),
+            replay: super::sequence::begin_replay_cursor()?,
+        })
+    }
+
+    fn restore(self) -> Result<(), SqlError> {
+        seek_active_invocations(self.invocation)?;
+        super::sequence::rewind_replay_cursor(self.replay)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PulledStep {
+    Bounds,
+    Input,
+    Output,
+}
 
 /// The fixed bytes a producer's query reader holds besides each scanned
 /// table's read position: its plan, scope and current row.
@@ -1548,8 +1596,8 @@ const DEFERRED_JOIN_PLANNING_BYTES: usize = 256 << 10;
 impl<'a> DeferredProducer<'a> {
     /// Drops every reader, returning their leases and read positions.
     fn close(&mut self) {
-        self.readers = Default::default();
-        self.next = self.count;
+        self.readers.fill_with(|| None);
+        self.next = self.readers.len();
         self.resume = None;
     }
 
@@ -1561,21 +1609,22 @@ impl<'a> DeferredProducer<'a> {
         read: DeferredCteRead<'_, 'a>,
         mut keep: impl FnMut(&[u8]) -> Result<T, SqlError>,
     ) -> Result<Option<T>, SqlError> {
+        let _counts = instrument::producer_counts(true);
         let append = if self.appended {
             instrument::node(instrument::Role::SetOperation(0))
         } else {
             instrument::Node::NONE
         };
         let _append = append.step();
-        while self.next < self.count {
+        while self.next < self.readers.len() {
             let _branch = self
                 .appended
                 .then(|| instrument::enter(instrument::Segment::Branch(self.next as u16)));
-            let (reader, block) = self.readers[self.next]
+            let ProducerReader { select, block } = self.readers[self.next]
                 .as_mut()
                 .expect("an unfinished query keeps its reader");
             let mark = arena.mark();
-            let row = pulled_row(reader, block, self.target, &mut self.resume, arena, read)
+            let row = pulled_row(select, block, self.target, &mut self.resume, arena, read)
                 .and_then(|row| row.map(&mut keep).transpose());
             // SAFETY: the callback keeps its own copy of an emitted row.
             unsafe { arena.rewind_to(mark) };
@@ -1596,10 +1645,10 @@ impl<'a> DeferredProducer<'a> {
     }
 
     fn rewind_sorted(&mut self) -> Result<bool, SqlError> {
-        let [Some((reader, block))] = &mut self.readers[..self.count] else {
+        let [Some(ProducerReader { select, block })] = &mut self.readers[..] else {
             return Ok(false);
         };
-        if !reader.rewind_sort_output(block)? {
+        if !select.rewind_sort_output(block)? {
             return Ok(false);
         }
         self.keep_sorted_input = true;
@@ -1616,7 +1665,7 @@ fn pulled_row<'a>(
     reader: &mut RetainedSelect<'a>,
     block: &'a Arena,
     target: &[ColType],
-    resume: &mut Option<Option<InvocationPosition>>,
+    resume: &mut Option<(PulledStep, PulledCheckpoint)>,
     arena: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
 ) -> Result<Option<&'a [u8]>, SqlError> {
@@ -1625,13 +1674,26 @@ fn pulled_row<'a>(
     let _limit = limit.step();
     loop {
         check_timeout()?;
-        let start = match resume.take() {
-            Some(start) => {
-                seek_active_invocations(start)?;
-                start
+        let (step, start) = match resume.take() {
+            Some((step, start)) => {
+                start.restore()?;
+                (step, start)
             }
-            None => {
-                if !reader.prepare_statement_row(
+            None => (PulledStep::Bounds, PulledCheckpoint::capture()?),
+        };
+        let (step, start) = if step == PulledStep::Bounds {
+            continue_pulled_step(
+                reader.start_pulled_input(read, block, arena),
+                (step, start),
+                resume,
+            )?;
+            (PulledStep::Input, PulledCheckpoint::capture()?)
+        } else {
+            (step, start)
+        };
+        let start = if step == PulledStep::Input {
+            let prepared = continue_pulled_step(
+                reader.prepare_statement_row(
                     storage,
                     read.txid,
                     crate::sql::datetime::now_micros(),
@@ -1640,28 +1702,40 @@ fn pulled_row<'a>(
                     arena,
                     read.params,
                     read.sequences,
-                )? {
-                    return Ok(None);
-                }
-                active_invocation_position()
+                ),
+                (step, start),
+                resume,
+            )?;
+            if !prepared {
+                return Ok(None);
             }
+            PulledCheckpoint::capture()?
+        } else {
+            start
         };
-        match pulled_row_values(reader, block, target, arena, read) {
-            Err(error)
-                if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION
-                    || error.sqlstate == sqlstate::INTERNAL_IO_WAIT =>
-            {
-                *resume = Some(start);
-                return Err(error);
-            }
-            Ok(None) => continue,
-            Ok(Some(row)) => {
-                limit.row();
-                return Ok(Some(row));
-            }
-            Err(error) => return Err(error),
+        if let Some(row) = continue_pulled_step(
+            pulled_row_values(reader, block, target, arena, read),
+            (PulledStep::Output, start),
+            resume,
+        )? {
+            limit.row();
+            return Ok(Some(row));
         }
     }
+}
+
+fn continue_pulled_step<T, P>(
+    result: Result<T, SqlError>,
+    position: P,
+    resume: &mut Option<P>,
+) -> Result<T, SqlError> {
+    result.inspect_err(|error| {
+        if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION
+            || error.sqlstate == sqlstate::INTERNAL_IO_WAIT
+        {
+            *resume = Some(position);
+        }
+    })
 }
 
 /// [`pulled_row`] for the reader's prepared row: `None` when its filter
@@ -1739,12 +1813,11 @@ fn pulled_row_values<'a>(
 }
 
 /// The queries of a deferred query's `UNION ALL`, in the order PostgreSQL's
-/// Append reads them; `None` when its top is another set operation, or a
-/// query that orders or bounds one.
+/// Append reads them. Stops if a visitor declines a leaf, or the tree has
+/// another set operation or a wrapper that orders or bounds it.
 fn pulled_queries<'a>(
     tree: &super::ast::SetTree<'a>,
-    queries: &mut [Option<&'a Select<'a>>; DEFERRED_PRODUCER_QUERIES],
-    count: &mut usize,
+    visit: &mut impl FnMut(&'a Select<'a>) -> bool,
 ) -> bool {
     match tree {
         super::ast::SetTree::Select(select) => match select.set_body {
@@ -1755,17 +1828,10 @@ fn pulled_queries<'a>(
                     && select.with.is_empty()
                     && select.locking.is_empty() =>
             {
-                pulled_queries(body, queries, count)
+                pulled_queries(body, visit)
             }
             Some(_) => false,
-            None => {
-                let Some(slot) = queries.get_mut(*count) else {
-                    return false;
-                };
-                *slot = Some(*select);
-                *count += 1;
-                true
-            }
+            None => visit(select),
         },
         super::ast::SetTree::Op {
             syntax: crate::sql::ast::SetOperationSyntax::Explicit,
@@ -1773,7 +1839,7 @@ fn pulled_queries<'a>(
             all: true,
             left,
             right,
-        } => pulled_queries(left, queries, count) && pulled_queries(right, queries, count),
+        } => pulled_queries(left, visit) && pulled_queries(right, visit),
         super::ast::SetTree::Op { .. } => false,
     }
 }
@@ -1998,14 +2064,14 @@ fn calls_per_group(
 
 /// The bytes a pulled reader of `select` holds: each scanned table's read
 /// position (one record per resident row and saved generation), a join
-/// plan's records, and its fixed headroom; `None` when its shape is not one
-/// a retained reader runs.
-fn pulled_query_bytes<'a>(
+/// plan's records, its fixed headroom, and whether a single-table scan
+/// needs a workspace for assembling saved rows.
+fn pulled_query_space<'a>(
     select: &'a Select<'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
-) -> Result<Option<usize>, SqlError> {
+) -> Result<Option<(usize, bool)>, SqlError> {
     let positions = |table: usize| {
         crate::storage::RowCursor::position_bytes(
             storage.resident_row_entries(table),
@@ -2022,11 +2088,14 @@ fn pulled_query_bytes<'a>(
             select,
             DEFERRED_JOIN_PLANNING_BYTES,
             arena,
+            true,
         );
         // SAFETY: the probe resolves names in scratch memory only.
         unsafe { arena.rewind_to(mark) };
         source?
     };
+    let cold_scan = matches!(source, Some(StreamSource::Table(table))
+        if storage.spill_generation_count(table) > 0);
     let bytes = match source {
         Some(StreamSource::Table(table)) => positions(table),
         Some(StreamSource::Generated) | None => Some(0),
@@ -2052,15 +2121,15 @@ fn pulled_query_bytes<'a>(
                 })
         }
     };
-    Ok(bytes.and_then(|bytes| bytes.checked_add(DEFERRED_PRODUCER_HEADROOM)))
+    Ok(bytes.and_then(|bytes| Some((bytes.checked_add(DEFERRED_PRODUCER_HEADROOM)?, cold_scan))))
 }
 
 /// Opens the producer of a deferred query whose every `UNION ALL` query a
 /// retained reader runs row by row, each in a block of `arena`'s persistent
 /// tail. `None` when one does not: a correlated query, one analysed with
-/// names around its statement, a grouping, another shape the readers do not
-/// run, readers whose read positions the arena cannot hold, or a run
-/// `EXPLAIN ANALYZE` counts. The query then pushes its rows, and a read past
+/// names around its statement, another shape the readers do not
+/// run, or readers whose read positions the arena cannot hold.
+/// The query then pushes its rows, and a read past
 /// a stop that would repeat its calls fails. A sort reads its whole input at
 /// the first pull, as PostgreSQL's does, and runs the output it postpones
 /// as each row is pulled.
@@ -2069,12 +2138,10 @@ fn open_deferred_producer<'a>(
     arena: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
 ) -> Result<Option<*mut DeferredProducer<'a>>, SqlError> {
-    // Retained readers count no plan nodes, so under `EXPLAIN ANALYZE` the
-    // query's own nodes run it.
-    if deferred.correlated || deferred.enclosed || instrument::active() {
+    if deferred.correlated || deferred.enclosed {
         return Ok(None);
     }
-    let _cte = instrument::enter_block(deferred.block);
+    let _cte = instrument::enter_block(deferred.block.child(instrument::Segment::Branch(0)));
     open_query_producer(deferred.tree, arena, arena, read, ProducerMemory::Statement)
 }
 
@@ -2094,29 +2161,60 @@ fn open_query_producer<'a>(
     if !owner.keeps_finalized() {
         return Ok(None);
     }
-    let mut queries = [None; DEFERRED_PRODUCER_QUERIES];
-    let mut count = 0usize;
-    if !pulled_queries(tree, &mut queries, &mut count) {
+    let _counts = instrument::producer_counts(true);
+    let mark = arena.mark();
+    let opened = (|| {
+        let mut queries = crate::mem::arena::ArenaList::new(arena);
+        if !pulled_queries(tree, &mut |query| queries.push(query).is_ok()) {
+            return Ok(None);
+        }
+        open_pulled_queries(tree, queries.as_slice(), arena, owner, read, memory)
+    })();
+    // SAFETY: the source list and planned sizes are scratch. The reader
+    // owns the metadata it keeps in the statement's persistent tail.
+    unsafe { arena.rewind_to(mark) };
+    opened
+}
+
+fn open_pulled_queries<'a>(
+    tree: &'a super::ast::SetTree<'a>,
+    queries: &[&'a Select<'a>],
+    arena: &'a Arena,
+    owner: &'a Arena,
+    read: DeferredCteRead<'_, 'a>,
+    memory: ProducerMemory,
+) -> Result<Option<*mut DeferredProducer<'a>>, SqlError> {
+    if queries.len() > u16::MAX as usize + 1 {
         return Ok(None);
     }
     let appended =
         !matches!(tree, super::ast::SetTree::Select(select) if select.set_body.is_none());
     let (storage, txid) = (read.storage, read.txid);
-    let mut sizes = [0usize; DEFERRED_PRODUCER_QUERIES];
-    for (size, query) in sizes.iter_mut().zip(&queries[..count]) {
-        let query = query.expect("collected query");
-        let bytes = {
+    let sizes = arena
+        .alloc_slice_with(queries.len(), |_| 0usize)
+        .map_err(|_| arena_full())?;
+    let mut cold_scan = false;
+    for (size, &query) in sizes.iter_mut().zip(queries) {
+        let space = {
             let _planning = instrument::suspend();
-            pulled_query_bytes(query, storage, txid, arena)?
+            pulled_query_space(query, storage, txid, arena)?
         };
-        match bytes {
-            Some(bytes)
-                if matches!(memory, ProducerMemory::PlanBuild) || bytes <= owner.remaining() =>
-            {
-                *size = bytes
-            }
-            _ => return Ok(None),
-        }
+        let Some((bytes, cold)) = space else {
+            return Ok(None);
+        };
+        *size = bytes;
+        cold_scan |= cold;
+    }
+    let input_bytes = crate::store::MAX_ASSEMBLED + DEFERRED_PRODUCER_HEADROOM;
+    if matches!(memory, ProducerMemory::Statement)
+        && sizes
+            .iter()
+            .try_fold(if cold_scan { input_bytes } else { 0 }, |total, &size| {
+                total.checked_add(size)
+            })
+            .is_none_or(|total| total > owner.remaining())
+    {
+        return Ok(None);
     }
     // The producer outlives the reader that opens it, whose scratch the
     // rewinds between its rows reclaim: the types it converts every later
@@ -2136,33 +2234,10 @@ fn open_query_producer<'a>(
             .alloc_persistent_slice_with(width, |index| types[index])
             .map_err(|_| arena_full())?
     };
-    let mut readers: [Option<(RetainedSelect<'a>, &'a Arena)>; DEFERRED_PRODUCER_QUERIES] =
-        Default::default();
-    let input_rows = match memory {
-        ProducerMemory::PlanBuild
-            if queries[..count].iter().flatten().any(|query| {
-                query
-                    .from
-                    .as_ref()
-                    .is_some_and(|from| from.joins.is_empty())
-            }) =>
-        {
-            // Only the current branch can have a pending row. Allow a full
-            // chain of object blocks and its decoded column metadata once.
-            let backing = storage
-                .plan_build()
-                .lease(crate::store::MAX_ASSEMBLED + DEFERRED_PRODUCER_HEADROOM)
-                .map_err(quantified_store::pool_full)?;
-            Some(
-                owner
-                    .keep_leased_block("quantified input row", backing)
-                    .map_err(|_| arena_full())?,
-            )
-        }
-        ProducerMemory::Statement | ProducerMemory::PlanBuild => None,
-    };
-    for (index, query) in queries[..count].iter().enumerate() {
-        let query = query.expect("collected query");
+    let mut readers = owner
+        .alloc_owned_slice_with(queries.len(), |_| None)
+        .map_err(|_| arena_full())?;
+    for (index, &query) in queries.iter().enumerate() {
         let _branch =
             appended.then(|| instrument::enter(instrument::Segment::Branch(index as u16)));
         let block = match memory {
@@ -2184,27 +2259,58 @@ fn open_query_producer<'a>(
             }
         };
         let mark = arena.mark();
-        let opened = RetainedSelect::open_pulled_query(
-            storage,
-            txid,
-            query,
-            read.params,
-            block,
-            arena,
-            input_rows,
-        );
+        let opened =
+            RetainedSelect::open_pulled_query(storage, txid, query, read.params, block, arena);
         // SAFETY: planning keeps nothing the reader holds in `arena`.
         unsafe { arena.rewind_to(mark) };
         match opened? {
-            Some(reader) if !reader.groups() => readers[index] = Some((reader, block)),
+            Some(select) => readers[index] = Some(ProducerReader { select, block }),
             _ => return Ok(None),
+        }
+    }
+    // Only the current branch can have a pending row. Ordinary CTEs keep
+    // that workspace with their statement so opening one from a sort does
+    // not consume the leases the sort needs to finish.
+    let input_rows = match memory {
+        ProducerMemory::Statement if cold_scan => {
+            let Ok(block) = owner.alloc_persistent_block(input_bytes) else {
+                return Ok(None);
+            };
+            Some(block)
+        }
+        ProducerMemory::PlanBuild
+            if cold_scan
+                || queries.iter().any(|query| {
+                    query
+                        .from
+                        .as_ref()
+                        .is_some_and(|from| from.joins.is_empty())
+                }) =>
+        {
+            let backing = storage.plan_build().lease(input_bytes).map_err(|error| {
+                sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "pulled query input exceeds plan_build_bytes: {}",
+                    error
+                )
+            })?;
+            Some(
+                owner
+                    .keep_leased_block("pulled input row", backing)
+                    .map_err(|_| arena_full())?,
+            )
+        }
+        _ => None,
+    };
+    if let Some(input_rows) = input_rows {
+        for reader in readers.iter_mut().flatten() {
+            reader.select.share_pulled_input_rows(input_rows);
         }
     }
     let producer = owner
         .alloc_finalized(DeferredProducer {
             readers,
             next: 0,
-            count,
             appended,
             keep_sorted_input: false,
             target,
@@ -2229,7 +2335,13 @@ fn pulled_deferred_row<'a>(
     let variables = read.outer.map(super::eval::RoutineVariables);
     let mut shadowed = None;
     let outer = deferred_cte_outer(deferred, read.outer, &variables, &mut shadowed);
-    let _cte = instrument::enter_block(deferred.block);
+    let block = if matches!(store.get().run, DeferredRun::Pulled(_)) {
+        deferred.block.child(instrument::Segment::Branch(0))
+    } else {
+        deferred.block
+    };
+    let _cte = instrument::enter_block(block);
+    let _counted = instrument::producer_counts(true);
     pulled_stored_row(
         store,
         index,
@@ -2281,12 +2393,12 @@ fn pulled_stored_row<'a>(
                             .map_err(|_| arena_full())
                     })
                 }
-                DeferredRun::Values(mut values) => {
+                DeferredRun::Values(handle) => {
+                    let mut values = owner.retained(handle).ok_or_else(inactive_pending_call)?;
                     let row = values.next_row(arena, owner, read);
-                    store.set(DeferredCteStore {
-                        run: DeferredRun::Values(values),
-                        ..store.get()
-                    });
+                    if !owner.replace_retained(handle, values) {
+                        return Err(inactive_pending_call());
+                    }
                     row
                 }
                 _ => unreachable!("a pulled row needs a resumable producer"),
@@ -2315,12 +2427,7 @@ fn pulled_stored_row<'a>(
             }
             Err(error) => {
                 let current = store.get();
-                store.set(DeferredCteStore {
-                    count: 0,
-                    done: false,
-                    run: current.run.restart(),
-                    ..current
-                });
+                store.set(current.cleared(current.run.restart(owner)?));
                 return Err(error);
             }
         }
@@ -2351,10 +2458,16 @@ fn deferred_run<'a>(
     // A query without calls to repeat runs again without notice, so it is
     // only read whole where PostgreSQL's plan reads it whole.
     let repeats_calls = deferred.volatile || deferred.calls_routines;
+    let reads_whole =
+        repeats_calls && reads_whole_at_first_row(deferred.tree, read.storage, read.txid);
+    // Ordering by the group keys can be supplied by GroupAggregate itself.
+    // Try that retained path before the whole-query path for a final sort.
+    let may_pull_groups = matches!(deferred.tree, super::ast::SetTree::Select(select)
+        if !select.group_by.is_empty());
     let run = if let Some(rows) = values {
-        DeferredRun::Values(DeferredValues::new(rows))
+        DeferredRun::values(rows, arena)?
     } else if runs_whole(deferred.tree)
-        || (repeats_calls && reads_whole_at_first_row(deferred.tree, read.storage, read.txid))
+        || (reads_whole && !may_pull_groups)
         || (repeats_calls
             && hashed_grouping_reads_whole(deferred.tree, read.storage, read.txid, arena)?)
     {
@@ -2362,6 +2475,7 @@ fn deferred_run<'a>(
     } else {
         match open_deferred_producer(deferred, arena, read)? {
             Some(producer) => DeferredRun::Pulled(producer),
+            None if reads_whole => DeferredRun::Whole,
             None => DeferredRun::Pushed,
         }
     };
@@ -2375,7 +2489,14 @@ fn deferred_run<'a>(
 struct DeferredCteStoreRef<'a>(*mut DeferredCteStore<'a>);
 
 impl<'a> DeferredCteStoreRef<'a> {
-    fn new(arena: &'a Arena, run: DeferredRun<'a>) -> Result<Self, SqlError> {
+    fn new(
+        arena: &'a Arena,
+        run: DeferredRun<'a>,
+        block: Option<instrument::BlockId>,
+    ) -> Result<Self, SqlError> {
+        let measured = block
+            .filter(|_| instrument::active())
+            .map(|block| (block, postgres_memory::Tuplestore::new()));
         let store = arena
             .alloc_persistent_slice_with(1, |_| DeferredCteStore {
                 owner: core::ptr::from_ref(arena) as usize,
@@ -2386,6 +2507,7 @@ impl<'a> DeferredCteStoreRef<'a> {
                 producing: 0,
                 generation: 0,
                 run,
+                measured,
             })
             .map_err(|_| arena_full())?;
         Ok(Self(core::ptr::from_mut(&mut store[0])))
@@ -2428,6 +2550,11 @@ impl<'a> DeferredCteStoreRef<'a> {
         // SAFETY: `count < capacity`, and no reader counts this entry yet.
         unsafe { store.rows.add(store.count).write(row) };
         store.count += 1;
+        if let Some((block, usage)) = &mut store.measured {
+            usage.put(postgres_memory::projected_tuple_len(None, row, None));
+            let (disk, bytes) = usage.finish();
+            instrument::cte_stored(*block, instrument::StoredSpace { disk, bytes });
+        }
         self.set(store);
         Ok(())
     }
@@ -2494,7 +2621,7 @@ fn deferred_cte_store<'a>(
         }
         return Ok(store);
     }
-    let store = DeferredCteStoreRef::new(arena, DeferredRun::Undecided)?;
+    let store = DeferredCteStoreRef::new(arena, DeferredRun::Undecided, Some(deferred.block))?;
     deferred
         .rows
         .store(store.0 as usize, core::sync::atomic::Ordering::Relaxed);
@@ -2523,13 +2650,9 @@ pub(crate) fn restart_correlated_cte<'a>(
             deferred.name
         ));
     }
-    store.set(DeferredCteStore {
-        count: 0,
-        done: false,
-        generation: run,
-        run: current.run.restart(),
-        ..current
-    });
+    let mut restarted = current.cleared(current.run.restart(arena)?);
+    restarted.generation = run;
+    store.set(restarted);
     Ok(())
 }
 
@@ -2590,6 +2713,7 @@ fn run_deferred_cte<'a>(
     // The reader's own nodes count in its block, not the query's.
     let reader_block = instrument::current_block();
     let _cte = instrument::enter_block(deferred.block);
+    let counted = instrument::producer_counts(false);
     let _rerun = rerun.then(instrument::rerun);
     let variables = read.outer.map(super::eval::RoutineVariables);
     let mut shadowed = None;
@@ -2630,6 +2754,7 @@ fn run_deferred_cte<'a>(
             }
             let keep = {
                 let _reader = instrument::enter_block(reader_block);
+                let _counts = counted.consumer();
                 let _counted = instrument::outside_rerun();
                 visit(this, row)?
             };
@@ -2658,12 +2783,7 @@ fn run_deferred_cte<'a>(
             // query again from its first row, as it ran nothing.
             if let Some(store) = store {
                 let current = store.get();
-                store.set(DeferredCteStore {
-                    count: 0,
-                    done: false,
-                    run: DeferredRun::Undecided,
-                    ..current
-                });
+                store.set(current.cleared(DeferredRun::Undecided));
             }
             Err(error)
         }
@@ -2707,7 +2827,6 @@ pub(crate) fn scan_deferred_cte<'a>(
                     }
                     index += 1;
                 };
-                record_cte_storage(deferred.block, store.rows());
                 return Ok(finished);
             }
             DeferredRun::Whole if store.get().count == 0 => {
@@ -2730,7 +2849,6 @@ pub(crate) fn scan_deferred_cte<'a>(
         while index < rows.len() {
             check_timeout()?;
             if !visit(index, rows[index])? {
-                record_cte_storage(deferred.block, store.rows());
                 return Ok(false);
             }
             index += 1;
@@ -2745,7 +2863,6 @@ pub(crate) fn scan_deferred_cte<'a>(
             break false;
         }
     };
-    record_cte_storage(deferred.block, store.rows());
     Ok(finished)
 }
 
@@ -2781,7 +2898,6 @@ pub(crate) fn read_deferred_cte<'a>(
     if !store.get().done {
         scan_deferred_cte(deferred, arena, query, &mut |_, _| Ok(true))?;
     }
-    record_cte_storage(deferred.block, store.rows());
     Ok(store.rows())
 }
 
@@ -2867,11 +2983,11 @@ pub(crate) fn read_write_query_row<'a>(
                 source.with[source.index].name
             ));
         };
-        invocations.require_arena(statement_arena)?;
         // The rows live in the statement arena's retained tail, which outlives
         // every reader of the statement.
-        let statement_arena: &'a Arena = unsafe { &*core::ptr::from_ref(statement_arena) };
-        invocations.read_produced_row(source, index, statement_arena)
+        let writes_arena: &'a Arena =
+            unsafe { &*core::ptr::from_ref(invocations.write_queries_arena(statement_arena)) };
+        invocations.read_produced_row(source, index, statement_arena, writes_arena)
     })
 }
 
@@ -3296,6 +3412,12 @@ pub(crate) struct SuspendedRoutineCall {
     pub(super) snapshot: u32,
 }
 
+#[derive(Clone, Copy)]
+struct WriteQueriesOwner {
+    log: usize,
+    arena: usize,
+}
+
 pub(crate) struct RoutineInvocationState {
     pub(super) suspended: RefCell<Option<SuspendedRoutineCall>>,
     pub(super) execution: RoutineExecution,
@@ -3319,9 +3441,10 @@ pub(crate) struct RoutineInvocationState {
     producers: RefCell<Option<crate::mem::lease_pool::MutableSlice<WriteProducer>>>,
     /// A step's write returned its row and ended the attempt there.
     produced: Cell<bool>,
-    /// The address of the log holding `producers` for a write query's run;
-    /// zero for the statement's own log.
-    writes_root: Cell<usize>,
+    /// The statement holding `producers` when a child evaluates an
+    /// expression or runs a write query. The child's own log keeps its
+    /// call receipts in its own arena.
+    writes_root: Cell<Option<WriteQueriesOwner>>,
     /// The statement reads data-modifying `WITH` queries, so any attempt may
     /// still restart after its main query has produced rows.
     reads_writes: Cell<bool>,
@@ -4052,7 +4175,7 @@ impl RoutineInvocationState {
             id: INVOCATION_LOG_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             producers: RefCell::new(None),
             produced: Cell::new(false),
-            writes_root: Cell::new(0),
+            writes_root: Cell::new(None),
             reads_writes: Cell::new(false),
             shared_ctes: Cell::new(None),
             inputs: input_progress::RoutineInputs::new(),
@@ -4097,13 +4220,47 @@ impl RoutineInvocationState {
 
     /// The state holding the statement's completed write queries.
     fn write_table(&self) -> &Self {
-        let root = self.writes_root.get();
-        if root == 0 {
-            self
-        } else {
-            // A child state lives only inside the call on its root that made it.
-            unsafe { &*(root as *const Self) }
+        self.writes_root.get().map_or(self, |root| {
+            // SAFETY: the parent lives throughout the child's linked scope.
+            unsafe { &*(root.log as *const Self) }
+        })
+    }
+
+    pub(crate) fn write_queries_arena<'a>(&'a self, local: &'a Arena) -> &'a Arena {
+        self.writes_root.get().map_or(local, |root| {
+            // SAFETY: the statement's arena lives throughout that scope too.
+            unsafe { &*(root.arena as *const Arena) }
+        })
+    }
+
+    fn write_queries_owner(&self, arena: &Arena) -> WriteQueriesOwner {
+        self.writes_root.get().unwrap_or(WriteQueriesOwner {
+            log: core::ptr::from_ref(self) as usize,
+            arena: core::ptr::from_ref(arena) as usize,
+        })
+    }
+
+    /// Lets a driven row's expression see its statement's writing CTEs.
+    /// A suspended row keeps only its own receipts and attaches again when
+    /// the statement resumes, whose log may have moved in the meantime.
+    pub(crate) fn with_write_queries<R>(
+        &self,
+        statement: &Self,
+        arena: &Arena,
+        run: impl FnOnce() -> R,
+    ) -> R {
+        struct Restore<'a>(
+            &'a Cell<Option<WriteQueriesOwner>>,
+            Option<WriteQueriesOwner>,
+        );
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
         }
+        let owner = statement.write_queries_owner(arena);
+        let _restore = Restore(&self.writes_root, self.writes_root.replace(Some(owner)));
+        run()
     }
 
     /// The ordinary `WITH` queries the statement shares between its
@@ -4129,9 +4286,7 @@ impl RoutineInvocationState {
     /// replay inside that run only; completed write queries stay shared.
     pub(crate) fn write_query_child(&self, arena: &Arena) -> Self {
         let child = Self::new(arena, self.execution);
-        child
-            .writes_root
-            .set(core::ptr::from_ref(self.write_table()) as usize);
+        child.writes_root.set(Some(self.write_queries_owner(arena)));
         child
     }
 
@@ -4142,15 +4297,16 @@ impl RoutineInvocationState {
         &self,
         source: &super::ast::WriteQuerySource<'_>,
         index: usize,
-        statement_arena: &'query Arena,
+        statement_arena: &Arena,
+        writes_arena: &'query Arena,
     ) -> Result<ProducedRead<'query>, SqlError> {
         self.require_arena(statement_arena)?;
         let key = (source.with.as_ptr() as usize, source.index);
-        let found = self.write_table().produced(statement_arena, key, index)?;
+        let found = self.write_table().produced(writes_arena, key, index)?;
         match found {
             Some(Some(row)) => {
                 row.region.skip()?;
-                let bytes = statement_arena
+                let bytes = writes_arena
                     .retained_slice(row.image)
                     .map_err(|_| inactive_pending_call())?;
                 Ok(ProducedRead::Row(bytes))
@@ -4171,18 +4327,19 @@ impl RoutineInvocationState {
         self.require_arena(statement_arena)?;
         let key = (source.with.as_ptr() as usize, source.index);
         let table = self.write_table();
-        if !table.producer_finished(statement_arena, key)? {
+        let writes_arena = self.write_queries_arena(statement_arena);
+        if !table.producer_finished(writes_arena, key)? {
             return Err(self.pend_write_query(source, None, statement_arena));
         }
         let mut rows = ArenaList::new(query_arena);
         let mut index = 0;
-        while let Some(Some(row)) = table.produced(statement_arena, key, index)? {
+        while let Some(Some(row)) = table.produced(writes_arena, key, index)? {
             row.region.skip()?;
             // The rows stay in the statement arena's retained tail until the
             // statement ends, after every query that reads them.
             let bytes: &'query [u8] = unsafe {
                 &*core::ptr::from_ref(
-                    statement_arena
+                    writes_arena
                         .retained_slice(row.image)
                         .map_err(|_| inactive_pending_call())?,
                 )
@@ -4190,7 +4347,7 @@ impl RoutineInvocationState {
             rows.push(bytes).map_err(|_| arena_full())?;
             index += 1;
         }
-        if let Some(Some(end)) = table.producer_end(statement_arena, key)? {
+        if let Some(Some(end)) = table.producer_end(writes_arena, key)? {
             end.skip()?;
         }
         record_cte_storage(source.block, rows.as_slice());

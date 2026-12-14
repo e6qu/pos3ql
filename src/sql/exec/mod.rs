@@ -34472,6 +34472,7 @@ fn execute_procedural_query<T>(
                 .execute_retained_expression(
                     arena,
                     continuation,
+                    None,
                     snapshot,
                     if fresh_snapshot {
                         crate::sql::query::CatalogReads::Fresh
@@ -35482,6 +35483,7 @@ fn eval_procedural_expression_in<'a>(
             .execute_retained_expression(
                 arena,
                 continuation.as_deref_mut(),
+                None,
                 snapshot,
                 if row.invocation.fresh_snapshots {
                     crate::sql::query::CatalogReads::Fresh
@@ -38892,6 +38894,7 @@ fn execute_plpgsql_dynamic_explain(
             super::guc::PlannerSettings::EMPTY
         };
         // A statement rewrite rules change is explained as their queries.
+        let display = super::explain::TargetDisplay::explain(options.verbose);
         let mut rewritten = super::explain::rewritten_queries(
             context.storage(),
             context.txn.txid,
@@ -38908,6 +38911,7 @@ fn execute_plpgsql_dynamic_explain(
                 context.arena,
             )?),
         };
+        drop(display);
         let actual = if options.analyze {
             let TriggerExecContext {
                 host,

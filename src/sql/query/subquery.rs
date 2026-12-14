@@ -6233,25 +6233,20 @@ fn simple_list_leaf(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
 /// projections can be evaluated when that branch's next row is requested.
 fn append_list_scan(select: &Select<'_>, storage: &Storage, txid: u32) -> Option<bool> {
     select.set_body?;
-    let mut leaves = [None; super::DEFERRED_PRODUCER_QUERIES];
-    let mut count = 0;
-    if !super::pulled_queries(&SetTree::Select(select), &mut leaves, &mut count) {
-        return None;
-    }
     let mut reads_saved_rows = false;
-    for leaf in leaves[..count].iter().flatten() {
+    let admitted = super::pulled_queries(&SetTree::Select(select), &mut |leaf| {
         if leaf.from.is_none() {
-            if !leaf.order_by.is_empty()
-                || !leaf.distinct_on.is_empty()
-                || !simple_list_leaf(leaf, storage, txid)
-            {
-                return None;
-            }
-        } else {
-            reads_saved_rows |= local_list_sources(leaf, storage, txid)?;
+            return leaf.order_by.is_empty()
+                && leaf.distinct_on.is_empty()
+                && simple_list_leaf(leaf, storage, txid);
         }
-    }
-    Some(reads_saved_rows)
+        let Some(cold) = local_list_sources(leaf, storage, txid) else {
+            return false;
+        };
+        reads_saved_rows |= cold;
+        true
+    });
+    admitted.then_some(reads_saved_rows)
 }
 
 /// A Function Scan with no operator above it that changes its rescan.
@@ -6295,7 +6290,7 @@ fn scan_materialized_list<'a>(
                 owner,
                 None,
             )? {
-                super::DeferredRun::Values(super::DeferredValues::new(rows))
+                super::DeferredRun::values(rows, owner)?
             } else {
                 let Some(producer) = open_list_producer(
                     select,
@@ -6309,7 +6304,7 @@ fn scan_materialized_list<'a>(
                 };
                 super::DeferredRun::Pulled(producer)
             };
-            let store = super::DeferredCteStoreRef::new(owner, run)?;
+            let store = super::DeferredCteStoreRef::new(owner, run, None)?;
             let mut cached = scanned.cache.get();
             cached.scanned_rows = ScannedRows::Retained(store.0 as usize);
             scanned.cache.set(cached);

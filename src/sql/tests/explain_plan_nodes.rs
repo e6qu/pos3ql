@@ -496,6 +496,81 @@ fn explain_analyze_runs_plpgsql_calls_and_counts_their_rows() {
 }
 
 #[test]
+fn explain_simple_projection_keeps_visible_targets_and_sort_keys() {
+    let (mut session, mut engine) = setup("explain_projection_display");
+    assert_eq!(
+        plan(
+            &mut session,
+            &mut engine,
+            "COSTS OFF",
+            "SELECT repeat('x', 8192)"
+        ),
+        ["Result"]
+    );
+    let long_names = (1..=5)
+        .map(|column| format!("{column} AS {}_{column}", "long_name".repeat(6)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        plan(
+            &mut session,
+            &mut engine,
+            "COSTS OFF",
+            &format!("SELECT {long_names}")
+        ),
+        ["Result"]
+    );
+    let verbose = plan(&mut session, &mut engine, "VERBOSE, COSTS OFF", "SELECT 1");
+    assert_eq!(verbose, ["Result", "  Output: 1"]);
+    let sorted = plan(
+        &mut session,
+        &mut engine,
+        "COSTS OFF",
+        "SELECT g + 1 AS n FROM generate_series(1, 4) g ORDER BY n",
+    );
+    assert!(
+        sorted
+            .iter()
+            .any(|line| line.trim_start() == "Sort Key: ((g + 1))"),
+        "{sorted:?}"
+    );
+}
+
+#[test]
+fn explain_analyze_counts_a_wide_store_read_only_by_a_retained_cte() {
+    let (mut session, mut engine) = setup("explain_analyze_retained_cte_storage");
+    session.success(
+        &mut engine,
+        "CREATE FUNCTION pn_length(n int) RETURNS int LANGUAGE plpgsql AS \
+         $$ BEGIN RETURN n; END $$",
+        true,
+    );
+    let lines = plan(
+        &mut session,
+        &mut engine,
+        "ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF",
+        "WITH wide AS MATERIALIZED (\
+             SELECT repeat('x', 8192) || g::text AS payload FROM generate_series(1, 4) g\
+         ), wrapped AS MATERIALIZED (SELECT pn_length(length(payload)) AS n FROM wide) \
+         SELECT (SELECT n FROM wrapped LIMIT 1), (SELECT n FROM wrapped OFFSET 2 LIMIT 1)",
+    );
+    let stored = lines
+        .windows(2)
+        .find(|pair| pair[0].contains("CTE Scan on wide"))
+        .and_then(|pair| {
+            pair[1]
+                .trim()
+                .strip_prefix("Storage: Memory  Maximum Storage: ")
+        })
+        .and_then(|space| space.strip_suffix("kB"))
+        .and_then(|kilobytes| kilobytes.parse::<usize>().ok());
+    assert!(
+        stored.is_some_and(|kilobytes| (33..=48).contains(&kilobytes)),
+        "{lines:?}"
+    );
+}
+
+#[test]
 fn explain_analyze_counts_only_rows_pulled_by_quantified_comparisons() {
     let (mut session, mut engine) = setup("explain_analyze_quantified_comparisons");
     let analyzed = "ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF";

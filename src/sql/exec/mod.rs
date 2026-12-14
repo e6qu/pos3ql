@@ -38892,6 +38892,7 @@ fn execute_plpgsql_dynamic_explain(
             super::guc::PlannerSettings::EMPTY
         };
         // A statement rewrite rules change is explained as their queries.
+        let display = super::explain::TargetDisplay::explain(options.verbose);
         let mut rewritten = super::explain::rewritten_queries(
             context.storage(),
             context.txn.txid,
@@ -38908,6 +38909,7 @@ fn execute_plpgsql_dynamic_explain(
                 context.arena,
             )?),
         };
+        drop(display);
         let actual = if options.analyze {
             let TriggerExecContext {
                 host,

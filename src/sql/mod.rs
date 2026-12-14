@@ -26847,6 +26847,7 @@ impl Engine {
                 }
                 // A statement a rewrite rule changes is explained as the
                 // queries the rule produces.
+                let display = explain::TargetDisplay::explain(options.verbose);
                 let mut rewritten = match explain::rewritten_queries(
                     &self.shared.storage,
                     txn.txid,
@@ -26893,6 +26894,7 @@ impl Engine {
                         }
                     }
                 };
+                drop(display);
                 let actual = if options.analyze {
                     let (before_wal_records, before_wal_bytes) =
                         self.shared.wal.stage_stats(txn.txid);

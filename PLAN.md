@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 14 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (the checklist tracks the remaining executor, message and catalog gaps) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -485,13 +485,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   producer counts its work across the consumer's routine calls, including a
   `VALUES` producer with a calling bound (1159). A materialized `WITH`
   query can join another shared query through a retained nested loop or
-  build a retained hash table with a physical probe input. Analysis
-  measures its stored rows even when only retained readers reach it
-  (1161). Plain `EXPLAIN` on a simple function scan or FROM-less result
-  plans wide values and long names without formatting its `VERBOSE` output
-  list and still prints expressions used as sort keys. Grouping during
-  normal execution can estimate row width for long projection names
-  without formatting a plan output list (1161). A sorted `GroupAggregate`
+  hash join. The hash join can pause on either input and builds before
+  probing when it preserves unmatched build rows. An empty build leaves
+  unread probe rows unstarted when the join needs no unmatched probe rows
+  (1162). Analysis measures stored rows even when only retained readers
+  reach them (1161). Plain `EXPLAIN` on a simple function scan or query
+  without `FROM` plans wide values and long names without formatting its
+  `VERBOSE` output list and still prints expressions used as sort keys.
+  Grouping during normal execution estimates row width for long projection
+  names without formatting a plan output list (1161). A sorted `GroupAggregate`
   over one unordered input sorts its input at the first read and computes
   each group's transitions and `HAVING` as readers request it. An error in
   a later group's aggregate argument stays unrun if all readers stop first
@@ -720,15 +722,16 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   earlier inserts, and a rescan reads the same row from the shared store.
   A data-modifying query's `RETURNING` rows likewise advance as the joined
   write requests them (1160).
-- [x] A retained hash join can build from an ordinary or data-modifying
-  `WITH` query when a table supplies its probe rows. Its build can pause
-  between `RETURNING` rows and finishes before it returns any join rows.
+- [x] A retained hash join can read ordinary or data-modifying `WITH`
+  queries on both sides. Each source can advance across `RETURNING` rows,
+  including while the other one is paused. A right outer nested loop can
+  revisit a shared store and return its unmatched rows (1161, 1162).
   The statement arena limits the branches of a driven `UNION ALL`.
   Unreached branches and branches with a zero limit leave their function
   scans unstarted (1161).
 - [ ] A write's `WITH` query still runs whole, or runs again, before the
   first row is written in these shapes: a join that the retained reader
-  cannot hold, including hash joins between two `WITH` queries; a call
+  cannot hold, such as a `LATERAL` body over a writing query; a call
   in an appended query's expressions (`SELECT n FROM
   c UNION ALL SELECT sum(n) + lcnt() FROM c`), which evaluates below the
   statement driver where no call can hand off, so the appended row's output

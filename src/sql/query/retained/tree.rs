@@ -468,15 +468,7 @@ impl<'a> PlanTree<'a> {
             return Ok(());
         }
         match self.leaf_mut() {
-            PlanNode::Join(join) => join.build_hashes(
-                pull.scope,
-                pull.storage,
-                pull.txid,
-                pull.observed_at,
-                pull.state_arena,
-                pull.scratch.reborrow(),
-                pull.work,
-            ),
+            PlanNode::Join(join) => join.build_hashes(pull),
             _ => Ok(()),
         }
     }
@@ -618,18 +610,7 @@ fn advance<'a>(
             }
             let node = instrument::node(Role::Join((pull.scope.n - 1) as u16));
             let _join = node.step();
-            let ready = join.prepare_row(
-                pull.scope,
-                pull.storage,
-                pull.txid,
-                pull.observed_at,
-                pull.state_arena,
-                pull.scratch.reborrow(),
-                pull.work,
-                pull.params,
-                pull.subqueries,
-                pull.sequences,
-            )?;
+            let ready = join.prepare_row(pull)?;
             if !ready {
                 *state = ReaderState::Complete;
                 if !keep_finished {

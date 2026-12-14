@@ -54,6 +54,18 @@ pub(super) struct JoinLevel<'a> {
     right: Option<RightMatches>,
 }
 
+impl JoinLevel<'_> {
+    /// Once the hash build proves that no row can match, only a join that
+    /// emits unmatched probe rows still needs them.
+    fn empty_build_ends_join(&self) -> bool {
+        !matches!(self.join, LevelJoin::Left | LevelJoin::Anti)
+            && self
+                .hash
+                .as_ref()
+                .is_some_and(|table| table.built && table.entries.is_empty())
+    }
+}
+
 /// How one level's passing rows join the current row of the levels above.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LevelJoin {
@@ -655,6 +667,19 @@ pub(super) fn join_shape<'a>(
     // column-hashed join into a full nested loop. A join hashed on
     // expressions of each side (`b.k = a.id + 1`) is read here as a nested
     // loop, which returns the same rows in its own order.
+    // Tables, literal rows and shared stores can supply the build. They
+    // also keep the right input's row positions across outer-join rescans.
+    let keeps_input = |table: usize| {
+        matches!(
+            items[table],
+            Some(
+                ItemShape::Table
+                    | ItemShape::Literals(_)
+                    | ItemShape::Deferred(_)
+                    | ItemShape::Produced(_)
+            )
+        )
+    };
     let mut hash = None;
     if let Some(plan) = crate::sql::query::scan::select_hash_join_plan(
         storage,
@@ -668,17 +693,11 @@ pub(super) fn join_shape<'a>(
         arena,
     )? {
         let layout = plan.key_layout();
-        let builds = match items[layout.build_table] {
-            Some(ItemShape::Table) => true,
-            Some(ItemShape::Deferred(_) | ItemShape::Produced(_)) => {
-                matches!(items[layout.probe_table], Some(ItemShape::Table))
-            }
-            _ => false,
-        };
-        if !builds {
+        if !keeps_input(layout.build_table) {
             return Ok(None);
         }
-        // The probe item is read first, as the general executor reads it.
+        // The reader binds the probe at level zero and the build at level
+        // one. A join that preserves build rows fills it before probing.
         order = arena
             .alloc_slice_copy(&[layout.probe_table, layout.build_table])
             .map_err(|_| arena_full())?;
@@ -706,7 +725,7 @@ pub(super) fn join_shape<'a>(
             .joins
             .iter()
             .any(|join| matches!(join.kind, JoinKind::Right | JoinKind::Full))
-        && !matches!(items[1], Some(ItemShape::Table | ItemShape::Literals(_)))
+        && !keeps_input(1)
     {
         return Ok(None);
     }
@@ -1083,20 +1102,21 @@ impl<'a> JoinState<'a> {
     /// Reads until every level holds a row that passed its join condition.
     /// `Ok(false)` is the end of the join. A wait leaves each level's
     /// position and row in place; the same call resumes it.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_row(
-        &mut self,
-        scope: &QueryScope<'a>,
-        storage: &Storage,
-        txid: u32,
-        observed_at: i64,
-        state_arena: &'a Arena,
-        mut scratch: CursorScratch<'_>,
-        work: &Arena,
-        params: &[Datum<'_>],
-        subqueries: Option<&crate::sql::eval::SubqueryValues<'_, '_>>,
-        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
-    ) -> Result<bool, SqlError> {
+    pub(super) fn prepare_row(&mut self, pull: &mut Pull<'_, 'a>) -> Result<bool, SqlError> {
+        let scope = pull.scope;
+        let storage = pull.storage;
+        let txid = pull.txid;
+        let state_arena = pull.state_arena;
+        let work = pull.work;
+        if self.depth == 0 && self.right == RightPass::Joining && self.levels[1].hash.is_some() {
+            // PostgreSQL skips the empty-probe check when unmatched build
+            // rows must return (`HJ_FILL_INNER`). A build can hand off here
+            // before the probe producer has run any of its rows.
+            self.build_hash(1, pull)?;
+            if self.levels[1].empty_build_ends_join() {
+                return Ok(false);
+            }
+        }
         loop {
             check_timeout()?;
             if self.complete_row() {
@@ -1114,17 +1134,12 @@ impl<'a> JoinState<'a> {
             let _join = (depth + 1 < self.levels.len()).then(|| join.step());
             if self.levels[depth].restart {
                 if self.levels[depth].hash.is_some() {
-                    self.build_hash(
-                        depth,
-                        scope,
-                        storage,
-                        txid,
-                        observed_at,
-                        state_arena,
-                        scratch.reborrow(),
-                        work,
-                        sequences,
-                    )?;
+                    self.build_hash(depth, pull)?;
+                    if self.levels[depth].empty_build_ends_join() {
+                        self.depth = 0;
+                        self.finish_row(state_arena);
+                        return Ok(false);
+                    }
                     if pass == RightPass::Unmatched {
                         // The outer row is NULL: every build row is visited.
                         self.levels[depth]
@@ -1143,7 +1158,7 @@ impl<'a> JoinState<'a> {
                     if let RetainedSource::Physical(cursor) = &level.scan.source {
                         cursor
                             .selected_relation()
-                            .record_scan(storage, txid, observed_at)?;
+                            .record_scan(storage, txid, pull.observed_at)?;
                     }
                     if let Some(analysis) = self.analysis.as_mut() {
                         analysis[depth].start();
@@ -1200,9 +1215,9 @@ impl<'a> JoinState<'a> {
                     None => next_source_row(
                         &mut level.scan.source,
                         storage,
-                        sequences,
+                        pull.sequences,
                         state_arena,
-                        scratch.reborrow(),
+                        pull.scratch.reborrow(),
                         level.scan.decoded_columns,
                     ),
                 };
@@ -1309,7 +1324,7 @@ impl<'a> JoinState<'a> {
             }
             if !self.levels[depth].checked {
                 let candidate =
-                    self.row_candidate(scope, storage, txid, work, params, subqueries)?;
+                    self.row_candidate(scope, storage, txid, work, pull.params, pull.subqueries)?;
                 let level = &mut self.levels[depth];
                 if let Some(analysis) = self.analysis.as_mut() {
                     analysis[depth].candidate(candidate, scope, level)?;
@@ -1353,34 +1368,19 @@ impl<'a> JoinState<'a> {
         }
     }
 
-    /// Builds every hash table before the first row, so a declared cursor
-    /// learns at `DECLARE` whether its build fits `plan_build_bytes`. A
-    /// build reads only its table: it runs no expression and has no effect.
-    /// A wait keeps the rows inserted so far.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn build_hashes(
-        &mut self,
-        scope: &QueryScope<'a>,
-        storage: &Storage,
-        txid: u32,
-        observed_at: i64,
-        state_arena: &'a Arena,
-        mut scratch: CursorScratch<'_>,
-        work: &Arena,
-    ) -> Result<(), SqlError> {
+    /// Builds from tables and literal rows at DECLARE, so a cursor can
+    /// check `plan_build_bytes` before returning its first row. Shared
+    /// producers run only when the join pulls them.
+    pub(super) fn build_hashes(&mut self, pull: &mut Pull<'_, 'a>) -> Result<(), SqlError> {
         for depth in 0..self.levels.len() {
-            if self.levels[depth].hash.is_some() {
-                self.build_hash(
-                    depth,
-                    scope,
-                    storage,
-                    txid,
-                    observed_at,
-                    state_arena,
-                    scratch.reborrow(),
-                    work,
-                    None,
-                )?;
+            let level = &self.levels[depth];
+            if level.hash.is_some()
+                && matches!(
+                    level.scan.source,
+                    RetainedSource::Physical(_) | RetainedSource::Literals { .. }
+                )
+            {
+                self.build_hash(depth, pull)?;
             }
         }
         Ok(())
@@ -1388,19 +1388,12 @@ impl<'a> JoinState<'a> {
 
     /// Reads level `depth`'s whole source into its hash table once. A wait
     /// keeps the rows inserted so far and the source position.
-    #[allow(clippy::too_many_arguments)]
-    fn build_hash(
-        &mut self,
-        depth: usize,
-        scope: &QueryScope<'a>,
-        storage: &Storage,
-        txid: u32,
-        observed_at: i64,
-        state_arena: &'a Arena,
-        mut scratch: CursorScratch<'_>,
-        work: &Arena,
-        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
-    ) -> Result<(), SqlError> {
+    fn build_hash(&mut self, depth: usize, pull: &mut Pull<'_, 'a>) -> Result<(), SqlError> {
+        let scope = pull.scope;
+        let storage = pull.storage;
+        let txid = pull.txid;
+        let state_arena = pull.state_arena;
+        let work = pull.work;
         let level = &mut self.levels[depth];
         let table = level.hash.as_mut().expect("hash level");
         if table.built {
@@ -1418,7 +1411,7 @@ impl<'a> JoinState<'a> {
             if let RetainedSource::Physical(cursor) = &level.scan.source {
                 cursor
                     .selected_relation()
-                    .record_scan(storage, txid, observed_at)?;
+                    .record_scan(storage, txid, pull.observed_at)?;
             }
             table.started = true;
         }
@@ -1428,9 +1421,9 @@ impl<'a> JoinState<'a> {
             let row = next_source_row(
                 &mut level.scan.source,
                 storage,
-                sequences,
+                pull.sequences,
                 state_arena,
-                scratch.reborrow(),
+                pull.scratch.reborrow(),
                 level.scan.decoded_columns,
             );
             let row = match row {

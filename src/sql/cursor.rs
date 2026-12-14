@@ -687,6 +687,7 @@ impl CursorPool {
                     .saturating_add(config.cursor_query_bytes)
                     .saturating_add(DESCRIPTION_BYTES)
                     .saturating_add(core::mem::size_of::<CursorSlot>())
+                    .saturating_add(CursorQuery::ARENA_HEADER_BYTES)
                     .saturating_add(row_capacity.saturating_mul(core::mem::size_of::<(u32, u32)>()))
                     .saturating_add(table_words(config).saturating_mul(8)),
             )

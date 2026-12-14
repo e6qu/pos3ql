@@ -1047,11 +1047,13 @@ pub(crate) fn expand_enclosed_ctes_exec<'a>(
 /// recursive or data-modifying). Every other CTE inlines as PostgreSQL's
 /// planner inlines it, and views expand, locked and with their owners'
 /// privileges, as the general executor expands them.
-pub(crate) fn expand_stream_ctes<'a>(
+pub(super) fn expand_retained_ctes<'a>(
     sel: &'a Select<'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
+    params: &[Datum<'a>],
+    deferred_reads: bool,
 ) -> Result<Option<&'a Select<'a>>, SqlError> {
     if !select_contains_with(sel) && !storage.has_any_view() {
         return Ok(Some(sel));
@@ -1067,8 +1069,9 @@ pub(crate) fn expand_stream_ctes<'a>(
         txid,
         arena,
         ExecutionSubst {
-            params: &[],
+            params,
             refused: Some(&refused),
+            deferred_reads,
         },
         &[],
         &[],
@@ -5393,7 +5396,11 @@ fn with_exec_context<'a, 's, 'e, R>(
             let query = subst_select(cte.query, context, arena)?;
             let volatile = select_contains_volatile(query, storage, txid);
             if references > 0 && runs_once(cte.materialization, references, volatile) {
-                if execution.refuses_evaluate_once() {
+                if execution.refuses_evaluate_once()
+                    && (!execution.deferred_reads
+                        || volatile
+                        || select_calls_user_routines(query, storage, txid))
+                {
                     return Err(execution.refuse());
                 }
                 // PostgreSQL plans a referenced CTE it runs once before the
@@ -6357,10 +6364,10 @@ impl<'c, 'a, 's, 'e> Subst<'c, 'a, 's, 'e> {
 #[derive(Clone, Copy)]
 struct ExecutionSubst<'e, 'a> {
     params: &'e [Datum<'a>],
-    /// Set when the caller can only use a query whose CTEs all inline (a
-    /// result stream): a CTE that must run once sets it and stops the
-    /// expansion instead of materializing.
+    /// Reports an expansion that needs an executor with effect handoffs.
     refused: Option<&'e core::cell::Cell<bool>>,
+    /// The caller can keep deferred read-only stores across fetches.
+    deferred_reads: bool,
 }
 
 impl<'e, 'a> ExecutionSubst<'e, 'a> {
@@ -6368,6 +6375,7 @@ impl<'e, 'a> ExecutionSubst<'e, 'a> {
         Self {
             params,
             refused: None,
+            deferred_reads: false,
         }
     }
 

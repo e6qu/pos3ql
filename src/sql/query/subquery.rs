@@ -6315,9 +6315,15 @@ fn scan_materialized_list<'a>(
     let resident = store.rows().len();
     let material = super::instrument::node(super::instrument::Role::SublinkMaterialize);
     material.store_opened();
-    while let Some(bytes) =
-        super::pulled_stored_row(store, index, arena, owner, read, "quantified subquery")?
-    {
+    while let Some(bytes) = super::pulled_stored_row(
+        store,
+        index,
+        arena,
+        owner,
+        read,
+        "quantified subquery",
+        crate::storage::CursorScratch::Statement,
+    )? {
         if material.measured() && index >= resident {
             material.store_row(Some(super::postgres_memory::projected_tuple_len(
                 None, bytes, None,

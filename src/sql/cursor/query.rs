@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::sql::ast::{Select, SetQuery, Stmt};
+use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 pub(crate) struct CursorLocal<'a> {
@@ -29,7 +30,9 @@ pub(crate) struct CursorQuery {
     /// The client query that opened the cursor, as `pg_cursors` shows it;
     /// retained at the arena's tail while the query and its rows are released.
     statement: Option<crate::mem::arena::FrozenArenaSliceHandle<u8>>,
-    arena: Arena,
+    // Deferred stores identify their owner by address, even when a cursor
+    // slot is moved into or out of a portal.
+    arena: Rc<Arena>,
     owner: crate::sql::type_input_plans::Owner,
     snapshot: Option<CursorSnapshot>,
     /// Keeps the external runs the retained source writes, such as an
@@ -211,14 +214,18 @@ pub(crate) fn bind_locals<'a>(
 }
 
 impl CursorQuery {
+    pub(crate) const ARENA_HEADER_BYTES: usize =
+        core::mem::size_of::<Arena>() + 2 * core::mem::size_of::<usize>();
+
     pub(crate) fn new(budget: &mut Budget, bytes: usize) -> Result<Self, BudgetError> {
+        budget.draw(Self::ARENA_HEADER_BYTES, "cursor query arena header")?;
         Ok(Self {
             bound: None,
             retained: None,
             retained_mark: None,
             result_type_oids: None,
             statement: None,
-            arena: Arena::new(budget, "cursor_query_bytes", bytes)?,
+            arena: Rc::new(Arena::new(budget, "cursor_query_bytes", bytes)?),
             owner: crate::sql::type_input_plans::Owner::Unlocated,
             snapshot: None,
             run_owner: None,
@@ -233,14 +240,16 @@ impl CursorQuery {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.run_owner = None;
-        self.snapshot = None;
         self.retained = None;
         self.retained_mark = None;
         self.result_type_oids = None;
         self.statement = None;
         self.bound = None;
-        self.arena.reset();
+        Rc::get_mut(&mut self.arena)
+            .expect("cursor arena owner")
+            .reset();
+        self.run_owner = None;
+        self.snapshot = None;
         self.owner = crate::sql::type_input_plans::Owner::Unlocated;
     }
 
@@ -417,14 +426,16 @@ impl CursorQuery {
     }
 
     pub(crate) fn finish_source(&mut self) {
-        self.run_owner = None;
-        self.snapshot = None;
         self.retained = None;
         self.retained_mark = None;
         self.bound = None;
         // Held rows keep their declared types after the query and its readers
         // end. Their checked tail storage survives front reclamation.
-        self.arena.recycle_front();
+        let arena = Rc::get_mut(&mut self.arena).expect("cursor arena owner");
+        arena.run_finalizers();
+        arena.recycle_front();
+        self.run_owner = None;
+        self.snapshot = None;
         self.owner = crate::sql::type_input_plans::Owner::Unlocated;
     }
 
@@ -444,12 +455,8 @@ impl CursorQuery {
         analyse: impl for<'x> FnOnce(&'x Stmt<'x>, &'x Arena) -> Result<&'x Stmt<'x>, SqlError>,
     ) -> Result<(), SqlError> {
         // The opening statement stays at the arena's tail.
-        self.run_owner = None;
-        self.snapshot = None;
-        self.retained = None;
+        self.finish_source();
         self.result_type_oids = None;
-        self.bound = None;
-        self.arena.recycle_front();
         self.owner = owner;
         let full = query_full;
         let source = self.arena.alloc_str(sql).map_err(|_| full())?;
@@ -592,32 +599,31 @@ impl CursorQuery {
         let _runs = self.enter_runs();
         let bound = self.bound.as_ref().expect("bound cursor query");
         let mark = self.arena.mark();
-        // An explicit UNION ALL can append retained branch readers.
-        let statement = match (bound.statement, reader_use) {
-            (CursorStatement::Select(statement), crate::sql::query::RetainedUse::Stream) => {
-                crate::sql::query::stream_query(statement, storage, txid, &self.arena)
-            }
-            (CursorStatement::Select(statement), crate::sql::query::RetainedUse::Cursor) => {
-                if statement.set_body.is_some() {
-                    crate::sql::query::appended_select(statement, storage, txid, &self.arena)
-                } else {
-                    Ok(Some(statement))
+        let statement = crate::sql::type_input_plans::with_owner(self.owner, || {
+            crate::sql::exec::with_bound_parameter_types(bound.parameter_types, || {
+                let select = match bound.statement {
+                    CursorStatement::Select(select) => select,
+                    CursorStatement::SetQuery(query) => {
+                        crate::sql::query::set_query_select(query, &self.arena)?
+                    }
+                };
+                match reader_use {
+                    crate::sql::query::RetainedUse::Stream => {
+                        crate::sql::query::stream_query(select, storage, txid, &self.arena)
+                    }
+                    crate::sql::query::RetainedUse::Cursor => crate::sql::query::cursor_query(
+                        select,
+                        storage,
+                        txid,
+                        &self.arena,
+                        bound.params,
+                    ),
                 }
-            }
-            (CursorStatement::SetQuery(query), crate::sql::query::RetainedUse::Stream) => {
-                crate::sql::query::set_query_select(query, &self.arena).and_then(|select| {
-                    crate::sql::query::stream_query(select, storage, txid, &self.arena)
-                })
-            }
-            (CursorStatement::SetQuery(query), crate::sql::query::RetainedUse::Cursor) => {
-                crate::sql::query::set_query_select(query, &self.arena).and_then(|select| {
-                    crate::sql::query::appended_select(select, storage, txid, &self.arena)
-                })
-            }
-        };
+            })
+        });
         let statement = match statement {
             Ok(Some(statement)) => statement,
-            // A CTE that runs once: the cursor saves its rows instead.
+            // The retained executor cannot run this query.
             Ok(None) => {
                 // SAFETY: nothing borrows the rejected query's bytes.
                 unsafe { self.arena.rewind_to(mark) };
@@ -654,10 +660,8 @@ impl CursorQuery {
         };
         match source {
             Some(source) => {
-                // Scope names and arrays borrow this allocation; definitions,
-                // heap bytes and saved files have owned readers. The source's
-                // type does not borrow `Storage`, and it keeps no `Arena`
-                // object reference, so only this allocation outlives it.
+                // SAFETY: the source borrows only the cursor arena and its
+                // bytes. Its allocation stays in place and the source drops first.
                 self.retained = Some(unsafe {
                     core::mem::transmute::<
                         crate::sql::query::RetainedSelect<'_>,
@@ -691,8 +695,7 @@ impl CursorQuery {
         let _runs = self.enter_runs();
         let bound = self.bound.as_ref().expect("bound cursor query");
         let source = self.retained.as_mut().expect("retained cursor input");
-        // Retention stores bytes in this allocation, never the movable Arena object.
-        let arena: &'static Arena = unsafe { &*(&self.arena as *const Arena) };
+        let arena: &'static Arena = unsafe { &*Rc::as_ptr(&self.arena) };
         crate::sql::type_input_plans::with_owner(self.owner, || {
             crate::sql::exec::with_bound_parameter_types(bound.parameter_types, || {
                 source.prepare_cursor_row(
@@ -725,8 +728,7 @@ impl CursorQuery {
             .transpose()?;
         let _runs = self.enter_runs();
         let source = self.retained.as_mut().expect("retained cursor input");
-        // Retention stores bytes in this allocation, never the movable Arena object.
-        let arena: &'static Arena = unsafe { &*(&self.arena as *const Arena) };
+        let arena: &'static Arena = unsafe { &*Rc::as_ptr(&self.arena) };
         source.build_tables(
             storage,
             txid,
@@ -751,8 +753,7 @@ impl CursorQuery {
     /// [`crate::sql::query::RetainedSelect::rewind`].
     pub(crate) fn rewind_source(&mut self) -> Result<(), SqlError> {
         let source = self.retained.as_mut().expect("retained cursor input");
-        // Retention stores bytes in this allocation, never the movable Arena object.
-        let arena: &'static Arena = unsafe { &*(&self.arena as *const Arena) };
+        let arena: &'static Arena = unsafe { &*Rc::as_ptr(&self.arena) };
         source.rewind(arena)
     }
 
@@ -777,8 +778,7 @@ impl CursorQuery {
         txid: u32,
     ) -> Result<crate::sql::query::LockedRow, SqlError> {
         let _runs = self.enter_runs();
-        // Retention stores bytes in this allocation, never the movable Arena object.
-        let arena: &'static Arena = unsafe { &*(&self.arena as *const Arena) };
+        let arena: &'static Arena = unsafe { &*Rc::as_ptr(&self.arena) };
         self.retained
             .as_mut()
             .expect("retained cursor input")
@@ -804,8 +804,7 @@ impl CursorQuery {
         bytes: &[u8],
     ) -> Result<(), SqlError> {
         let source = self.retained.as_mut().expect("retained cursor input");
-        // Retention stores bytes in this allocation, never the movable Arena object.
-        let arena: &'static Arena = unsafe { &*(&self.arena as *const Arena) };
+        let arena: &'static Arena = unsafe { &*Rc::as_ptr(&self.arena) };
         source.prepare_saved_row(index, bytes, arena)
     }
 
@@ -937,7 +936,7 @@ mod tests {
 
     #[test]
     fn cursor_owned_query_releases_held_source_without_losing_declared_result_types() {
-        let mut budget = Budget::new(8192);
+        let mut budget = Budget::new(8192 + CursorQuery::ARENA_HEADER_BYTES);
         let mut query = CursorQuery::new(&mut budget, 8192).unwrap();
         let (query, saved) = crate::mem::guard::forbid_alloc(|| {
             query
@@ -981,7 +980,7 @@ mod tests {
 
     #[test]
     fn cursor_owned_query_keeps_source_parameters_and_nested_records_after_moves() {
-        let mut budget = Budget::new(32 << 10);
+        let mut budget = Budget::new((32 << 10) + CursorQuery::ARENA_HEADER_BYTES);
         let mut query = CursorQuery::new(&mut budget, 16 << 10).unwrap();
         let mut source = String::from("SELECT $1, $2");
         let mut text = String::from("captured");
@@ -1049,7 +1048,7 @@ mod tests {
         use crate::sql::exec::{bound_parameter_type_oid, with_bound_parameter_types};
         use crate::sql::types::oid;
 
-        let mut budget = Budget::new(64 << 10);
+        let mut budget = Budget::new((64 << 10) + CursorQuery::ARENA_HEADER_BYTES);
         let mut query = CursorQuery::new(&mut budget, 64 << 10).unwrap();
         let types = [oid::DATE; 101];
         let params = [Datum::Null; 101];
@@ -1109,7 +1108,7 @@ mod tests {
     fn cursor_owned_query_copies_routine_locals_and_record_type_metadata() {
         use crate::sql::types::{RecordField, oid};
 
-        let mut budget = Budget::new(64 << 10);
+        let mut budget = Budget::new((64 << 10) + CursorQuery::ARENA_HEADER_BYTES);
         let mut query = CursorQuery::new(&mut budget, 64 << 10).unwrap();
         let mut text = String::from("opening value");
         let fields = [RecordField {
@@ -1184,7 +1183,7 @@ mod tests {
     fn cursor_owned_query_retains_wide_records_after_input_memory_is_freed() {
         use crate::sql::types::{RecordField, oid};
 
-        let mut budget = Budget::new(256 << 10);
+        let mut budget = Budget::new((256 << 10) + CursorQuery::ARENA_HEADER_BYTES);
         let mut query = CursorQuery::new(&mut budget, 256 << 10).unwrap();
         let names: Vec<_> = (0..256).map(|index| format!("field{index}")).collect();
         let mut text = String::from("opening value");
@@ -1239,7 +1238,7 @@ mod tests {
         use crate::sql::ast::SelectItem;
         use crate::sql::types::{ColType, oid};
 
-        let mut budget = Budget::new(32 << 10);
+        let mut budget = Budget::new((32 << 10) + CursorQuery::ARENA_HEADER_BYTES);
         let mut query = CursorQuery::new(&mut budget, 16 << 10).unwrap();
         let arena = Arena::new(&mut budget, "routine parameter parsing", 4096).unwrap();
         let formal = [crate::storage::RoutineArgumentDef {
@@ -1347,7 +1346,7 @@ mod tests {
 
     #[test]
     fn cursor_owned_query_rejects_extra_commands_and_recovers_after_capacity_errors() {
-        let mut budget = Budget::new(4096);
+        let mut budget = Budget::new(4096 + CursorQuery::ARENA_HEADER_BYTES);
         let mut query = CursorQuery::new(&mut budget, 4096).unwrap();
         assert_eq!(
             query
@@ -1503,7 +1502,7 @@ mod tests {
                 SqlName::parse("cursor_day").unwrap(),
             )),
         }];
-        let mut budget = Budget::new(16 << 10);
+        let mut budget = Budget::new((16 << 10) + CursorQuery::ARENA_HEADER_BYTES);
         let mut query = CursorQuery::new(&mut budget, 16 << 10).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             with_bound_parameter_types(&[oid::INT4], || {
@@ -1559,7 +1558,7 @@ mod tests {
     }
     #[test]
     fn cursor_owned_query_record_expansion_checks_the_complete_field_count() {
-        let mut budget = Budget::new(2 << 20);
+        let mut budget = Budget::new((2 << 20) + CursorQuery::ARENA_HEADER_BYTES);
         let mut query = CursorQuery::new(&mut budget, 2 << 20).unwrap();
         for fields in [crate::sql::MAX_PROJ - 1, crate::sql::MAX_PROJ] {
             let values = vec!["1"; fields].join(",");

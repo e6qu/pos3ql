@@ -11,8 +11,7 @@ pub(crate) use join::MAX_RETAINED_SOURCES;
 use tree::{PlanNode, PlanTree, Pull, ReaderState, ScanNode};
 
 /// What a cursor-mode reader serves: a result stream returns its rows once,
-/// in order, so it may sort them itself; a declared cursor keeps its own
-/// ordered path.
+/// in order. A declared cursor also supports row locks and cursor movement.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetainedUse {
     Stream,
@@ -25,6 +24,8 @@ pub(crate) enum RetainedUse {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatementUse {
     Handoff,
+    /// A declared cursor keeps its deferred producer plans in build leases.
+    Cursor,
     WriteSource,
     /// The source of an `INSERT ... SELECT` the engine reads row by row,
     /// handing calls off on their row; it may read data-modifying `WITH`
@@ -35,6 +36,15 @@ enum StatementUse {
     /// description and reads no data-modifying `WITH` query.
     Pulled,
 }
+impl StatementUse {
+    fn producer_memory(self) -> super::ProducerMemory {
+        match self {
+            Self::Cursor => super::ProducerMemory::Cursor,
+            _ => super::ProducerMemory::Statement,
+        }
+    }
+}
+
 use crate::storage::{
     CursorRow, CursorScratch, MAX_COLUMNS, RowCursor, SpilledRowRepresentation, rowenc,
 };
@@ -171,6 +181,7 @@ enum RetainedSource<'a> {
         arena: &'a Arena,
         txid: u32,
         params: &'a [Datum<'a>],
+        memory: super::ProducerMemory,
     },
     /// The queries of a `UNION ALL`, read one after another as PostgreSQL's
     /// Append node does; each row is coerced to the combined column types.
@@ -1861,6 +1872,7 @@ fn next_source_row<'a>(
             arena,
             txid,
             params,
+            memory,
         } => {
             if *next == usize::MAX {
                 return Ok(None);
@@ -1872,7 +1884,7 @@ fn next_source_row<'a>(
                 sequences,
                 outer: None,
             };
-            let row = super::deferred_cte_row(*query, *next, arena, read)?;
+            let row = super::deferred_cte_row(*query, *next, arena, read, scratch, *memory)?;
             if row.is_some() {
                 *next += 1;
             }
@@ -2115,6 +2127,27 @@ pub(crate) fn appended_select<'a>(
     Ok(Some(&*wrapper))
 }
 
+/// Expands a declared cursor's WITH queries before opening the retained
+/// plan. The cursor owns the deferred stores and keeps their snapshot.
+pub(crate) fn cursor_query<'a>(
+    select: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+) -> Result<Option<&'a Select<'a>>, SqlError> {
+    let Some(select) =
+        super::cte::expand_retained_ctes(select, storage, txid, arena, params, true)?
+    else {
+        return Ok(None);
+    };
+    if select.set_body.is_some() {
+        appended_select(select, storage, txid, arena)
+    } else {
+        Ok(Some(select))
+    }
+}
+
 /// The query a stream reads for `select`, or `None` when it cannot stream:
 /// its CTEs inlined and views expanded (a CTE that must run once keeps it
 /// out), then the appending form of a `UNION ALL`, else the query with its
@@ -2125,7 +2158,8 @@ pub(crate) fn stream_query<'a>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<Option<&'a Select<'a>>, SqlError> {
-    let Some(select) = super::cte::expand_stream_ctes(select, storage, txid, arena)? else {
+    let Some(select) = super::cte::expand_retained_ctes(select, storage, txid, arena, &[], false)?
+    else {
         return Ok(None);
     };
     match appended_select(select, storage, txid, arena)? {
@@ -2522,6 +2556,7 @@ impl<'a> RetainedSelect<'a> {
         self.order.is_empty()
             && self.locking.is_empty()
             && !self.saves_scroll_output
+            && self.plan.sort().is_none()
             && self.plan.group().is_none()
             && self.branches().iter().flatten().all(Self::rewindable)
     }
@@ -3321,8 +3356,11 @@ impl<'a> RetainedSelect<'a> {
             Some(responder),
             RetainedMode::Cursor,
             reader_use,
-            StatementUse::Handoff,
-            None,
+            match reader_use {
+                RetainedUse::Cursor => StatementUse::Cursor,
+                RetainedUse::Stream => StatementUse::Handoff,
+            },
+            (reader_use == RetainedUse::Cursor).then_some(arena),
         )
     }
 
@@ -3428,17 +3466,21 @@ impl<'a> RetainedSelect<'a> {
                 // before GroupAggregate starts its first transition. An
                 // index or hash plan has a different input boundary.
                 let table = reader.scope.slots[0];
-                if instrument::active()
-                    || statement.group_by.is_empty()
-                    || reader.scope.n != 1
-                    || (crate::sql::guc::planner_methods().hashagg
-                        && !group.requires_sorted_aggregation())
-                    || (table != usize::MAX
-                        && storage.indexes_for_slot(table, txid).next().is_some())
-                {
+                if instrument::active() {
                     return Ok(None);
                 }
-                group.pull_sorted_groups();
+                if !group.uses_hash_order() {
+                    if statement.group_by.is_empty()
+                        || reader.scope.n != 1
+                        || (crate::sql::guc::planner_methods().hashagg
+                            && !group.requires_sorted_aggregation())
+                        || (table != usize::MAX
+                            && storage.indexes_for_slot(table, txid).next().is_some())
+                    {
+                        return Ok(None);
+                    }
+                    group.pull_sorted_groups();
+                }
             }
             reader.discard_description();
         }
@@ -3579,12 +3621,19 @@ impl<'a> RetainedSelect<'a> {
         } else {
             statement
         };
-        // A stream or statement returns its rows once, in order: it sorts
-        // them itself. A declared cursor keeps its own ordered path.
+        // A plain ordered table cursor can revisit saved inputs and lock
+        // them as it fetches. Other retained cursor shapes own their sort.
+        let cursor_sort = statement.locking.is_empty()
+            && statement.from.as_ref().is_some_and(|from| {
+                from.base.cte.is_some() || !from.joins.is_empty() || statement.groups_rows()
+            });
         let self_sorts = sort::sorts(statement)
-            && (mode == RetainedMode::Statement || reader_use == RetainedUse::Stream);
-        // Likewise it groups them itself.
-        let groups_itself = mode == RetainedMode::Statement || reader_use == RetainedUse::Stream;
+            && (mode == RetainedMode::Statement
+                || reader_use == RetainedUse::Stream
+                || cursor_sort);
+        let groups_itself = mode == RetainedMode::Statement
+            || reader_use == RetainedUse::Stream
+            || statement.locking.is_empty();
         // A statement-mode SELECT is read here only for its routine calls;
         // others keep the general executor's index access paths. One that
         // reads a data-modifying `WITH` query is read here with or without
@@ -3649,7 +3698,8 @@ impl<'a> RetainedSelect<'a> {
         // rows are written.
         let appended = match appended {
             None if deferred_arena.is_some()
-                && (statement_use == StatementUse::Driven || mode == RetainedMode::Branch) =>
+                && (matches!(statement_use, StatementUse::Driven | StatementUse::Cursor)
+                    || mode == RetainedMode::Branch) =>
             {
                 derived_leaf(statement, arena)?
             }
@@ -3802,8 +3852,16 @@ impl<'a> RetainedSelect<'a> {
             txid,
             arena,
         };
-        let Some((statement, aggregates)) =
-            reader_grouping(statement, &columns, &catalog, groups_itself, false, arena)?
+        let can_hash_groups = statement_use == StatementUse::Pulled
+            || mode == RetainedMode::Cursor && reader_use == RetainedUse::Cursor;
+        let Some((statement, aggregates)) = reader_grouping(
+            statement,
+            &columns,
+            &catalog,
+            groups_itself,
+            can_hash_groups,
+            arena,
+        )?
         else {
             return Ok(None);
         };
@@ -3914,12 +3972,26 @@ impl<'a> RetainedSelect<'a> {
             Err(error) => return Err(error),
         };
         let Some((statement, aggregates)) = refolded_grouping(
-            statement, folded, aggregates, &columns, &catalog, false, arena,
+            statement,
+            folded,
+            aggregates,
+            &columns,
+            &catalog,
+            can_hash_groups,
+            arena,
         )?
         else {
             return Ok(None);
         };
-        if statement_use == StatementUse::Handoff
+        let hash_order = if let Some(group) = aggregates.filter(|group| group.needs_hash_order) {
+            let Some(hash) = grouping::table_hash_order(statement, group, &columns, arena)? else {
+                return Ok(None);
+            };
+            Some(hash)
+        } else {
+            None
+        };
+        if matches!(statement_use, StatementUse::Handoff | StatementUse::Cursor)
             && statement.from.is_some()
             && let Some(predicate) = statement.where_clause
             && QueryScope::has_defaulted_gate(predicate, &columns, storage, txid, arena)?
@@ -4136,13 +4208,7 @@ impl<'a> RetainedSelect<'a> {
                     responder.as_deref_mut(),
                     RetainedMode::Branch,
                     RetainedUse::Stream,
-                    // A driven write's queries read its data-modifying
-                    // queries as it does.
-                    if statement_use == StatementUse::Driven {
-                        StatementUse::Driven
-                    } else {
-                        StatementUse::Handoff
-                    },
+                    statement_use,
                     deferred_arena,
                 )?
                 else {
@@ -4181,6 +4247,7 @@ impl<'a> RetainedSelect<'a> {
                 arena: store,
                 txid,
                 params: arena.alloc_slice_copy(params).map_err(|_| arena_full())?,
+                memory: statement_use.producer_memory(),
             }
         } else if literals {
             let rows = scope.derived[0].expect("literal derived source owns encoded rows");
@@ -4218,32 +4285,50 @@ impl<'a> RetainedSelect<'a> {
             None
         };
         let grouping = match (aggregates, from) {
-            (Some(aggregates), Some(from)) => Some(grouping::GroupState::new(
-                storage,
-                txid,
-                statement,
-                from,
-                aggregates.aggregates,
-                &scope,
-                arena,
-            )?),
+            (Some(aggregates), Some(from)) => {
+                let mut group = grouping::GroupState::new(
+                    storage,
+                    txid,
+                    statement,
+                    from,
+                    aggregates.aggregates,
+                    &scope,
+                    arena,
+                )?
+                .with_hash_order(storage, hash_order)?;
+                if mode == RetainedMode::Cursor
+                    && reader_use == RetainedUse::Cursor
+                    && !statement.group_by.is_empty()
+                    && table
+                        .is_none_or(|slot| storage.indexes_for_slot(slot, txid).next().is_none())
+                    && (!crate::sql::guc::planner_methods().hashagg
+                        || group.requires_sorted_aggregation())
+                {
+                    group.pull_sorted_groups();
+                }
+                Some(group)
+            }
             _ => None,
         };
-        let revisit = cursor_revisit(
-            &source,
-            eliminated,
-            !order.is_empty(),
-            statement,
-            &CatalogScopeCols {
-                scope: &scope,
-                outer: None,
+        let revisit = if grouping.is_some() || sort.is_some() {
+            crate::sql::cursor::Revisit::SavedOutput
+        } else {
+            cursor_revisit(
+                &source,
+                eliminated,
+                !order.is_empty(),
+                statement,
+                &CatalogScopeCols {
+                    scope: &scope,
+                    outer: None,
+                    storage,
+                    txid,
+                    arena,
+                },
                 storage,
                 txid,
-                arena,
-            },
-            storage,
-            txid,
-        )?;
+            )?
+        };
         crate::sql::exec::DescriptionTarget::Wire.finish(
             &mut columns[..width],
             Some(storage),
@@ -4296,7 +4381,12 @@ impl<'a> RetainedSelect<'a> {
     ) -> Result<Option<Self>, SqlError> {
         for source in core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table))
         {
-            match source.cte.map(|cte| cte.source) {
+            let input = source
+                .subquery
+                .filter(|_| source.lateral)
+                .and_then(|query| query.from.as_ref())
+                .map_or(source, |from| &from.base);
+            match input.cte.map(|cte| cte.source) {
                 Some(crate::sql::ast::MaterializedCteSource::Deferred(_))
                     if deferred_arena.is_none() =>
                 {
@@ -4374,9 +4464,17 @@ impl<'a> RetainedSelect<'a> {
         };
         // The join reads its folded conditions.
         let from = statement.from.as_ref().unwrap_or(from);
-        let demand = match aggregates {
-            Some(_) => grouping::input_demand(&scope, from, statement, arena)?,
-            None => super::streaming_pax_columns_with_keys(
+        let demand = match (aggregates, &reader) {
+            (_, JoinReader::Levels(shape))
+                if shape
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Some(join::ItemShape::Lateral(_)))) =>
+            {
+                PaxReadDemand::full_row(scan::PaxFullRowReason::RetainedJoinRow)
+            }
+            (Some(_), _) => grouping::input_demand(&scope, from, statement, arena)?,
+            (None, _) => super::streaming_pax_columns_with_keys(
                 &scope,
                 from,
                 statement.items,
@@ -4564,6 +4662,7 @@ impl<'a> RetainedSelect<'a> {
                         arena,
                         params,
                         deferred_arena,
+                        statement_use.producer_memory(),
                     )?),
                     Some(&[][..]),
                     None,
@@ -5044,7 +5143,6 @@ impl<'a> RetainedSelect<'a> {
     where
         'a: 'work,
     {
-        self.start_generator(storage, txid, state_arena, params)?;
         if let RowBounds::Unstarted { limit, offset } = self.plan.bounds() {
             let skip = super::super::exec::eval_offset_pub(
                 offset,
@@ -5063,7 +5161,9 @@ impl<'a> RetainedSelect<'a> {
             self.plan.set_sort_bound(skip, remaining);
             *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
         }
-        // A cursor reads no `WITH` query's store.
+        if !self.limit_reached() {
+            self.start_generator(storage, txid, state_arena, params)?;
+        }
         self.prepare_statement_row(
             storage,
             txid,

@@ -669,7 +669,7 @@ impl Arena {
     }
 
     /// Drops every finalized value, last kept first.
-    fn run_finalizers(&mut self) {
+    pub(crate) fn run_finalizers(&mut self) {
         let mut next = self.finalizers.take();
         while let Some(finalizer) = next {
             // SAFETY: each header and value lies in this arena's tail, which

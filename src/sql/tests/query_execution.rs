@@ -117,6 +117,19 @@ fn cursor_retained_cold_arrays_resume_values_and_filters() {
     );
 }
 
+#[test]
+fn materialized_with_cursor_resumes_between_cold_blocks() {
+    cold_cursor_fetch(
+        "WITH input AS MATERIALIZED (SELECT id,code FROM cold_orders WHERE id%2=0) \
+         SELECT id,code FROM input LIMIT 151 OFFSET 2",
+        2,
+        2,
+        151,
+        CursorScroll::NoScroll,
+        19,
+    );
+}
+
 fn cold_cursor_fetch(
     select: &str,
     stride: i32,

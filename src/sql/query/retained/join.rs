@@ -9,6 +9,8 @@
 //! row is read again on resume.
 
 use super::*;
+
+mod lateral;
 use crate::mem::arena::OwnedArenaSlice;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::{Collation, JoinKind};
@@ -26,6 +28,7 @@ pub(super) enum ItemShape<'a> {
     Generated(&'a [(crate::sql::query::generator::GeneratorKind, i32)]),
     Deferred(&'a crate::sql::ast::DeferredCteQuery<'a>),
     Produced(&'a crate::sql::ast::WriteQuerySource<'a>),
+    Lateral(&'a lateral::LateralPlan<'a>),
 }
 
 /// One FROM item of a retained join at its execution depth.
@@ -35,6 +38,7 @@ pub(super) struct JoinLevel<'a> {
     /// The level's source and current row; [`RetainedRow::Null`] is a LEFT
     /// or anti join's NULL-extended row.
     scan: ScanNode<'a>,
+    lateral: Option<lateral::LateralScan<'a>>,
     /// How the level's rows join the rows of the levels above it.
     join: LevelJoin,
     /// The bound ON condition, including USING/NATURAL equalities.
@@ -494,18 +498,8 @@ pub(super) fn item_shape<'a>(
     if tref.lateral || tref.sample.is_some() {
         return None;
     }
-    if let Some(cte) = tref.cte {
-        return match &cte.source {
-            crate::sql::ast::MaterializedCteSource::Deferred(query)
-                if !query.correlated && !query.enclosed =>
-            {
-                Some(ItemShape::Deferred(query))
-            }
-            crate::sql::ast::MaterializedCteSource::Write(source) => {
-                Some(ItemShape::Produced(source))
-            }
-            _ => None,
-        };
+    if tref.cte.is_some() {
+        return shared_shape(tref);
     }
     if let Some(query) = tref.subquery {
         return literal_source(query).map(ItemShape::Literals);
@@ -518,6 +512,18 @@ pub(super) fn item_shape<'a>(
         Some(crate::storage::ResolvedRelation::Table(_))
     )
     .then_some(ItemShape::Table)
+}
+
+fn shared_shape<'a>(tref: &'a TableRef<'a>) -> Option<ItemShape<'a>> {
+    match &tref.cte?.source {
+        crate::sql::ast::MaterializedCteSource::Deferred(query)
+            if !query.correlated && !query.enclosed =>
+        {
+            Some(ItemShape::Deferred(query))
+        }
+        crate::sql::ast::MaterializedCteSource::Write(source) => Some(ItemShape::Produced(source)),
+        _ => None,
+    }
 }
 
 /// Whether a physical table can be read by a retained level: a local,
@@ -579,8 +585,25 @@ pub(super) fn join_shape<'a>(
     let mut items = [None; MAX_RETAINED_SOURCES];
     for (table, item) in items.iter_mut().enumerate().take(scope.n) {
         let tref = source_ref(from, table);
-        let Some(shape) = item_shape(tref, storage, txid, arena) else {
-            return Ok(None);
+        let shape = if tref.lateral {
+            if table == 0
+                || !matches!(
+                    from.joins[table - 1].kind,
+                    JoinKind::Cross | JoinKind::Comma | JoinKind::Inner | JoinKind::Left
+                )
+            {
+                return Ok(None);
+            }
+            let Some(plan) = lateral::LateralPlan::admit(tref, scope, table, storage, txid, arena)?
+            else {
+                return Ok(None);
+            };
+            ItemShape::Lateral(arena.alloc(plan).map_err(|_| arena_full())?)
+        } else {
+            let Some(shape) = item_shape(tref, storage, txid, arena) else {
+                return Ok(None);
+            };
+            shape
         };
         if matches!(shape, ItemShape::Table) && !retained_table(storage, scope, tref, table, txid) {
             return Ok(None);
@@ -653,7 +676,18 @@ pub(super) fn join_shape<'a>(
             }
         }
     }
-    let all_cross = from.joins.iter().all(|join| join.kind.is_cross());
+    let lateral = items
+        .iter()
+        .any(|item| matches!(item, Some(ItemShape::Lateral(_))));
+    if lateral
+        && from
+            .joins
+            .iter()
+            .any(|join| matches!(join.kind, JoinKind::Right | JoinKind::Full))
+    {
+        return Ok(None);
+    }
+    let all_cross = !lateral && from.joins.iter().all(|join| join.kind.is_cross());
     let mut order = if all_cross {
         crate::sql::query::plan::join_order(storage, scope, where_clause, arena)?
     } else {
@@ -681,17 +715,19 @@ pub(super) fn join_shape<'a>(
         )
     };
     let mut hash = None;
-    if let Some(plan) = crate::sql::query::scan::select_hash_join_plan(
-        storage,
-        scope,
-        from,
-        where_clause,
-        order,
-        None,
-        false,
-        txid,
-        arena,
-    )? {
+    if !lateral
+        && let Some(plan) = crate::sql::query::scan::select_hash_join_plan(
+            storage,
+            scope,
+            from,
+            where_clause,
+            order,
+            None,
+            false,
+            txid,
+            arena,
+        )?
+    {
         let layout = plan.key_layout();
         if !keeps_input(layout.build_table) {
             return Ok(None);
@@ -730,18 +766,19 @@ pub(super) fn join_shape<'a>(
         return Ok(None);
     }
     for depth in 1..scope.n {
-        if crate::sql::query::scan::parameterized_index_access_plan(
-            storage,
-            scope,
-            from,
-            where_clause,
-            order,
-            depth,
-            txid,
-            false,
-            arena,
-        )?
-        .is_some()
+        if !lateral
+            && crate::sql::query::scan::parameterized_index_access_plan(
+                storage,
+                scope,
+                from,
+                where_clause,
+                order,
+                depth,
+                txid,
+                false,
+                arena,
+            )?
+            .is_some()
         {
             return Ok(None);
         }
@@ -811,6 +848,7 @@ pub(super) fn open_levels<'a>(
     arena: &'a Arena,
     params: &[Datum<'a>],
     deferred: Option<&'a Arena>,
+    memory: crate::sql::query::ProducerMemory,
 ) -> Result<JoinState<'a>, SqlError> {
     let mut on = [None; MAX_RETAINED_SOURCES];
     let mut pushdown: [&[&Expr]; MAX_RETAINED_SOURCES] = [&[]; MAX_RETAINED_SOURCES];
@@ -918,7 +956,7 @@ pub(super) fn open_levels<'a>(
     let cte_params: &[Datum<'a>] = if shape
         .items
         .iter()
-        .any(|item| matches!(item, Some(ItemShape::Deferred(_))))
+        .any(|item| matches!(item, Some(ItemShape::Deferred(_) | ItemShape::Lateral(_))))
     {
         arena.alloc_slice_copy(params).map_err(|_| arena_full())?
     } else {
@@ -928,7 +966,11 @@ pub(super) fn open_levels<'a>(
     let levels = arena
         .alloc_owned_slice_with(scope.n, |depth| {
             let table = shape.order[depth];
-            let source = match shape.items[table].expect("admitted join item") {
+            let (item, lateral) = match shape.items[table].expect("admitted join item") {
+                ItemShape::Lateral(plan) => (plan.input, Some(lateral::LateralScan::new(*plan))),
+                item => (item, None),
+            };
+            let source = match item {
                 ItemShape::Table => {
                     let mut cursor = RowCursor::closed();
                     if !eliminated
@@ -955,15 +997,18 @@ pub(super) fn open_levels<'a>(
                     arena: deferred.expect("a retained CTE has a store owner"),
                     txid,
                     params: cte_params,
+                    memory,
                 },
                 ItemShape::Produced(source) => RetainedSource::Produced {
                     source: *source,
                     next: 0,
                 },
+                ItemShape::Lateral(_) => unreachable!("a lateral scan reads a shared store"),
             };
             JoinLevel {
                 table,
                 scan: ScanNode::new(source, masks[depth]),
+                lateral,
                 join: match outer_join(table) {
                     _ if shape.hash.is_some() && depth == 1 => hash_join,
                     _ if shape.hash.is_some() => LevelJoin::Inner,
@@ -1154,6 +1199,9 @@ impl<'a> JoinState<'a> {
                     let level = &mut self.levels[depth];
                     if depth > 0 {
                         level.scan.source.rewind(state_arena)?;
+                        if let Some(lateral) = &mut level.lateral {
+                            lateral.rescan();
+                        }
                     }
                     if let RetainedSource::Physical(cursor) = &level.scan.source {
                         cursor
@@ -1171,7 +1219,8 @@ impl<'a> JoinState<'a> {
                     right.read = 0;
                 }
             }
-            let level = &mut self.levels[depth];
+            let (outer, inner) = self.levels.split_at_mut(depth);
+            let level = &mut inner[0];
             if level.scan.pending.is_none()
                 && matches!(level.join, LevelJoin::Semi | LevelJoin::Anti)
                 && level.matched
@@ -1212,14 +1261,32 @@ impl<'a> JoinState<'a> {
                             .map_err(|_| arena_full())
                     })
                     .transpose(),
-                    None => next_source_row(
-                        &mut level.scan.source,
-                        storage,
-                        pull.sequences,
-                        state_arena,
-                        pull.scratch.reborrow(),
-                        level.scan.decoded_columns,
-                    ),
+                    None => {
+                        if let Some(lateral) = &mut level.lateral {
+                            let work_mark = work.mark();
+                            let result = Self::with_levels(
+                                outer,
+                                self.order,
+                                scope,
+                                work,
+                                level.table,
+                                |row| lateral.next(&mut level.scan.source, pull, row),
+                            );
+                            // SAFETY: the correlated projection was encoded in
+                            // the retained row arena before returning.
+                            unsafe { work.rewind_to(work_mark) };
+                            result
+                        } else {
+                            next_source_row(
+                                &mut level.scan.source,
+                                storage,
+                                pull.sequences,
+                                state_arena,
+                                pull.scratch.reborrow(),
+                                level.scan.decoded_columns,
+                            )
+                        }
+                    }
                 };
                 let row = match next {
                     Ok(row) => row,
@@ -1603,13 +1670,31 @@ impl<'a> JoinState<'a> {
         count: usize,
         each: impl FnOnce(&scan::JoinRow<'_, 'work, '_>) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
+        Self::with_levels(
+            &self.levels[..count],
+            self.order,
+            scope,
+            work,
+            scope.n,
+            each,
+        )
+    }
+
+    fn with_levels<'work, R>(
+        levels: &'work [JoinLevel<'a>],
+        order: &'a [usize],
+        scope: &'work QueryScope<'a>,
+        work: &'work Arena,
+        visible: usize,
+        each: impl FnOnce(&scan::JoinRow<'_, 'work, '_>) -> Result<R, SqlError>,
+    ) -> Result<R, SqlError> {
         let bound = work
             .alloc_slice_with(scope.n, |_| None::<scan::BoundRow<'work>>)
             .map_err(|_| arena_full())?;
         let rowids = work
             .alloc_slice_with(scope.n, |_| None::<u64>)
             .map_err(|_| arena_full())?;
-        for level in &self.levels[..count] {
+        for level in levels {
             let pending = level.scan.pending.as_ref().ok_or_else(|| {
                 sql_err!(
                     sqlstate::INTERNAL_ERROR,
@@ -1637,13 +1722,13 @@ impl<'a> JoinState<'a> {
             scope,
             values: scan::JoinRowValues::Bound {
                 bound,
-                order: self.order,
-                count,
+                order,
+                count: levels.len(),
                 buffers: &[],
                 buffer_offsets: &[],
             },
             rowids,
-            visible: scope.n,
+            visible,
             arena: work,
         })
     }

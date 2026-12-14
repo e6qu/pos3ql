@@ -1780,7 +1780,9 @@ worker instead of the server.
   read-only materialized `WITH` queries keep the opening snapshot and
   produce rows on demand, including across cold storage waits. Eligible
   ordered `WITH` queries and joins keep a retained sort. Grouped cursors
-  keep their transitions and save returned rows for backward fetches (1163).
+  keep their transitions and save returned rows for backward fetches
+  (1163). An ordered DISTINCT cursor reads the deduplicated output in key
+  order and keeps it for backward fetches (142).
   Materialized producers that call routines or volatile built-ins still
   need a cursor input driver that can hand off their effects.
 - [ ] Retained position checkpoints bound a scrollable cursor's reread when it

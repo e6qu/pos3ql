@@ -3971,7 +3971,9 @@ impl<'a> RetainedSelect<'a> {
         {
             return Ok(None);
         }
-        let (order, order_expressions) = if self_sorts {
+        // The cursor's saved-input sort consumes rows from the scan.
+        // A grouping returns finished groups in its own order.
+        let (order, order_expressions) = if self_sorts || aggregates.is_some() {
             (&[][..], &[][..])
         } else {
             match order_keys(statement, &scope, &columns, &catalog, arena)? {

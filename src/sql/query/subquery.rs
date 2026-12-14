@@ -6304,7 +6304,7 @@ fn scan_materialized_list<'a>(
                 };
                 super::DeferredRun::Pulled(producer)
             };
-            let store = super::DeferredCteStoreRef::new(owner, run)?;
+            let store = super::DeferredCteStoreRef::new(owner, run, None)?;
             let mut cached = scanned.cache.get();
             cached.scanned_rows = ScannedRows::Retained(store.0 as usize);
             scanned.cache.set(cached);

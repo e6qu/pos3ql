@@ -1,8 +1,9 @@
 # Blocked defects
 
-The 2026-12-13 review covered materialized WITH queries with many branches,
-wide saved rows, execution statistics across routine calls, joined readers
-in writes and sorted grouping that pauses between groups.
+The 2026-12-14 review covered materialized WITH queries with many branches,
+wide saved rows, joined readers and hash builds in writes, sorted grouping,
+and storage statistics across retained readers. Coverage debugger setup
+uses the Ubuntu archive after a runner's third-party repository failed.
 Host name resolution remains the only recorded blocked defect.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.

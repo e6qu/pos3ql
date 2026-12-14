@@ -718,7 +718,13 @@ executor):
   `EXPLAIN ANALYZE` keeps the producer's counters across routine calls.
   A retained nested loop can rescan a shared store on either input. In a
   driven insert it can also pull `RETURNING` rows from a data-modifying
-  CTE, running each write step when its next row is needed. A retained
+  CTE, running each write step when its next row is needed. A retained hash
+  join with a table as its probe can build from either kind of CTE. It
+  keeps the build across waits and returns joined rows once it finishes.
+  Analyzed CTE stores count each saved row once, including rows reached by
+  a retained reader. Driven inserts can append as many branches as the
+  statement arena holds. A branch starts its function scan at its first
+  read after its bounds. A retained
   sorted grouping over one unordered input holds the ordered input in
   plan-build leases and folds one group as the CTE's readers reach it.
 

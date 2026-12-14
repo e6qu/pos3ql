@@ -175,9 +175,10 @@ enum RetainedSource<'a> {
     /// The queries of a `UNION ALL`, read one after another as PostgreSQL's
     /// Append node does; each row is coerced to the combined column types.
     Append {
-        branches: crate::mem::arena::OwnedArenaSlice<'a, RetainedSelect<'a>>,
+        branches: crate::mem::arena::OwnedArenaSlice<'a, Option<RetainedSelect<'a>>>,
         next: usize,
         targets: &'a [ColType],
+        params: &'a [Datum<'a>],
     },
 }
 
@@ -196,7 +197,7 @@ impl<'a> RetainedSource<'a> {
             }
             Self::Produced { next, .. } | Self::Deferred { next, .. } => *next = 0,
             Self::Append { branches, next, .. } => {
-                for branch in branches.iter_mut().take(*next + 1) {
+                for branch in branches.iter_mut().take(*next + 1).flatten() {
                     branch.rewind(state_arena)?;
                 }
                 *next = 0;
@@ -215,7 +216,7 @@ impl<'a> RetainedSource<'a> {
             }
             Self::Produced { next, .. } | Self::Deferred { next, .. } => *next = usize::MAX,
             Self::Append { branches, next, .. } => {
-                for branch in branches.iter_mut().skip(*next) {
+                for branch in branches.iter_mut().skip(*next).flatten() {
                     branch.plan.finish_input();
                 }
                 *next = branches.len();
@@ -2209,16 +2210,18 @@ pub(crate) fn set_query_select<'a>(
 /// row in `state_arena` until its output is encoded, so a wait leaves that
 /// row pending and the same call resumes it.
 fn next_appended_row<'a, 'w>(
-    branches: &mut [RetainedSelect<'a>],
+    branches: &mut [Option<RetainedSelect<'a>>],
     next: &mut usize,
     targets: &[ColType],
+    params: &[Datum<'a>],
     pull: &mut Pull<'_, 'a>,
     work: &'w Arena,
 ) -> Result<Option<&'w [u8]>, SqlError> {
     while let Some(branch) = branches.get_mut(*next) {
+        let branch = branch.as_mut().expect("an appended query has a reader");
         let state_arena = pull.state_arena;
         let mark = work.mark();
-        if !branch.prepare_branch_row(pull)? {
+        if !branch.prepare_branch_row(pull, params)? {
             // SAFETY: this branch returned no row.
             unsafe { work.rewind_to(mark) };
             *next += 1;
@@ -2520,7 +2523,7 @@ impl<'a> RetainedSelect<'a> {
             && self.locking.is_empty()
             && !self.saves_scroll_output
             && self.plan.group().is_none()
-            && self.branches().iter().all(Self::rewindable)
+            && self.branches().iter().flatten().all(Self::rewindable)
     }
 
     /// Keeps the input readable after its last row, so a scrollable cursor
@@ -2530,7 +2533,7 @@ impl<'a> RetainedSelect<'a> {
         if let Some(scan) = self.plan.scan_mut()
             && let RetainedSource::Append { branches, .. } = &mut scan.source
         {
-            for branch in branches.iter_mut() {
+            for branch in branches.iter_mut().flatten() {
                 branch.keep_finished_input();
             }
         }
@@ -2957,6 +2960,7 @@ impl<'a> RetainedSelect<'a> {
                 let mut held = self
                     .branches()
                     .iter()
+                    .flatten()
                     .flat_map(|branch| branch.source_tables())
                     .flatten();
                 for target in &mut tables {
@@ -2985,11 +2989,12 @@ impl<'a> RetainedSelect<'a> {
                 || self
                     .branches()
                     .iter()
+                    .flatten()
                     .any(|branch| branch.uses_table(table)))
     }
 
     /// The queries an appending reader reads, in order.
-    fn branches(&self) -> &[RetainedSelect<'a>] {
+    fn branches(&self) -> &[Option<RetainedSelect<'a>>] {
         match self.plan.scan().map(|scan| &scan.source) {
             Some(RetainedSource::Append { branches, .. }) => branches,
             _ => &[],
@@ -3650,7 +3655,9 @@ impl<'a> RetainedSelect<'a> {
             }
             appended => appended,
         };
-        if appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES) {
+        if statement_use != StatementUse::Driven
+            && appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES)
+        {
             return Ok(None);
         }
         if from.is_none()
@@ -4108,8 +4115,10 @@ impl<'a> RetainedSelect<'a> {
             let targets = arena
                 .alloc_slice_copy(&schema[..definition.n_columns])
                 .map_err(|_| arena_full())?;
-            let mut opened: [Option<RetainedSelect<'a>>; MAX_RETAINED_SOURCES] = Default::default();
-            for (slot, leaf) in opened.iter_mut().zip(leaves) {
+            let mut branches = arena
+                .alloc_owned_slice_with(leaves.len(), |_| None)
+                .map_err(|_| arena_full())?;
+            for (slot, leaf) in branches.iter_mut().zip(leaves) {
                 let mark = planning.mark();
                 let admitted = branch_admitted(storage, txid, leaf, planning);
                 // SAFETY: admission returns only a boolean.
@@ -4117,7 +4126,7 @@ impl<'a> RetainedSelect<'a> {
                 if !admitted? {
                     return Ok(None);
                 }
-                let Some(mut branch) = Self::open_mode(
+                let Some(branch) = Self::open_mode(
                     storage,
                     txid,
                     leaf,
@@ -4139,18 +4148,13 @@ impl<'a> RetainedSelect<'a> {
                 else {
                     return Ok(None);
                 };
-                branch.start_generator(storage, txid, arena, params)?;
                 *slot = Some(branch);
             }
-            let branches = arena
-                .alloc_owned_slice_with(leaves.len(), |index| {
-                    opened[index].take().expect("opened appended query")
-                })
-                .map_err(|_| arena_full())?;
             RetainedSource::Append {
                 branches,
                 next: 0,
                 targets,
+                params: arena.alloc_slice_copy(params).map_err(|_| arena_full())?,
             }
         } else if let Some(table) = table {
             let mut source = RowCursor::closed();
@@ -4759,7 +4763,14 @@ impl<'a> RetainedSelect<'a> {
     }
 
     /// Moves an appended query to its next row.
-    fn prepare_branch_row(&mut self, pull: &mut Pull<'_, 'a>) -> Result<bool, SqlError> {
+    fn prepare_branch_row(
+        &mut self,
+        pull: &mut Pull<'_, 'a>,
+        params: &[Datum<'a>],
+    ) -> Result<bool, SqlError> {
+        if !self.limit_reached() {
+            self.start_generator(pull.storage, pull.txid, pull.state_arena, params)?;
+        }
         self.plan.advance(&mut Pull {
             scope: &self.scope,
             storage: pull.storage,

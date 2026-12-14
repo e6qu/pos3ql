@@ -1300,12 +1300,15 @@ impl Slot {
 
     fn restart(&mut self, attempt: Option<u32>) {
         let (carried, rerun, bitmap_pages) = (self.carried, self.rerun, self.bitmap_pages);
+        let cte_stored = self.counters.cte_stored;
         *self = Self::new(self.key)
             .with_hash_columns(self.hash_columns)
             .with_hash_agg(self.hash_agg);
         self.bitmap_pages = bitmap_pages;
         self.attempt = attempt;
         self.rerun = rerun;
+        // The producer's store outlives consumer attempts.
+        self.counters.cte_stored = cte_stored;
         if let Some((rows, filtered)) = carried {
             self.carried = carried;
             self.counters.rows = rows;

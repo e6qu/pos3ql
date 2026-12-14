@@ -549,6 +549,7 @@ fn advance<'a>(
                 branches,
                 next,
                 targets,
+                params,
             } = &mut scan.source
             {
                 if scan.pending.is_some() {
@@ -556,18 +557,20 @@ fn advance<'a>(
                 }
                 let work = pull.work;
                 let mark = work.mark();
-                let read = next_appended_row(branches, next, targets, pull, work).and_then(|row| {
-                    // The query released its own row: this one starts
-                    // where that one began.
-                    let start = pull.state_arena.mark();
-                    row.map(|bytes| {
-                        pull.state_arena
-                            .alloc_slice_copy(bytes)
-                            .map(|bytes| (start, &*bytes))
-                            .map_err(|_| arena_full())
-                    })
-                    .transpose()
-                });
+                let read = next_appended_row(branches, next, targets, params, pull, work).and_then(
+                    |row| {
+                        // The query released its own row: this one starts
+                        // where that one began.
+                        let start = pull.state_arena.mark();
+                        row.map(|bytes| {
+                            pull.state_arena
+                                .alloc_slice_copy(bytes)
+                                .map(|bytes| (start, &*bytes))
+                                .map_err(|_| arena_full())
+                        })
+                        .transpose()
+                    },
+                );
                 // SAFETY: the encoded row was copied into the state arena.
                 unsafe { work.rewind_to(mark) };
                 let Some((start, bytes)) = read? else {

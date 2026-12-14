@@ -27,7 +27,7 @@ jobs:
   shard:
     needs: formatting
     name: shard ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -58,8 +58,10 @@ jobs:
       - name: Install native debugger for library and protocol failure diagnostics
         if: startsWith(matrix.shards, 'lib:') || matrix.name == 'protocol' || matrix.name == 'durability' || matrix.name == 'result-streams'
         run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
-          sudo apt-get install --yes --no-install-recommends gdb
+          # Only the Ubuntu archive supplies the debugger.
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          sudo apt-get "${apt_sources[@]}" install --yes --no-install-recommends gdb
           gdb --version
       - name: Expose PostgreSQL 18 psql for protocol coverage
         if: matrix.needs_pg18_client

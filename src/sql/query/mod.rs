@@ -1391,6 +1391,24 @@ struct DeferredCteStore<'a> {
     generation: u64,
     /// How rows past `rows[..count]` are run.
     run: DeferredRun<'a>,
+    /// Analysis of this producer's stored rows, independent of how each
+    /// consumer scans, rescans or stops.
+    measured: Option<(instrument::BlockId, postgres_memory::Tuplestore)>,
+}
+
+impl<'a> DeferredCteStore<'a> {
+    fn cleared(mut self, run: DeferredRun<'a>) -> Self {
+        self.count = 0;
+        self.done = false;
+        self.run = run;
+        if let Some((block, _)) = self.measured {
+            let usage = postgres_memory::Tuplestore::new();
+            let (disk, bytes) = usage.finish();
+            instrument::cte_stored(block, instrument::StoredSpace { disk, bytes });
+            self.measured = Some((block, usage));
+        }
+        self
+    }
 }
 
 /// How a deferred query's store runs the rows its readers read past.
@@ -2409,12 +2427,7 @@ fn pulled_stored_row<'a>(
             }
             Err(error) => {
                 let current = store.get();
-                store.set(DeferredCteStore {
-                    count: 0,
-                    done: false,
-                    run: current.run.restart(owner)?,
-                    ..current
-                });
+                store.set(current.cleared(current.run.restart(owner)?));
                 return Err(error);
             }
         }
@@ -2476,7 +2489,14 @@ fn deferred_run<'a>(
 struct DeferredCteStoreRef<'a>(*mut DeferredCteStore<'a>);
 
 impl<'a> DeferredCteStoreRef<'a> {
-    fn new(arena: &'a Arena, run: DeferredRun<'a>) -> Result<Self, SqlError> {
+    fn new(
+        arena: &'a Arena,
+        run: DeferredRun<'a>,
+        block: Option<instrument::BlockId>,
+    ) -> Result<Self, SqlError> {
+        let measured = block
+            .filter(|_| instrument::active())
+            .map(|block| (block, postgres_memory::Tuplestore::new()));
         let store = arena
             .alloc_persistent_slice_with(1, |_| DeferredCteStore {
                 owner: core::ptr::from_ref(arena) as usize,
@@ -2487,6 +2507,7 @@ impl<'a> DeferredCteStoreRef<'a> {
                 producing: 0,
                 generation: 0,
                 run,
+                measured,
             })
             .map_err(|_| arena_full())?;
         Ok(Self(core::ptr::from_mut(&mut store[0])))
@@ -2529,6 +2550,11 @@ impl<'a> DeferredCteStoreRef<'a> {
         // SAFETY: `count < capacity`, and no reader counts this entry yet.
         unsafe { store.rows.add(store.count).write(row) };
         store.count += 1;
+        if let Some((block, usage)) = &mut store.measured {
+            usage.put(postgres_memory::projected_tuple_len(None, row, None));
+            let (disk, bytes) = usage.finish();
+            instrument::cte_stored(*block, instrument::StoredSpace { disk, bytes });
+        }
         self.set(store);
         Ok(())
     }
@@ -2595,7 +2621,7 @@ fn deferred_cte_store<'a>(
         }
         return Ok(store);
     }
-    let store = DeferredCteStoreRef::new(arena, DeferredRun::Undecided)?;
+    let store = DeferredCteStoreRef::new(arena, DeferredRun::Undecided, Some(deferred.block))?;
     deferred
         .rows
         .store(store.0 as usize, core::sync::atomic::Ordering::Relaxed);
@@ -2624,13 +2650,9 @@ pub(crate) fn restart_correlated_cte<'a>(
             deferred.name
         ));
     }
-    store.set(DeferredCteStore {
-        count: 0,
-        done: false,
-        generation: run,
-        run: current.run.restart(arena)?,
-        ..current
-    });
+    let mut restarted = current.cleared(current.run.restart(arena)?);
+    restarted.generation = run;
+    store.set(restarted);
     Ok(())
 }
 
@@ -2761,12 +2783,7 @@ fn run_deferred_cte<'a>(
             // query again from its first row, as it ran nothing.
             if let Some(store) = store {
                 let current = store.get();
-                store.set(DeferredCteStore {
-                    count: 0,
-                    done: false,
-                    run: DeferredRun::Undecided,
-                    ..current
-                });
+                store.set(current.cleared(DeferredRun::Undecided));
             }
             Err(error)
         }
@@ -2810,7 +2827,6 @@ pub(crate) fn scan_deferred_cte<'a>(
                     }
                     index += 1;
                 };
-                record_cte_storage(deferred.block, store.rows());
                 return Ok(finished);
             }
             DeferredRun::Whole if store.get().count == 0 => {
@@ -2833,7 +2849,6 @@ pub(crate) fn scan_deferred_cte<'a>(
         while index < rows.len() {
             check_timeout()?;
             if !visit(index, rows[index])? {
-                record_cte_storage(deferred.block, store.rows());
                 return Ok(false);
             }
             index += 1;
@@ -2848,7 +2863,6 @@ pub(crate) fn scan_deferred_cte<'a>(
             break false;
         }
     };
-    record_cte_storage(deferred.block, store.rows());
     Ok(finished)
 }
 
@@ -2884,7 +2898,6 @@ pub(crate) fn read_deferred_cte<'a>(
     if !store.get().done {
         scan_deferred_cte(deferred, arena, query, &mut |_, _| Ok(true))?;
     }
-    record_cte_storage(deferred.block, store.rows());
     Ok(store.rows())
 }
 

@@ -484,7 +484,9 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   Under `EXPLAIN ANALYZE`, the shared
   producer counts its work across the consumer's routine calls, including a
   `VALUES` producer with a calling bound (1159). A materialized `WITH`
-  query can join another shared query through a retained nested loop. A
+  query can join another shared query through a retained nested loop or
+  build a retained hash table with a physical probe input. Analysis
+  measures its stored rows even when only retained readers reach it (1161). A
   sorted `GroupAggregate` over one unordered input sorts its input at the
   first read and computes the transitions and `HAVING` of each group as it
   is requested. An error in a later group's aggregate argument stays unrun
@@ -713,9 +715,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   earlier inserts, and a rescan reads the same row from the shared store.
   A data-modifying query's `RETURNING` rows likewise advance as the joined
   write requests them (1160).
+- [x] A retained hash join can build from an ordinary or data-modifying
+  `WITH` query when a table supplies its probe rows. Its build can pause
+  between `RETURNING` rows and finishes before it returns any join rows.
+  The statement arena limits the branches of a driven `UNION ALL`.
+  Unreached branches and branches with a zero limit leave their function
+  scans unstarted (1161).
 - [ ] A write's `WITH` query still runs whole, or runs again, before the
   first row is written in these shapes: a join that the retained reader
-  cannot hold, including a hash build of an ordinary `WITH` query; a call
+  cannot hold, including hash joins between two `WITH` queries; a call
   in an appended query's expressions (`SELECT n FROM
   c UNION ALL SELECT sum(n) + lcnt() FROM c`), which evaluates below the
   statement driver where no call can hand off, so the appended row's output

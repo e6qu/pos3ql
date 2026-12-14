@@ -142,6 +142,7 @@ struct HashEntry {
     next: u32,
     start: u32,
     len: u32,
+    indexed: bool,
 }
 
 /// The counters for one level and the scan or saved prefix it reads.
@@ -360,6 +361,9 @@ impl HashTable {
         let (start32, len32) = (offset(start)?, offset(length)?);
         offset(start + length)?;
         let index = offset(self.entries.len())?;
+        if self.entries.len() >= self.buckets.len() / 2 {
+            self.grow_buckets()?;
+        }
         let required = start + length;
         if required > self.rows.capacity_entries() {
             // Grow geometrically: each move copies the rows built so far.
@@ -385,10 +389,30 @@ impl HashTable {
                 next: bucket.map_or(NO_ENTRY, |bucket| self.buckets.as_slice()[bucket]),
                 start: start32,
                 len: len32,
+                indexed: hash.is_some(),
             })
             .map_err(build_full)?;
         if let Some(bucket) = bucket {
             self.buckets.as_mut_slice()[bucket] = index;
+        }
+        Ok(())
+    }
+
+    /// Schema-only sources have no row count. Grow before the chains get
+    /// long, keeping the newest entry first as in the original buckets.
+    fn grow_buckets(&mut self) -> Result<(), SqlError> {
+        let count = self.buckets.len() * 2;
+        self.buckets.reserve_exact(count).map_err(build_full)?;
+        self.buckets.as_mut_slice().fill(NO_ENTRY);
+        while self.buckets.len() < count {
+            self.buckets.push_reserved(NO_ENTRY).map_err(build_full)?;
+        }
+        let buckets = self.buckets.as_mut_slice();
+        for (index, entry) in self.entries.as_mut_slice().iter_mut().enumerate() {
+            if entry.indexed {
+                let bucket = &mut buckets[(entry.hash as usize) & (count - 1)];
+                entry.next = core::mem::replace(bucket, index as u32);
+            }
         }
         Ok(())
     }
@@ -644,7 +668,14 @@ pub(super) fn join_shape<'a>(
         arena,
     )? {
         let layout = plan.key_layout();
-        if !matches!(items[layout.build_table], Some(ItemShape::Table)) {
+        let builds = match items[layout.build_table] {
+            Some(ItemShape::Table) => true,
+            Some(ItemShape::Deferred(_) | ItemShape::Produced(_)) => {
+                matches!(items[layout.probe_table], Some(ItemShape::Table))
+            }
+            _ => false,
+        };
+        if !builds {
             return Ok(None);
         }
         // The probe item is read first, as the general executor reads it.
@@ -1092,6 +1123,7 @@ impl<'a> JoinState<'a> {
                         state_arena,
                         scratch.reborrow(),
                         work,
+                        sequences,
                     )?;
                     if pass == RightPass::Unmatched {
                         // The outer row is NULL: every build row is visited.
@@ -1347,6 +1379,7 @@ impl<'a> JoinState<'a> {
                     state_arena,
                     scratch.reborrow(),
                     work,
+                    None,
                 )?;
             }
         }
@@ -1366,6 +1399,7 @@ impl<'a> JoinState<'a> {
         state_arena: &'a Arena,
         mut scratch: CursorScratch<'_>,
         work: &Arena,
+        sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     ) -> Result<(), SqlError> {
         let level = &mut self.levels[depth];
         let table = level.hash.as_mut().expect("hash level");
@@ -1394,7 +1428,7 @@ impl<'a> JoinState<'a> {
             let row = next_source_row(
                 &mut level.scan.source,
                 storage,
-                None,
+                sequences,
                 state_arena,
                 scratch.reborrow(),
                 level.scan.decoded_columns,

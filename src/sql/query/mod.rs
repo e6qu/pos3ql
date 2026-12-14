@@ -2983,11 +2983,11 @@ pub(crate) fn read_write_query_row<'a>(
                 source.with[source.index].name
             ));
         };
-        invocations.require_arena(statement_arena)?;
         // The rows live in the statement arena's retained tail, which outlives
         // every reader of the statement.
-        let statement_arena: &'a Arena = unsafe { &*core::ptr::from_ref(statement_arena) };
-        invocations.read_produced_row(source, index, statement_arena)
+        let writes_arena: &'a Arena =
+            unsafe { &*core::ptr::from_ref(invocations.write_queries_arena(statement_arena)) };
+        invocations.read_produced_row(source, index, statement_arena, writes_arena)
     })
 }
 
@@ -3412,6 +3412,12 @@ pub(crate) struct SuspendedRoutineCall {
     pub(super) snapshot: u32,
 }
 
+#[derive(Clone, Copy)]
+struct WriteQueriesOwner {
+    log: usize,
+    arena: usize,
+}
+
 pub(crate) struct RoutineInvocationState {
     pub(super) suspended: RefCell<Option<SuspendedRoutineCall>>,
     pub(super) execution: RoutineExecution,
@@ -3435,9 +3441,10 @@ pub(crate) struct RoutineInvocationState {
     producers: RefCell<Option<crate::mem::lease_pool::MutableSlice<WriteProducer>>>,
     /// A step's write returned its row and ended the attempt there.
     produced: Cell<bool>,
-    /// The address of the log holding `producers` for a write query's run;
-    /// zero for the statement's own log.
-    writes_root: Cell<usize>,
+    /// The statement holding `producers` when a child evaluates an
+    /// expression or runs a write query. The child's own log keeps its
+    /// call receipts in its own arena.
+    writes_root: Cell<Option<WriteQueriesOwner>>,
     /// The statement reads data-modifying `WITH` queries, so any attempt may
     /// still restart after its main query has produced rows.
     reads_writes: Cell<bool>,
@@ -4168,7 +4175,7 @@ impl RoutineInvocationState {
             id: INVOCATION_LOG_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             producers: RefCell::new(None),
             produced: Cell::new(false),
-            writes_root: Cell::new(0),
+            writes_root: Cell::new(None),
             reads_writes: Cell::new(false),
             shared_ctes: Cell::new(None),
             inputs: input_progress::RoutineInputs::new(),
@@ -4213,13 +4220,47 @@ impl RoutineInvocationState {
 
     /// The state holding the statement's completed write queries.
     fn write_table(&self) -> &Self {
-        let root = self.writes_root.get();
-        if root == 0 {
-            self
-        } else {
-            // A child state lives only inside the call on its root that made it.
-            unsafe { &*(root as *const Self) }
+        self.writes_root.get().map_or(self, |root| {
+            // SAFETY: the parent lives throughout the child's linked scope.
+            unsafe { &*(root.log as *const Self) }
+        })
+    }
+
+    pub(crate) fn write_queries_arena<'a>(&'a self, local: &'a Arena) -> &'a Arena {
+        self.writes_root.get().map_or(local, |root| {
+            // SAFETY: the statement's arena lives throughout that scope too.
+            unsafe { &*(root.arena as *const Arena) }
+        })
+    }
+
+    fn write_queries_owner(&self, arena: &Arena) -> WriteQueriesOwner {
+        self.writes_root.get().unwrap_or(WriteQueriesOwner {
+            log: core::ptr::from_ref(self) as usize,
+            arena: core::ptr::from_ref(arena) as usize,
+        })
+    }
+
+    /// Lets a driven row's expression see its statement's writing CTEs.
+    /// A suspended row keeps only its own receipts and attaches again when
+    /// the statement resumes, whose log may have moved in the meantime.
+    pub(crate) fn with_write_queries<R>(
+        &self,
+        statement: &Self,
+        arena: &Arena,
+        run: impl FnOnce() -> R,
+    ) -> R {
+        struct Restore<'a>(
+            &'a Cell<Option<WriteQueriesOwner>>,
+            Option<WriteQueriesOwner>,
+        );
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
         }
+        let owner = statement.write_queries_owner(arena);
+        let _restore = Restore(&self.writes_root, self.writes_root.replace(Some(owner)));
+        run()
     }
 
     /// The ordinary `WITH` queries the statement shares between its
@@ -4245,9 +4286,7 @@ impl RoutineInvocationState {
     /// replay inside that run only; completed write queries stay shared.
     pub(crate) fn write_query_child(&self, arena: &Arena) -> Self {
         let child = Self::new(arena, self.execution);
-        child
-            .writes_root
-            .set(core::ptr::from_ref(self.write_table()) as usize);
+        child.writes_root.set(Some(self.write_queries_owner(arena)));
         child
     }
 
@@ -4258,15 +4297,16 @@ impl RoutineInvocationState {
         &self,
         source: &super::ast::WriteQuerySource<'_>,
         index: usize,
-        statement_arena: &'query Arena,
+        statement_arena: &Arena,
+        writes_arena: &'query Arena,
     ) -> Result<ProducedRead<'query>, SqlError> {
         self.require_arena(statement_arena)?;
         let key = (source.with.as_ptr() as usize, source.index);
-        let found = self.write_table().produced(statement_arena, key, index)?;
+        let found = self.write_table().produced(writes_arena, key, index)?;
         match found {
             Some(Some(row)) => {
                 row.region.skip()?;
-                let bytes = statement_arena
+                let bytes = writes_arena
                     .retained_slice(row.image)
                     .map_err(|_| inactive_pending_call())?;
                 Ok(ProducedRead::Row(bytes))
@@ -4287,18 +4327,19 @@ impl RoutineInvocationState {
         self.require_arena(statement_arena)?;
         let key = (source.with.as_ptr() as usize, source.index);
         let table = self.write_table();
-        if !table.producer_finished(statement_arena, key)? {
+        let writes_arena = self.write_queries_arena(statement_arena);
+        if !table.producer_finished(writes_arena, key)? {
             return Err(self.pend_write_query(source, None, statement_arena));
         }
         let mut rows = ArenaList::new(query_arena);
         let mut index = 0;
-        while let Some(Some(row)) = table.produced(statement_arena, key, index)? {
+        while let Some(Some(row)) = table.produced(writes_arena, key, index)? {
             row.region.skip()?;
             // The rows stay in the statement arena's retained tail until the
             // statement ends, after every query that reads them.
             let bytes: &'query [u8] = unsafe {
                 &*core::ptr::from_ref(
-                    statement_arena
+                    writes_arena
                         .retained_slice(row.image)
                         .map_err(|_| inactive_pending_call())?,
                 )
@@ -4306,7 +4347,7 @@ impl RoutineInvocationState {
             rows.push(bytes).map_err(|_| arena_full())?;
             index += 1;
         }
-        if let Some(Some(end)) = table.producer_end(statement_arena, key)? {
+        if let Some(Some(end)) = table.producer_end(writes_arena, key)? {
             end.skip()?;
         }
         record_cte_storage(source.block, rows.as_slice());

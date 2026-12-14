@@ -1142,6 +1142,7 @@ impl Engine {
             let passes = self.execute_retained_expression(
                 frame,
                 None,
+                None,
                 source_snapshot,
                 query::CatalogReads::Statement,
                 txn,
@@ -1169,6 +1170,7 @@ impl Engine {
             for index in 0..source.items_len() {
                 let values = self.execute_retained_expression(
                     frame,
+                    None,
                     None,
                     source_snapshot,
                     query::CatalogReads::Statement,

@@ -465,6 +465,7 @@ impl Engine {
             let row = self.execute_retained_expression(
                 arena,
                 Some(&mut *calls),
+                Some((writes, owner)),
                 snapshot,
                 query::CatalogReads::Statement,
                 txn,

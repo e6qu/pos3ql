@@ -1,8 +1,8 @@
 # Blocked defects
 
 The 2026-12-14 review covered materialized WITH queries with many branches,
-wide saved rows, joins between shared producers, hash builds in writes,
-sorted grouping, storage statistics across retained readers, and display
+wide saved rows, joins between shared producers, writing CTEs shared with
+scalar subqueries, sorted grouping, retained store statistics, and display
 limits affecting plain EXPLAIN and grouping during execution. Coverage
 debugger setup uses the Ubuntu archive after a runner's third-party
 repository failed.

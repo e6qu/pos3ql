@@ -724,8 +724,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   write requests them (1160).
 - [x] A retained hash join can read ordinary or data-modifying `WITH`
   queries on both sides. Each source can advance across `RETURNING` rows,
-  including while the other one is paused. A right outer nested loop can
-  revisit a shared store and return its unmatched rows (1161, 1162).
+  including while the other one is paused. A scalar subquery in the write's
+  output reads the same `RETURNING` store as the join and can finish an
+  unfinished producer. A right outer nested loop can revisit a shared store
+  and return its unmatched rows (1161, 1162).
   The statement arena limits the branches of a driven `UNION ALL`.
   Unreached branches and branches with a zero limit leave their function
   scans unstarted (1161).

@@ -719,8 +719,10 @@ executor):
   A retained nested loop can rescan a shared store on either input. In a
   driven insert it can also pull `RETURNING` rows from a data-modifying
   CTE, running each write step when its next row is needed. A retained hash
-  join with a table as its probe can build from either kind of CTE. It
-  keeps the build across waits and returns joined rows once it finishes.
+  join can read shared CTEs on both sides. A full hash join fills its build
+  before probing, and the build keeps its position across waits. The row's
+  scalar expressions read writing CTEs from the same statement stores as
+  the join.
   Analyzed CTE stores count each saved row once, including rows reached by
   a retained reader. Driven inserts can append as many branches as the
   statement arena holds. A branch starts its function scan at its first

@@ -34472,6 +34472,7 @@ fn execute_procedural_query<T>(
                 .execute_retained_expression(
                     arena,
                     continuation,
+                    None,
                     snapshot,
                     if fresh_snapshot {
                         crate::sql::query::CatalogReads::Fresh
@@ -35482,6 +35483,7 @@ fn eval_procedural_expression_in<'a>(
             .execute_retained_expression(
                 arena,
                 continuation.as_deref_mut(),
+                None,
                 snapshot,
                 if row.invocation.fresh_snapshots {
                     crate::sql::query::CatalogReads::Fresh

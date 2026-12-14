@@ -17131,6 +17131,7 @@ impl Engine {
                     .execute_retained_expression(
                         scratch,
                         restart.then_some(&mut log),
+                        None,
                         source_snapshot,
                         query::CatalogReads::Statement,
                         txn,
@@ -20618,6 +20619,7 @@ impl Engine {
         &mut self,
         frame: &Arena,
         mut continuation: Option<&mut Option<query::RoutineInvocationState>>,
+        write_queries: Option<(&query::RoutineInvocationState, &Arena)>,
         source_snapshot: u32,
         catalog_reads: query::CatalogReads,
         txn: &mut TxnState,
@@ -20665,7 +20667,7 @@ impl Engine {
             Ok(replay) => replay,
             Err(error) => return Ok(Err(error)),
         };
-        let result = (|| {
+        let mut run = || {
             let unfinished = invocations.suspended.borrow().is_some();
             if unfinished
                 && let Err(error) = self.resume_pending_function(
@@ -20735,7 +20737,11 @@ impl Engine {
                     return Ok(Err(error));
                 }
             }
-        })();
+        };
+        let result = match write_queries {
+            Some((statement, arena)) => invocations.with_write_queries(statement, arena, run),
+            None => run(),
+        };
         if continuation.is_none()
             && txn.retains_write_frame()
             && result.as_ref().is_ok_and(|outcome| {
@@ -20906,6 +20912,7 @@ impl Engine {
                 let passes = self.execute_retained_expression(
                     frame,
                     None,
+                    writes.map(|writes| (writes, arena)),
                     source_snapshot,
                     query::CatalogReads::Statement,
                     txn,
@@ -20938,6 +20945,7 @@ impl Engine {
                     let values = self.execute_retained_expression(
                         frame,
                         None,
+                        writes.map(|writes| (writes, arena)),
                         source_snapshot,
                         query::CatalogReads::Statement,
                         txn,
@@ -21577,7 +21585,7 @@ impl Engine {
                     write,
                     invocations.take_pending_replay(),
                     invocations,
-                    arena,
+                    invocations.write_queries_arena(arena),
                     work,
                     txn,
                     sqlprep,
@@ -31607,6 +31615,7 @@ impl Engine {
             self.execute_retained_expression(
                 frame,
                 None,
+                None,
                 command,
                 query::CatalogReads::Statement,
                 txn,
@@ -31950,6 +31959,7 @@ impl Engine {
                     let passes = self.execute_retained_expression(
                         frame,
                         None,
+                        None,
                         source_snapshot,
                         query::CatalogReads::Statement,
                         txn,
@@ -31986,6 +31996,7 @@ impl Engine {
                 for index in 0..count {
                     let values = self.execute_retained_expression(
                         frame,
+                        None,
                         None,
                         source_snapshot,
                         query::CatalogReads::Statement,

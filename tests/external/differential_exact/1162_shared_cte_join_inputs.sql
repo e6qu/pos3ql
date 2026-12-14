@@ -55,26 +55,44 @@ WITH probes AS MATERIALIZED (
 SELECT count(*) FROM joined;
 
 -- Both inputs can request another RETURNING row. One shared store keeps
--- a build row available to the independent scalar reader in the write.
-CREATE TABLE shared_join_probe(k int);
-CREATE TABLE shared_join_build(k int);
-CREATE TABLE shared_join_output(probe int, built int, first_build int);
+-- build rows available to a scalar reader in the write. A scalar reader
+-- of the probe can finish that producer while the join is paused.
+-- The sequence checks the number of effects whichever side the planner
+-- chooses to build.
+CREATE SEQUENCE shared_join_writes;
+CREATE TABLE shared_join_probe(k int PRIMARY KEY);
+CREATE TABLE shared_join_build(k int PRIMARY KEY);
+CREATE TABLE shared_join_output(probe int, built int, first_build int, probe_count bigint);
 
 WITH probes AS (
     INSERT INTO shared_join_probe
-    SELECT shared_join_note(400 + g) - 400 FROM generate_series(1, 3) g RETURNING k
+    SELECT g FROM generate_series(1, 3) g WHERE nextval('shared_join_writes') > 0 RETURNING k
 ), entries AS (
     INSERT INTO shared_join_build
-    SELECT CASE WHEN g IN (2, 21) THEN shared_join_note(500 + g) - 500 ELSE g END
-    FROM generate_series(2, 21) g RETURNING k
+    SELECT g FROM generate_series(2, 21) g WHERE nextval('shared_join_writes') > 0 RETURNING k
 )
 INSERT INTO shared_join_output
-SELECT probes.k, entries.k, (SELECT k FROM entries LIMIT 1)
+SELECT probes.k, entries.k, (SELECT min(k) FROM entries), (SELECT count(*) FROM probes)
 FROM probes LEFT JOIN entries USING (k);
 
 SELECT * FROM shared_join_output ORDER BY probe;
 SELECT count(*), min(k), max(k) FROM shared_join_probe;
 SELECT count(*), min(k), max(k) FROM shared_join_build;
+SELECT last_value FROM shared_join_writes;
+
+-- Each shared producer can pull wide saved rows from object storage.
+CREATE TABLE shared_join_saved(k int, payload text);
+INSERT INTO shared_join_saved SELECT g, repeat('x', 8192 + g) FROM generate_series(1, 4) g;
+CHECKPOINT;
+WITH probes AS MATERIALIZED (
+    SELECT k, payload FROM shared_join_saved WHERE k <= 3
+), entries AS MATERIALIZED (
+    SELECT k, payload FROM shared_join_saved WHERE k >= 2
+), joined AS MATERIALIZED (
+    SELECT probes.k, length(probes.payload) + coalesce(length(entries.payload), 0) AS bytes
+    FROM probes LEFT JOIN entries USING (k)
+)
+SELECT k, bytes FROM joined ORDER BY k;
 
 RESET enable_nestloop;
 RESET enable_mergejoin;

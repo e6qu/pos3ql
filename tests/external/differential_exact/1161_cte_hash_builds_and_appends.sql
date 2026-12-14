@@ -73,3 +73,24 @@ WITH wide AS MATERIALIZED (
     SELECT cte_hash_note(length(payload)) AS n FROM wide
 )
 SELECT (SELECT n FROM wrapped LIMIT 1), (SELECT n FROM wrapped LIMIT 1 OFFSET 2);
+
+-- Plain plans need the row types but no output list for these projections.
+EXPLAIN (COSTS OFF) SELECT repeat('x', 8192);
+EXPLAIN (COSTS OFF)
+SELECT 1 AS long_name_long_name_long_name_long_name_long_name_output_1,
+       2 AS long_name_long_name_long_name_long_name_long_name_output_2,
+       3 AS long_name_long_name_long_name_long_name_long_name_output_3,
+       4 AS long_name_long_name_long_name_long_name_long_name_output_4,
+       5 AS long_name_long_name_long_name_long_name_long_name_output_5;
+
+-- A sort still prints the projected expression that its key reads.
+EXPLAIN (COSTS OFF) SELECT g + 1 AS n FROM generate_series(1, 4) g ORDER BY n;
+
+-- Grouping uses the projected types to estimate width during execution.
+-- Long client-visible column names must not exhaust its plan display buffer.
+SELECT count(*) AS long_name_long_name_long_name_long_name_long_name_output_1,
+       count(k) AS long_name_long_name_long_name_long_name_long_name_output_2,
+       sum(k) AS long_name_long_name_long_name_long_name_long_name_output_3,
+       min(k) AS long_name_long_name_long_name_long_name_long_name_output_4,
+       max(k) AS long_name_long_name_long_name_long_name_long_name_output_5
+FROM cte_hash_probe GROUP BY k ORDER BY k;

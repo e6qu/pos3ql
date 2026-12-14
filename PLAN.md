@@ -488,12 +488,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   build a retained hash table with a physical probe input. Analysis
   measures its stored rows even when only retained readers reach it
   (1161). Plain `EXPLAIN` on a simple function scan or FROM-less result
-  can plan a wide projected value without formatting its `VERBOSE` output
-  list. A sorted `GroupAggregate` over one unordered input sorts its input
-  at the first read and computes each group's transitions and `HAVING` as
-  readers request it. An error in a later group's aggregate argument stays
-  unrun if all readers stop first (1160). A hash aggregate followed by a
-  final sort can still run whole before its first row (1144).
+  plans wide values and long names without formatting its `VERBOSE` output
+  list and still prints expressions used as sort keys. Grouping during
+  normal execution can estimate row width for long projection names
+  without formatting a plan output list (1161). A sorted `GroupAggregate`
+  over one unordered input sorts its input at the first read and computes
+  each group's transitions and `HAVING` as readers request it. An error in
+  a later group's aggregate argument stays unrun if all readers stop first
+  (1160). A hash aggregate followed by a final sort can still run whole
+  before its first row (1144).
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:

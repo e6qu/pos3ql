@@ -2,9 +2,9 @@
 
 The 2026-12-14 review covered materialized WITH queries with many branches,
 wide saved rows, joined readers and hash builds in writes, sorted grouping,
-storage statistics across retained readers, and wide projections under plain
-EXPLAIN. Coverage debugger setup uses the Ubuntu archive after a runner's
-third-party repository failed.
+storage statistics across retained readers, and display limits affecting
+plain EXPLAIN and grouping during execution. Coverage debugger setup uses
+the Ubuntu archive after a runner's third-party repository failed.
 Host name resolution remains the only recorded blocked defect.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.

@@ -531,7 +531,7 @@ fn explain_simple_projection_keeps_visible_targets_and_sort_keys() {
     assert!(
         sorted
             .iter()
-            .any(|line| line.trim_start() == "Sort Key: (g + 1)"),
+            .any(|line| line.trim_start() == "Sort Key: ((g + 1))"),
         "{sorted:?}"
     );
 }

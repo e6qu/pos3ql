@@ -9,26 +9,31 @@
 //! row is read again on resume.
 
 use super::*;
-
-mod lateral;
 use crate::mem::arena::OwnedArenaSlice;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::{Collation, JoinKind};
 use crate::sql::query::instrument::{self, Loop, Node, Role};
+
+mod lateral;
 
 /// Most FROM items a retained join reads; a larger join runs in the general
 /// executor and its large output queues in the result spool.
 pub(crate) const MAX_RETAINED_SOURCES: usize = 8;
 
 /// What one FROM item of a retained join reads.
-#[derive(Clone, Copy)]
 pub(super) enum ItemShape<'a> {
     Table,
     Literals(usize),
     Generated(&'a [(crate::sql::query::generator::GeneratorKind, i32)]),
+    Shared(SharedInput<'a>),
+    Lateral(lateral::LateralPlan<'a>),
+}
+
+/// A reader position over a store owned by the statement or cursor.
+#[derive(Clone, Copy)]
+pub(super) enum SharedInput<'a> {
     Deferred(&'a crate::sql::ast::DeferredCteQuery<'a>),
     Produced(&'a crate::sql::ast::WriteQuerySource<'a>),
-    Lateral(&'a lateral::LateralPlan<'a>),
 }
 
 /// One FROM item of a retained join at its execution depth.
@@ -499,7 +504,7 @@ pub(super) fn item_shape<'a>(
         return None;
     }
     if tref.cte.is_some() {
-        return shared_shape(tref);
+        return shared_shape(tref).map(ItemShape::Shared);
     }
     if let Some(query) = tref.subquery {
         return literal_source(query).map(ItemShape::Literals);
@@ -514,14 +519,16 @@ pub(super) fn item_shape<'a>(
     .then_some(ItemShape::Table)
 }
 
-fn shared_shape<'a>(tref: &'a TableRef<'a>) -> Option<ItemShape<'a>> {
+fn shared_shape<'a>(tref: &'a TableRef<'a>) -> Option<SharedInput<'a>> {
     match &tref.cte?.source {
         crate::sql::ast::MaterializedCteSource::Deferred(query)
             if !query.correlated && !query.enclosed =>
         {
-            Some(ItemShape::Deferred(query))
+            Some(SharedInput::Deferred(query))
         }
-        crate::sql::ast::MaterializedCteSource::Write(source) => Some(ItemShape::Produced(source)),
+        crate::sql::ast::MaterializedCteSource::Write(source) => {
+            Some(SharedInput::Produced(source))
+        }
         _ => None,
     }
 }
@@ -582,7 +589,7 @@ pub(super) fn join_shape<'a>(
     if from.joins.is_empty() || scope.n > MAX_RETAINED_SOURCES || scope.n != from.joins.len() + 1 {
         return Ok(None);
     }
-    let mut items = [None; MAX_RETAINED_SOURCES];
+    let mut items = core::array::from_fn(|_| None);
     for (table, item) in items.iter_mut().enumerate().take(scope.n) {
         let tref = source_ref(from, table);
         let shape = if tref.lateral {
@@ -598,7 +605,7 @@ pub(super) fn join_shape<'a>(
             else {
                 return Ok(None);
             };
-            ItemShape::Lateral(arena.alloc(plan).map_err(|_| arena_full())?)
+            ItemShape::Lateral(plan)
         } else {
             let Some(shape) = item_shape(tref, storage, txid, arena) else {
                 return Ok(None);
@@ -706,12 +713,7 @@ pub(super) fn join_shape<'a>(
     let keeps_input = |table: usize| {
         matches!(
             items[table],
-            Some(
-                ItemShape::Table
-                    | ItemShape::Literals(_)
-                    | ItemShape::Deferred(_)
-                    | ItemShape::Produced(_)
-            )
+            Some(ItemShape::Table | ItemShape::Literals(_) | ItemShape::Shared(_))
         )
     };
     let mut hash = None;
@@ -841,7 +843,7 @@ pub(super) fn open_levels<'a>(
     txid: u32,
     from: &'a FromClause<'a>,
     scope: &QueryScope<'a>,
-    shape: &JoinShape<'a>,
+    mut shape: JoinShape<'a>,
     demand: PaxReadDemand,
     columns: &CatalogScopeCols<'_, 'a, '_, '_>,
     eliminated: bool,
@@ -953,11 +955,12 @@ pub(super) fn open_levels<'a>(
     } else {
         None
     };
-    let cte_params: &[Datum<'a>] = if shape
-        .items
-        .iter()
-        .any(|item| matches!(item, Some(ItemShape::Deferred(_) | ItemShape::Lateral(_))))
-    {
+    let cte_params: &[Datum<'a>] = if shape.items.iter().any(|item| {
+        matches!(
+            item,
+            Some(ItemShape::Shared(SharedInput::Deferred(_)) | ItemShape::Lateral(_))
+        )
+    }) {
         arena.alloc_slice_copy(params).map_err(|_| arena_full())?
     } else {
         &[]
@@ -966,8 +969,11 @@ pub(super) fn open_levels<'a>(
     let levels = arena
         .alloc_owned_slice_with(scope.n, |depth| {
             let table = shape.order[depth];
-            let (item, lateral) = match shape.items[table].expect("admitted join item") {
-                ItemShape::Lateral(plan) => (plan.input, Some(lateral::LateralScan::new(*plan))),
+            let (item, lateral) = match shape.items[table].take().expect("admitted join item") {
+                ItemShape::Lateral(plan) => (
+                    ItemShape::Shared(plan.input),
+                    Some(lateral::LateralScan::new(plan)),
+                ),
                 item => (item, None),
             };
             let source = match item {
@@ -991,7 +997,7 @@ pub(super) fn open_levels<'a>(
                     kinds,
                     generator: None,
                 },
-                ItemShape::Deferred(query) => RetainedSource::Deferred {
+                ItemShape::Shared(SharedInput::Deferred(query)) => RetainedSource::Deferred {
                     query: *query,
                     next: 0,
                     arena: deferred.expect("a retained CTE has a store owner"),
@@ -999,7 +1005,7 @@ pub(super) fn open_levels<'a>(
                     params: cte_params,
                     memory,
                 },
-                ItemShape::Produced(source) => RetainedSource::Produced {
+                ItemShape::Shared(SharedInput::Produced(source)) => RetainedSource::Produced {
                     source: *source,
                     next: 0,
                 },

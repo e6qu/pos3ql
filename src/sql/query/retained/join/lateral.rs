@@ -3,11 +3,10 @@
 
 use super::*;
 
-#[derive(Clone, Copy)]
 pub(in super::super) struct LateralPlan<'a> {
     select: &'a Select<'a>,
-    scope: &'a QueryScope<'a>,
-    pub(super) input: ItemShape<'a>,
+    scope: OwnedArenaSlice<'a, QueryScope<'a>>,
+    pub(super) input: SharedInput<'a>,
 }
 
 impl<'a> LateralPlan<'a> {
@@ -82,7 +81,10 @@ impl<'a> LateralPlan<'a> {
         let select = super::super::super::fold_select_constants_nested(
             select, arena, storage, txid, &outer,
         )?;
-        let scope = arena.alloc(inner).map_err(|_| arena_full())?;
+        let mut inner = Some(inner);
+        let scope = arena
+            .alloc_owned_slice_with(1, |_| inner.take().expect("one LATERAL scope"))
+            .map_err(|_| arena_full())?;
         Ok(Some(Self {
             select,
             scope,
@@ -183,7 +185,7 @@ impl<'a> LateralScan<'a> {
         outer: &scan::JoinRow<'_, '_, '_>,
         emit: bool,
     ) -> Result<LateralOutput<'a>, SqlError> {
-        let scope = self.plan.scope;
+        let scope = &self.plan.scope[0];
         let work = pull.work;
         let mut values = [Datum::Null; MAX_COLUMNS];
         crate::sql::exec::decode_projected_row_into(bytes, work, &mut values)?;

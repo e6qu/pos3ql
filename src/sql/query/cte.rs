@@ -1041,12 +1041,9 @@ pub(crate) fn expand_enclosed_ctes_exec<'a>(
     )
 }
 
-/// [`expand_ctes_exec`] for a result stream, which must not run a query
-/// before its first row is read: `None` when some CTE, at any depth or in a
-/// view body, must run once (`MATERIALIZED`, referenced twice, volatile,
-/// recursive or data-modifying). Every other CTE inlines as PostgreSQL's
-/// planner inlines it, and views expand, locked and with their owners'
-/// privileges, as the general executor expands them.
+/// Expands views and CTEs without starting a producer. Streams inline
+/// their CTEs. Declared cursors can also keep stores for materialized read
+/// queries whose evaluation needs no effects or routine handoffs.
 pub(super) fn expand_retained_ctes<'a>(
     sel: &'a Select<'a>,
     storage: &Storage,

@@ -6473,7 +6473,12 @@ fn scan_sorted_list<'a>(
     let _rereads = access
         .as_ref()
         .map(crate::storage::ExternalRunAccess::rereads);
-    while let Some(true) = producer.next_row_with(arena, read, &mut *visit)? {}
+    while let Some(true) = producer.next_row_with(
+        arena,
+        read,
+        crate::storage::CursorScratch::Statement,
+        &mut *visit,
+    )? {}
     Ok(true)
 }
 

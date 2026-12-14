@@ -4655,7 +4655,7 @@ impl<'a> RetainedSelect<'a> {
                         txid,
                         from,
                         &scope,
-                        &shape,
+                        shape,
                         demand,
                         &columns,
                         eliminated,

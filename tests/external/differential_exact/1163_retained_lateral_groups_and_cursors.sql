@@ -25,6 +25,23 @@ FETCH BACKWARD 1 FROM sorted_source;
 CLOSE sorted_source;
 ROLLBACK;
 
+-- LATERAL sees the current outer value in its qualification, bounds and
+-- projection. The last binding exhausts the shared store without a match.
+BEGIN;
+DECLARE lateral_source NO SCROLL CURSOR FOR
+WITH src AS MATERIALIZED (SELECT k FROM retained_inputs)
+SELECT probe.k, matched.n
+FROM generate_series(1, 3) probe(k)
+LEFT JOIN LATERAL (
+    SELECT src.k * probe.k AS n FROM src
+    WHERE src.k >= probe.k LIMIT 1 OFFSET 0
+) matched ON true
+ORDER BY probe.k;
+FETCH NEXT FROM lateral_source;
+FETCH ALL FROM lateral_source;
+CLOSE lateral_source;
+COMMIT;
+
 CREATE TABLE retained_lateral_writes(k int, seen int);
 CREATE TABLE retained_lateral_out(probe int, matched int, seen int);
 CREATE SEQUENCE retained_lateral_count;

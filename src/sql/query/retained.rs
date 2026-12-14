@@ -1405,6 +1405,22 @@ fn join_clauses_retained(statement: &Select<'_>, self_sorts: bool, groups_itself
         && !statement.with_ties
 }
 
+/// The one FROM clause a retained LATERAL body can read. Before
+/// expansion its base is a WITH name; after expansion it can hold a store.
+pub(crate) fn retained_lateral_from<'a>(
+    table: &'a TableRef<'a>,
+) -> Option<(&'a Select<'a>, &'a FromClause<'a>)> {
+    let select = table
+        .subquery
+        .filter(|_| table.lateral && table.sample.is_none())?;
+    let from = select.from.as_ref()?;
+    (from.joins.is_empty()
+        && from.base.sample.is_none()
+        && join_clauses_retained(select, false, false)
+        && select.windows.is_empty())
+    .then_some((select, from))
+}
+
 /// The output and WHERE expressions a retained reader evaluates itself,
 /// checked before its scope is resolved.
 fn expressions_retained(
@@ -4381,11 +4397,7 @@ impl<'a> RetainedSelect<'a> {
     ) -> Result<Option<Self>, SqlError> {
         for source in core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table))
         {
-            let input = source
-                .subquery
-                .filter(|_| source.lateral)
-                .and_then(|query| query.from.as_ref())
-                .map_or(source, |from| &from.base);
+            let input = retained_lateral_from(source).map_or(source, |(_, from)| &from.base);
             match input.cte.map(|cte| cte.source) {
                 Some(crate::sql::ast::MaterializedCteSource::Deferred(_))
                     if deferred_arena.is_none() =>

@@ -18,27 +18,16 @@ impl<'a> LateralPlan<'a> {
         txid: u32,
         arena: &'a Arena,
     ) -> Result<Option<Self>, SqlError> {
-        let Some(select) = tref
-            .subquery
-            .filter(|_| tref.lateral && tref.sample.is_none())
-        else {
-            return Ok(None);
-        };
-        let Some(from) = select.from.as_ref() else {
+        let Some((select, from)) = retained_lateral_from(tref) else {
             return Ok(None);
         };
         let Some(input) = shared_shape(&from.base) else {
             return Ok(None);
         };
-        if !from.joins.is_empty()
-            || from.base.sample.is_some()
-            || !join_clauses_retained(select, false, false)
-            || !select.distinct_on.is_empty()
-            || !select.windows.is_empty()
-            || select
-                .items
-                .iter()
-                .any(|item| matches!(item, SelectItem::RecordStar(_)))
+        if select
+            .items
+            .iter()
+            .any(|item| matches!(item, SelectItem::RecordStar(_)))
         {
             return Ok(None);
         }

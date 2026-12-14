@@ -343,8 +343,9 @@ impl ReturningSink for RecordingSink<'_, '_> {
 }
 
 /// Whether `statement` is an `INSERT ... SELECT` whose source reads one of
-/// `ctes`' data-modifying queries directly. The engine can drive a supported
-/// source row by row, taking each query step as ModifyTable needs its row.
+/// `ctes`' data-modifying queries through a direct source or a retained
+/// LATERAL scan. The engine drives the source row by row, taking each
+/// query step as ModifyTable needs its row.
 pub(crate) fn insert_reads_write_query(ctes: &[ast::Cte<'_>], statement: &Stmt<'_>) -> bool {
     let Stmt::Insert(ast::Insert {
         select: Some(select),
@@ -357,6 +358,8 @@ pub(crate) fn insert_reads_write_query(ctes: &[ast::Cte<'_>], statement: &Stmt<'
         core::iter::once(&from.base)
             .chain(from.joins.iter().map(|join| &join.table))
             .any(|table| {
+                let table =
+                    query::retained_lateral_from(table).map_or(table, |(_, from)| &from.base);
                 table.schema.is_none()
                     && table.subquery.is_none()
                     && !table.is_function_source()

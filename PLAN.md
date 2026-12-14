@@ -1741,9 +1741,11 @@ worker instead of the server.
 
 - [ ] A wait inside a write in a function called from a query no longer
   restarts the statement.
-- [ ] PL/pgSQL cursor reads (`OPEN`, `FETCH`, cursor `FOR` loops) pause on
-  storage reads throughout routine and trigger execution. Grouped `FETCH`
-  through the retained cursor shares the SQL cursor's grouping state (1163).
+- [ ] PL/pgSQL cursor reads pause on storage reads throughout routine and
+  trigger execution. A grouped `FETCH` and a cursor `FOR` loop in a procedure
+  can resume the retained input after a cold read. Their recorded cursor
+  movements and earlier statement effects are kept. Blocking opens, locking
+  cursors and trigger execution still need a read boundary.
 - [ ] A top-level `SELECT` the retained reader cannot hold no longer restarts
   once per first call of a SQL-language routine (work grows with the square of
   those calls): retain `DISTINCT` over routine output, grouping sets,

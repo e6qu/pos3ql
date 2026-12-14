@@ -351,6 +351,17 @@ fn procedure_grouped_cursor_reads_yield_after_commit() {
     );
 }
 
+#[test]
+fn procedure_cursor_loop_reads_yield_after_commit() {
+    procedure_cold_read(
+        "cursor-loop",
+        "total bigint := 0; c NO SCROLL CURSOR FOR
+         WITH input AS MATERIALIZED (SELECT length(code) AS bytes FROM cold_items)
+         SELECT sum(bytes) AS n FROM input;",
+        "FOR r IN c LOOP total := total + r.n; END LOOP;",
+    );
+}
+
 fn procedure_cold_read(path: &str, declarations: &str, read: &str) {
     for mode in [
         crate::config::TransactionMode::Mvcc,
@@ -488,12 +499,12 @@ fn procedure_cold_read(path: &str, declarations: &str, read: &str) {
                 Err(error) => panic!("procedure read accept: {error}"),
             }
         }
-        assert!(waits > 0, "{mode:?}: the cold read must wait");
         assert!(
             error_sqlstates(writer.send.readable()).is_empty(),
             "{mode:?}: {}",
             String::from_utf8_lossy(writer.send.readable())
         );
+        assert!(waits > 0, "{mode:?}: the cold read must wait");
         assert_eq!(command_tags(writer.send.readable()), ["CALL"]);
         assert_eq!(
             // Without ORDER BY: a sort would spill to the unserved store.

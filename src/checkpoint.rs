@@ -1436,6 +1436,10 @@ pub(crate) struct AtomicBlockReadScope {
 }
 
 impl AtomicBlockReadScope {
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
     pub(crate) fn activate(&self) {
         if !self.active.replace(true) {
             self.blocks

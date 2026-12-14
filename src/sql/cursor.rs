@@ -1081,6 +1081,13 @@ impl CursorPool {
         Ok(())
     }
 
+    /// A read whose current input row and movement survive a storage wait.
+    pub(crate) fn retains_read(&self, name: &str) -> bool {
+        self.find(name)
+            .and_then(|at| self.slots[at].query.source())
+            .is_some_and(|source| !source.locks_rows())
+    }
+
     pub(crate) fn read_request(
         &self,
         name: &str,

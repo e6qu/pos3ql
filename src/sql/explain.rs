@@ -4958,7 +4958,6 @@ pub(crate) fn grouped_scan_context<'a>(
 
 /// The chosen index scan when a grouped query needs no sort on either
 /// side of the grouping.
-#[expect(clippy::too_many_arguments, reason = "planner inputs are explicit")]
 pub(crate) fn presorted_group_scan<'a>(
     storage: &Storage,
     txid: u32,

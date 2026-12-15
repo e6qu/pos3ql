@@ -893,7 +893,7 @@ fn retained_joins_apply_using_and_natural_conditions() {
 }
 
 #[test]
-fn grouped_statements_keep_fixed_aggregate_states_per_group() {
+fn grouped_readers_keep_fixed_aggregate_states_per_group() {
     // 32 KiB of plan_build_bytes holds three groups' states, but not 6000
     // saved input rows: only the per-group method completes in one scan.
     let mut config = test_config("grouped-statement-fixed-states");
@@ -907,7 +907,7 @@ fn grouped_statements_keep_fixed_aggregate_states_per_group() {
         "CREATE TABLE fixed_source(k int, v int); \
          INSERT INTO fixed_source SELECT g % 3, g FROM generate_series(1, 6000) g; \
          CREATE FUNCTION fixed_tag(value bigint) RETURNS text \
-         LANGUAGE plpgsql AS $$BEGIN RETURN 'n' || $1; END$$",
+         LANGUAGE sql AS $$SELECT 'n' || $1$$",
         true,
     );
     session.success(&mut engine, "BEGIN", true);
@@ -929,21 +929,31 @@ fn grouped_statements_keep_fixed_aggregate_states_per_group() {
             "1"
         ]
     );
-    // The checked casts feed saved numeric totals and copied maxima. The
-    // PL/pgSQL projection hands off after each group without rescanning.
+    // The cursor opens without scanning. Its checked casts feed numeric
+    // totals and copied maxima, and backward fetches reuse saved results.
     assert_eq!(
         data_rows(&session.success(
             &mut engine,
-            "SELECT k, fixed_tag(count(*)), max(v::text), sum(v::numeric) FROM fixed_source \
+            "DECLARE fixed_groups SCROLL CURSOR FOR \
+             SELECT k, count(*), max(v::text), sum(v::numeric) FROM fixed_source \
              GROUP BY k ORDER BY k; \
+             SELECT seq_scan FROM pg_stat_xact_user_tables \
+             WHERE relid = 'fixed_source'::regclass; \
+             FETCH FORWARD 2 FROM fixed_groups; \
+             FETCH PRIOR FROM fixed_groups; \
+             FETCH ALL FROM fixed_groups; \
+             CLOSE fixed_groups; \
              SELECT seq_scan FROM pg_stat_xact_user_tables \
              WHERE relid = 'fixed_source'::regclass",
             true,
         )),
         [
-            "0|n2000|999|6003000",
-            "1|n2000|997|5999000",
-            "2|n2000|998|6001000",
+            "1",
+            "0|2000|999|6003000",
+            "1|2000|997|5999000",
+            "0|2000|999|6003000",
+            "1|2000|997|5999000",
+            "2|2000|998|6001000",
             "2"
         ]
     );

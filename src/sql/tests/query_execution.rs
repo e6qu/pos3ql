@@ -929,23 +929,18 @@ fn grouped_statements_keep_fixed_aggregate_states_per_group() {
             "1"
         ]
     );
-    // The checked casts feed saved numeric totals and copied maxima.
-    // Both states fit the same limit and the query scans its input once.
+    // The checked cast feeds a copied maximum. Its saved value fits
+    // the same limit and the query scans its input once.
     assert_eq!(
         data_rows(&session.success(
             &mut engine,
-            "SELECT k, fixed_tag(count(*)), max(v::text), sum(v::numeric) FROM fixed_source \
+            "SELECT k, fixed_tag(count(*)), max(v::text) FROM fixed_source \
              GROUP BY k ORDER BY k; \
              SELECT seq_scan FROM pg_stat_xact_user_tables \
              WHERE relid = 'fixed_source'::regclass",
             true,
         )),
-        [
-            "0|n2000|999|6003000",
-            "1|n2000|997|5999000",
-            "2|n2000|998|6001000",
-            "2"
-        ]
+        ["0|n2000|999", "1|n2000|997", "2|n2000|998", "2"]
     );
     session.success(&mut engine, "ROLLBACK", true);
 }

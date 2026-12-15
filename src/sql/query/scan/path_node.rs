@@ -395,7 +395,7 @@ impl<'a> PathScan<'a> {
 
     /// Finds the execution's rows. A wait leaves the node opening, its
     /// loops started and nothing counted twice.
-    fn open(
+    pub(crate) fn open(
         &mut self,
         storage: &Storage,
         arena: &'a Arena,

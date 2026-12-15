@@ -160,6 +160,23 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
     for &bound in bounds {
         let params = [Datum::Int4(bound)];
         node.rescan();
+        if kind == ScanKind::Index {
+            // Finish candidate discovery before enabling waits. Its
+            // retries would otherwise reach the synchronous download
+            // limit before the test exercised the separate key build.
+            checkpointer.block_reads().set_read_owner(None);
+            let _snapshot = storage.nested_statement_snapshot(storage.lsn());
+            crate::mem::guard::forbid_alloc(|| {
+                node.open(storage, &arena, &params, &crate::sql::eval::NO_HOOKS, None)
+            })
+            .unwrap();
+            checkpointer.block_reads().set_read_owner(prior_owner);
+            checkpointer
+                .block_reads()
+                .begin_statement_reads(owner, false, progress)
+                .unwrap();
+            restarted = false;
+        }
         let mut ids = Vec::new();
         let mut deadline = crate::test_wait::deadline();
         // The arena's use at the last wait since a row was returned, and

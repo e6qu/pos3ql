@@ -4472,7 +4472,7 @@ impl<'a> RetainedSelect<'a> {
                 catalog: Some(&catalog),
                 ..crate::sql::eval::NO_HOOKS
             };
-            let scan = super::scan::PathScan::new(
+            let mut scan = super::scan::PathScan::new(
                 storage,
                 txid,
                 from.expect("grouped table scan"),
@@ -4482,6 +4482,9 @@ impl<'a> RetainedSelect<'a> {
                 params,
                 &hooks,
             )?;
+            if mode == RetainedMode::Cursor {
+                scan.retain_open_on_wait();
+            }
             (
                 PlanNode::GroupIndexScan(GroupIndexScan::new(scan, params, arena)?),
                 None,

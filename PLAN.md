@@ -1738,10 +1738,12 @@ worker instead of the server.
    grouping keeps one group's fixed transitions or variable aggregate
    inputs and leaves the next group's first row with the scan. A cursor
    or materialized `WITH` reader can stop before later transitions run
-   (1165). A candidate lookup that waits counts its repeated downloads
-   against the statement's restart bound. After it saves the identities,
-   the index scan keeps its read position and compares saved keys in
-   their leases. Long keys need no second copy in the reader's arena.
+   (1165). A retained candidate lookup that waits counts its repeated
+   downloads against the statement's restart bound. Saving the identities
+   resets the download history for that scan. General execution keeps its
+   history across statement attempts. The retained index scan keeps its read
+   position and compares keys in their leases. Long keys need no second copy
+   in the reader's arena.
    Replaying hash output order for collecting or custom transitions,
    other presorted sources, and other `LATERAL` plans remain open.
    In object-store mode a retained sort past

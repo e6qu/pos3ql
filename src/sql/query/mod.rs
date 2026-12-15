@@ -39,7 +39,7 @@ use invocation_results::{RoutineInvocationResult, RoutineResults};
 mod retained;
 pub(crate) use retained::{
     LockedRow, MAX_RETAINED_SOURCES, RetainedSelect, RetainedUse, StreamSource, appended_select,
-    set_query_select, stream_query, union_all_leaves,
+    cursor_query, retained_lateral_from, set_query_select, stream_query, union_all_leaves,
 };
 
 #[cfg(all(test, not(feature = "sql-fixture-suite")))]
@@ -1607,6 +1607,7 @@ impl<'a> DeferredProducer<'a> {
         &mut self,
         arena: &'a Arena,
         read: DeferredCteRead<'_, 'a>,
+        mut scratch: crate::storage::CursorScratch<'_>,
         mut keep: impl FnMut(&[u8]) -> Result<T, SqlError>,
     ) -> Result<Option<T>, SqlError> {
         let _counts = instrument::producer_counts(true);
@@ -1624,8 +1625,16 @@ impl<'a> DeferredProducer<'a> {
                 .as_mut()
                 .expect("an unfinished query keeps its reader");
             let mark = arena.mark();
-            let row = pulled_row(select, block, self.target, &mut self.resume, arena, read)
-                .and_then(|row| row.map(&mut keep).transpose());
+            let row = pulled_row(
+                select,
+                block,
+                self.target,
+                &mut self.resume,
+                arena,
+                read,
+                scratch.reborrow(),
+            )
+            .and_then(|row| row.map(&mut keep).transpose());
             // SAFETY: the callback keeps its own copy of an emitted row.
             unsafe { arena.rewind_to(mark) };
             match row? {
@@ -1668,6 +1677,7 @@ fn pulled_row<'a>(
     resume: &mut Option<(PulledStep, PulledCheckpoint)>,
     arena: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
+    mut scratch: crate::storage::CursorScratch<'_>,
 ) -> Result<Option<&'a [u8]>, SqlError> {
     let storage = read.storage;
     let limit = instrument::node(instrument::Role::Limit);
@@ -1698,7 +1708,7 @@ fn pulled_row<'a>(
                     read.txid,
                     crate::sql::datetime::now_micros(),
                     block,
-                    crate::storage::CursorScratch::Statement,
+                    scratch.reborrow(),
                     arena,
                     read.params,
                     read.sequences,
@@ -2137,18 +2147,41 @@ fn open_deferred_producer<'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
     arena: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
+    memory: ProducerMemory,
 ) -> Result<Option<*mut DeferredProducer<'a>>, SqlError> {
     if deferred.correlated || deferred.enclosed {
         return Ok(None);
     }
     let _cte = instrument::enter_block(deferred.block.child(instrument::Segment::Branch(0)));
-    open_query_producer(deferred.tree, arena, arena, read, ProducerMemory::Statement)
+    open_query_producer(deferred.tree, arena, arena, read, memory)
 }
 
 #[derive(Clone, Copy)]
 enum ProducerMemory {
     Statement,
     PlanBuild,
+    Cursor,
+}
+
+impl ProducerMemory {
+    fn lease(
+        self,
+        storage: &Storage,
+        bytes: usize,
+    ) -> Result<crate::mem::lease_pool::MutableSlice<u8>, SqlError> {
+        storage
+            .plan_build()
+            .lease(bytes)
+            .map_err(|error| match self {
+                Self::Cursor => sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "retained cursor WITH input exceeds plan_build_bytes: {}",
+                    error
+                )
+                .plan_build_exhausted(),
+                _ => quantified_store::pool_full(error),
+            })
+    }
 }
 
 fn open_query_producer<'a>(
@@ -2248,11 +2281,8 @@ fn open_pulled_queries<'a>(
                 };
                 block
             }
-            ProducerMemory::PlanBuild => {
-                let backing = storage
-                    .plan_build()
-                    .lease(sizes[index])
-                    .map_err(quantified_store::pool_full)?;
+            ProducerMemory::PlanBuild | ProducerMemory::Cursor => {
+                let backing = memory.lease(storage, sizes[index])?;
                 owner
                     .keep_leased_block("quantified input reader", backing)
                     .map_err(|_| arena_full())?
@@ -2278,22 +2308,17 @@ fn open_pulled_queries<'a>(
             };
             Some(block)
         }
-        ProducerMemory::PlanBuild
+        ProducerMemory::PlanBuild | ProducerMemory::Cursor
             if cold_scan
-                || queries.iter().any(|query| {
-                    query
-                        .from
-                        .as_ref()
-                        .is_some_and(|from| from.joins.is_empty())
-                }) =>
+                || matches!(memory, ProducerMemory::PlanBuild)
+                    && queries.iter().any(|query| {
+                        query
+                            .from
+                            .as_ref()
+                            .is_some_and(|from| from.joins.is_empty())
+                    }) =>
         {
-            let backing = storage.plan_build().lease(input_bytes).map_err(|error| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "pulled query input exceeds plan_build_bytes: {}",
-                    error
-                )
-            })?;
+            let backing = memory.lease(storage, input_bytes)?;
             Some(
                 owner
                     .keep_leased_block("pulled input row", backing)
@@ -2331,6 +2356,7 @@ fn pulled_deferred_row<'a>(
     index: usize,
     arena: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
+    scratch: crate::storage::CursorScratch<'_>,
 ) -> Result<Option<&'a [u8]>, SqlError> {
     let variables = read.outer.map(super::eval::RoutineVariables);
     let mut shadowed = None;
@@ -2349,6 +2375,7 @@ fn pulled_deferred_row<'a>(
         arena,
         DeferredCteRead { outer, ..read },
         deferred.name,
+        scratch,
     )
 }
 
@@ -2360,6 +2387,7 @@ fn pulled_stored_row<'a>(
     owner: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
     name: &str,
+    mut scratch: crate::storage::CursorScratch<'_>,
 ) -> Result<Option<&'a [u8]>, SqlError> {
     loop {
         if let Some(row) = store.rows().get(index) {
@@ -2386,12 +2414,17 @@ fn pulled_stored_row<'a>(
                 DeferredRun::Pulled(producer) => {
                     // SAFETY: the producer lives in the store's arena, and the
                     // producing flag keeps a reader from borrowing it again.
-                    unsafe { &mut *producer }.next_row_with(arena, read, |row| {
-                        owner
-                            .alloc_persistent_slice_with(row.len(), |index| row[index])
-                            .map(|bytes| &*bytes)
-                            .map_err(|_| arena_full())
-                    })
+                    unsafe { &mut *producer }.next_row_with(
+                        arena,
+                        read,
+                        scratch.reborrow(),
+                        |row| {
+                            owner
+                                .alloc_persistent_slice_with(row.len(), |index| row[index])
+                                .map(|bytes| &*bytes)
+                                .map_err(|_| arena_full())
+                        },
+                    )
                 }
                 DeferredRun::Values(handle) => {
                     let mut values = owner.retained(handle).ok_or_else(inactive_pending_call)?;
@@ -2441,6 +2474,7 @@ fn deferred_run<'a>(
     store: DeferredCteStoreRef<'a>,
     arena: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
+    memory: ProducerMemory,
 ) -> Result<DeferredRun<'a>, SqlError> {
     let current = store.get();
     if !matches!(current.run, DeferredRun::Undecided) {
@@ -2473,7 +2507,7 @@ fn deferred_run<'a>(
     {
         DeferredRun::Whole
     } else {
-        match open_deferred_producer(deferred, arena, read)? {
+        match open_deferred_producer(deferred, arena, read, memory)? {
             Some(producer) => DeferredRun::Pulled(producer),
             None if reads_whole => DeferredRun::Whole,
             None => DeferredRun::Pushed,
@@ -2813,11 +2847,18 @@ pub(crate) fn scan_deferred_cte<'a>(
     }
     let store = deferred_cte_store(deferred, arena)?;
     if !store.get().done {
-        match deferred_run(deferred, store, arena, read)? {
+        match deferred_run(deferred, store, arena, read, ProducerMemory::Statement)? {
             DeferredRun::Pulled(_) | DeferredRun::Values(_) => {
                 let mut index = 0usize;
                 let finished = loop {
-                    let Some(row) = pulled_deferred_row(deferred, store, index, arena, read)?
+                    let Some(row) = pulled_deferred_row(
+                        deferred,
+                        store,
+                        index,
+                        arena,
+                        read,
+                        crate::storage::CursorScratch::Statement,
+                    )?
                     else {
                         break true;
                     };
@@ -2905,11 +2946,13 @@ pub(crate) fn read_deferred_cte<'a>(
 /// its own position, as a `CTE Scan` reads its tuplestore: a paused run
 /// continues to that row; `None` past the query's last row. A query no
 /// producer can pause runs whole at the first read past its stored rows.
-pub(crate) fn deferred_cte_row<'a>(
+fn deferred_cte_row<'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
     index: usize,
     arena: &'a Arena,
     read: DeferredCteRead<'_, 'a>,
+    scratch: crate::storage::CursorScratch<'_>,
+    memory: ProducerMemory,
 ) -> Result<Option<&'a [u8]>, SqlError> {
     let store = deferred_cte_store(deferred, arena)?;
     if let Some(row) = store.rows().get(index) {
@@ -2918,8 +2961,8 @@ pub(crate) fn deferred_cte_row<'a>(
     if store.get().done {
         return Ok(None);
     }
-    if deferred_run(deferred, store, arena, read)?.resumable() {
-        return pulled_deferred_row(deferred, store, index, arena, read);
+    if deferred_run(deferred, store, arena, read, memory)?.resumable() {
+        return pulled_deferred_row(deferred, store, index, arena, read, scratch);
     }
     if store.get().count == 0 && store.get().producing == 0 {
         run_deferred_cte(
@@ -4018,9 +4061,8 @@ pub(crate) fn protect_unreplayable_effect() {
 /// rolls back or replays when a wait rolls the row back: a sequence call, a
 /// trigger body, a nested write. Inside such a row it leaves reads yielding.
 pub(crate) fn protect_replayable_effect() {
-    super::step_gate::assert_effect_owner("a statement effect");
     if RESUMABLE_ROW.with(Cell::get) {
-        STATEMENT_EFFECT_EPOCH.with(|epoch| epoch.set(next_effect_epoch()));
+        mark_statement_effect();
     } else {
         protect_statement_effects();
     }
@@ -4098,11 +4140,26 @@ pub(crate) fn enter_statement_read_effect_scope(
     }
 }
 
+/// Whether the current statement's effect scope is already protecting
+/// its reads. Enclosing atomic scopes keep their own protection.
+pub(crate) fn statement_reads_protected() -> bool {
+    ACTIVE_READ_EFFECTS.with(|active| {
+        active.get().is_some_and(|reads| {
+            // SAFETY: the active scope owns the borrow.
+            unsafe { reads.as_ref() }.is_active()
+        })
+    })
+}
+
+pub(crate) fn mark_statement_effect() {
+    super::step_gate::assert_effect_owner("a statement effect");
+    STATEMENT_EFFECT_EPOCH.with(|epoch| epoch.set(next_effect_epoch()));
+}
+
 /// A statement can yield before its first effect. After an effect starts,
 /// remaining reads use the atomic client until that whole statement ends.
 pub(crate) fn protect_statement_effects() {
-    super::step_gate::assert_effect_owner("a statement effect");
-    STATEMENT_EFFECT_EPOCH.with(|epoch| epoch.set(next_effect_epoch()));
+    mark_statement_effect();
 
     ACTIVE_READ_EFFECTS.with(|active| {
         if let Some(reads) = active.get() {

@@ -64,15 +64,20 @@ impl<'a> ColdQuantified<'a> {
             // SAFETY: the statement arena drops this store before its
             // producer. The caller holds its exclusive RefCell borrow.
             let producer = unsafe { &mut *self.producer };
-            match producer.next_row_with(arena, read, |row| {
-                self.append(storage, row)?;
-                if material.measured() {
-                    material.store_row(Some(super::postgres_memory::projected_tuple_len(
-                        None, row, None,
-                    )));
-                }
-                visit(row)
-            })? {
+            match producer.next_row_with(
+                arena,
+                read,
+                crate::storage::CursorScratch::Statement,
+                |row| {
+                    self.append(storage, row)?;
+                    if material.measured() {
+                        material.store_row(Some(super::postgres_memory::projected_tuple_len(
+                            None, row, None,
+                        )));
+                    }
+                    visit(row)
+                },
+            )? {
                 Some(true) => {}
                 Some(false) => break,
                 None => {

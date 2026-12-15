@@ -687,6 +687,7 @@ impl CursorPool {
                     .saturating_add(config.cursor_query_bytes)
                     .saturating_add(DESCRIPTION_BYTES)
                     .saturating_add(core::mem::size_of::<CursorSlot>())
+                    .saturating_add(CursorQuery::ARENA_HEADER_BYTES)
                     .saturating_add(row_capacity.saturating_mul(core::mem::size_of::<(u32, u32)>()))
                     .saturating_add(table_words(config).saturating_mul(8)),
             )
@@ -1078,6 +1079,13 @@ impl CursorPool {
             .map(ScrollScan::new);
         slot.active = true;
         Ok(())
+    }
+
+    /// A read whose current input row and movement survive a storage wait.
+    pub(crate) fn retains_read(&self, name: &str) -> bool {
+        self.find(name)
+            .and_then(|at| self.slots[at].query.source())
+            .is_some_and(|source| !source.locks_rows())
     }
 
     pub(crate) fn read_request(

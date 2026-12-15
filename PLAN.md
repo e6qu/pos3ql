@@ -1696,8 +1696,7 @@ worker instead of the server.
    `EXPLAIN ANALYZE` counts their work, including semi-joins that make an
    input unique (`1000`, `1002`). The push-based runner is gone. The general
    executor keeps node stores in statement memory so joins of 33 and 130
-   relations fit (`972`, `978`). It runs each `LATERAL` subquery in full per
-   outer row.
+   relations fit (`972`, `978`).
 2. [x] Run supported pulled-up subqueries on retained join nodes. `DECLARE`
    keeps the join's input snapshots and produces rows on `FETCH`. Simple
    queries and paged portals resume semi and anti joins on cold reads.
@@ -1710,10 +1709,14 @@ worker instead of the server.
    retained reader can resume. Retained ordered joins keep their input across
    cold waits and use leased sort runs, bounded heaps and incremental batches.
    Modeled sequential `LATERAL` scans retain their qualification and constant
-   bounds for each outer row. Grouped joins with a defined output order retain
-   count, integer and Boolean transition states. Sorted grouping over a
-   single unordered input keeps the sorted rows and folds as requested
-   (1160). Early input release in
+   bounds for each outer row. A bounded `LATERAL` scan over one materialized
+   `WITH` query keeps its position for the current outer row and shares the
+   producer's saved rows across outer rows, including `RETURNING` rows (1163).
+   Grouped joins with a defined output order retain count, integer and
+   Boolean transition states. Sorted grouping over a single unordered input
+   keeps the sorted rows and folds as requested (1160). A sequential table's
+   fixed count states over integer or Boolean keys can resume hash grouping
+   output in bucket order (1163). Early input release in
    incremental and top-N sorts, hash aggregation with variable transition
    states, `GROUP BY` state that streams instead of materializing, and other
    `LATERAL` plans remain open. In object-store mode a retained sort past
@@ -1738,8 +1741,11 @@ worker instead of the server.
 
 - [ ] A wait inside a write in a function called from a query no longer
   restarts the statement.
-- [ ] PL/pgSQL cursor reads (`OPEN`, `FETCH`, cursor `FOR` loops) pause on
-  storage reads (their lock waits already do).
+- [ ] PL/pgSQL cursor reads pause on storage reads throughout routine and
+  trigger execution. A grouped `FETCH` and a cursor `FOR` loop in a procedure
+  can resume the retained input after a cold read. Their recorded cursor
+  movements and earlier statement effects are kept. Blocking opens, locking
+  cursors and trigger execution still need a read boundary.
 - [ ] A top-level `SELECT` the retained reader cannot hold no longer restarts
   once per first call of a SQL-language routine (work grows with the square of
   those calls): retain `DISTINCT` over routine output, grouping sets,
@@ -1754,9 +1760,10 @@ worker instead of the server.
   functions called from a restartable statement pauses: give them the step
   record of their enclosing write's attempt loop. A data-modifying `WITH`
   main statement's row selection pauses.
-- [ ] A join reading a data-modifying `WITH` query pulls it as a nested loop
-  under `LATERAL` or as a hash join that hashes the other input, instead of
-  reading it whole at its first read.
+- [ ] Extend the retained nested-loop `LATERAL` reader beyond a single
+  shared `WITH` input with scalar qualification, projection and bounds.
+  The shared store supports reading `RETURNING` rows both there (1163) and
+  on either side of a retained hash join (1162).
 - [ ] `INSTEAD OF` view rows, DDL, `COPY`, replication apply and deferred
   triggers pause on storage reads.
 - [ ] `INSERT ... SELECT` from a source calling user routines streams with
@@ -1769,11 +1776,15 @@ worker instead of the server.
   cursors fetch through their branches and can rewind across them;
   set-returning functions with non-constant arguments, user-defined ones and
   column definition lists (`jsonb_to_recordset(...) AS t(a int)`).
-- [ ] Declared cursors use the retained sort and read the retained shapes as
-  they fetch instead of running the query at the first read; a declared
-  cursor over a `WITH` query runs it as it fetches. (Result streams and paged
-  portals over an object-store sort already read its merged run one row per
-  call.)
+- [ ] Declared cursors read all retained shapes as they fetch. Simple
+  read-only materialized `WITH` queries keep the opening snapshot and
+  produce rows on demand, including across cold storage waits. Eligible
+  ordered `WITH` queries and joins keep a retained sort. Grouped cursors
+  keep their transitions and save returned rows for backward fetches
+  (1163). An ordered DISTINCT cursor reads the deduplicated output in key
+  order and keeps it for backward fetches (142).
+  Materialized producers that call routines or volatile built-ins still
+  need a cursor input driver that can hand off their effects.
 - [ ] Retained position checkpoints bound a scrollable cursor's reread when it
   moves back (today it rereads from the first row).
 - [ ] In object-store mode a join or grouping opens as a stream before it

@@ -43056,6 +43056,10 @@ fn execute_trigger_step_in<'a>(
                         count.motion(value)?
                     }
                 };
+                let local = trigger_local_index(locals, statement.variable)?;
+                let retained_read = matches!(context.host, PlpgsqlExecHost::Routine { .. })
+                    && matches!(local_values[local], Datum::Text(name)
+                        if context.host.cursors().retains_read(name));
                 cursor_statement_effect(
                     context,
                     &invocation,
@@ -43063,13 +43067,13 @@ fn execute_trigger_step_in<'a>(
                         variable: statement.variable.name,
                         motion,
                         move_only: statement.move_only,
+                        retained_read,
                     },
                     changed,
                     local_values,
                     records,
                     status,
                     |context, local_values, records, status, completed| {
-                        let local = trigger_local_index(locals, statement.variable)?;
                         if locals[local].ctype != ColType::Refcursor {
                             return Err(sql_err!(
                                 sqlstate::DATATYPE_MISMATCH,
@@ -46079,6 +46083,7 @@ enum CursorReceiptOperation {
         variable: SqlName,
         motion: super::cursor::FetchMotion,
         move_only: bool,
+        retained_read: bool,
     },
     Close {
         variable: SqlName,
@@ -46122,6 +46127,7 @@ fn cursor_statement_effect<'s, 'a, 'b>(
             variable,
             motion,
             move_only,
+            retained_read,
         } => {
             let (mode, amount) = match motion {
                 super::cursor::FetchMotion::Count(amount) => (0, amount),
@@ -46137,7 +46143,11 @@ fn cursor_statement_effect<'s, 'a, 'b>(
                 mode,
                 amount,
                 move_only,
-                super::sequence::StatementEffectRetry::Continue,
+                if retained_read {
+                    super::sequence::StatementEffectRetry::ContinueCursorRead
+                } else {
+                    super::sequence::StatementEffectRetry::Continue
+                },
             )
         }
         CursorReceiptOperation::Close { variable } => (

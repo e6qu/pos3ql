@@ -138,6 +138,8 @@ impl EffectHandle {
 pub(crate) enum StatementEffectRetry {
     Restart,
     Continue,
+    /// The cursor keeps its pending input row and motion across a wait.
+    ContinueCursorRead,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1470,13 +1472,19 @@ pub(crate) fn statement_effect<'a>(
                 child.effects_next = child.effects_head;
                 session.restore_last_sequence(child.initial_lastval);
             }
-            StatementEffectRetry::Continue => {
+            StatementEffectRetry::Continue | StatementEffectRetry::ContinueCursorRead => {
                 child.next = None;
                 child.effects_next = None;
             }
         }
         session.statement_replay.set(child);
-        super::query::protect_statement_effects();
+        let protected_before = super::query::statement_reads_protected();
+        let unreplayable_before = super::query::unreplayable_effect_epoch();
+        if matches!(retry, StatementEffectRetry::ContinueCursorRead) {
+            super::query::mark_statement_effect();
+        } else {
+            super::query::protect_statement_effects();
+        }
         let attempt = execute();
         effect.children = session.statement_replay.get();
         parent.input_attempt = parent.input_attempt.or(effect.children.input_attempt);
@@ -1538,6 +1546,17 @@ pub(crate) fn statement_effect<'a>(
             parent.nonreplayable = true;
             session.statement_replay.set(parent);
             return Err(error);
+        }
+        // The receipt replays the cursor operation without opening,
+        // moving or closing it again. Keep protection from earlier work or
+        // from an effect this receipt cannot replay.
+        if kind == StatementEffectKind::Cursor
+            && result.is_ok()
+            && effect.replayable
+            && !protected_before
+            && super::query::unreplayable_effect_epoch() == unreplayable_before
+        {
+            super::query::reopen_reads_after_kept_work();
         }
         result
     })

@@ -21,3 +21,12 @@ DECLARE distinct_cursor CURSOR FOR SELECT DISTINCT k, label FROM distinct_rows O
 FETCH 3 FROM distinct_cursor;
 FETCH ALL FROM distinct_cursor;
 COMMIT;
+
+BEGIN;
+DECLARE distinct_scroll SCROLL CURSOR FOR
+SELECT DISTINCT k, label FROM distinct_rows ORDER BY k, label LIMIT 4;
+FETCH LAST FROM distinct_scroll;
+FETCH PRIOR FROM distinct_scroll;
+FETCH FIRST FROM distinct_scroll;
+CLOSE distinct_scroll;
+COMMIT;

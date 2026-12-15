@@ -333,16 +333,46 @@ fn cursor_loops_resume_lock_waits_in_body_and_fetch() {
 /// complete read, and nothing runs twice. Both transaction modes.
 #[test]
 fn procedure_storage_reads_yield_after_commit() {
+    procedure_cold_read(
+        "select",
+        "total bigint;",
+        "SELECT sum(length(code)) INTO total FROM cold_items;",
+    );
+}
+
+#[test]
+fn procedure_grouped_cursor_reads_yield_after_commit() {
+    procedure_cold_read(
+        "grouped-cursor",
+        "total bigint; c NO SCROLL CURSOR FOR
+         WITH input AS MATERIALIZED (SELECT length(code) AS bytes FROM cold_items)
+         SELECT sum(bytes) FROM input;",
+        "OPEN c; FETCH c INTO total; CLOSE c;",
+    );
+}
+
+#[test]
+fn procedure_cursor_loop_reads_yield_after_commit() {
+    procedure_cold_read(
+        "cursor-loop",
+        "total bigint := 0; c NO SCROLL CURSOR FOR
+         WITH input AS MATERIALIZED (SELECT length(code) AS bytes FROM cold_items)
+         SELECT sum(bytes) AS n FROM input;",
+        "FOR r IN c LOOP total := total + r.n; END LOOP;",
+    );
+}
+
+fn procedure_cold_read(path: &str, declarations: &str, read: &str) {
     for mode in [
         crate::config::TransactionMode::Mvcc,
         crate::config::TransactionMode::Locking,
     ] {
-        let mut config = test_config(&format!("procedure-cold-read-{mode:?}"));
+        let mut config = test_config(&format!("procedure-cold-read-{path}-{mode:?}"));
         config.transaction_mode = mode;
         config.object_store_on = true;
         config.object_store_sim = true;
         config.object_store_bucket =
-            format!("procedure-cold-read-{mode:?}-{}", std::process::id()).to_lowercase();
+            format!("procedure-cold-read-{path}-{mode:?}-{}", std::process::id()).to_lowercase();
         // The simulator allocates while it stores uploads, so the procedure's
         // own commit stays local and the fixed-memory scope covers the call.
         config.wal_upload = false;
@@ -359,12 +389,14 @@ fn procedure_storage_reads_yield_after_commit() {
         let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
         session.success(
             &mut engine,
-            "CREATE TABLE cold_items(id integer, code text); \
-             CREATE PROCEDURE cold_reader() LANGUAGE plpgsql AS $$ \
-             DECLARE total bigint; BEGIN \
-             INSERT INTO cold_log VALUES ('before'); COMMIT; \
-             SELECT sum(length(code)) INTO total FROM cold_items; \
-             INSERT INTO cold_log VALUES ('after-' || total); END$$",
+            &format!(
+                "CREATE TABLE cold_items(id integer, code text); \
+                 CREATE PROCEDURE cold_reader() LANGUAGE plpgsql AS $$ \
+                 DECLARE {declarations} BEGIN \
+                 INSERT INTO cold_log VALUES ('before'); COMMIT; \
+                 {read} \
+                 INSERT INTO cold_log VALUES ('after-' || total); END$$",
+            ),
             false,
         );
         let mut insert = String::from("INSERT INTO cold_items VALUES ");
@@ -467,12 +499,12 @@ fn procedure_storage_reads_yield_after_commit() {
                 Err(error) => panic!("procedure read accept: {error}"),
             }
         }
-        assert!(waits > 0, "{mode:?}: the cold read must wait");
         assert!(
             error_sqlstates(writer.send.readable()).is_empty(),
             "{mode:?}: {}",
             String::from_utf8_lossy(writer.send.readable())
         );
+        assert!(waits > 0, "{mode:?}: the cold read must wait");
         assert_eq!(command_tags(writer.send.readable()), ["CALL"]);
         assert_eq!(
             // Without ORDER BY: a sort would spill to the unserved store.

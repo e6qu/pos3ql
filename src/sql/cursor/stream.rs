@@ -156,7 +156,9 @@ impl ResultStreams {
     /// Startup bytes for the streams' control records and query arenas.
     pub(crate) fn budget_bytes(config: &Config) -> usize {
         config.result_stream_slots.saturating_mul(
-            core::mem::size_of::<ResultStream>().saturating_add(config.result_stream_bytes),
+            core::mem::size_of::<ResultStream>()
+                .saturating_add(CursorQuery::ARENA_HEADER_BYTES)
+                .saturating_add(config.result_stream_bytes),
         )
     }
 

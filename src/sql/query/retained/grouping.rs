@@ -68,7 +68,7 @@ fn group_full(error: LeaseError) -> SqlError {
 /// Whether `expression` may run while the input is read: as a sort key,
 /// it is non-volatile, hands no call off to a routine and casts only
 /// through builtin paths.
-fn before_input_end(
+pub(super) fn before_input_end(
     expression: &Expr<'_>,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
@@ -395,6 +395,55 @@ pub(super) fn modeled_hash_order<'a, 'model>(
     Ok(Some(HashOrder {
         keys: group.keys,
         sizing,
+    }))
+}
+
+/// The scan of a plain table can replay the planner's hash bucket order
+/// when its input is sequential and its transitions have fixed footprints.
+pub(super) fn table_hash_order<'a>(
+    statement: &'a Select<'a>,
+    plan: GroupingPlan<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+    arena: &'a Arena,
+) -> Result<Option<HashOrder<'a>>, SqlError> {
+    let scope = columns.scope;
+    let (storage, txid) = (columns.storage, columns.txid);
+    let Some(from) = statement.from.as_ref() else {
+        return Ok(None);
+    };
+    if scope.slots[0] == usize::MAX
+        || storage
+            .indexes_for_slot(scope.slots[0], txid)
+            .next()
+            .is_some()
+        || !independent_of_input_order(plan, columns, arena)
+    {
+        return Ok(None);
+    }
+    let planned =
+        crate::sql::query::group::planner_statement(statement, scope, storage, txid, arena)?;
+    let Some(hash) = crate::sql::explain::grouping_strategy(
+        storage, txid, planned, false, scope, from, columns, arena,
+    )?
+    else {
+        return Ok(None);
+    };
+    if hash.len == 0
+        || hash.types[..hash.len].iter().any(|kind| {
+            !matches!(
+                kind,
+                ColType::Int2 | ColType::Int4 | ColType::Int8 | ColType::Bool
+            )
+        })
+    {
+        return Ok(None);
+    }
+    let keys = arena
+        .alloc_slice_with(hash.len, |index| (hash.entries[index], 0))
+        .map_err(|_| arena_full())?;
+    Ok(Some(HashOrder {
+        keys,
+        sizing: hash.sizing,
     }))
 }
 
@@ -832,6 +881,10 @@ impl<'a> GroupState<'a> {
         // current group, including transitions that may return an error.
         self.method = Method::Inputs;
         self.pull_groups = true;
+    }
+
+    pub(super) fn uses_hash_order(&self) -> bool {
+        self.hash_input.is_some()
     }
 
     pub(super) fn requires_sorted_aggregation(&self) -> bool {

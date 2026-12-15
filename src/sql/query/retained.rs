@@ -3206,10 +3206,15 @@ impl<'a> RetainedSelect<'a> {
             arena,
         };
         let Some((statement, aggregates)) =
-            reader_grouping(statement, &columns, &catalog, true, false, arena)?
+            reader_grouping(statement, &columns, &catalog, true, true, arena)?
         else {
             return Ok(None);
         };
+        if let Some(group) = aggregates.filter(|group| group.needs_hash_order)
+            && grouping::table_hash_grouping(statement, group, &columns, arena)?.is_none()
+        {
+            return Ok(None);
+        }
         if aggregates.is_none() {
             for expression in statement
                 .items
@@ -3872,7 +3877,7 @@ impl<'a> RetainedSelect<'a> {
             arena,
         };
         let can_hash_groups = statement_use == StatementUse::Pulled
-            || mode == RetainedMode::Cursor && reader_use == RetainedUse::Cursor;
+            || matches!(mode, RetainedMode::Cursor | RetainedMode::Branch);
         let explicit_grouping = !statement.group_by.is_empty();
         let Some((statement, aggregates)) = reader_grouping(
             statement,
@@ -4005,23 +4010,30 @@ impl<'a> RetainedSelect<'a> {
         else {
             return Ok(None);
         };
-        let hash_order = if let Some(group) = aggregates.filter(|group| group.needs_hash_order) {
-            let Some(hash) = grouping::table_hash_order(statement, group, &columns, arena)? else {
+        let has_group_index =
+            table.is_some_and(|slot| storage.indexes_for_slot(slot, txid).next().is_some());
+        let table_hash = if let Some(group) = aggregates
+            .filter(|group| explicit_grouping && (group.needs_hash_order || has_group_index))
+        {
+            let hash = grouping::table_hash_grouping(statement, group, &columns, arena)?;
+            if group.needs_hash_order && hash.is_none() {
                 return Ok(None);
-            };
-            Some(hash)
+            }
+            hash
         } else {
             None
         };
+        let (hash_order, hash_scan) =
+            table_hash.map_or((None, None), |hash| (hash.order, hash.indexed_input));
         let presorted_scan = if explicit_grouping
             && aggregates.is_some()
             && hash_order.is_none()
-            && let Some(table) = table
+            && hash_scan.is_none()
             && let Some(from) = from
             && statement
                 .where_clause
                 .is_none_or(|condition| !condition.contains_subquery())
-            && storage.indexes_for_slot(table, txid).next().is_some()
+            && has_group_index
         {
             let planned = group::planner_statement(statement, &scope, storage, txid, arena)?;
             crate::sql::explain::presorted_group_scan(
@@ -4030,6 +4042,7 @@ impl<'a> RetainedSelect<'a> {
         } else {
             None
         };
+        let grouped_scan = hash_scan.or(presorted_scan);
         if matches!(statement_use, StatementUse::Handoff | StatementUse::Cursor)
             && statement.from.is_some()
             && let Some(predicate) = statement.where_clause
@@ -4219,7 +4232,7 @@ impl<'a> RetainedSelect<'a> {
                 false,
             )?;
         }
-        let source = if presorted_scan.is_some() {
+        let source = if grouped_scan.is_some() {
             None
         } else if let Some(leaves) = appended {
             let definition = scope.defs.get(0).expect("appended result definition");
@@ -4383,7 +4396,7 @@ impl<'a> RetainedSelect<'a> {
             .map(|mask| arena.alloc(mask).map(|mask| &*mask))
             .transpose()
             .map_err(|_| arena_full())?;
-        let (leaf, predicate) = if let Some(path) = presorted_scan {
+        let (leaf, predicate) = if let Some(path) = grouped_scan {
             let path = super::index_paths::ScanPath {
                 stop_after: None,
                 ..path

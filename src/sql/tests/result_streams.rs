@@ -4,6 +4,7 @@
 use super::object_reads::{HttpObjectServer, advance, replace_blocks, replace_uncached_blocks};
 use super::*;
 use crate::pg::conn::{After, AuthContext, Conn};
+use crate::sql::query::index_paths::ScanKind;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
@@ -149,6 +150,9 @@ enum ColdRequest {
     PagedLateral,
     GroupedJoin,
     HashedJoin,
+    /// A sequential hash grouping as a simple Query, or a paged portal
+    /// over a chosen index path.
+    HashedTable(ScanKind),
     /// A join with a bounded derived table, which the general executor
     /// materializes in an external run written to object storage. With no
     /// block cache, each restart after a cold read loses the blocks the last
@@ -263,6 +267,18 @@ fn paged_bounded_sort_resumes_on_cold_reads() {
 #[test]
 fn paged_hash_grouping_over_a_join_keeps_the_planned_group_order() {
     cold_result_stream("result-stream-cold-hash-group", ColdRequest::HashedJoin);
+}
+
+#[test]
+fn cold_hash_grouped_table_queries_stream_their_planned_scans() {
+    for (name, scan) in [
+        ("result-stream-cold-hash-sequential", ScanKind::Seq),
+        ("result-stream-cold-hash-index", ScanKind::Index),
+        ("result-stream-cold-hash-index-only", ScanKind::IndexOnly),
+        ("result-stream-cold-hash-bitmap", ScanKind::Bitmap),
+    ] {
+        cold_result_stream(name, ColdRequest::HashedTable(scan));
+    }
 }
 
 #[test]
@@ -895,6 +911,30 @@ fn spilled_sorts_name_plan_build_bytes_when_their_merge_inputs_do_not_fit() {
 fn cold_result_stream(name: &str, request: ColdRequest) {
     const HASHED_JOIN: &str = "SELECT a.id, count(*), sum(a.id::numeric), min(b.code) FROM cold_orders a \
                                JOIN cold_orders b ON a.id = b.id GROUP BY a.id";
+    const HASHED_TABLE: &str =
+        "SELECT id, count(*), sum(id::numeric), min(code) FROM cold_orders GROUP BY id";
+    const HASHED_INDEX: &str = "SELECT id, count(*), sum(id::numeric), min(code) \
+                               FROM cold_orders WHERE code >= 'a' GROUP BY id";
+    let hash_query = match request {
+        ColdRequest::HashedJoin => Some((HASHED_JOIN, None, &[][..])),
+        ColdRequest::HashedTable(ScanKind::Seq) => Some((HASHED_TABLE, Some("Seq Scan"), &[][..])),
+        ColdRequest::HashedTable(ScanKind::Index) => Some((
+            HASHED_INDEX,
+            Some("Index Scan"),
+            &["SET enable_seqscan = off", "SET enable_bitmapscan = off"][..],
+        )),
+        ColdRequest::HashedTable(ScanKind::IndexOnly) => Some((
+            HASHED_INDEX,
+            Some("Index Only Scan"),
+            &["SET enable_seqscan = off", "SET enable_bitmapscan = off"][..],
+        )),
+        ColdRequest::HashedTable(ScanKind::Bitmap) => Some((
+            HASHED_INDEX,
+            Some("Bitmap Heap Scan"),
+            &["SET enable_seqscan = off", "SET enable_indexscan = off"][..],
+        )),
+        _ => None,
+    };
     let paged = matches!(
         request,
         ColdRequest::Paged
@@ -910,6 +950,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::PagedLateral
             | ColdRequest::GroupedJoin
             | ColdRequest::HashedJoin
+            | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)
             | ColdRequest::Subquery
             | ColdRequest::PagedListCleanup
             | ColdRequest::PagedSpilledSort
@@ -973,25 +1014,52 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         insert.push_str("')");
     }
     session.success(&mut engine, &insert, false);
+    match request {
+        ColdRequest::HashedTable(ScanKind::Index | ScanKind::Bitmap) => {
+            session.success(
+                &mut engine,
+                "CREATE INDEX cold_orders_code ON cold_orders(code)",
+                false,
+            );
+        }
+        ColdRequest::HashedTable(ScanKind::IndexOnly) => {
+            session.success(
+                &mut engine,
+                "CREATE INDEX cold_orders_code ON cold_orders(code) INCLUDE (id)",
+                false,
+            );
+            session.success(&mut engine, "VACUUM cold_orders", false);
+        }
+        _ => {}
+    }
     if matches!(
         request,
         ColdRequest::NestLoopQuery
             | ColdRequest::OrderedSemiJoin
             | ColdRequest::GroupedJoin
             | ColdRequest::HashedJoin
+            | ColdRequest::HashedTable(_)
             | ColdRequest::PagedLateral
             | ColdRequest::PagedTopN
     ) {
         session.success(&mut engine, "ANALYZE cold_orders", false);
     }
-    let group_order = if request == ColdRequest::HashedJoin {
-        let plan = session.success(&mut engine, &format!("EXPLAIN {HASHED_JOIN}"), false);
+    let group_order = if let Some((sql, scan, settings)) = hash_query {
+        for &setting in settings {
+            session.success(&mut engine, setting, false);
+        }
+        let plan = data_rows(&session.success(&mut engine, &format!("EXPLAIN {sql}"), false));
         assert!(
-            data_rows(&plan)
-                .iter()
-                .any(|line| line.starts_with("HashAggregate"))
+            plan.iter().any(|line| line.starts_with("HashAggregate")),
+            "{name}: {plan:?}"
         );
-        data_rows(&session.success(&mut engine, HASHED_JOIN, false))
+        if let Some(scan) = scan {
+            assert!(
+                plan.iter().any(|line| line.contains(scan)),
+                "{name}: {plan:?}"
+            );
+        }
+        data_rows(&session.success(&mut engine, sql, false))
     } else {
         Vec::new()
     };
@@ -1092,6 +1160,20 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                 50,
             ),
             ColdRequest::HashedJoin => paged_request(HASHED_JOIN, 50),
+            ColdRequest::HashedTable(_) => {
+                let (sql, _, settings) = hash_query.expect("hash grouping request");
+                if paged {
+                    let mut wire = Vec::new();
+                    for &setting in settings {
+                        wire.extend(parse_and_bind(setting));
+                        wire.extend_from_slice(&message(b'E', b"\0\0\0\0\0"));
+                    }
+                    wire.extend(paged_request(sql, 50));
+                    wire
+                } else {
+                    query(sql)
+                }
+            }
             ColdRequest::SpooledJoin => query(
                 "SELECT a.id, a.code FROM cold_orders a \
                  JOIN (SELECT id FROM cold_orders OFFSET 0) b ON a.id = b.id",
@@ -1221,6 +1303,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                 | ColdRequest::PagedTopN
                 | ColdRequest::GroupedJoin
                 | ColdRequest::HashedJoin
+                | ColdRequest::HashedTable(_)
                 | ColdRequest::SpilledSortQuery
                 | ColdRequest::PagedSpilledSort
                 | ColdRequest::PagedSpilledDistinctOn
@@ -1315,6 +1398,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::PagedLateral
         | ColdRequest::GroupedJoin
         | ColdRequest::HashedJoin
+        | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)
         | ColdRequest::Subquery
         | ColdRequest::PagedListCleanup
         | ColdRequest::PagedSpilledSort
@@ -1338,6 +1422,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::SemiJoinQuery
         | ColdRequest::AntiJoinQuery
         | ColdRequest::GroupedQuery
+        | ColdRequest::HashedTable(ScanKind::Seq)
         | ColdRequest::SpooledJoin
         | ColdRequest::CteTwice
         | ColdRequest::DerivedSelfJoin
@@ -1383,7 +1468,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     );
     for (index, row) in rows.iter().enumerate() {
         let values = fields(row.1);
-        if request == ColdRequest::HashedJoin {
+        if hash_query.is_some() {
             let reference: Vec<_> = group_order[index].split('|').map(str::as_bytes).collect();
             assert_eq!(values, reference);
             continue;

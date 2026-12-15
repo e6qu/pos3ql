@@ -1,9 +1,9 @@
 # Blocked defects
 
 The 2026-12-15 review covered saved numeric and copied aggregate values,
-hash grouping order, materialized `WITH` readers, and cursor fetches
-across cold input and backward reads. Remaining executor work is tracked
-in [PLAN.md](PLAN.md).
+hash grouping over sequential, indexed and joined inputs, and reads
+through simple queries, portals, cursors and materialized `WITH` readers.
+Remaining executor work is tracked in [PLAN.md](PLAN.md).
 Host name resolution remains the only recorded blocked defect.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.

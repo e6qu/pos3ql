@@ -440,20 +440,27 @@ pub(super) fn modeled_hash_order<'a>(
     )
 }
 
-/// The scan of a plain table can replay the planner's hash bucket order
-/// when the chosen scan is sequential and its transition states can be saved.
-pub(super) fn table_hash_order<'a>(
+pub(super) struct TableHashGrouping<'a> {
+    pub(super) order: Option<HashOrder<'a>>,
+    /// The chosen index, index-only or bitmap input. A sequential input
+    /// already has a retained physical scan.
+    pub(super) indexed_input: Option<super::index_paths::ScanPath<'a>>,
+}
+
+/// Keep the same input path when the grouping folds arrival-ordered
+/// transitions. Replay the table's output order when a reader observes it.
+pub(super) fn table_hash_grouping<'a>(
     statement: &'a Select<'a>,
     plan: GroupingPlan<'a>,
     columns: &CatalogScopeCols<'_, 'a, '_, '_>,
     arena: &'a Arena,
-) -> Result<Option<HashOrder<'a>>, SqlError> {
+) -> Result<Option<TableHashGrouping<'a>>, SqlError> {
     let scope = columns.scope;
     let (storage, txid) = (columns.storage, columns.txid);
     let Some(from) = statement.from.as_ref() else {
         return Ok(None);
     };
-    if scope.slots[0] == usize::MAX || !saves_states(plan, columns, arena)? {
+    if scope.slots[0] == usize::MAX {
         return Ok(None);
     }
     let planned =
@@ -464,17 +471,36 @@ pub(super) fn table_hash_order<'a>(
     else {
         return Ok(None);
     };
-    if hash.scan != super::index_paths::ScanKind::Seq
-        || hash.len == 0
-        || !crate::sql::query::group::hash_order_supported(&hash, storage, txid)
-            .is_ok_and(|supported| supported)
-    {
-        return Ok(None);
-    }
-    let keys = arena
-        .alloc_slice_with(hash.len, |index| (hash.entries[index], 0))
-        .map_err(|_| arena_full())?;
-    hash_order(statement, plan, columns, arena, keys, hash.sizing)
+    let indexed_input = if hash.scan.kind == super::index_paths::ScanKind::Seq {
+        None
+    } else {
+        if statement.where_clause.is_some_and(Expr::contains_subquery) {
+            return Ok(None);
+        }
+        Some(hash.scan)
+    };
+    let order = if plan.needs_hash_order {
+        if hash.len == 0
+            || !saves_states(plan, columns, arena)?
+            || !crate::sql::query::group::hash_order_supported(&hash, storage, txid)
+                .is_ok_and(|supported| supported)
+        {
+            return Ok(None);
+        }
+        let keys = arena
+            .alloc_slice_with(hash.len, |index| (hash.entries[index], 0))
+            .map_err(|_| arena_full())?;
+        let Some(order) = hash_order(statement, plan, columns, arena, keys, hash.sizing)? else {
+            return Ok(None);
+        };
+        Some(order)
+    } else {
+        None
+    };
+    Ok(Some(TableHashGrouping {
+        order,
+        indexed_input,
+    }))
 }
 
 fn hash_order<'a>(

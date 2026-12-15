@@ -1419,7 +1419,7 @@ pub(super) fn hashed_order(
 /// PostgreSQL sorts the rows to group them (a key type without a hash
 /// operator class), an error when a type's hash function is not ported.
 pub(super) fn hash_order_supported(
-    hashed: &crate::sql::explain::HashedGrouping,
+    hashed: &crate::sql::explain::HashedGrouping<'_>,
     storage: &Storage,
     txid: u32,
 ) -> Result<bool, ColType> {

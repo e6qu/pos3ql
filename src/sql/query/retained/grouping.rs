@@ -102,20 +102,27 @@ fn bind_cast<'a>(
     node: &'a Expr<'a>,
     arena: &'a Arena,
 ) -> Result<Option<&'a Expr<'a>>, crate::mem::arena::ArenaFull> {
-    let mut cast = *node;
     let Expr::Cast {
-        operand, binding, ..
-    } = &mut cast
+        source_position,
+        operand,
+        type_name,
+        type_mod,
+        binding: CastBinding::Resolve,
+        context,
+    } = *node
     else {
         return Ok(None);
     };
-    if *binding == CastBinding::Builtin {
-        return Ok(None);
-    }
-    *operand =
-        crate::sql::ast::rewrite_expression(*operand, arena, &mut |node| bind_cast(node, arena))?;
-    *binding = CastBinding::Builtin;
-    Ok(Some(arena.alloc(cast)?))
+    let operand =
+        crate::sql::ast::rewrite_expression(operand, arena, &mut |node| bind_cast(node, arena))?;
+    Ok(Some(arena.alloc(Expr::Cast {
+        source_position,
+        operand,
+        type_name,
+        type_mod,
+        binding: CastBinding::Builtin,
+        context,
+    })?))
 }
 
 fn bound_input<'a>(expression: &'a Expr<'a>, arena: &'a Arena) -> Result<&'a Expr<'a>, SqlError> {
@@ -1085,7 +1092,7 @@ impl<'a> GroupState<'a> {
             .alloc_slice_with(aggregates.len(), |index| aggregates[index].1)
             .map_err(|_| arena_full())?;
         for expression in expressions.iter_mut() {
-            *expression = bound_input(*expression, arena)?;
+            *expression = bound_input(expression, arena)?;
         }
         let demand = &*arena
             .alloc(pax_column_demand(scope, from, expressions))

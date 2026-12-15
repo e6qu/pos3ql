@@ -366,6 +366,15 @@ pub(super) fn independent_of_input_order<'a>(
     admitted
 }
 
+/// Whether the chosen join already produces groups in their output order.
+pub(super) fn modeled_presorted(model: &super::index_paths::join_query::ModeledJoin<'_>) -> bool {
+    let upper = model.plan.upper;
+    upper.sort.is_none()
+        && upper.group.is_some_and(|group| {
+            !group.keys.as_slice().is_empty() && !group.hashed && group.input_sort.is_none()
+        })
+}
+
 /// The hash grouping order of the chosen join. The fixed transitions it
 /// admits allocate no per-input state in PostgreSQL's hash table.
 pub(super) fn modeled_hash_order<'a, 'model>(
@@ -492,6 +501,12 @@ enum Phase {
     Folding { next: usize },
     /// Groups are folded; group `next` is returned next.
     Output { next: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresortedInput {
+    Reading,
+    End,
 }
 
 /// How a grouping keeps its input, chosen before any row is read.
@@ -639,6 +654,7 @@ pub(super) struct GroupState<'a> {
     group_bytes: MutableSlice<u8>,
     /// A CTE using sorted grouping only folds the group its reader needs.
     pull_groups: bool,
+    presorted: Option<PresortedInput>,
     phase: Phase,
     current: Option<usize>,
     pending: Option<PendingTransitions>,
@@ -845,6 +861,7 @@ impl<'a> GroupState<'a> {
             groups: pool.lease(0).map_err(group_full)?,
             group_bytes: pool.lease(0).map_err(group_full)?,
             pull_groups: false,
+            presorted: None,
             phase: Phase::Filling,
             current: None,
             pending: None,
@@ -875,7 +892,34 @@ impl<'a> GroupState<'a> {
     }
 
     pub(super) fn finish_row(&mut self) {
+        if self.current.is_some()
+            && let Some(input) = self.presorted
+        {
+            self.inputs.truncate(0);
+            self.input_bytes.clear();
+            self.tree.truncate(0);
+            self.root = NO_NODE;
+            self.states.truncate(0);
+            self.values.clear();
+            self.order.truncate(0);
+            self.groups.truncate(0);
+            self.group_bytes.clear();
+            self.phase = match input {
+                PresortedInput::Reading => Phase::Filling,
+                PresortedInput::End => Phase::Output { next: 0 },
+            };
+        }
         self.current = None;
+    }
+
+    pub(super) fn read_presorted(&mut self) {
+        debug_assert!(!self.keys.is_empty());
+        debug_assert!(self.hash_input.is_none());
+        self.presorted = Some(PresortedInput::Reading);
+    }
+
+    pub(super) fn reads_presorted(&self) -> bool {
+        self.presorted.is_some()
     }
 
     pub(super) fn pull_sorted_groups(&mut self) {
@@ -897,7 +941,8 @@ impl<'a> GroupState<'a> {
     }
 
     /// Takes one passing input row: folds it into its group's fixed states,
-    /// or saves its keys and the columns its aggregates read.
+    /// or saves its keys and the columns its aggregates read. A presorted
+    /// reader leaves the first row of the next group with its input node.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn accept<'work>(
         &mut self,
@@ -908,13 +953,17 @@ impl<'a> GroupState<'a> {
         work: &'work Arena,
         params: &[Datum<'work>],
         hooks: &EvalHooks<'_, 'work>,
-    ) -> Result<(), SqlError>
+    ) -> Result<bool, SqlError>
     where
         'a: 'work,
     {
         let Method::States { layouts, stride } = self.method else {
             let record = self.encode_input(scope, storage, row, work, params, hooks)?;
-            return push_record(&mut self.inputs, &mut self.input_bytes, record);
+            if self.ends_group(storage, txid, record)? {
+                return Ok(false);
+            }
+            push_record(&mut self.inputs, &mut self.input_bytes, record)?;
+            return Ok(true);
         };
         let mut pending = if let Some(pending) = self.pending {
             pending
@@ -922,6 +971,9 @@ impl<'a> GroupState<'a> {
             let mut keys = crate::mem::arena::ArenaList::new(work);
             self.push_keys(&mut keys, storage, row, work, params, hooks)?;
             let key = encode_values(keys.as_slice(), work)?;
+            if self.ends_group(storage, txid, key)? {
+                return Ok(false);
+            }
             let group = self.find_or_insert(storage, txid, key)?;
             PendingTransitions {
                 group: group as u32,
@@ -959,7 +1011,15 @@ impl<'a> GroupState<'a> {
             hash.arrival.push(pending.group).map_err(group_full)?;
         }
         self.pending = None;
-        Ok(())
+        Ok(true)
+    }
+
+    fn ends_group(&self, storage: &Storage, txid: u32, key: &[u8]) -> Result<bool, SqlError> {
+        if self.presorted.is_none() || self.inputs.is_empty() {
+            return Ok(false);
+        }
+        let first = record(&self.inputs, self.input_bytes.as_slice(), 0);
+        Ok(!compare_group_rows(storage, txid, self.collations, first, key)?.is_eq())
     }
 
     fn push_keys<'work>(
@@ -1106,6 +1166,19 @@ impl<'a> GroupState<'a> {
         txid: u32,
         work: &Arena,
     ) -> Result<(), SqlError> {
+        if self.presorted.is_some() {
+            self.presorted = Some(PresortedInput::End);
+        }
+        self.finish_group_input(storage, txid, work)
+    }
+
+    /// A presorted reader can close the group at a key change.
+    pub(super) fn finish_group_input(
+        &mut self,
+        storage: &Storage,
+        txid: u32,
+        work: &Arena,
+    ) -> Result<(), SqlError> {
         debug_assert!(self.pending.is_none(), "an input row still has transitions");
         if let Method::States { .. } = self.method {
             // A query without GROUP BY has one group, even over no rows.
@@ -1139,6 +1212,10 @@ impl<'a> GroupState<'a> {
                 self.order.push_reserved(visited).map_err(group_full)?;
                 node = tree[visited as usize].right;
             }
+            self.phase = Phase::Folding { next: 0 };
+            return Ok(());
+        }
+        if self.presorted.is_some() {
             self.phase = Phase::Folding { next: 0 };
             return Ok(());
         }
@@ -1235,7 +1312,11 @@ impl<'a> GroupState<'a> {
             }
             check_timeout()?;
             let bytes = self.input_bytes.as_slice();
-            let mut end = next;
+            let mut end = if self.presorted.is_some() {
+                total
+            } else {
+                next
+            };
             while end < total {
                 if end > next
                     && !compare_group_rows(
@@ -1269,6 +1350,9 @@ impl<'a> GroupState<'a> {
             // SAFETY: the group's record was copied into its lease.
             unsafe { work.rewind_to(mark) };
             folded?;
+            if self.presorted.is_some() {
+                break;
+            }
             self.folded_bytes += self.inputs.as_slice()[next..end]
                 .iter()
                 .map(|&(_, length)| length as usize)

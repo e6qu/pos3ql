@@ -3552,6 +3552,47 @@ fn top_n_cursor_reads_wide_keys_in_a_small_plan_budget() {
 }
 
 #[test]
+fn presorted_group_cursor_keeps_one_groups_inputs() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-presorted-groups");
+    config.plan_build_bytes = 128 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE grouped(k int, id int, payload text); \
+         INSERT INTO grouped SELECT (g - 1) / 2, g, repeat('x', 2200 + g % 2) \
+         FROM generate_series(1,240) g; \
+         CREATE INDEX grouped_order ON grouped(k, id); ANALYZE grouped; \
+         SET enable_seqscan = off; SET enable_hashagg = off; \
+         BEGIN; DECLARE c SCROLL CURSOR FOR \
+         SELECT k, length(string_agg(payload, '')) FROM grouped GROUP BY k \
+         ORDER BY k LIMIT 5 OFFSET 3",
+        true,
+    );
+    let (slot, _) = session
+        .cursors
+        .read_request("c", FetchMotion::Count(1), false)
+        .unwrap()
+        .expect("group cursor keeps its ordered scan");
+    assert_eq!(session.cursors.produced_rows(slot), 0);
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "FETCH FORWARD 2 FROM c; FETCH ALL FROM c; \
+             FETCH PRIOR FROM c; FETCH FIRST FROM c; CLOSE c; COMMIT",
+            true,
+        )),
+        [
+            "3|4401", "4|4401", "5|4401", "6|4401", "7|4401", "7|4401", "3|4401"
+        ]
+    );
+    assert!(engine.storage.plan_build().lease::<u8>(128 << 10).is_ok());
+}
+
+#[test]
 fn modeled_nested_loop_cursors_read_their_plan_as_they_fetch() {
     use crate::sql::cursor::FetchMotion;
     let config = test_config("cursor-modeled-nested-loops");

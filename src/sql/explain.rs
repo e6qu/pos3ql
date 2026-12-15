@@ -4956,6 +4956,33 @@ pub(crate) fn grouped_scan_context<'a>(
     .map(|grouped| (grouped.shape, grouped.needed)))
 }
 
+/// The chosen index scan when a grouped query needs no sort on either
+/// side of the grouping.
+#[expect(clippy::too_many_arguments, reason = "planner inputs are explicit")]
+pub(crate) fn presorted_group_scan<'a>(
+    storage: &Storage,
+    txid: u32,
+    statement: &'a Select<'a>,
+    scope: &QueryScope<'a>,
+    from: &'a crate::sql::ast::FromClause<'a>,
+    columns: &dyn crate::sql::exec::ColTypeResolver,
+    arena: &'a Arena,
+) -> Result<Option<query::index_paths::ScanPath<'a>>, SqlError> {
+    let (width, _) = projected_shape(statement, Some(scope), None, storage, txid, false, arena)?;
+    Ok(grouped_scan_path(
+        storage, txid, statement, false, scope, from, columns, width, arena,
+    )?
+    .map(|grouped| grouped.path)
+    .filter(|path| {
+        matches!(
+            path.kind,
+            query::index_paths::ScanKind::Index | query::index_paths::ScanKind::IndexOnly
+        ) && path.grouped.is_some_and(|group| {
+            !group.hashed && group.input_sort.is_none() && group.output_sort.is_none()
+        })
+    }))
+}
+
 /// A grouping PostgreSQL's planner hashes: its keys in the order
 /// `ExecBuildHash32FromAttrs` combines them (each the `GROUP BY` entry
 /// naming it first, and its type), and the buckets its table starts with.

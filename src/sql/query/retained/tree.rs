@@ -131,6 +131,90 @@ impl<'a> ScanNode<'a> {
     }
 }
 
+/// A chosen index path feeding a presorted grouping. The scan owns its
+/// qualification, so the first row of the next group stays qualified
+/// while the current group is returned.
+pub(super) struct GroupIndexScan<'a> {
+    scan: crate::mem::arena::OwnedArenaSlice<'a, scan::PathScan<'a>>,
+    params: &'a [Datum<'a>],
+    input: Option<ArenaMark>,
+    current: bool,
+}
+
+impl<'a> GroupIndexScan<'a> {
+    pub(super) fn new(
+        mut scan: scan::PathScan<'a>,
+        params: &[Datum<'a>],
+        arena: &'a Arena,
+    ) -> Result<Self, SqlError> {
+        scan.rescan();
+        let mut scan = Some(scan);
+        Ok(Self {
+            scan: arena
+                .alloc_owned_slice_with(1, |_| scan.take().expect("one grouping scan"))
+                .map_err(|_| arena_full())?,
+            params: arena.alloc_slice_copy(params).map_err(|_| arena_full())?,
+            input: None,
+            current: false,
+        })
+    }
+
+    fn advance(&mut self, pull: &mut Pull<'_, 'a>) -> Result<bool, SqlError> {
+        if self.current {
+            return Ok(true);
+        }
+        let arena = pull.state_arena;
+        self.input.get_or_insert_with(|| arena.mark());
+        let catalog = super::super::storage_catalog(pull.storage, arena, pull.txid);
+        let hooks = EvalHooks {
+            catalog: Some(&catalog),
+            ..crate::sql::eval::NO_HOOKS
+        };
+        check_timeout()?;
+        self.current = self.scan[0].next(
+            pull.storage,
+            pull.scratch.reborrow(),
+            arena,
+            self.params,
+            &hooks,
+            None,
+        )?;
+        if !self.current {
+            self.release(arena);
+        }
+        Ok(self.current)
+    }
+
+    fn release(&mut self, arena: &Arena) {
+        if let Some(mark) = self.input.take() {
+            // SAFETY: the grouping dropped its input values. The scan
+            // overwrites its row before it next consults them.
+            unsafe { arena.rewind_to(mark) };
+        }
+        self.current = false;
+    }
+
+    fn with_row<'work, R>(
+        &'work self,
+        scope: &'work QueryScope<'a>,
+        work: &'work Arena,
+        each: impl FnOnce(&scan::JoinRow<'_, 'work, '_>) -> Result<R, SqlError>,
+    ) -> Result<R, SqlError> {
+        debug_assert!(self.current);
+        let scan = &self.scan[0];
+        each(&scan::JoinRow {
+            scope,
+            values: scan::JoinRowValues::Flat {
+                values: scan.values(),
+                offsets: &[0],
+            },
+            rowids: &[scan.rowid()],
+            visible: 1,
+            arena: work,
+        })
+    }
+}
+
 /// One node of a retained plan.
 #[expect(
     clippy::large_enum_variant,
@@ -138,6 +222,7 @@ impl<'a> ScanNode<'a> {
 )]
 pub(super) enum PlanNode<'a> {
     Scan(ScanNode<'a>),
+    GroupIndexScan(GroupIndexScan<'a>),
     /// Nested-loop and hash join levels, each over its own scan.
     Join(join::JoinState<'a>),
     /// The plan PostgreSQL's join search chose, run by its pull nodes.
@@ -151,8 +236,8 @@ pub(super) enum PlanNode<'a> {
     /// Reads its whole input at its first row, then returns it sorted; also
     /// `DISTINCT ON`.
     Sort(sort::SortState<'a>),
-    /// `GROUP BY`, aggregates, `HAVING` and plain `DISTINCT`: reads its
-    /// whole input at its first row, then returns one row per group.
+    /// `GROUP BY`, aggregates, `HAVING` and plain `DISTINCT`. Presorted
+    /// input completes groups as the rows arrive.
     Group(grouping::GroupState<'a>),
     /// The output items, evaluated by the driver per returned row.
     Project(&'a [SelectItem<'a>]),
@@ -220,7 +305,10 @@ impl<'a> PlanTree<'a> {
     ) -> Result<Self, SqlError> {
         debug_assert!(matches!(
             leaf,
-            PlanNode::Scan(_) | PlanNode::Join(_) | PlanNode::Modeled(_)
+            PlanNode::Scan(_)
+                | PlanNode::GroupIndexScan(_)
+                | PlanNode::Join(_)
+                | PlanNode::Modeled(_)
         ));
         debug_assert!(matches!(
             above,
@@ -384,6 +472,7 @@ impl<'a> PlanTree<'a> {
     pub(super) fn has_current(&self) -> bool {
         self.nodes().iter().any(|node| match node {
             PlanNode::Scan(scan) => scan.pending.is_some(),
+            PlanNode::GroupIndexScan(scan) => scan.current,
             PlanNode::Join(join) => join.has_pending(),
             PlanNode::Modeled(modeled) => modeled.has_pending(),
             PlanNode::Sort(sort) => sort.has_current(),
@@ -461,7 +550,7 @@ impl<'a> PlanTree<'a> {
                 start_generator_source(&mut scan.source, storage, txid, state_arena, params)
             }
             PlanNode::Join(join) => join.start_generators(storage, txid, state_arena, params),
-            PlanNode::Modeled(_) => Ok(()),
+            PlanNode::Modeled(_) | PlanNode::GroupIndexScan(_) => Ok(()),
             _ => unreachable!("plan leaf is a scan or join"),
         }
     }
@@ -481,6 +570,7 @@ impl<'a> PlanTree<'a> {
 fn close_leaf(node: &mut PlanNode<'_>) {
     match node {
         PlanNode::Scan(scan) => scan.source.close(),
+        PlanNode::GroupIndexScan(scan) => scan.scan[0].stop(),
         PlanNode::Join(join) => join.close(),
         PlanNode::Modeled(modeled) => modeled.close(),
         _ => unreachable!("plan leaf is a scan or join"),
@@ -607,6 +697,16 @@ fn advance<'a>(
                 source.row();
             }
             Ok(true)
+        }
+        PlanNode::GroupIndexScan(scan) => {
+            if !start_leaf(state, None, pull)? {
+                return Ok(false);
+            }
+            let ready = scan.advance(pull)?;
+            if !ready {
+                *state = ReaderState::Complete;
+            }
+            Ok(ready)
         }
         PlanNode::Join(join) => {
             if !start_leaf(state, None, pull)? {
@@ -755,7 +855,10 @@ fn advance<'a>(
                 // SAFETY: the row's keys, states or saved columns were
                 // copied into the grouping's leases.
                 unsafe { work.rewind_to(mark) };
-                accepted?;
+                if !accepted? {
+                    group.finish_group_input(pull.storage, pull.txid, pull.work)?;
+                    break;
+                }
                 release(below, pull.state_arena);
             }
             group.fold(
@@ -781,6 +884,7 @@ fn with_row<'work, 'a, R>(
     let (node, below) = nodes.split_last().expect("plan node");
     match node {
         PlanNode::Scan(scan) => scan.with_row(scope, work, each),
+        PlanNode::GroupIndexScan(scan) => scan.with_row(scope, work, each),
         PlanNode::Join(join) => join.with_row(scope, work, scope.n, each),
         PlanNode::Modeled(modeled) => modeled.with_row(scope, work, each),
         PlanNode::Sort(sort) if sort.has_current() => sort.with_input_row(scope, work, each),
@@ -799,6 +903,7 @@ fn release(nodes: &mut [PlanNode<'_>], state_arena: &Arena) {
     let (node, below) = nodes.split_last_mut().expect("plan node");
     match node {
         PlanNode::Scan(scan) => scan.release(state_arena),
+        PlanNode::GroupIndexScan(scan) => scan.release(state_arena),
         PlanNode::Join(join) => join.finish_row(state_arena),
         PlanNode::Modeled(modeled) => modeled.finish_row(),
         PlanNode::Sort(sort) => sort.finish_row(),
@@ -827,7 +932,7 @@ fn rewind(
             sort.rewind();
             Ok(())
         }
-        PlanNode::Group(_) => Err(sql_err!(
+        PlanNode::Group(_) | PlanNode::GroupIndexScan(_) => Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
             "a retained grouping cannot be rewound"
         )),

@@ -80,6 +80,8 @@ pub(crate) struct PathScan<'a> {
     rowid: [Option<u64>; 1],
     sequential: Option<RowCursor>,
     candidates: Option<CandidateRows<'a>>,
+    index_keys: Option<super::super::index_paths::KeyReader<'a>>,
+    ordering: Option<IndexScanKeys>,
     rows: Rows,
     state: State,
     /// A row read successfully whose qualification may still be waiting.
@@ -210,6 +212,18 @@ impl<'a> PathScan<'a> {
             .alloc_slice_with(scope.stored_width(0).max(n_columns), |_| Datum::Null)
             .map_err(|_| arena_full())?;
         use super::super::index_paths::ScanKind;
+        let index_keys = matches!(path.kind, ScanKind::Index | ScanKind::IndexOnly)
+            .then(|| {
+                super::super::index_paths::KeyReader::new(
+                    storage,
+                    txid,
+                    slot,
+                    path.index_name.as_str(),
+                    path.keys,
+                    arena,
+                )
+            })
+            .transpose()?;
         let (scan_node, bitmap_node, tree_nodes, counts) = if instrument::active() {
             let scan_node = instrument::node(instrument::Role::Scan(0));
             let bitmap_node = if path.kind == ScanKind::Bitmap {
@@ -259,6 +273,8 @@ impl<'a> PathScan<'a> {
             rowid: [None],
             sequential: None,
             candidates: None,
+            index_keys,
+            ordering: None,
             rows: Rows::None,
             state: State::Done,
             input_mark: None,
@@ -276,6 +292,7 @@ impl<'a> PathScan<'a> {
     /// another, for the outer row its caller passes then.
     pub(crate) fn rescan(&mut self) {
         self.loops = None;
+        self.ordering = None;
         self.state = State::Opening;
         self.input_mark = None;
     }
@@ -288,6 +305,7 @@ impl<'a> PathScan<'a> {
     /// reading it does.
     pub(crate) fn stop(&mut self) {
         self.loops = None;
+        self.ordering = None;
         self.state = State::Done;
         self.input_mark = None;
     }
@@ -334,6 +352,7 @@ impl<'a> PathScan<'a> {
         if self.state == State::Opening {
             self.open(storage, arena, params, hooks, outer)?;
         }
+        self.order_candidates(storage, arena)?;
         loop {
             if self.state == State::Done {
                 self.loops = None;
@@ -376,7 +395,7 @@ impl<'a> PathScan<'a> {
 
     /// Finds the execution's rows. A wait leaves the node opening, its
     /// loops started and nothing counted twice.
-    fn open(
+    pub(crate) fn open(
         &mut self,
         storage: &Storage,
         arena: &'a Arena,
@@ -520,32 +539,25 @@ impl<'a> PathScan<'a> {
         }
         let found = &mut found[..fill];
         found.sort_unstable();
-        // An index scan reads them by its keys.
-        let order: Option<&[usize]> =
-            if matches!(self.path.kind, ScanKind::Index | ScanKind::IndexOnly) {
-                let found = &*found;
-                Some(index_key_permutation(
-                    storage,
-                    &self.scope,
-                    txid,
-                    &self.path,
-                    found.len(),
-                    arena,
-                    |position| {
-                        let rowid = found[position];
-                        let vanished =
-                            || sql_err!(sqlstate::INTERNAL_ERROR, "scan candidate vanished");
-                        let state = storage.row_state(slot, rowid)?.ok_or_else(vanished)?;
-                        let home = storage
-                            .visible_row_home(slot, rowid, state, txid)?
-                            .ok_or_else(vanished)?;
-                        storage.row_bytes(slot, rowid, home, arena)
-                    },
-                )?)
-            } else {
-                None
-            };
+        let ordering = self
+            .index_keys
+            .as_ref()
+            .filter(|_| fill > 0)
+            .map(|_| IndexScanKeys::new(storage, fill))
+            .transpose()?;
         let selected = storage.select_relation(slot);
+        let rows = self.candidates.get_or_insert_with(|| CandidateRows {
+            cursor: CandidateCursor::open(storage, slot, txid),
+            relation: selected,
+            rowids: &mut [],
+            len: 0,
+            index: None,
+        });
+        if fill > rows.rowids.len() {
+            rows.rowids = arena
+                .alloc_persistent_slice_with(fill.max(rows.rowids.len() * 2), |_| 0u64)
+                .map_err(|_| arena_full())?;
+        }
         if access.as_ref().is_none_or(|access| access.scan_executed) {
             let statistics = access
                 .as_ref()
@@ -559,26 +571,62 @@ impl<'a> PathScan<'a> {
                 crate::sql::datetime::now_micros(),
             )?;
         }
-        let rows = self.candidates.get_or_insert_with(|| CandidateRows {
-            cursor: CandidateCursor::open(storage, slot, txid),
-            relation: selected,
-            rowids: &mut [],
-            len: 0,
-            index: None,
-        });
-        if fill > rows.rowids.len() {
-            rows.rowids = arena
-                .alloc_persistent_slice_with(fill.max(rows.rowids.len() * 2), |_| 0u64)
-                .map_err(|_| arena_full())?;
-        }
-        for (position, rowid) in rows.rowids[..fill].iter_mut().enumerate() {
-            *rowid = found[order.map_or(position, |order| order[position])];
-        }
+        rows.rowids[..fill].copy_from_slice(found);
         rows.len = fill;
         rows.index = access.map(|access| access.statistics_ticket());
         rows.cursor = CandidateCursor::open(storage, slot, txid);
         rows.relation = selected;
+        self.ordering = ordering;
         Ok(Rows::Candidates)
+    }
+
+    /// Reads only the remaining keys after a wait. The candidate cursor
+    /// keeps the snapshot and stays at the start while its order is built.
+    fn order_candidates(&mut self, storage: &Storage, arena: &'a Arena) -> Result<(), SqlError> {
+        let Some(ordering) = &mut self.ordering else {
+            return Ok(());
+        };
+        let rows = self.candidates.as_mut().expect("ordering index candidates");
+        let reader = self.index_keys.as_ref().expect("index keys");
+        let definition = self
+            .scope
+            .defs
+            .stored(0)
+            .expect("a chosen path scans a table");
+        while ordering.len() < rows.len {
+            ordering.read(
+                storage,
+                self.txid,
+                definition,
+                self.schema,
+                &self.path,
+                reader,
+                arena,
+                |position| {
+                    rows.cursor
+                        .read_visible(storage, arena, rows.rowids[position])?
+                        .ok_or_else(|| {
+                            sql_err!(sqlstate::INTERNAL_ERROR, "scan candidate vanished")
+                        })
+                },
+            )?;
+        }
+        let mark = arena.mark();
+        let reordered = (|| {
+            let order = ordering.permutation(storage, self.txid, &self.scope, &self.path, arena)?;
+            let original = arena
+                .alloc_slice_copy(&rows.rowids[..rows.len])
+                .map_err(|_| arena_full())?;
+            for (rowid, &from) in rows.rowids[..rows.len].iter_mut().zip(order) {
+                *rowid = original[from];
+            }
+            Ok::<_, SqlError>(())
+        })();
+        // SAFETY: the scan keeps only the reordered identities.
+        unsafe { arena.rewind_to(mark) };
+        reordered?;
+        self.ordering = None;
+        Ok(())
     }
 
     /// Reads the execution's next row into the node's values; `Ok(false)`

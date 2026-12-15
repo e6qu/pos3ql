@@ -9118,10 +9118,6 @@ fn index_key_permutation<'a>(
     mut row: impl FnMut(usize) -> Result<&'a [u8], SqlError>,
 ) -> Result<&'a [usize], SqlError> {
     let slot = scope.slots[0];
-    let definition = scope.defs.stored(0).expect("a chosen path scans a table");
-    let mut schema = [ColType::Bool; MAX_COLUMNS];
-    let n_columns = definition.schema(&mut schema);
-    let width = path.keys.len();
     let reader = super::index_paths::KeyReader::new(
         storage,
         txid,
@@ -9130,23 +9126,78 @@ fn index_key_permutation<'a>(
         path.keys,
         arena,
     )?;
-    let full = |error: crate::mem::lease_pool::LeaseError| {
-        sql_err!(
-            sqlstate::PROGRAM_LIMIT_EXCEEDED,
-            "an index scan's keys exceed plan_build_bytes: {}",
-            error
-        )
-        .plan_build_exhausted()
-    };
-    let pool = storage.plan_build();
-    let mut encoded = pool.lease::<u8>(0).map_err(full)?;
-    let mut ends = pool.lease::<usize>(count).map_err(full)?;
-    for position in 0..count {
+    let mut keys = IndexScanKeys::new(storage, count)?;
+    let definition = scope.defs.stored(0).expect("a chosen path scans a table");
+    let mut schema = [ColType::Bool; MAX_COLUMNS];
+    let n_columns = definition.schema(&mut schema);
+    while keys.len() < count {
+        keys.read(
+            storage,
+            txid,
+            definition,
+            &schema[..n_columns],
+            path,
+            &reader,
+            arena,
+            &mut row,
+        )?;
+    }
+    keys.permutation(storage, txid, scope, path, arena)
+}
+
+/// The completed prefix of an index scan's keys. Each row is copied into
+/// the leases before its position advances; a cold read leaves that prefix
+/// available to the next call.
+struct IndexScanKeys {
+    encoded: crate::mem::lease_pool::MutableSlice<u8>,
+    ends: crate::mem::lease_pool::MutableSlice<usize>,
+}
+
+fn index_keys_full(error: crate::mem::lease_pool::LeaseError) -> SqlError {
+    sql_err!(
+        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+        "an index scan's keys exceed plan_build_bytes: {}",
+        error
+    )
+    .plan_build_exhausted()
+}
+
+impl IndexScanKeys {
+    fn new(storage: &Storage, count: usize) -> Result<Self, SqlError> {
+        let pool = storage.plan_build();
+        Ok(Self {
+            encoded: pool.lease(0).map_err(index_keys_full)?,
+            ends: pool.lease(count).map_err(index_keys_full)?,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the chosen path and row source are explicit"
+    )]
+    fn read<'a>(
+        &mut self,
+        storage: &Storage,
+        txid: u32,
+        definition: &TableDef,
+        schema: &[ColType],
+        path: &super::index_paths::ScanPath<'a>,
+        reader: &super::index_paths::KeyReader<'a>,
+        arena: &'a Arena,
+        mut row: impl FnMut(usize) -> Result<&'a [u8], SqlError>,
+    ) -> Result<(), SqlError> {
+        check_timeout()?;
+        let n_columns = schema.len();
+        let width = path.keys.len();
         let mark = arena.mark();
-        let keys = (|| {
-            let bytes = row(position)?;
+        let pushed = (|| {
+            let bytes = row(self.len())?;
             let mut decoded = [Datum::Null; MAX_COLUMNS];
-            rowenc::decode(bytes, &schema[..n_columns], &mut decoded)?;
+            rowenc::decode(bytes, schema, &mut decoded)?;
             let mut keys = [Datum::Null; crate::storage::MAX_INDEX_COLS];
             for (at, key) in keys.iter_mut().enumerate().take(width) {
                 *key = reader.value(
@@ -9159,49 +9210,65 @@ fn index_key_permutation<'a>(
                     arena,
                 )?;
             }
-            crate::sql::exec::encode_projected_pub(&keys[..width], arena)
-        })();
-        let pushed = keys.and_then(|keys| {
-            let end = encoded.len() + keys.len();
-            if end > encoded.capacity_entries() {
-                let grown = encoded
+            let keys = crate::sql::exec::encode_projected_pub(&keys[..width], arena)?;
+            let end = self.encoded.len() + keys.len();
+            if end > self.encoded.capacity_entries() {
+                let grown = self
+                    .encoded
                     .capacity_entries()
                     .saturating_mul(2)
-                    .min(encoded.max_entries())
+                    .min(self.encoded.max_entries())
                     .max(end);
-                encoded.reserve_exact(grown).map_err(full)?;
+                self.encoded.reserve_exact(grown).map_err(index_keys_full)?;
             }
-            encoded.extend_from_slice(keys).map_err(full)?;
-            ends.push_reserved(end).map_err(full)
-        });
-        // SAFETY: the row and its keys were encoded into the lease.
+            self.encoded
+                .extend_from_slice(keys)
+                .map_err(index_keys_full)?;
+            self.ends
+                .push_reserved(end)
+                .expect("one reserved offset per candidate");
+            Ok(())
+        })();
+        // SAFETY: the saved keys are owned by the leases.
         unsafe { arena.rewind_to(mark) };
-        pushed?;
+        pushed
     }
-    let values = arena
-        .alloc_slice_with(count * width, |_| Datum::Null)
-        .map_err(|_| arena_full())?;
-    let mut start = 0;
-    for (position, &end) in ends.iter().enumerate() {
-        let bytes = arena
-            .alloc_slice_copy(&encoded[start..end])
+
+    fn permutation<'a>(
+        &self,
+        storage: &Storage,
+        txid: u32,
+        scope: &QueryScope<'a>,
+        path: &super::index_paths::ScanPath<'a>,
+        arena: &'a Arena,
+    ) -> Result<&'a [usize], SqlError> {
+        let width = path.keys.len();
+        let values = arena
+            .alloc_slice_with(self.len() * width, |_| Datum::Null)
             .map_err(|_| arena_full())?;
-        for at in 0..width {
-            values[position * width + at] =
-                crate::sql::exec::decode_projected_col_record(bytes, at, arena)?;
+        let mut start = 0;
+        for (position, &end) in self.ends.iter().enumerate() {
+            let bytes = arena
+                .alloc_slice_copy(&self.encoded[start..end])
+                .map_err(|_| arena_full())?;
+            for at in 0..width {
+                values[position * width + at] =
+                    crate::sql::exec::decode_projected_col_record(bytes, at, arena)?;
+            }
+            start = end;
         }
-        start = end;
+        let definition = scope.defs.stored(0).expect("a chosen path scans a table");
+        index_key_order(
+            storage,
+            txid,
+            definition,
+            path.keys,
+            path.backward,
+            path.deduplicated,
+            values,
+            arena,
+        )
     }
-    index_key_order(
-        storage,
-        txid,
-        definition,
-        path.keys,
-        path.backward,
-        path.deduplicated,
-        values,
-        arena,
-    )
 }
 
 /// The order in which an index scan of the index `keys` (read `backward`

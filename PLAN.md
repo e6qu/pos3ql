@@ -1723,9 +1723,15 @@ worker instead of the server.
    releases each completed batch before filling the next, with one row of
    lookahead, when no consumer needs to rewind the sort or measure it.
    Sorted grouping returns completed input storage to the plan pool as it
-   folds groups. Cursors can scroll over the saved results (1164).
-   Hash aggregation with variable transition states, grouping that streams
-   from presorted input, and other `LATERAL` plans remain open.
+   folds groups. Cursors can scroll over the saved results (1164). When the
+   chosen index scan or modeled join already orders the groups, the
+   grouping keeps one group's fixed transitions or variable aggregate
+   inputs and leaves the next group's first row with the scan. A cursor
+   or materialized `WITH` reader can stop before later transitions run
+   (1165). The index scan still collects candidate identities, but builds
+   their order across cold reads without revisiting keys it saved.
+   Hash aggregation with variable transition states, other presorted
+   sources, and other `LATERAL` plans remain open.
    In object-store mode a retained sort past
    `work_mem` or its leases writes external runs, keeps only their handles
    across pauses, and merges them eight at a time, returning the last merge
@@ -1788,7 +1794,7 @@ worker instead of the server.
   produce rows on demand, including across cold storage waits. Eligible
   ordered `WITH` queries and joins keep a retained sort. Grouped cursors
   keep their transitions and save returned rows for backward fetches
-  (1163). An ordered DISTINCT cursor reads the deduplicated output in key
+  (1163, 1165). An ordered DISTINCT cursor reads the deduplicated output in key
   order and keeps it for backward fetches (142).
   Materialized producers that call routines or volatile built-ins still
   need a cursor input driver that can hand off their effects.

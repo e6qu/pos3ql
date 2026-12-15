@@ -112,6 +112,18 @@ impl CandidateCursor {
                 return Ok(Some((rowid, bytes)));
             }
         };
+        self.read_visible(storage, arena, rowid)
+            .map(|bytes| bytes.map(|bytes| (rowid, bytes)))
+    }
+
+    /// Reads a candidate by identity in this cursor's snapshot without
+    /// moving its position, while the scan establishes its index order.
+    pub(crate) fn read_visible<'arena>(
+        &self,
+        storage: &Storage,
+        arena: &'arena Arena,
+        rowid: u64,
+    ) -> Result<Option<&'arena [u8]>, SqlError> {
         let Some(state) = storage.row_state(self.table, rowid)? else {
             return Ok(None);
         };
@@ -126,8 +138,6 @@ impl CandidateCursor {
         else {
             return Ok(None);
         };
-        storage
-            .row_bytes(self.table, rowid, home, arena)
-            .map(|bytes| Some((rowid, bytes)))
+        storage.row_bytes(self.table, rowid, home, arena).map(Some)
     }
 }

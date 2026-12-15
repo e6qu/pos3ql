@@ -8,7 +8,7 @@ mod join;
 mod sort;
 mod tree;
 pub(crate) use join::MAX_RETAINED_SOURCES;
-use tree::{PlanNode, PlanTree, Pull, ReaderState, ScanNode};
+use tree::{GroupIndexScan, PlanNode, PlanTree, Pull, ReaderState, ScanNode};
 
 /// What a cursor-mode reader serves: a result stream returns its rows once,
 /// in order. A declared cursor also supports row locks and cursor movement.
@@ -1662,12 +1662,13 @@ fn retained_join_scope<'a>(
                         && model.scope(&planned_scope).n <= MAX_RETAINED_SOURCES
                         && match aggregates {
                             Some(group) => {
-                                grouping::independent_of_input_order(group, &columns, arena)
-                                    && (!group.needs_hash_order
-                                        || grouping::modeled_hash_order(
-                                            statement, &model, &columns,
-                                        )?
-                                        .is_some())
+                                grouping::modeled_presorted(&model)
+                                    || grouping::independent_of_input_order(group, &columns, arena)
+                                        && (!group.needs_hash_order
+                                            || grouping::modeled_hash_order(
+                                                statement, &model, &columns,
+                                            )?
+                                            .is_some())
                             }
                             None => modeled_sort_admitted(&model),
                         }
@@ -3485,7 +3486,7 @@ impl<'a> RetainedSelect<'a> {
                 if instrument::active() {
                     return Ok(None);
                 }
-                if !group.uses_hash_order() {
+                if !group.uses_hash_order() && !group.reads_presorted() {
                     if statement.group_by.is_empty()
                         || reader.scope.n != 1
                         || (crate::sql::guc::planner_methods().hashagg
@@ -3871,6 +3872,7 @@ impl<'a> RetainedSelect<'a> {
         };
         let can_hash_groups = statement_use == StatementUse::Pulled
             || mode == RetainedMode::Cursor && reader_use == RetainedUse::Cursor;
+        let explicit_grouping = !statement.group_by.is_empty();
         let Some((statement, aggregates)) = reader_grouping(
             statement,
             &columns,
@@ -4007,6 +4009,23 @@ impl<'a> RetainedSelect<'a> {
                 return Ok(None);
             };
             Some(hash)
+        } else {
+            None
+        };
+        let presorted_scan = if explicit_grouping
+            && aggregates.is_some()
+            && hash_order.is_none()
+            && let Some(table) = table
+            && let Some(from) = from
+            && statement
+                .where_clause
+                .is_none_or(|condition| !condition.contains_subquery())
+            && storage.indexes_for_slot(table, txid).next().is_some()
+        {
+            let planned = group::planner_statement(statement, &scope, storage, txid, arena)?;
+            crate::sql::explain::presorted_group_scan(
+                storage, txid, planned, &scope, from, &columns, arena,
+            )?
         } else {
             None
         };
@@ -4199,7 +4218,9 @@ impl<'a> RetainedSelect<'a> {
                 false,
             )?;
         }
-        let source = if let Some(leaves) = appended {
+        let source = if presorted_scan.is_some() {
+            None
+        } else if let Some(leaves) = appended {
             let definition = scope.defs.get(0).expect("appended result definition");
             let mut schema = [ColType::Bool; MAX_COLUMNS];
             definition.schema(&mut schema);
@@ -4235,54 +4256,54 @@ impl<'a> RetainedSelect<'a> {
                 };
                 *slot = Some(branch);
             }
-            RetainedSource::Append {
+            Some(RetainedSource::Append {
                 branches,
                 next: 0,
                 targets,
                 params: arena.alloc_slice_copy(params).map_err(|_| arena_full())?,
-            }
+            })
         } else if let Some(table) = table {
             let mut source = RowCursor::closed();
             if !eliminated {
                 scan::validate_materialized_view_reads(storage, &scope, None, arena, txid)?;
                 source.open(storage, table, txid, arena)?;
             }
-            RetainedSource::Physical(source)
+            Some(RetainedSource::Physical(source))
         } else if let (Some(generated), Some(from)) = (generated, from) {
-            RetainedSource::Generated {
+            Some(RetainedSource::Generated {
                 function: &from.base,
                 kinds: generated,
                 generator: eliminated.then(super::generator::FunctionRows::finished),
-            }
+            })
         } else if let Some(source) = produced {
-            RetainedSource::Produced {
+            Some(RetainedSource::Produced {
                 source,
                 next: if eliminated { usize::MAX } else { 0 },
-            }
+            })
         } else if let Some((query, store)) = deferred {
-            RetainedSource::Deferred {
+            Some(RetainedSource::Deferred {
                 query,
                 next: if eliminated { usize::MAX } else { 0 },
                 arena: store,
                 txid,
                 params: arena.alloc_slice_copy(params).map_err(|_| arena_full())?,
                 memory: statement_use.producer_memory(),
-            }
+            })
         } else if literals {
             let rows = scope.derived[0].expect("literal derived source owns encoded rows");
             let scrollable = from
                 .and_then(|from| from.base.subquery)
                 .and_then(|query| query.set_body)
                 .is_some_and(literal_source_scrollable);
-            RetainedSource::Literals {
+            Some(RetainedSource::Literals {
                 rows,
                 next: if eliminated { rows.len() } else { 0 },
                 scrollable,
-            }
+            })
         } else {
-            RetainedSource::Singleton {
+            Some(RetainedSource::Singleton {
                 available: !eliminated,
-            }
+            })
         };
         let sort = if self_sorts && aggregates.is_none() {
             Some(sort::SortState::new(
@@ -4315,7 +4336,9 @@ impl<'a> RetainedSelect<'a> {
                     arena,
                 )?
                 .with_hash_order(storage, hash_order)?;
-                if mode == RetainedMode::Cursor
+                if presorted_scan.is_some() {
+                    group.read_presorted();
+                } else if mode == RetainedMode::Cursor
                     && reader_use == RetainedUse::Cursor
                     && !statement.group_by.is_empty()
                     && table
@@ -4333,7 +4356,7 @@ impl<'a> RetainedSelect<'a> {
             crate::sql::cursor::Revisit::SavedOutput
         } else {
             cursor_revisit(
-                &source,
+                source.as_ref().expect("ungrouped input"),
                 eliminated,
                 !order.is_empty(),
                 statement,
@@ -4358,7 +4381,38 @@ impl<'a> RetainedSelect<'a> {
             .map(|mask| arena.alloc(mask).map(|mask| &*mask))
             .transpose()
             .map_err(|_| arena_full())?;
-        let leaf = PlanNode::Scan(ScanNode::new(source, decoded_columns));
+        let (leaf, predicate) = if let Some(path) = presorted_scan {
+            let path = super::index_paths::ScanPath {
+                stop_after: None,
+                ..path
+            };
+            let hooks = EvalHooks {
+                catalog: Some(&catalog),
+                ..crate::sql::eval::NO_HOOKS
+            };
+            let scan = super::scan::PathScan::new(
+                storage,
+                txid,
+                from.expect("grouped table scan"),
+                statement.where_clause,
+                path,
+                arena,
+                params,
+                &hooks,
+            )?;
+            (
+                PlanNode::GroupIndexScan(GroupIndexScan::new(scan, params, arena)?),
+                None,
+            )
+        } else {
+            (
+                PlanNode::Scan(ScanNode::new(
+                    source.expect("retained input"),
+                    decoded_columns,
+                )),
+                predicate,
+            )
+        };
         let above = sort.map(PlanNode::Sort).or(grouping.map(PlanNode::Group));
         let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;
         Ok(Some(Self {
@@ -4654,7 +4708,7 @@ impl<'a> RetainedSelect<'a> {
             }
             Ok::<_, SqlError>(())
         };
-        let (leaf, sort_prefix, hash_order) = match reader {
+        let (leaf, sort_prefix, hash_order, presorted_groups) = match reader {
             JoinReader::Levels(shape) => {
                 for (table, item) in shape.items.iter().enumerate().take(scope.n) {
                     if matches!(item, Some(join::ItemShape::Table)) {
@@ -4681,6 +4735,7 @@ impl<'a> RetainedSelect<'a> {
                     )?),
                     Some(&[][..]),
                     None,
+                    false,
                 )
             }
             JoinReader::Modeled => {
@@ -4703,7 +4758,10 @@ impl<'a> RetainedSelect<'a> {
                     .upper
                     .sort
                     .map(|(_, _, presorted)| &model.sort_items[..usize::from(presorted)]);
-                let hash_order = if aggregates.is_some_and(|group| group.needs_hash_order) {
+                let presorted_groups = aggregates.is_some() && grouping::modeled_presorted(&model);
+                let hash_order = if !presorted_groups
+                    && aggregates.is_some_and(|group| group.needs_hash_order)
+                {
                     let Some(hash) = grouping::modeled_hash_order(statement, &model, &columns)?
                     else {
                         return Ok(None);
@@ -4718,7 +4776,12 @@ impl<'a> RetainedSelect<'a> {
                 for table in modeled.tables(&scope) {
                     lock(table)?;
                 }
-                (PlanNode::Modeled(modeled), sort_prefix, hash_order)
+                (
+                    PlanNode::Modeled(modeled),
+                    sort_prefix,
+                    hash_order,
+                    presorted_groups,
+                )
             }
         };
         let sort = if let Some(prefix) = sort_prefix
@@ -4734,7 +4797,7 @@ impl<'a> RetainedSelect<'a> {
         };
         let grouping = aggregates
             .map(|aggregates| {
-                grouping::GroupState::new(
+                let mut group = grouping::GroupState::new(
                     storage,
                     txid,
                     statement,
@@ -4743,7 +4806,11 @@ impl<'a> RetainedSelect<'a> {
                     &scope,
                     arena,
                 )?
-                .with_hash_order(storage, hash_order)
+                .with_hash_order(storage, hash_order)?;
+                if presorted_groups {
+                    group.read_presorted();
+                }
+                Ok::<_, SqlError>(group)
             })
             .transpose()?;
         crate::sql::exec::DescriptionTarget::Wire.finish(

@@ -6,31 +6,36 @@
 //!
 //! The test drives the node as a statement does: each call after a wait is
 //! a restarted attempt of the statement's reads and each returned row is
-//! progress, so a retried open that would download a block a third time
-//! reads the rest synchronously and finishes. An object store answers every
+//! progress, so an attempt that would download a block a third time reads
+//! the rest synchronously and finishes. An object store answers every
 //! GET on its own thread, as a real one does.
 
 use super::object_reads::{replace_uncached_blocks, reply};
 use super::*;
 use crate::sql::query::PathScan;
-use crate::sql::query::index_paths::{ScanKind, ScanPath, SortKind};
+use crate::sql::query::index_paths::{IndexKeyOrder, ScanKind, ScanPath, SortKind};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-/// Rows of about 3 KB, so the saved rows span two 256 KiB blocks and a
+/// Rows of about 3 KB, so the saved rows span multiple 256 KiB blocks and a
 /// sequential scan waits again after its first rows.
-const ROWS: i32 = 100;
+const ROWS: i32 = 160;
 
-/// The path `kind` with nothing else known about it, as a join's plan
-/// describes a sequential or bitmap heap scan to its node.
+/// A sequential, bitmap heap or backward index path.
 fn path(kind: ScanKind) -> ScanPath<'static> {
+    const KEYS: &[IndexKeyOrder] = &[IndexKeyOrder {
+        column: 0,
+        descending: false,
+        nulls_first: false,
+        expression: None,
+    }];
     ScanPath {
         kind,
         index_oid: 0,
         index_name: crate::util::StackStr::new(),
-        keys: &[],
+        keys: if kind == ScanKind::Index { KEYS } else { &[] },
         conditions: &[],
         predicate: &[],
         bitmap: &[],
@@ -40,7 +45,7 @@ fn path(kind: ScanKind) -> ScanPath<'static> {
         width: 0,
         startup_cost: 0.0,
         total_cost: 0.0,
-        backward: false,
+        backward: kind == ScanKind::Index,
         sort: SortKind::None,
         deduplicated: false,
         stop_after: None,
@@ -112,8 +117,9 @@ pub(super) fn serve(
 }
 
 /// The ids every execution of the node returns, one execution per bound
-/// in `bounds`, and the waits after an execution's first row.
-fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, usize) {
+/// in `bounds`, the waits after an execution's first row, and whether the
+/// index's key build stayed leased across a wait.
+fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, usize, bool) {
     let mut budget = Budget::new(4 << 20);
     let arena = Arena::new(&mut budget, "path scan rows", 4 << 20).unwrap();
     let select =
@@ -143,6 +149,7 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
     };
     let mut executions = Vec::new();
     let mut waits = 0;
+    let mut keys_waited = false;
     // Rows returned so far: the statement's progress across waits.
     let mut progress = 0;
     let mut restarted = false;
@@ -153,6 +160,26 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
     for &bound in bounds {
         let params = [Datum::Int4(bound)];
         node.rescan();
+        if kind == ScanKind::Index {
+            // Finish candidate discovery before enabling waits. Its
+            // retries would otherwise reach the synchronous download
+            // limit before the test exercised the separate key build.
+            checkpointer.block_reads().set_read_owner(Some(owner));
+            let opened = {
+                let _atomic = checkpointer.block_reads().atomic_block_read_scope();
+                let _snapshot = storage.nested_statement_snapshot(storage.lsn());
+                crate::mem::guard::forbid_alloc(|| {
+                    node.open(storage, &arena, &params, &crate::sql::eval::NO_HOOKS, None)
+                })
+            };
+            checkpointer.block_reads().set_read_owner(prior_owner);
+            opened.unwrap();
+            checkpointer
+                .block_reads()
+                .begin_statement_reads(owner, false, progress)
+                .unwrap();
+            restarted = false;
+        }
         let mut ids = Vec::new();
         let mut deadline = crate::test_wait::deadline();
         // The arena's use at the last wait since a row was returned, and
@@ -215,6 +242,10 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
                     }
                     waited_at = Some(used);
                     waits += usize::from(!ids.is_empty());
+                    if kind == ScanKind::Index && ids.is_empty() {
+                        let pool = storage.plan_build();
+                        keys_waited |= pool.lease::<u8>(pool.max_entries::<u8>()).is_err();
+                    }
                     assert!(Instant::now() < deadline, "the scan did not advance");
                     std::thread::yield_now();
                 }
@@ -225,7 +256,9 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
     drop(node);
     checkpointer.block_reads().forget_statement_reads(owner);
     checkpointer.block_reads().cancel_read_owner(owner);
-    (executions, waits)
+    let pool = storage.plan_build();
+    assert!(pool.lease::<u8>(pool.max_entries::<u8>()).is_ok());
+    (executions, waits, keys_waited)
 }
 
 #[test]
@@ -269,17 +302,28 @@ fn path_scan_resumes_waits_across_rescans() {
         .iter()
         .map(|&bound| (1..=bound).filter(|id| id % 7 != 0).collect())
         .collect();
-    for kind in [ScanKind::Seq, ScanKind::Bitmap] {
-        let (resident, waits) = run(&mut engine, kind, &bounds);
+    let expected_backward: Vec<Vec<i32>> = expected
+        .iter()
+        .map(|ids| ids.iter().rev().copied().collect())
+        .collect();
+    for kind in [ScanKind::Seq, ScanKind::Bitmap, ScanKind::Index] {
+        let (resident, waits, keys_waited) = run(&mut engine, kind, &bounds);
         assert_eq!(waits, 0, "resident rows never wait");
-        assert_eq!(resident, expected);
+        assert!(!keys_waited);
+        assert_eq!(
+            resident,
+            *if kind == ScanKind::Index {
+                &expected_backward
+            } else {
+                &expected
+            }
+        );
     }
     assert!(engine.checkpoint().unwrap());
     drop((session, engine));
     std::fs::remove_dir_all(&config.data_dir).unwrap();
 
-    // Saved rows, each block read from object storage with a wait, with no
-    // block cache to keep them: a retried open downloads its blocks again.
+    // Saved rows use object reads without a block cache.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut network = config.clone();
@@ -294,12 +338,22 @@ fn path_scan_resumes_waits_across_rescans() {
         namespace.clone(),
         Arc::clone(&stop),
     );
-    for kind in [ScanKind::Seq, ScanKind::Bitmap] {
+    for kind in [ScanKind::Seq, ScanKind::Bitmap, ScanKind::Index] {
         let mut budget = test_engine_budget(&config, 1 << 29);
         let mut engine = Engine::new(&config, &mut budget).unwrap();
         replace_uncached_blocks(&mut engine, &network);
-        let (saved, waits) = run(&mut engine, kind, &bounds);
-        assert_eq!(saved, expected);
+        let (saved, waits, keys_waited) = run(&mut engine, kind, &bounds);
+        assert_eq!(
+            saved,
+            *if kind == ScanKind::Index {
+                &expected_backward
+            } else {
+                &expected
+            }
+        );
+        if kind == ScanKind::Index {
+            assert!(keys_waited, "the key build must survive a cold read");
+        }
         // A sequential scan reads each block as it reaches it.
         assert!(
             kind != ScanKind::Seq || waits > 0,

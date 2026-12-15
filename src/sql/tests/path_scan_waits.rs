@@ -19,9 +19,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-/// Rows of about 3 KB, so the saved rows span two 256 KiB blocks and a
+/// Rows of about 3 KB, so the saved rows span multiple 256 KiB blocks and a
 /// sequential scan waits again after its first rows.
-const ROWS: i32 = 100;
+const ROWS: i32 = 160;
 
 /// A sequential, bitmap heap or backward index path.
 fn path(kind: ScanKind) -> ScanPath<'static> {
@@ -164,13 +164,16 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
             // Finish candidate discovery before enabling waits. Its
             // retries would otherwise reach the synchronous download
             // limit before the test exercised the separate key build.
-            checkpointer.block_reads().set_read_owner(None);
-            let _snapshot = storage.nested_statement_snapshot(storage.lsn());
-            crate::mem::guard::forbid_alloc(|| {
-                node.open(storage, &arena, &params, &crate::sql::eval::NO_HOOKS, None)
-            })
-            .unwrap();
+            checkpointer.block_reads().set_read_owner(Some(owner));
+            let opened = {
+                let _atomic = checkpointer.block_reads().atomic_block_read_scope();
+                let _snapshot = storage.nested_statement_snapshot(storage.lsn());
+                crate::mem::guard::forbid_alloc(|| {
+                    node.open(storage, &arena, &params, &crate::sql::eval::NO_HOOKS, None)
+                })
+            };
             checkpointer.block_reads().set_read_owner(prior_owner);
+            opened.unwrap();
             checkpointer
                 .block_reads()
                 .begin_statement_reads(owner, false, progress)

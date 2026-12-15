@@ -132,6 +132,18 @@ pub(crate) fn pg_tuplesort(
     if bound == 0 {
         return Ok(0);
     }
+    let count = form_bounded_heap(data, bound, compare)?;
+    sort_bounded_heap(&mut data[..count], compare)?;
+    Ok(count)
+}
+
+/// Turns the input into a heap of its best rows, with the greatest first.
+pub(crate) fn form_bounded_heap(
+    data: &mut [u32],
+    bound: usize,
+    compare: &mut dyn FnMut(u32, u32) -> Result<Ordering, SqlError>,
+) -> Result<usize, SqlError> {
+    debug_assert!(bound > 0);
     let mut count = 0usize;
     for at in 0..data.len() {
         let tuple = data[at];
@@ -143,7 +155,6 @@ pub(crate) fn pg_tuplesort(
             }
         }
     }
-    sort_bounded_heap(&mut data[..count], compare)?;
     Ok(count)
 }
 
@@ -248,6 +259,8 @@ fn sort_batch(
     pg_tuplesort(data, bound.filter(|&bound| data.len() > bound * 2), compare)
 }
 
+pub(crate) const MIN_INCREMENTAL_SORT_BATCH: usize = 32;
+
 /// PostgreSQL's `ExecIncrementalSort` over `input`, already sorted by the
 /// first keys, which `same_group` compares: batches of at least 32 rows
 /// (`DEFAULT_MIN_GROUP_SIZE`) extended to the end of their group are
@@ -269,7 +282,7 @@ pub(crate) fn pg_incremental_sort(
     compare: &mut dyn FnMut(u32, u32) -> Result<Ordering, SqlError>,
     sorted: &mut SortedBatch<'_>,
 ) -> Result<(usize, usize), SqlError> {
-    const MIN_GROUP: usize = 32;
+    const MIN_GROUP: usize = MIN_INCREMENTAL_SORT_BATCH;
     const MAX_FULL_SORT_GROUP: usize = 2 * MIN_GROUP;
     let (full, prefix) = scratch.split_at_mut(input.len());
     let mut state = IncrementalState {

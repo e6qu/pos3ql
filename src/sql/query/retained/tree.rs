@@ -317,11 +317,15 @@ impl<'a> PlanTree<'a> {
         })
     }
 
-    pub(super) fn set_sort_bound(&mut self, skip: u64, remaining: u64) {
-        if let Some(sort) = self.nodes_mut().iter_mut().find_map(|node| match node {
+    pub(super) fn sort_mut(&mut self) -> Option<&mut sort::SortState<'a>> {
+        self.nodes_mut().iter_mut().find_map(|node| match node {
             PlanNode::Sort(sort) => Some(sort),
             _ => None,
-        }) {
+        })
+    }
+
+    pub(super) fn set_sort_bound(&mut self, skip: u64, remaining: u64) {
+        if let Some(sort) = self.sort_mut() {
             sort.set_bound(skip, remaining);
         }
     }
@@ -682,36 +686,40 @@ fn advance<'a>(
             let _unique = unique.step();
             let sorted = instrument::node(Role::Sort);
             let _sort = sorted.step();
-            while !sort.filled() {
-                if !advance(below, state, keep_finished, pull)? {
-                    sort.finish_fill(pull.storage, pull.txid)?;
-                    break;
+            loop {
+                while !sort.filled() {
+                    if sort.batch_ended() || !advance(below, state, keep_finished, pull)? {
+                        sort.finish_fill(pull.storage, pull.txid)?;
+                        break;
+                    }
+                    let work = pull.work;
+                    let mark = work.mark();
+                    let pushed = with_row(below, pull.scope, work, |row| {
+                        sort.encode_input(
+                            pull.scope,
+                            pull.storage,
+                            pull.txid,
+                            row,
+                            work,
+                            pull.params,
+                            pull.subqueries,
+                            pull.sequences,
+                        )
+                    })
+                    .and_then(|row| sort.push_encoded(pull.storage, pull.txid, row));
+                    // SAFETY: the encoded row was copied into the sort's lease.
+                    unsafe { work.rewind_to(mark) };
+                    pushed?;
+                    release(below, pull.state_arena);
                 }
-                let work = pull.work;
-                let mark = work.mark();
-                let pushed = with_row(below, pull.scope, work, |row| {
-                    sort.encode_input(
-                        pull.scope,
-                        pull.storage,
-                        pull.txid,
-                        row,
-                        work,
-                        pull.params,
-                        pull.subqueries,
-                        pull.sequences,
-                    )
-                })
-                .and_then(|row| sort.push_encoded(pull.storage, pull.txid, row));
-                // SAFETY: the encoded row was copied into the sort's lease.
-                unsafe { work.rewind_to(mark) };
-                pushed?;
-                release(below, pull.state_arena);
+                if sort.advance(pull.storage, pull.txid, sorted)? {
+                    unique.row();
+                    return Ok(true);
+                }
+                if !sort.next_batch()? {
+                    return Ok(false);
+                }
             }
-            let ready = sort.advance(pull.storage, pull.txid, sorted)?;
-            if ready {
-                unique.row();
-            }
-            Ok(ready)
         }
         PlanNode::Group(group) => {
             while group.filling() {

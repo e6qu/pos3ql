@@ -3517,6 +3517,41 @@ fn join_cursors_evaluate_rows_per_fetch_and_materialize_scrolled_output() {
 }
 
 #[test]
+fn top_n_cursor_reads_wide_keys_in_a_small_plan_budget() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-bounded-sort");
+    config.plan_build_bytes = 256 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "BEGIN; DECLARE c SCROLL CURSOR FOR \
+         WITH input AS MATERIALIZED (SELECT g FROM generate_series(1,1500) g) \
+         SELECT g FROM input \
+         ORDER BY repeat('x', 3500 + g % 5), g DESC LIMIT 12 OFFSET 3",
+        true,
+    );
+    let (slot, _) = session
+        .cursors
+        .read_request("c", FetchMotion::Count(1), false)
+        .unwrap()
+        .expect("top-N cursor keeps a retained sort");
+    assert_eq!(session.cursors.produced_rows(slot), 0);
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "FETCH 2 FROM c; MOVE 8 FROM c; FETCH ALL FROM c; \
+             FETCH PRIOR FROM c; FETCH FIRST FROM c; CLOSE c; COMMIT",
+            true,
+        )),
+        ["1485", "1480", "1435", "1430", "1430", "1485"]
+    );
+    assert!(engine.storage.plan_build().lease::<u8>(256 << 10).is_ok());
+}
+
+#[test]
 fn modeled_nested_loop_cursors_read_their_plan_as_they_fetch() {
     use crate::sql::cursor::FetchMotion;
     let config = test_config("cursor-modeled-nested-loops");

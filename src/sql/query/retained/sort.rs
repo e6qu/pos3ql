@@ -23,12 +23,16 @@
 //! that owns the reader and are released with it; the sort's leases are
 //! released when it drops, on success, error or cancellation alike.
 
+use super::super::bounded_sort::HeapRows;
+use super::super::postgres_memory::{SizeSource, TuplesortModel};
 use super::super::{ResolvedSortKey, SortKeySource, SortProjection, sort_projection};
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::Collation;
 use crate::sql::external::{ExternalRun, ORDINAL_BYTES};
-use crate::sql::pg_qsort::{pg_incremental_sort, pg_tuplesort};
+use crate::sql::pg_qsort::{
+    self, HeapOffer, MIN_INCREMENTAL_SORT_BATCH, pg_incremental_sort, pg_tuplesort,
+};
 use crate::store::{MAX_PAYLOAD, SstCursor};
 
 #[derive(Clone, Copy)]
@@ -66,12 +70,71 @@ pub(super) struct SortState<'a> {
     tuples: Option<&'a super::instrument::SortTuples>,
     presorted: &'a [u8],
     bound: Option<usize>,
+    bounded: MutableSlice<TuplesortModel>,
+    heap: Option<BoundedRows>,
+    batches: Option<Batches>,
     /// The external runs, once rows outgrew the leases with object storage
     /// attached.
     spill: Option<Spill>,
     filled: bool,
     next: usize,
     current: Option<usize>,
+}
+
+/// The retained rows of a formed heap. The sort no longer needs its
+/// original row buffer once the heap owns these rows.
+struct BoundedRows {
+    rows: HeapRows,
+    charges: MutableSlice<usize>,
+    charge: usize,
+}
+
+impl BoundedRows {
+    fn push(
+        &mut self,
+        source: SizeSource<'_>,
+        tuples: &instrument::SortTuples,
+        keys: &[SortKey<'_>],
+        entries: &mut [(u32, u32)],
+        order: &mut [u32],
+        row: &[u8],
+    ) -> Result<(), SqlError> {
+        let incoming = u32::MAX;
+        let compare = |left: &[u8], right: &[u8]| {
+            compare_rows(source.storage, source.txid, keys, left, right)
+        };
+        let offer =
+            pg_qsort::bounded_heap_offer(order, order.len(), incoming, &mut |left, right| {
+                let row_at = |id| {
+                    if id == incoming {
+                        row
+                    } else {
+                        self.rows.row(entries, id)
+                    }
+                };
+                compare(row_at(left), row_at(right))
+            })?;
+        if let HeapOffer::ReplaceTop(top) = offer {
+            self.rows.store(entries, top, row)?;
+            let charge = tuples.chunk(source, row, row);
+            self.charge = self.charge - self.charges[top as usize] + charge;
+            self.charges[top as usize] = charge;
+            pg_qsort::bounded_heap_replace_top(order, top, &mut |left, right| {
+                compare(self.rows.row(entries, left), self.rows.row(entries, right))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn buffered_row(bytes: &[u8], (start, length): (u32, u32)) -> &[u8] {
+    &bytes[start as usize..(start + length) as usize]
+}
+
+/// One batch over presorted input, with at most one row read ahead.
+struct Batches {
+    rows: usize,
+    lookahead: MutableSlice<u8>,
 }
 
 /// How many sorted sequences one merge reads.
@@ -645,6 +708,9 @@ impl<'a> SortState<'a> {
             tuples,
             presorted: &[],
             bound: None,
+            bounded: pool.lease(0).map_err(sort_full)?,
+            heap: None,
+            batches: None,
             spill: None,
             filled: false,
             next: 0,
@@ -656,9 +722,54 @@ impl<'a> SortState<'a> {
         self.filled
     }
 
-    pub(super) fn with_presorted(mut self, keys: &'a [u8]) -> Self {
+    pub(super) fn with_presorted(mut self, keys: &'a [u8]) -> Result<Self, SqlError> {
         self.presorted = keys;
-        self
+        if !keys.is_empty() && self.unique == 0 && !instrument::active() {
+            self.batches = Some(Batches {
+                rows: 0,
+                lookahead: self.bytes.pool().lease(0).map_err(sort_full)?,
+            });
+        }
+        Ok(self)
+    }
+
+    /// Quantified comparisons can rewind the sorted output after reading
+    /// part of it. Retain the output from all batches for that reader.
+    pub(super) fn keep_batches(&mut self) {
+        debug_assert!(self.batches.as_ref().is_none_or(|batch| batch.rows == 0));
+        self.batches = None;
+    }
+
+    pub(super) fn batch_ended(&self) -> bool {
+        self.batches
+            .as_ref()
+            .is_some_and(|batch| !batch.lookahead.is_empty())
+    }
+
+    /// Frees a finished batch before taking its first lookahead row.
+    pub(super) fn next_batch(&mut self) -> Result<bool, SqlError> {
+        let Some(batch) = &mut self.batches else {
+            return Ok(false);
+        };
+        self.entries.clear();
+        self.bytes.clear();
+        self.order.clear();
+        self.spill = None;
+        if batch.lookahead.is_empty() || self.bound.is_some_and(|bound| bound <= batch.rows) {
+            batch.lookahead.clear();
+            return Ok(false);
+        }
+        Self::buffer(
+            &mut self.entries,
+            &mut self.bytes,
+            batch.lookahead.as_slice(),
+        )?;
+        self.bound = self.bound.map(|bound| bound - batch.rows);
+        batch.rows = 1;
+        batch.lookahead.clear();
+        self.filled = false;
+        self.next = 0;
+        Ok(true)
     }
 
     pub(super) fn set_bound(&mut self, skip: u64, remaining: u64) {
@@ -674,8 +785,11 @@ impl<'a> SortState<'a> {
     }
 
     fn entry(&self, index: usize) -> &[u8] {
-        let (start, length) = self.entries.as_slice()[self.order[index] as usize];
-        &self.bytes.as_slice()[start as usize..(start + length) as usize]
+        let id = self.order[index];
+        if let Some(heap) = &self.heap {
+            return heap.rows.row(self.entries.as_slice(), id);
+        }
+        buffered_row(self.bytes.as_slice(), self.entries.as_slice()[id as usize])
     }
 
     fn current(&self) -> Result<&[u8], SqlError> {
@@ -700,6 +814,39 @@ impl<'a> SortState<'a> {
         txid: u32,
         row: &[u8],
     ) -> Result<(), SqlError> {
+        if let Some(heap) = &mut self.heap {
+            let tuples = self
+                .tuples
+                .expect("bounded heap has a tuple layout")
+                .bounded(true);
+            return heap.push(
+                SizeSource { storage, txid },
+                &tuples,
+                self.keys,
+                self.entries.as_mut_slice(),
+                self.order.as_mut_slice(),
+                row,
+            );
+        }
+        if let Some(batch) = &mut self.batches {
+            let minimum = self.bound.map_or(MIN_INCREMENTAL_SORT_BATCH, |bound| {
+                bound.min(MIN_INCREMENTAL_SORT_BATCH)
+            });
+            if batch.rows >= minimum
+                && let Some(&entry) = self.entries.as_slice().last()
+            {
+                let previous = buffered_row(self.bytes.as_slice(), entry);
+                for &column in self.presorted {
+                    let column = usize::from(column);
+                    if !compare_column(storage, txid, self.keys[column], column, previous, row)?
+                        .is_eq()
+                    {
+                        batch.lookahead.extend_from_slice(row).map_err(sort_full)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let spills = storage.spill_attached();
         if spills && !self.entries.is_empty() {
             let held = self.bytes.len()
@@ -712,19 +859,109 @@ impl<'a> SortState<'a> {
                 self.spill_rows(storage, txid)?;
             }
         }
-        match self.buffer(row) {
+        match Self::buffer(&mut self.entries, &mut self.bytes, row) {
             Err(full) if spills && !self.entries.is_empty() && full.is_plan_build_exhausted() => {
                 self.spill_rows(storage, txid)?;
-                self.buffer(row)
+                Self::buffer(&mut self.entries, &mut self.bytes, row)?;
             }
-            buffered => buffered,
+            buffered => buffered?,
         }
+        if let Some(batch) = &mut self.batches {
+            batch.rows += 1;
+        }
+        if self.spill.is_none()
+            && self.presorted.is_empty()
+            && let (Some(tuples), Some(bound)) = (self.tuples, self.bound)
+        {
+            let tuples = tuples.bounded(true);
+            // Retained tuple layouts specify their columns at planning, so
+            // sizing does not need the first row once the heap discards it.
+            if self.bounded.is_empty() {
+                self.bounded
+                    .push(tuples.model(None, Some(bound)))
+                    .map_err(sort_full)?;
+            }
+            let model = &mut self.bounded.as_mut_slice()[0];
+            let source = SizeSource { storage, txid };
+            tuples.push(source, model, None, row)?;
+            if model.bounded() {
+                self.form_heap(source, &tuples, bound)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn form_heap(
+        &mut self,
+        source: SizeSource<'_>,
+        tuples: &instrument::SortTuples,
+        bound: usize,
+    ) -> Result<(), SqlError> {
+        self.number_entries()?;
+        let pool = source.storage.plan_build();
+        let mut charges = pool.lease(bound).map_err(sort_full)?;
+        let empty = pool.lease(0).map_err(sort_full)?;
+        let row =
+            |id: u32| buffered_row(self.bytes.as_slice(), self.entries.as_slice()[id as usize]);
+        let count =
+            pg_qsort::form_bounded_heap(self.order.as_mut_slice(), bound, &mut |left, right| {
+                compare_rows(
+                    source.storage,
+                    source.txid,
+                    self.keys,
+                    row(left),
+                    row(right),
+                )
+            })?;
+        self.order.truncate(count);
+        // Once the heap selects its entries, the original offsets can hold
+        // their heap positions. The lengths still locate every input row.
+        let entries = self.entries.as_mut_slice();
+        for entry in entries.iter_mut() {
+            entry.0 = u32::MAX;
+        }
+        for (position, &id) in self.order.as_slice().iter().enumerate() {
+            entries[id as usize].0 = position as u32;
+        }
+        let (mut original, mut saved, mut kept, mut charge) = (0, 0, 0, 0);
+        let bytes = self.bytes.as_mut_slice();
+        for input in 0..entries.len() {
+            let (position, length) = entries[input];
+            let end = original + length as usize;
+            if position != u32::MAX {
+                let row = &bytes[original..end];
+                let chunk = tuples.chunk(source, row, row);
+                charges.push_reserved(chunk).map_err(sort_full)?;
+                charge += chunk;
+                bytes.copy_within(original..end, saved);
+                entries[kept] = (saved as u32, length);
+                self.order[position as usize] = kept as u32;
+                saved += length as usize;
+                kept += 1;
+            }
+            original = end;
+        }
+        self.bytes.truncate(saved);
+        self.bytes.shrink_to_fit();
+        self.entries.truncate(kept);
+        self.entries.shrink_to_fit();
+        self.order.shrink_to_fit();
+        self.heap = Some(BoundedRows {
+            rows: HeapRows::from_buffer(core::mem::replace(&mut self.bytes, empty))?,
+            charges,
+            charge,
+        });
+        Ok(())
     }
 
     /// Saves `row` in the leases; when they cannot hold it, nothing is
     /// appended and the error names `plan_build_bytes`.
-    fn buffer(&mut self, row: &[u8]) -> Result<(), SqlError> {
-        let start = self.bytes.len();
+    fn buffer(
+        entries: &mut MutableSlice<(u32, u32)>,
+        bytes: &mut MutableSlice<u8>,
+        row: &[u8],
+    ) -> Result<(), SqlError> {
+        let start = bytes.len();
         let end = start + row.len();
         let (Ok(start32), Ok(length32), Ok(_)) = (
             u32::try_from(start),
@@ -737,21 +974,20 @@ impl<'a> SortState<'a> {
             )
             .plan_build_exhausted());
         };
-        if end > self.bytes.capacity_entries() {
+        if end > bytes.capacity_entries() {
             // Grow geometrically: each move copies the rows saved so far.
-            let grown = self
-                .bytes
+            let grown = bytes
                 .capacity_entries()
                 .saturating_mul(2)
-                .min(self.bytes.max_entries())
+                .min(bytes.max_entries())
                 .max(end);
-            self.bytes.reserve_exact(grown).map_err(sort_full)?;
+            bytes.reserve_exact(grown).map_err(sort_full)?;
         }
         // Reserve the record before copying bytes. A failed reservation leaves
         // the current input row intact and nothing half appended to the sort.
-        self.entries.push((start32, length32)).map_err(sort_full)?;
-        if let Err(error) = self.bytes.extend_from_slice(row) {
-            self.entries.pop();
+        entries.push((start32, length32)).map_err(sort_full)?;
+        if let Err(error) = bytes.extend_from_slice(row) {
+            entries.pop();
             return Err(sort_full(error));
         }
         Ok(())
@@ -760,6 +996,7 @@ impl<'a> SortState<'a> {
     /// Writes the saved rows as sorted runs after the runs written before and
     /// empties the leases. Writing reads no block, so it never pauses.
     fn spill_rows(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        self.bounded.clear();
         if self.spill.is_none() {
             self.spill = Some(Spill {
                 ordinal: 0,
@@ -954,7 +1191,7 @@ impl<'a> SortState<'a> {
     }
 
     /// Orders the rows and merges any runs in leases separate from the input.
-    fn finish_in_memory(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+    fn number_entries(&mut self) -> Result<(), SqlError> {
         if self.entries.len() > u32::MAX as usize {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -969,6 +1206,31 @@ impl<'a> SortState<'a> {
         for row in 0..self.entries.len() {
             self.order.push_reserved(row as u32).map_err(sort_full)?;
         }
+        Ok(())
+    }
+
+    fn finish_in_memory(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        if let Some(heap) = &self.heap {
+            let keys = self.keys;
+            let entries = self.entries.as_slice();
+            pg_qsort::sort_bounded_heap(self.order.as_mut_slice(), &mut |left, right| {
+                compare_rows(
+                    storage,
+                    txid,
+                    keys,
+                    heap.rows.row(entries, left),
+                    heap.rows.row(entries, right),
+                )
+            })?;
+            let model = self.bounded[0];
+            instrument::node(instrument::Role::Sort).sorted(instrument::SortSpace::from_postgres(
+                model.space(Some(heap.charge)),
+                true,
+            ));
+            self.filled = true;
+            return Ok(());
+        }
+        self.number_entries()?;
         let keys = self.keys;
         let bytes = self.bytes.as_slice();
         let entries = self.entries.as_slice();
@@ -1027,34 +1289,34 @@ impl<'a> SortState<'a> {
             self.next = 0;
             return Ok(());
         }
-        let mut heap_bound = None;
-        if let Some(tuples) = self.tuples {
-            let tuples = tuples.bounded(self.bound.is_some());
-            let first = entries.first().copied().map(row);
-            let source = super::postgres_memory::SizeSource { storage, txid };
-            let mut model = tuples.model(first, self.bound);
-            for &entry in entries {
-                tuples.push(source, &mut model, first, row(entry))?;
-            }
-            if model.bounded() {
-                heap_bound = self.bound;
-            }
-            if sort.measured() {
+        if sort.measured() {
+            if let Some(tuples) = self.tuples {
+                let model = if let Some(&bounded) = self.bounded.first() {
+                    bounded
+                } else {
+                    let first = entries.first().copied().map(row);
+                    let source = SizeSource { storage, txid };
+                    let mut model = tuples.model(first, self.bound);
+                    for &entry in entries {
+                        tuples.push(source, &mut model, first, row(entry))?;
+                    }
+                    model
+                };
                 let bounded = model.bounded();
                 sort.sorted(super::instrument::SortSpace::from_postgres(
                     model.space(None),
                     bounded,
                 ));
+            } else {
+                sort.sorted(super::instrument::SortSpace {
+                    method: super::instrument::SortMethod::Quicksort,
+                    bytes: bytes.len()
+                        + core::mem::size_of_val(entries)
+                        + core::mem::size_of_val(self.order.as_slice()),
+                });
             }
-        } else if sort.measured() {
-            sort.sorted(super::instrument::SortSpace {
-                method: super::instrument::SortMethod::Quicksort,
-                bytes: bytes.len()
-                    + core::mem::size_of_val(entries)
-                    + core::mem::size_of_val(self.order.as_slice()),
-            });
         }
-        let kept = pg_tuplesort(self.order.as_mut_slice(), heap_bound, &mut compare)?;
+        let kept = pg_tuplesort(self.order.as_mut_slice(), None, &mut compare)?;
         self.order.truncate(kept);
         self.filled = true;
         self.next = 0;

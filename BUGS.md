@@ -1,9 +1,8 @@
 # Blocked defects
 
-The 2026-12-14 review covered correlated `LATERAL` scans of shared
-`WITH` rows, hash grouping output, and grouped and materialized `WITH`
-cursor reads, including ordered DISTINCT and the read boundary after
-PL/pgSQL cursor receipts. Remaining executor work is tracked in [PLAN.md](PLAN.md).
+The 2026-12-15 review covered storage retained by top-N heaps, incremental
+sort batches and grouped cursor input. Remaining executor work is tracked
+in [PLAN.md](PLAN.md).
 Host name resolution remains the only recorded blocked defect.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.

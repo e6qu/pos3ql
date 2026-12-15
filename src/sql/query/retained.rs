@@ -1663,12 +1663,13 @@ fn retained_join_scope<'a>(
                         && match aggregates {
                             Some(group) => {
                                 grouping::modeled_presorted(&model)
-                                    || grouping::independent_of_input_order(group, &columns, arena)
-                                        && (!group.needs_hash_order
-                                            || grouping::modeled_hash_order(
-                                                statement, &model, &columns,
-                                            )?
-                                            .is_some())
+                                    || grouping::admits_modeled_hash(
+                                        statement, group, &model, &columns, arena,
+                                    )?
+                                    || !group.needs_hash_order
+                                        && grouping::independent_of_input_order(
+                                            group, &columns, arena,
+                                        )
                             }
                             None => modeled_sort_admitted(&model),
                         }
@@ -4335,11 +4336,12 @@ impl<'a> RetainedSelect<'a> {
                     &scope,
                     arena,
                 )?
-                .with_hash_order(storage, hash_order)?;
+                .with_hash_order(storage, hash_order, arena)?;
                 if presorted_scan.is_some() {
                     group.read_presorted();
                 } else if mode == RetainedMode::Cursor
                     && reader_use == RetainedUse::Cursor
+                    && !group.uses_hash_order()
                     && !statement.group_by.is_empty()
                     && table
                         .is_none_or(|slot| storage.indexes_for_slot(slot, txid).next().is_none())
@@ -4760,9 +4762,10 @@ impl<'a> RetainedSelect<'a> {
                     .map(|(_, _, presorted)| &model.sort_items[..usize::from(presorted)]);
                 let presorted_groups = aggregates.is_some() && grouping::modeled_presorted(&model);
                 let hash_order = if !presorted_groups
-                    && aggregates.is_some_and(|group| group.needs_hash_order)
+                    && let Some(group) = aggregates.filter(|group| group.needs_hash_order)
                 {
-                    let Some(hash) = grouping::modeled_hash_order(statement, &model, &columns)?
+                    let Some(hash) =
+                        grouping::modeled_hash_order(statement, group, &model, &columns, arena)?
                     else {
                         return Ok(None);
                     };
@@ -4806,7 +4809,7 @@ impl<'a> RetainedSelect<'a> {
                     &scope,
                     arena,
                 )?
-                .with_hash_order(storage, hash_order)?;
+                .with_hash_order(storage, hash_order, arena)?;
                 if presorted_groups {
                     group.read_presorted();
                 }

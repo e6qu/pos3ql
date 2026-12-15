@@ -156,6 +156,12 @@ pub(crate) enum Observed<'a> {
         extra: Datum<'a>,
         ordering: Option<Ordering>,
     },
+    /// What a copied state needs after the input row has gone away.
+    Copied {
+        stored: u32,
+        detoasted: u32,
+        ordering: Option<Ordering>,
+    },
 }
 
 /// `NBASE`.
@@ -354,6 +360,31 @@ pub(crate) struct ModelledState {
     pub(crate) computed: bool,
 }
 
+impl ModelledState {
+    pub(crate) fn copied_input(
+        &self,
+        value: Datum<'_>,
+        ordering: Option<Ordering>,
+    ) -> Result<Observed<'static>, SqlError> {
+        let StateMemory::Copied { form, .. } = self.memory else {
+            return Err(unexpected_input());
+        };
+        if value.is_null() {
+            return Ok(Observed::NotCalled);
+        }
+        let presented = |detoast: bool| match form {
+            CopiedForm::Fixed(size) => Ok(u32::from(size)),
+            _ => bytes(value_written_size(None, &value, self.computed || detoast)),
+        };
+        let detoasted = form == CopiedForm::Detoasted;
+        Ok(Observed::Copied {
+            stored: presented(false)?,
+            detoasted: presented(detoasted)?,
+            ordering,
+        })
+    }
+}
+
 /// The steps every input row's transitions take, in arrival order. The
 /// steps and digit buffers grow from the arena's persistent tail: the scan
 /// feeding the rows may rewind the arena's front after each row.
@@ -407,24 +438,17 @@ impl<'a> TransitionModel<'a> {
     pub(crate) fn row(
         &mut self,
         group: usize,
-        mut observe: impl FnMut(usize) -> Observed<'a>,
+        mut observe: impl FnMut(usize) -> Result<Observed<'a>, SqlError>,
     ) -> Result<(), SqlError> {
         let row = self.rows;
         self.starts[row] = u32::try_from(self.steps.len()).map_err(|_| arena_full())?;
         for (index, state) in self.states.iter().enumerate() {
-            let Observed::Called {
-                value,
-                extra,
-                ordering,
-            } = observe(state.aggregate)
-            else {
-                continue;
-            };
+            let observation = observe(state.aggregate)?;
             let held = &mut self.groups[group * self.states.len() + index];
             let mut steps = Steps {
                 log: &mut self.steps,
             };
-            advance(state, held, value, extra, ordering, self.arena, &mut steps)?;
+            advance(state, held, observation, self.arena, &mut steps)?;
         }
         self.rows = row + 1;
         self.starts[row + 1] = u32::try_from(self.steps.len()).map_err(|_| arena_full())?;
@@ -471,12 +495,15 @@ fn numeric_var(
 fn advance<'a>(
     state: &ModelledState,
     held: &mut GroupMemory<'a>,
-    value: Datum<'a>,
-    extra: Datum<'a>,
-    ordering: Option<Ordering>,
+    observation: Observed<'a>,
     arena: &'a Arena,
     steps: &mut Steps<'_, 'a>,
 ) -> Result<(), SqlError> {
+    let (value, extra) = match observation {
+        Observed::NotCalled => return Ok(()),
+        Observed::Called { value, extra, .. } => (value, extra),
+        Observed::Copied { .. } => (Datum::Null, Datum::Null),
+    };
     match state.memory {
         StateMemory::ByValue | StateMemory::Initial(_) => {}
         StateMemory::FirstCall(size) => {
@@ -490,14 +517,19 @@ fn advance<'a>(
             ties_replace,
             form,
         } => {
-            if value.is_null() {
+            let observation = match observation {
+                Observed::Called {
+                    value, ordering, ..
+                } => state.copied_input(value, ordering)?,
+                observation => observation,
+            };
+            let Observed::Copied {
+                stored,
+                detoasted,
+                ordering,
+            } = observation
+            else {
                 return Ok(());
-            }
-            let presented = |detoast: bool| -> Result<u32, SqlError> {
-                match form {
-                    CopiedForm::Fixed(size) => Ok(u32::from(size)),
-                    _ => bytes(value_written_size(None, &value, state.computed || detoast)),
-                }
             };
             match *held {
                 GroupMemory::Copy { bytes: old, short } => {
@@ -507,12 +539,11 @@ fn advance<'a>(
                         Some(Ordering::Equal) => ties_replace,
                         None => true,
                     };
-                    let detoasted = form == CopiedForm::Detoasted;
                     // `PG_GETARG_NUMERIC` of a state with a one-byte header
                     // returns a detoasted copy, which is never the state.
                     let new = if returned_input {
-                        Some(presented(detoasted)?)
-                    } else if detoasted && short {
+                        Some(detoasted)
+                    } else if form == CopiedForm::Detoasted && short {
                         Some(old + 3)
                     } else {
                         None
@@ -527,11 +558,10 @@ fn advance<'a>(
                     }
                 }
                 _ => {
-                    let first = presented(false)?;
-                    steps.push(MemoryStep::Alloc(first))?;
+                    steps.push(MemoryStep::Alloc(stored))?;
                     *held = GroupMemory::Copy {
-                        bytes: first,
-                        short: form == CopiedForm::Detoasted && first < presented(true)?,
+                        bytes: stored,
+                        short: stored < detoasted,
                     };
                 }
             }
@@ -559,8 +589,12 @@ fn advance<'a>(
                 if squares {
                     // `mul_var` of the value by itself at twice its scale:
                     // exact, its zero digits stripped.
-                    let product = crate::sql::numeric::mul(&number, &number, arena)?;
-                    if let Some((_, weight, _, count)) = numeric_var(&product, &mut digits)? {
+                    let mark = arena.mark();
+                    let product = crate::sql::numeric::mul(&number, &number, arena)
+                        .and_then(|product| numeric_var(&product, &mut digits));
+                    // SAFETY: numeric_var copied the product's digits to the stack.
+                    unsafe { arena.rewind_to(mark) };
+                    if let Some((_, weight, _, count)) = product? {
                         square.add(false, weight, dscale * 2, &digits[..count], arena, steps)?;
                     }
                 }
@@ -679,7 +713,7 @@ mod tests {
         let states = arena.alloc_slice_copy(&states).unwrap();
         let mut model = TransitionModel::new(&arena, states, groups, rows.len()).unwrap();
         for &(group, observed) in rows {
-            model.row(group, |_| observed).unwrap();
+            model.row(group, |_| Ok(observed)).unwrap();
         }
         let log = model.log();
         for row in 0..rows.len() {

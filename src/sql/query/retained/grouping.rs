@@ -5,15 +5,10 @@
 //! calls, a literal list or a retained join) and filters it. How it keeps
 //! that input is decided before any row, from the aggregates alone:
 //!
-//! - When every aggregate's transition state has a fixed size or holds one
-//!   value (`count`, `sum`/`avg` over integers, floats and intervals,
-//!   `min`/`max`, `bool_and`/`bool_or`, bitwise and floating-point
-//!   statistical aggregates, without `DISTINCT` or an aggregate `ORDER BY`),
-//!   it keeps one record per group: the group's key, its states and the
-//!   values `min`/`max` hold, found through a balanced tree ordered by key.
-//!   Each input row folds into its group's states as it is read, so memory
-//!   grows with groups, not rows, and a group's results are computed as it
-//!   is returned.
+//! - When every aggregate's transition state fits a saved layout, it keeps
+//!   each group's key and running values in a balanced tree. Each row folds
+//!   on arrival. Hash grouping also remembers group identities and the
+//!   observations that determine PostgreSQL's hash memory usage.
 //! - Otherwise it saves each passing row's grouping keys and the input
 //!   columns its aggregates read, orders them by key (equal keys keep input
 //!   order), and folds each group over its rows in input order.
@@ -22,8 +17,8 @@
 //! input is never read twice, and a group folds its rows in input order with
 //! the general executor's aggregate states. Results, the order of groups
 //! (keys ascending, NULLs last) and the key a group reports (its first input
-//! row's, as PostgreSQL's hashed grouping keeps) match the general executor;
-//! a grouping whose groups PostgreSQL returns in another order is left to it.
+//! row's, as PostgreSQL's hashed grouping keeps) match the general executor.
+//! A supported hash grouping replays the hash table's output order.
 //! Folding calls no routine body. `HAVING` and the output list run per group
 //! as its row is returned, so a routine call there hands off on its row.
 
@@ -34,6 +29,7 @@ use crate::sql::query::aggregate::{AggState, FixedState};
 // The materialized grouping's comparator, so both paths form the same groups
 // and keep the same first-row representatives.
 use crate::sql::query::group::compare_group_rows;
+use crate::sql::query::transition_memory::{ModelledState, Observed, StateMemory, TransitionModel};
 
 /// Aggregate calls by address in the output list, `HAVING` and `ORDER BY`.
 pub(super) type AggregateNodes<'a> = &'a [(*const Expr<'a>, &'a Expr<'a>)];
@@ -375,40 +371,77 @@ pub(super) fn modeled_presorted(model: &super::index_paths::join_query::ModeledJ
         })
 }
 
-/// The hash grouping order of the chosen join. The fixed transitions it
-/// admits allocate no per-input state in PostgreSQL's hash table.
-pub(super) fn modeled_hash_order<'a, 'model>(
-    statement: &'a Select<'a>,
-    model: &super::index_paths::join_query::ModeledJoin<'model>,
-    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
-) -> Result<Option<HashOrder<'model>>, SqlError> {
+fn saves_states(
+    plan: GroupingPlan<'_>,
+    columns: &CatalogScopeCols<'_, '_, '_, '_>,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
+    let mark = arena.mark();
+    let result = plan.aggregates.iter().try_fold(true, |saves, &(_, call)| {
+        let mut state = AggState::default();
+        state.init(call, columns.storage, columns.txid, columns, arena)?;
+        Ok(saves && state.fixed_state(call, columns).is_some())
+    });
+    // SAFETY: only the admission result survives the probe.
+    unsafe { arena.rewind_to(mark) };
+    result
+}
+
+pub(super) fn admits_modeled_hash(
+    statement: &Select<'_>,
+    plan: GroupingPlan<'_>,
+    model: &super::index_paths::join_query::ModeledJoin<'_>,
+    columns: &CatalogScopeCols<'_, '_, '_, '_>,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
     let Some(group) = model.group.filter(|group| group.hashed && !group.distinct) else {
-        return Ok(None);
+        return Ok(false);
     };
-    let Some(sizing) = group.hash_agg else {
-        return Ok(None);
-    };
-    // Limit this path to fixed-width keys with a ported, SQL-equality hash.
+    if !saves_states(plan, columns, arena)? {
+        return Ok(false);
+    }
+    if !plan.needs_hash_order {
+        return Ok(true);
+    }
+    if group.keys.is_empty() || group.hash_agg.is_none() {
+        return Ok(false);
+    }
     for &(position, _) in group.keys {
         let (oid, _) = crate::sql::exec::infer_type_res(statement.group_by[position], columns)?;
-        if !matches!(
-            ColType::from_oid(oid),
-            Some(ColType::Int2 | ColType::Int4 | ColType::Int8 | ColType::Bool)
-        ) {
-            return Ok(None);
+        if !ColType::from_oid(oid).is_some_and(|kind| {
+            crate::sql::query::group::key_type_hash_order(kind, columns.storage, columns.txid)
+                .is_ok_and(|supported| supported)
+        }) {
+            return Ok(false);
         }
     }
-    if group.keys.is_empty() {
+    Ok(true)
+}
+
+/// The hash grouping order of the chosen join.
+pub(super) fn modeled_hash_order<'a>(
+    statement: &'a Select<'a>,
+    plan: GroupingPlan<'a>,
+    model: &super::index_paths::join_query::ModeledJoin<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+    arena: &'a Arena,
+) -> Result<Option<HashOrder<'a>>, SqlError> {
+    if !admits_modeled_hash(statement, plan, model, columns, arena)? {
         return Ok(None);
     }
-    Ok(Some(HashOrder {
-        keys: group.keys,
-        sizing,
-    }))
+    let group = model.group.expect("modeled hash grouping");
+    hash_order(
+        statement,
+        plan,
+        columns,
+        arena,
+        group.keys,
+        group.hash_agg.expect("hash sizing"),
+    )
 }
 
 /// The scan of a plain table can replay the planner's hash bucket order
-/// when its input is sequential and its transitions have fixed footprints.
+/// when the chosen scan is sequential and its transition states can be saved.
 pub(super) fn table_hash_order<'a>(
     statement: &'a Select<'a>,
     plan: GroupingPlan<'a>,
@@ -420,13 +453,7 @@ pub(super) fn table_hash_order<'a>(
     let Some(from) = statement.from.as_ref() else {
         return Ok(None);
     };
-    if scope.slots[0] == usize::MAX
-        || storage
-            .indexes_for_slot(scope.slots[0], txid)
-            .next()
-            .is_some()
-        || !independent_of_input_order(plan, columns, arena)
-    {
+    if scope.slots[0] == usize::MAX || !saves_states(plan, columns, arena)? {
         return Ok(None);
     }
     let planned =
@@ -437,22 +464,56 @@ pub(super) fn table_hash_order<'a>(
     else {
         return Ok(None);
     };
-    if hash.len == 0
-        || hash.types[..hash.len].iter().any(|kind| {
-            !matches!(
-                kind,
-                ColType::Int2 | ColType::Int4 | ColType::Int8 | ColType::Bool
-            )
-        })
+    if hash.scan != super::index_paths::ScanKind::Seq
+        || hash.len == 0
+        || !crate::sql::query::group::hash_order_supported(&hash, storage, txid)
+            .is_ok_and(|supported| supported)
     {
         return Ok(None);
     }
     let keys = arena
         .alloc_slice_with(hash.len, |index| (hash.entries[index], 0))
         .map_err(|_| arena_full())?;
+    hash_order(statement, plan, columns, arena, keys, hash.sizing)
+}
+
+fn hash_order<'a>(
+    statement: &'a Select<'a>,
+    plan: GroupingPlan<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+    arena: &'a Arena,
+    keys: &'a [(usize, u8)],
+    sizing: super::postgres_memory::HashAggSizing,
+) -> Result<Option<HashOrder<'a>>, SqlError> {
+    let mut trace = crate::mem::arena::ArenaList::new(arena);
+    if sizing.input_driven {
+        let Some(models) = crate::sql::query::group::modelled_transitions(
+            statement,
+            plan.aggregates,
+            columns.storage,
+            columns.txid,
+            columns,
+            arena,
+        )?
+        else {
+            return Ok(None);
+        };
+        for &model in models {
+            match model.memory {
+                StateMemory::ByValue | StateMemory::Initial(_) => {}
+                StateMemory::FirstCall(_)
+                | StateMemory::Copied { .. }
+                | StateMemory::Numeric { .. } => {
+                    trace.push(model).map_err(|_| arena_full())?;
+                }
+                StateMemory::StringAgg | StateMemory::ArrayAgg => return Ok(None),
+            }
+        }
+    }
     Ok(Some(HashOrder {
         keys,
-        sizing: hash.sizing,
+        sizing,
+        trace: trace.as_slice(),
     }))
 }
 
@@ -460,11 +521,143 @@ pub(super) fn table_hash_order<'a>(
 pub(super) struct HashOrder<'a> {
     keys: &'a [(usize, u8)],
     sizing: super::postgres_memory::HashAggSizing,
+    trace: &'a [ModelledState],
 }
 
 struct HashInput<'a> {
     order: HashOrder<'a>,
     arrival: MutableSlice<u32>,
+    trace: Option<TransitionTrace<'a>>,
+}
+
+#[derive(Clone, Copy)]
+enum TransitionEntry {
+    Skipped,
+    Called,
+    Copied {
+        stored: u32,
+        detoasted: u32,
+        ordering: Option<core::cmp::Ordering>,
+    },
+    Numeric(u32, u32),
+}
+
+/// Observations are appended in executor order and replayed in planner
+/// order, which can differ when a call occurs in HAVING or ORDER BY.
+struct TransitionTrace<'a> {
+    models: &'a [ModelledState],
+    slots: &'a [Option<(usize, ModelledState)>],
+    entries: MutableSlice<TransitionEntry>,
+    numeric: MutableSlice<u8>,
+}
+
+impl<'a> TransitionTrace<'a> {
+    fn new(
+        storage: &Storage,
+        arena: &'a Arena,
+        models: &'a [ModelledState],
+        aggregates: usize,
+    ) -> Result<Self, SqlError> {
+        let slots = arena
+            .alloc_slice_with(aggregates, |_| None)
+            .map_err(|_| arena_full())?;
+        let mut next = 0;
+        for (aggregate, slot) in slots.iter_mut().enumerate() {
+            if let Some(&model) = models.iter().find(|model| model.aggregate == aggregate) {
+                *slot = Some((next, model));
+                next += 1;
+            }
+        }
+        debug_assert_eq!(next, models.len());
+        Ok(Self {
+            models,
+            slots,
+            entries: storage.plan_build().lease(0).map_err(group_full)?,
+            numeric: storage.plan_build().lease(0).map_err(group_full)?,
+        })
+    }
+
+    fn observe(
+        &mut self,
+        aggregate: usize,
+        observed: Observed<'_>,
+        work: &Arena,
+    ) -> Result<(), SqlError> {
+        let Some((_, model)) = self.slots[aggregate] else {
+            return Ok(());
+        };
+        let entry = if let Observed::Called {
+            value, ordering, ..
+        } = observed
+        {
+            match model.memory {
+                StateMemory::FirstCall(_) => TransitionEntry::Called,
+                StateMemory::Copied { .. } => match model.copied_input(value, ordering)? {
+                    Observed::Copied {
+                        stored,
+                        detoasted,
+                        ordering,
+                    } => TransitionEntry::Copied {
+                        stored,
+                        detoasted,
+                        ordering,
+                    },
+                    _ => TransitionEntry::Skipped,
+                },
+                StateMemory::Numeric { .. } if value.is_null() => TransitionEntry::Called,
+                StateMemory::Numeric { .. } => {
+                    let encoded = encode_values(&[value], work)?;
+                    let (at, len) = append_record(&mut self.numeric, encoded)?;
+                    TransitionEntry::Numeric(at, len)
+                }
+                _ => unreachable!("only input-driven saved states have observations"),
+            }
+        } else {
+            TransitionEntry::Skipped
+        };
+        self.entries.push(entry).map_err(group_full)
+    }
+
+    fn replay<'w>(
+        &'w self,
+        work: &'w Arena,
+        groups: usize,
+        arrival: &[u32],
+    ) -> Result<TransitionModel<'w>, SqlError> {
+        let mut model = TransitionModel::new(work, self.models, groups, arrival.len())?;
+        for (row, &group) in arrival.iter().enumerate() {
+            let start = row * self.models.len();
+            model.row(group as usize, |aggregate| {
+                let (slot, _) = self.slots[aggregate].expect("transition has an observation");
+                Ok(match self.entries.as_slice()[start + slot] {
+                    TransitionEntry::Skipped => Observed::NotCalled,
+                    TransitionEntry::Called => Observed::Called {
+                        value: Datum::Null,
+                        extra: Datum::Null,
+                        ordering: None,
+                    },
+                    TransitionEntry::Copied {
+                        stored,
+                        detoasted,
+                        ordering,
+                    } => Observed::Copied {
+                        stored,
+                        detoasted,
+                        ordering,
+                    },
+                    TransitionEntry::Numeric(at, len) => {
+                        let record = &self.numeric.as_slice()[at as usize..(at + len) as usize];
+                        Observed::Called {
+                            value: crate::sql::exec::decode_projected_pub(record, 0),
+                            extra: Datum::Null,
+                            ordering: None,
+                        }
+                    }
+                })
+            })?;
+        }
+        Ok(model)
+    }
 }
 
 /// The source columns a grouped reader reads: its output list, filter,
@@ -512,10 +705,8 @@ enum PresortedInput {
 /// How a grouping keeps its input, chosen before any row is read.
 #[derive(Clone, Copy)]
 enum Method<'a> {
-    /// Every aggregate's state has a fixed size, or holds one value: per
-    /// group, its key in `inputs`, a tree node, and `stride` bytes of states.
-    /// A [`FixedState::Reference`] state is followed by its value's slot in
-    /// `values`.
+    /// Per group, a key in `inputs`, a tree node, and `stride` bytes of
+    /// transitions with slots for the values they hold.
     States {
         layouts: &'a [FixedState],
         stride: usize,
@@ -547,12 +738,7 @@ const NO_VALUE: u32 = u32::MAX;
 
 /// Bytes one aggregate's state takes in a group's states.
 fn state_bytes(layout: FixedState) -> usize {
-    layout.bytes()
-        + if layout == FixedState::Reference {
-            SLOT_BYTES
-        } else {
-            0
-        }
+    layout.bytes() + layout.value_slots() * SLOT_BYTES
 }
 
 fn slot_field(slot: &[u8], index: usize) -> u32 {
@@ -576,7 +762,19 @@ fn load_value<'w>(
     let bytes = work
         .alloc_slice_copy(&values[offset..offset + length as usize])
         .map_err(|_| arena_full())?;
-    Ok(Some(crate::sql::exec::decode_projected_pub(bytes, 0)))
+    crate::sql::exec::decode_projected_col_record(bytes, 0, work).map(Some)
+}
+
+fn load_values<'w>(
+    values: &[u8],
+    slots: &[u8],
+    work: &'w Arena,
+) -> Result<[Option<Datum<'w>>; 2], SqlError> {
+    let mut held = [None; 2];
+    for (value, slot) in held.iter_mut().zip(slots.chunks_exact(SLOT_BYTES)) {
+        *value = load_value(values, slot, work)?;
+    }
+    Ok(held)
 }
 
 /// Saves `value` in its slot: in place when it fits, else appended.
@@ -606,9 +804,24 @@ fn store_value(
     if length > capacity {
         let start = values.len();
         offset = u32::try_from(start).map_err(|_| too_large())?;
-        reserve(values, start + encoded.len())?;
+        let maximum = values.max_entries().min(NO_VALUE as usize);
+        let size = encoded.len();
+        let grown = (capacity as usize)
+            .saturating_mul(2)
+            .min(maximum.saturating_sub(start))
+            .max(size);
+        if start
+            .checked_add(grown)
+            .is_none_or(|end| end > NO_VALUE as usize)
+        {
+            return Err(too_large());
+        }
+        reserve(values, start + grown)?;
         values.extend_from_slice(encoded).map_err(group_full)?;
-        slot[8..12].copy_from_slice(&length.to_le_bytes());
+        for _ in size..grown {
+            values.push_reserved(0).map_err(group_full)?;
+        }
+        slot[8..12].copy_from_slice(&(grown as u32).to_le_bytes());
     } else {
         values.as_mut_slice()[offset as usize..offset as usize + encoded.len()]
             .copy_from_slice(encoded);
@@ -643,7 +856,7 @@ pub(super) struct GroupState<'a> {
     tree: MutableSlice<TreeNode>,
     root: u32,
     states: MutableSlice<u8>,
-    /// Values held by [`FixedState::Reference`] states.
+    /// Arena-backed values held by transitions.
     values: MutableSlice<u8>,
     /// With fixed states, once input ends: groups in key order, whose
     /// results are computed as each is returned.
@@ -666,6 +879,15 @@ fn push_record(
     bytes: &mut MutableSlice<u8>,
     record: &[u8],
 ) -> Result<(), SqlError> {
+    let (start, length) = append_record(bytes, record)?;
+    if let Err(error) = entries.push((start, length)) {
+        bytes.truncate(start as usize);
+        return Err(group_full(error));
+    }
+    Ok(())
+}
+
+fn append_record(bytes: &mut MutableSlice<u8>, record: &[u8]) -> Result<(u32, u32), SqlError> {
     let start = bytes.len();
     let end = start + record.len();
     let (Ok(start32), Ok(length32), Ok(_)) = (
@@ -679,21 +901,9 @@ fn push_record(
         )
         .plan_build_exhausted());
     };
-    if end > bytes.capacity_entries() {
-        // Grow geometrically: each move copies the records saved so far.
-        let grown = bytes
-            .capacity_entries()
-            .saturating_mul(2)
-            .min(bytes.max_entries())
-            .max(end);
-        bytes.reserve_exact(grown).map_err(group_full)?;
-    }
+    reserve(bytes, end)?;
     bytes.extend_from_slice(record).map_err(group_full)?;
-    if let Err(error) = entries.push((start32, length32)) {
-        bytes.truncate(start);
-        return Err(group_full(error));
-    }
-    Ok(())
+    Ok((start32, length32))
 }
 
 /// Reserves room for `required` entries, growing geometrically: each move
@@ -873,11 +1083,23 @@ impl<'a> GroupState<'a> {
         mut self,
         storage: &Storage,
         order: Option<HashOrder<'a>>,
+        arena: &'a Arena,
     ) -> Result<Self, SqlError> {
         if let Some(order) = order {
+            if !matches!(self.method, Method::States { .. }) {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "retained hash grouping has an unsaved transition"
+                ));
+            }
             self.hash_input = Some(HashInput {
                 order,
                 arrival: storage.plan_build().lease(0).map_err(group_full)?,
+                trace: (!order.trace.is_empty())
+                    .then(|| {
+                        TransitionTrace::new(storage, arena, order.trace, self.aggregates.len())
+                    })
+                    .transpose()?,
             });
         }
         Ok(self)
@@ -988,16 +1210,29 @@ impl<'a> GroupState<'a> {
             let (_, node) = self.aggregates[pending.next];
             let end = pending.offset + state_bytes(layout);
             let saved = &mut self.states.as_mut_slice()[pending.offset..end];
-            let (state, slot) = saved.split_at_mut(layout.bytes());
-            let held = if layout == FixedState::Reference {
-                load_value(self.values.as_slice(), slot, work)?
-            } else {
-                None
-            };
-            let mut value = held;
-            template.update_fixed(layout, state, &mut value, node, work, params, row, hooks)?;
-            if layout == FixedState::Reference && value != held {
-                store_value(&mut self.values, slot, value, work)?;
+            let (state, slots) = saved.split_at_mut(layout.bytes());
+            let mut values = load_values(self.values.as_slice(), slots, work)?;
+            let observed = template.update_fixed(
+                layout,
+                state,
+                &mut values,
+                node,
+                work,
+                params,
+                row,
+                hooks,
+            )?;
+            if matches!(observed, Observed::Called { value, .. } if !value.is_null()) {
+                for (slot, value) in slots.chunks_exact_mut(SLOT_BYTES).zip(values) {
+                    store_value(&mut self.values, slot, value, work)?;
+                }
+            }
+            if let Some(trace) = self
+                .hash_input
+                .as_mut()
+                .and_then(|hash| hash.trace.as_mut())
+            {
+                trace.observe(pending.next, observed, work)?;
             }
             // The reader keeps this input row when a later transition waits.
             pending = PendingTransitions {
@@ -1089,9 +1324,9 @@ impl<'a> GroupState<'a> {
         let mut offset = start;
         for (template, &layout) in self.templates.iter().zip(layouts) {
             let saved = &mut self.states.as_mut_slice()[offset..offset + state_bytes(layout)];
-            let (state, slot) = saved.split_at_mut(layout.bytes());
+            let (state, slots) = saved.split_at_mut(layout.bytes());
             template.initial_fixed(layout, state)?;
-            if layout == FixedState::Reference {
+            for slot in slots.chunks_exact_mut(SLOT_BYTES) {
                 slot[4..8].copy_from_slice(&NO_VALUE.to_le_bytes());
             }
             offset += state_bytes(layout);
@@ -1191,9 +1426,8 @@ impl<'a> GroupState<'a> {
                 created?;
             }
             reserve(&mut self.order, self.tree.len())?;
-            // Groups whose hash order pos3ql does not replay come in key
-            // order.
-            if self.hash_input.is_some() && self.finish_hash_order(storage, txid, work)? {
+            if self.hash_input.is_some() {
+                self.finish_hash_order(storage, txid, work)?;
                 self.phase = Phase::Folding { next: 0 };
                 return Ok(());
             }
@@ -1233,50 +1467,57 @@ impl<'a> GroupState<'a> {
         Ok(())
     }
 
-    /// Puts the groups in their hash table's order; `false` when a key
-    /// type has no ported hash function, leaving no order.
+    /// Puts the groups in their hash table's order.
     fn finish_hash_order(
         &mut self,
         storage: &Storage,
         txid: u32,
         work: &Arena,
-    ) -> Result<bool, SqlError> {
+    ) -> Result<(), SqlError> {
         let hash = self.hash_input.as_ref().expect("hash grouping order");
         self.order.truncate(0);
         for _ in 0..self.tree.len() {
             self.order.push_reserved(0).map_err(group_full)?;
         }
-        let mark = work.mark();
-        let result = (|| {
-            let keys = work
-                .alloc_slice_with(self.tree.len(), |index| {
-                    record(&self.inputs, self.input_bytes.as_slice(), index)
-                })
-                .map_err(|_| arena_full())?;
-            let positions = work
-                .alloc_slice_with(hash.order.keys.len(), |index| hash.order.keys[index].0)
-                .map_err(|_| arena_full())?;
-            Ok(crate::sql::query::group::hashed_order(
-                storage,
-                txid,
-                work,
-                hash.arrival.as_slice(),
-                keys,
-                positions,
-                hash.order.sizing,
-                None,
-                self.order.as_mut_slice(),
-            )?
-            .is_some())
-        })();
-        // SAFETY: the table wrote only group indices to the retained lease.
-        unsafe { work.rewind_to(mark) };
-        let replayed = result?;
-        self.hash_input = None;
+        let replayed = work
+            .with_remaining_region(|region| {
+                let keys = region
+                    .alloc_slice_with(self.tree.len(), |index| {
+                        record(&self.inputs, self.input_bytes.as_slice(), index)
+                    })
+                    .map_err(|_| arena_full())?;
+                let positions = region
+                    .alloc_slice_with(hash.order.keys.len(), |index| hash.order.keys[index].0)
+                    .map_err(|_| arena_full())?;
+                let model = hash
+                    .trace
+                    .as_ref()
+                    .map(|trace| trace.replay(region, self.tree.len(), hash.arrival.as_slice()))
+                    .transpose()?;
+                Ok::<_, SqlError>(
+                    crate::sql::query::group::hashed_order(
+                        storage,
+                        txid,
+                        region,
+                        hash.arrival.as_slice(),
+                        keys,
+                        positions,
+                        hash.order.sizing,
+                        model.as_ref().map(TransitionModel::log),
+                        self.order.as_mut_slice(),
+                    )?
+                    .is_some(),
+                )
+            })
+            .map_err(|_| arena_full())??;
         if !replayed {
-            self.order.truncate(0);
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "retained hash grouping could not hash a planned key"
+            ));
         }
-        Ok(replayed)
+        self.hash_input = None;
+        Ok(())
     }
 
     /// Folds the next requested group or fills the grouped output for an
@@ -1440,13 +1681,9 @@ impl<'a> GroupState<'a> {
                     results.iter_mut().zip(self.templates).zip(layouts)
                 {
                     let saved = &self.states.as_slice()[offset..offset + state_bytes(layout)];
-                    let (state, slot) = saved.split_at(layout.bytes());
-                    let value = if layout == FixedState::Reference {
-                        load_value(self.values.as_slice(), slot, work)?
-                    } else {
-                        None
-                    };
-                    *result = template.finish_fixed(layout, state, value, work, hooks.catalog)?;
+                    let (state, slots) = saved.split_at(layout.bytes());
+                    let values = load_values(self.values.as_slice(), slots, work)?;
+                    *result = template.finish_fixed(layout, state, &values, work, hooks.catalog)?;
                     offset += state_bytes(layout);
                 }
             }

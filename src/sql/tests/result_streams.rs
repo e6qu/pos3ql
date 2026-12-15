@@ -893,7 +893,7 @@ fn spilled_sorts_name_plan_build_bytes_when_their_merge_inputs_do_not_fit() {
 }
 
 fn cold_result_stream(name: &str, request: ColdRequest) {
-    const HASHED_JOIN: &str = "SELECT a.id, count(*) FROM cold_orders a \
+    const HASHED_JOIN: &str = "SELECT a.id, count(*), sum(a.id::numeric), min(b.code) FROM cold_orders a \
                                JOIN cold_orders b ON a.id = b.id GROUP BY a.id";
     let paged = matches!(
         request,
@@ -1384,10 +1384,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     for (index, row) in rows.iter().enumerate() {
         let values = fields(row.1);
         if request == ColdRequest::HashedJoin {
-            let (id, count) = group_order[index]
-                .split_once('|')
-                .expect("reference group row");
-            assert_eq!(values, [id.as_bytes(), count.as_bytes()]);
+            let reference: Vec<_> = group_order[index].split('|').map(str::as_bytes).collect();
+            assert_eq!(values, reference);
             continue;
         }
         let index = match request {

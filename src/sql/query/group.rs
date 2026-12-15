@@ -850,11 +850,11 @@ pub(super) fn groups_for_mask<'a>(
             if let Some(model) = transition_model.as_mut() {
                 model.row(g, |i| {
                     let index = g * n_aggs + i;
-                    if partial_execution && states[index].supports_partial() {
+                    Ok(if partial_execution && states[index].supports_partial() {
                         partial_states[index].observed()
                     } else {
                         states[index].observed()
-                    }
+                    })
                 })?;
             }
             at += 1;
@@ -1292,7 +1292,7 @@ fn group_hashes<'a>(
 /// memory a hash aggregate's model replays from their input, in the order
 /// PostgreSQL numbers them (its target list, then `HAVING`); `None` when no
 /// state allocates as its input arrives, or one's memory is not modelled.
-fn modelled_transitions<'a>(
+pub(super) fn modelled_transitions<'a>(
     statement: &'a Select<'a>,
     agg_nodes: &[(*const Expr<'a>, &'a Expr<'a>)],
     storage: &Storage,
@@ -1418,7 +1418,7 @@ pub(super) fn hashed_order(
 /// Whether the hash order of `hashed`'s key types is known: `false` when
 /// PostgreSQL sorts the rows to group them (a key type without a hash
 /// operator class), an error when a type's hash function is not ported.
-fn hash_order_supported(
+pub(super) fn hash_order_supported(
     hashed: &crate::sql::explain::HashedGrouping,
     storage: &Storage,
     txid: u32,
@@ -1435,7 +1435,11 @@ fn hash_order_supported(
 /// with `hash_record` when every field type has a hash function, and
 /// sorts when one has none (the type cache's field hashing flag); an
 /// array of one hashes as its element type does (`hash_array`).
-fn key_type_hash_order(ctype: ColType, storage: &Storage, txid: u32) -> Result<bool, ColType> {
+pub(super) fn key_type_hash_order(
+    ctype: ColType,
+    storage: &Storage,
+    txid: u32,
+) -> Result<bool, ColType> {
     if let ColType::Composite(creation) = ctype {
         let mut fields = [ColType::Bool; MAX_PROJ];
         let mut count = 0usize;

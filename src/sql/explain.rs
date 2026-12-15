@@ -4986,6 +4986,7 @@ pub(crate) fn presorted_group_scan<'a>(
 /// `ExecBuildHash32FromAttrs` combines them (each the `GROUP BY` entry
 /// naming it first, and its type), and the buckets its table starts with.
 pub(crate) struct HashedGrouping {
+    pub(crate) scan: query::index_paths::ScanKind,
     pub(crate) entries: [usize; query::index_paths::MAX_ORDER_KEYS],
     pub(crate) types: [crate::sql::types::ColType; query::index_paths::MAX_ORDER_KEYS],
     pub(crate) len: usize,
@@ -5023,6 +5024,7 @@ pub(crate) fn grouping_strategy<'a>(
         return Ok(None);
     };
     Ok(Some(HashedGrouping {
+        scan: grouped.path.kind,
         entries: grouped.entries,
         types: grouped.types,
         len: grouping.len,

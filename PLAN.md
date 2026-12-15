@@ -1714,9 +1714,13 @@ worker instead of the server.
    producer's saved rows across outer rows, including `RETURNING` rows (1163).
    Grouped joins with a defined output order retain count, integer and
    Boolean transition states. Sorted grouping over a single unordered input
-   keeps the sorted rows and folds as requested (1160). A sequential table's
-   fixed count states over integer or Boolean keys can resume hash grouping
-   output in bucket order (1163). A bounded sort with a known tuple layout
+   keeps the sorted rows and folds as requested (1160). A sequential table
+   scan or modeled join can resume hash grouping in PostgreSQL's output
+   order. Eligible aggregates keep one set of running values per group,
+   including exact numeric sums and squares and copied minima and maxima.
+   The reader records numeric inputs and copy sizes where PostgreSQL's
+   transition allocations affect bucket and spill order (1163, 1166).
+   A bounded sort with a known tuple layout
    reclaims the rows its heap discards as it reads them. If the heap outgrows
    its leases, object storage merges its winners with the remaining input.
    An incremental sort
@@ -1730,8 +1734,9 @@ worker instead of the server.
    or materialized `WITH` reader can stop before later transitions run
    (1165). The index scan still collects candidate identities, but builds
    their order across cold reads without revisiting keys it saved.
-   Hash aggregation with variable transition states, other presorted
-   sources, and other `LATERAL` plans remain open.
+   Hash aggregation with collecting, distinct, ordered or custom
+   transitions, other hash input paths, other presorted sources, and other
+   `LATERAL` plans remain open.
    In object-store mode a retained sort past
    `work_mem` or its leases writes external runs, keeps only their handles
    across pauses, and merges them eight at a time, returning the last merge
@@ -1794,7 +1799,7 @@ worker instead of the server.
   produce rows on demand, including across cold storage waits. Eligible
   ordered `WITH` queries and joins keep a retained sort. Grouped cursors
   keep their transitions and save returned rows for backward fetches
-  (1163, 1165). An ordered DISTINCT cursor reads the deduplicated output in key
+  (1163, 1165, 1166). An ordered DISTINCT cursor reads the deduplicated output in key
   order and keeps it for backward fetches (142).
   Materialized producers that call routines or volatile built-ins still
   need a cursor input driver that can hand off their effects.

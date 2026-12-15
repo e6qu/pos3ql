@@ -741,7 +741,7 @@ fn state_bytes(layout: FixedState) -> usize {
     layout.bytes() + layout.value_slots() * SLOT_BYTES
 }
 
-fn slot_field(slot: &[u8], index: usize) -> u32 {
+fn slot_field(slot: &[u8; SLOT_BYTES], index: usize) -> u32 {
     u32::from_le_bytes(
         slot[index * 4..index * 4 + 4]
             .try_into()
@@ -752,7 +752,7 @@ fn slot_field(slot: &[u8], index: usize) -> u32 {
 /// The value a slot holds, copied into `work`.
 fn load_value<'w>(
     values: &[u8],
-    slot: &[u8],
+    slot: &[u8; SLOT_BYTES],
     work: &'w Arena,
 ) -> Result<Option<Datum<'w>>, SqlError> {
     let (offset, length) = (slot_field(slot, 0) as usize, slot_field(slot, 1));
@@ -771,7 +771,7 @@ fn load_values<'w>(
     work: &'w Arena,
 ) -> Result<[Option<Datum<'w>>; 2], SqlError> {
     let mut held = [None; 2];
-    for (value, slot) in held.iter_mut().zip(slots.chunks_exact(SLOT_BYTES)) {
+    for (value, slot) in held.iter_mut().zip(slots.as_chunks::<SLOT_BYTES>().0) {
         *value = load_value(values, slot, work)?;
     }
     Ok(held)
@@ -780,7 +780,7 @@ fn load_values<'w>(
 /// Saves `value` in its slot: in place when it fits, else appended.
 fn store_value(
     values: &mut MutableSlice<u8>,
-    slot: &mut [u8],
+    slot: &mut [u8; SLOT_BYTES],
     value: Option<Datum<'_>>,
     work: &Arena,
 ) -> Result<(), SqlError> {
@@ -1223,7 +1223,7 @@ impl<'a> GroupState<'a> {
                 hooks,
             )?;
             if matches!(observed, Observed::Called { value, .. } if !value.is_null()) {
-                for (slot, value) in slots.chunks_exact_mut(SLOT_BYTES).zip(values) {
+                for (slot, value) in slots.as_chunks_mut::<SLOT_BYTES>().0.iter_mut().zip(values) {
                     store_value(&mut self.values, slot, value, work)?;
                 }
             }
@@ -1326,7 +1326,7 @@ impl<'a> GroupState<'a> {
             let saved = &mut self.states.as_mut_slice()[offset..offset + state_bytes(layout)];
             let (state, slots) = saved.split_at_mut(layout.bytes());
             template.initial_fixed(layout, state)?;
-            for slot in slots.chunks_exact_mut(SLOT_BYTES) {
+            for slot in slots.as_chunks_mut::<SLOT_BYTES>().0 {
                 slot[4..8].copy_from_slice(&NO_VALUE.to_le_bytes());
             }
             offset += state_bytes(layout);

@@ -1734,9 +1734,8 @@ worker instead of the server.
    or materialized `WITH` reader can stop before later transitions run
    (1165). The index scan still collects candidate identities, but builds
    their order across cold reads without revisiting keys it saved.
-   Hash aggregation with collecting, distinct, ordered or custom
-   transitions, other hash input paths, other presorted sources, and other
-   `LATERAL` plans remain open.
+   Hash aggregation with collecting or custom transitions, other hash
+   input paths, other presorted sources, and other `LATERAL` plans remain open.
    In object-store mode a retained sort past
    `work_mem` or its leases writes external runs, keeps only their handles
    across pauses, and merges them eight at a time, returning the last merge

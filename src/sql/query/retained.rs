@@ -617,8 +617,25 @@ fn needs_row_handoff<'a>(
     items: &[SelectItem<'a>],
     predicate: Option<&'a Expr<'a>>,
     having: Option<&'a Expr<'a>>,
+    grouping: Option<grouping::GroupingPlan<'a>>,
+    keys: &[&Expr<'_>],
     catalog: &dyn crate::sql::eval::CatalogAccess,
 ) -> bool {
+    use crate::sql::eval::routine_input_handoff_kept_subqueries;
+    if predicate.is_some_and(|expression| {
+        routine_input_handoff_kept_subqueries(expression, Some(catalog), &|_| false)
+    }) {
+        return true;
+    }
+    let precomputed = |expression: &Expr<'_>| {
+        grouping.is_some_and(|group| {
+            keys.iter().any(|key| **key == *expression)
+                || group
+                    .aggregates
+                    .iter()
+                    .any(|&(node, _)| same_node(node, expression))
+        })
+    };
     items
         .iter()
         .filter_map(|item| match item {
@@ -627,10 +644,9 @@ fn needs_row_handoff<'a>(
             }
             SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => None,
         })
-        .chain(predicate)
         .chain(having)
         .any(|expression| {
-            crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
+            routine_input_handoff_kept_subqueries(expression, Some(catalog), &precomputed)
         })
 }
 
@@ -4220,7 +4236,16 @@ impl<'a> RetainedSelect<'a> {
         let predicate = predicate
             .map(|predicate| bind_expression(predicate, arena, binding_columns, None))
             .transpose()?;
-        if handoff_only && !needs_row_handoff(items, predicate, statement.having, &catalog) {
+        if handoff_only
+            && !needs_row_handoff(
+                items,
+                predicate,
+                statement.having,
+                aggregates,
+                statement.group_by,
+                &catalog,
+            )
+        {
             return Ok(None);
         }
         if statement_use == StatementUse::WriteSource
@@ -4696,7 +4721,16 @@ impl<'a> RetainedSelect<'a> {
         let predicate = predicate
             .map(|predicate| bind_expression(predicate, arena, binding_columns, None))
             .transpose()?;
-        if handoff_only && !needs_row_handoff(items, predicate, statement.having, &catalog) {
+        if handoff_only
+            && !needs_row_handoff(
+                items,
+                predicate,
+                statement.having,
+                aggregates,
+                statement.group_by,
+                &catalog,
+            )
+        {
             return Ok(None);
         }
         // PostgreSQL materializes a join under a scrollable cursor: revisited

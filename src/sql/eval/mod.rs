@@ -8334,17 +8334,19 @@ pub(crate) fn routine_input_handoff(
     expression: &Expr<'_>,
     catalog: Option<&dyn CatalogAccess>,
 ) -> bool {
-    input_handoff(expression, catalog, false, false)
+    input_handoff(expression, catalog, false, false, &|_| false)
 }
 
 /// [`routine_input_handoff`] for a statement whose subqueries a retained
 /// reader keeps: they call no user-defined function and run apart from the
-/// row, so only their operands and comparison operators count.
+/// row, so only their operands and comparison operators count. Group keys
+/// and aggregate results the reader has already computed can be skipped.
 pub(crate) fn routine_input_handoff_kept_subqueries(
     expression: &Expr<'_>,
     catalog: Option<&dyn CatalogAccess>,
+    precomputed: &dyn Fn(&Expr<'_>) -> bool,
 ) -> bool {
-    input_handoff(expression, catalog, true, false)
+    input_handoff(expression, catalog, true, false, precomputed)
 }
 
 /// A pulled sort evaluates sequence functions through its statement hooks.
@@ -8354,7 +8356,7 @@ pub(crate) fn sort_input_handoff(
     catalog: &dyn CatalogAccess,
     sequences: bool,
 ) -> bool {
-    input_handoff(expression, Some(catalog), true, sequences)
+    input_handoff(expression, Some(catalog), true, sequences, &|_| false)
 }
 
 fn input_handoff(
@@ -8362,7 +8364,11 @@ fn input_handoff(
     catalog: Option<&dyn CatalogAccess>,
     kept_subqueries: bool,
     sequences: bool,
+    precomputed: &dyn Fn(&Expr<'_>) -> bool,
 ) -> bool {
+    if precomputed(expression) {
+        return false;
+    }
     match expression {
         Expr::Call {
             kind,
@@ -8452,7 +8458,7 @@ fn input_handoff(
     }
     let mut handoff = false;
     super::query::walk_children(expression, &mut |child| {
-        handoff |= input_handoff(child, catalog, kept_subqueries, sequences);
+        handoff |= input_handoff(child, catalog, kept_subqueries, sequences, precomputed);
         Ok(())
     })
     .expect("input handoff inspection does not evaluate expressions");

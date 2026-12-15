@@ -90,7 +90,7 @@ pub(super) fn before_input_end<'a>(
     let arena = columns.arena;
     let mark = arena.mark();
     let admitted = bound_input(expression, arena).map(|bound| {
-        !crate::sql::eval::routine_input_handoff_kept_subqueries(bound, Some(catalog))
+        !crate::sql::eval::routine_input_handoff_kept_subqueries(bound, Some(catalog), &|_| false)
     });
     // SAFETY: the probe keeps only its admission answer.
     unsafe { arena.rewind_to(mark) };

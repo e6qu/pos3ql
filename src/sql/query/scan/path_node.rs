@@ -416,7 +416,22 @@ impl<'a> PathScan<'a> {
             ));
         }
         let mark = arena.mark();
-        let found = self.find_rows(storage, arena, params, hooks, outer);
+        let found = {
+            // Until the candidate identities are saved, a range probe starts
+            // over on a wait. Retain its download history even in a stream.
+            let rereads = if self.path.kind == super::super::index_paths::ScanKind::Seq {
+                None
+            } else {
+                storage.block_rereads()
+            };
+            let found = self.find_rows(storage, arena, params, hooks, outer);
+            if found.is_ok()
+                && let Some(rereads) = rereads
+            {
+                rereads.finished();
+            }
+            found
+        };
         // SAFETY: the candidates are copied into the node's tail storage;
         // nothing else the search allocated is kept.
         unsafe { arena.rewind_to(mark) };

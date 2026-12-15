@@ -270,9 +270,16 @@ fn paged_hash_grouping_over_a_join_keeps_the_planned_group_order() {
 }
 
 #[test]
-fn cold_hash_grouped_table_queries_stream_their_planned_scans() {
+fn cold_hash_grouped_table_queries_open_before_scanning() {
+    cold_result_stream(
+        "result-stream-cold-hash-sequential",
+        ColdRequest::HashedTable(ScanKind::Seq),
+    );
+}
+
+#[test]
+fn cold_hash_grouped_portals_stream_their_index_paths() {
     for (name, scan) in [
-        ("result-stream-cold-hash-sequential", ScanKind::Seq),
         ("result-stream-cold-hash-index", ScanKind::Index),
         ("result-stream-cold-hash-index-only", ScanKind::IndexOnly),
         ("result-stream-cold-hash-bitmap", ScanKind::Bitmap),
@@ -1270,6 +1277,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     // Garbage blocks cleanup must delete between pages, and what it left.
     let mut cleanup: Option<(Vec<String>, usize, usize)> = None;
     let mut gets = 0usize;
+    let mut fetched = 0usize;
+    let mut delivered_before = 0usize;
     let mut deadline = crate::test_wait::deadline();
     loop {
         read_available(&mut client, &mut received);
@@ -1282,7 +1291,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         }
         assert!(
             Instant::now() < deadline,
-            "cold result stream did not finish: parked {:?}, received {:?}",
+            "{name}: cold result stream stopped progressing after {gets} GETs: parked {:?}, received {:?}",
             conn.parked_wait(),
             messages(&received)
                 .iter()
@@ -1350,10 +1359,17 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             ));
         }
         let served = objects.requests.load(std::sync::atomic::Ordering::Relaxed);
-        if served != gets {
-            gets = served;
+        let fetched_now = if served != gets {
+            objects.fetched.lock().unwrap().len()
+        } else {
+            fetched
+        };
+        if fetched_now > fetched || delivered > delivered_before {
             deadline = crate::test_wait::deadline();
         }
+        fetched = fetched_now;
+        gets = served;
+        delivered_before = delivered;
         advance(&mut engine);
         assert_eq!(
             crate::mem::guard::forbid_alloc(|| conn.on_writable()),

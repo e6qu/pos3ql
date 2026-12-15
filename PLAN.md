@@ -1738,9 +1738,10 @@ worker instead of the server.
    grouping keeps one group's fixed transitions or variable aggregate
    inputs and leaves the next group's first row with the scan. A cursor
    or materialized `WITH` reader can stop before later transitions run
-   (1165). The index scan collects candidate identities across cold reads
-   and compares saved keys in their leases. Long keys need no second copy
-   in the reader's arena.
+   (1165). A candidate lookup that waits counts its repeated downloads
+   against the statement's restart bound. After it saves the identities,
+   the index scan keeps its read position and compares saved keys in
+   their leases. Long keys need no second copy in the reader's arena.
    Replaying hash output order for collecting or custom transitions,
    other presorted sources, and other `LATERAL` plans remain open.
    In object-store mode a retained sort past
@@ -1749,10 +1750,11 @@ worker instead of the server.
    one row per call. Each merge keeps its run cursors, blocks, current rows
    and the output it wrote in the sort's leases, so a cold block pauses the
    reader and the next call continues without writing a run twice or
-   starting a read over (1149); writing a run reads no block. A statement
-   that needs no routine handoff keeps the general executor's access path,
-   including a covering index that supplies its rows in order alongside a
-   read-only scalar subquery.
+   starting a read over (1149); writing a run reads no block. The check
+   for routine handoff skips precomputed group keys and aggregates. When a
+   statement neither opens a retained stream nor needs handoff, it keeps
+   the general executor's access path, including a covering index that
+   supplies its rows in order alongside a read-only scalar subquery.
 4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
    `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
    cursor when its nodes cannot run backward (`995`). The fixture loads the

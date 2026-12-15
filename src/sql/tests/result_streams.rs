@@ -1412,6 +1412,13 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             assert_eq!(kinds.iter().filter(|kind| **kind == b's').count(), 3);
             assert_eq!(response[kinds.len() - 2].1, b"SELECT 30\0");
         }
+        ColdRequest::HashedTable(ScanKind::Seq) => {
+            assert_eq!(kinds.iter().filter(|kind| **kind == b'T').count(), 1);
+            assert_eq!(response[kinds.len() - 2].1, b"SELECT 320\0");
+            // An attempt before opening would read the hash table's input
+            // twice. A table scan can repeat just its last GET.
+            assert!(gets <= fetched + 1, "{gets} GETs of {}", fetched);
+        }
         ColdRequest::Select
         | ColdRequest::Derived
         | ColdRequest::Cte
@@ -1422,7 +1429,6 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::SemiJoinQuery
         | ColdRequest::AntiJoinQuery
         | ColdRequest::GroupedQuery
-        | ColdRequest::HashedTable(ScanKind::Seq)
         | ColdRequest::SpooledJoin
         | ColdRequest::CteTwice
         | ColdRequest::DerivedSelfJoin

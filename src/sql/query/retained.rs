@@ -110,6 +110,8 @@ pub(crate) enum LockedRow {
 pub(crate) enum StreamSource {
     /// One ordinary table: its retained read position grows with its rows.
     Table(usize),
+    /// A table whose hash grouping can open before it consumes the scan.
+    HashTable { table: usize, scan_bytes: usize },
     /// A builtin set-returning function: only its next value is retained.
     Generated,
     /// A join: the read positions of its physical tables; literal and
@@ -3210,11 +3212,41 @@ impl<'a> RetainedSelect<'a> {
         else {
             return Ok(None);
         };
-        if let Some(group) = aggregates.filter(|group| group.needs_hash_order)
-            && grouping::table_hash_grouping(statement, group, &columns, arena)?.is_none()
+        let hash_scan_bytes = if let Some(group) = aggregates.filter(|group| group.needs_hash_order)
         {
-            return Ok(None);
-        }
+            let folded = match super::fold_select_constants(statement, arena, storage, txid) {
+                Ok(folded) => folded,
+                Err(error) if error.requires_routine_engine() => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let Some((planned, Some(group))) = refolded_grouping(
+                statement,
+                folded,
+                Some(group),
+                &columns,
+                &catalog,
+                true,
+                arena,
+            )?
+            else {
+                return Ok(None);
+            };
+            if let Some(predicate) = planned.where_clause
+                && QueryScope::has_defaulted_gate(predicate, &columns, storage, txid, arena)?
+            {
+                return Ok(None);
+            }
+            let Some(hash) = grouping::table_hash_grouping(planned, group, &columns, arena)? else {
+                return Ok(None);
+            };
+            Some(if hash.indexed_input.is_some() {
+                core::mem::size_of::<super::scan::PathScan<'_>>()
+            } else {
+                0
+            })
+        } else {
+            None
+        };
         if aggregates.is_none() {
             for expression in statement
                 .items
@@ -3266,7 +3298,10 @@ impl<'a> RetainedSelect<'a> {
         if storage.row_security_applies(table, role, txid) {
             return Ok(None);
         }
-        Ok(Some(StreamSource::Table(table)))
+        Ok(Some(match hash_scan_bytes {
+            Some(scan_bytes) => StreamSource::HashTable { table, scan_bytes },
+            None => StreamSource::Table(table),
+        }))
     }
 
     /// [`Self::stream_source`] of a `UNION ALL` read as one appended
@@ -3305,6 +3340,10 @@ impl<'a> RetainedSelect<'a> {
             let leaf_tables =
                 match Self::stream_source(storage, txid, leaf, reader_bytes, arena, false)? {
                     Some(StreamSource::Table(table)) => {
+                        [Some(table), None, None, None, None, None, None, None]
+                    }
+                    Some(StreamSource::HashTable { table, scan_bytes }) => {
+                        plan_bytes = plan_bytes.saturating_add(scan_bytes);
                         [Some(table), None, None, None, None, None, None, None]
                     }
                     Some(StreamSource::Generated) => [None; MAX_RETAINED_SOURCES],

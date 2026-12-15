@@ -1509,16 +1509,17 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         assert_eq!(metrics.opened, 0);
         assert!(objects.uploads.load(std::sync::atomic::Ordering::Relaxed) > 0);
     } else {
-        assert!(
-            yielded_after_rows,
-            "a cold read after delivered rows, or a grouping's input read, must yield instead of blocking"
-        );
         // Every shape here streams; one that silently spooled would read
         // and hold its whole result first.
-        assert_eq!(metrics.opened, 1);
+        assert_eq!(metrics.opened, 1, "{name}: {metrics:?}");
         assert_eq!(
             metrics.spooled_shape + metrics.spooled_capacity + metrics.spooled_effects,
-            0
+            0,
+            "{name}: {metrics:?}"
+        );
+        assert!(
+            yielded_after_rows,
+            "{name}: a cold read must yield while streaming ({gets} GETs, {fetched} fetched)"
         );
     }
     if spilled_sort {

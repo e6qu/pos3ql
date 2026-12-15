@@ -1717,8 +1717,9 @@ worker instead of the server.
    keeps the sorted rows and folds as requested (1160). Sequential, index,
    index-only and bitmap heap scans, and modeled joins, can feed retained
    hash grouping in PostgreSQL's input order. Eligible aggregates keep one
-   set of running values per group,
-   including exact numeric sums and squares and copied minima and maxima.
+   set of running values per group, including exact numeric sums and
+   squares and copied minima and maxima. Grouping binds checked builtin
+   casts in its keys and aggregate inputs before reading rows.
    The reader records numeric inputs and copy sizes where PostgreSQL's
    transition allocations affect bucket and spill order. A simple Query,
    paged portal or declared cursor can open the reader before the scan
@@ -1737,8 +1738,9 @@ worker instead of the server.
    grouping keeps one group's fixed transitions or variable aggregate
    inputs and leaves the next group's first row with the scan. A cursor
    or materialized `WITH` reader can stop before later transitions run
-   (1165). The index scan still collects candidate identities, but builds
-   their order across cold reads without revisiting keys it saved.
+   (1165). The index scan collects candidate identities across cold reads
+   and compares saved keys in their leases. Long keys need no second copy
+   in the reader's arena.
    Replaying hash output order for collecting or custom transitions,
    other presorted sources, and other `LATERAL` plans remain open.
    In object-store mode a retained sort past

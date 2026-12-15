@@ -24,7 +24,7 @@
 
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
-use crate::sql::ast::{Collation, GroupingSet};
+use crate::sql::ast::{CastBinding, Collation, GroupingSet};
 use crate::sql::query::aggregate::{AggState, FixedState};
 // The materialized grouping's comparator, so both paths form the same groups
 // and keep the same first-row representatives.
@@ -64,19 +64,18 @@ fn group_full(error: LeaseError) -> SqlError {
 /// Whether `expression` may run while the input is read: as a sort key,
 /// it is non-volatile, hands no call off to a routine and casts only
 /// through builtin paths.
-pub(super) fn before_input_end(
-    expression: &Expr<'_>,
-    columns: &CatalogScopeCols<'_, '_, '_, '_>,
+pub(super) fn before_input_end<'a>(
+    expression: &'a Expr<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
 ) -> Result<bool, SqlError> {
     let storage = columns.storage;
     let mut safe_casts = true;
     validate_statement_casts(expression, columns, &mut safe_casts)?;
-    Ok(safe_casts
-        && retained_expression(expression, catalog, Some((storage, columns.txid)))
-        && retained_scalar_calls(expression, columns)?
-        && !crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
-        && !super::predicate_safety::expression_properties(
+    if !safe_casts
+        || !retained_expression(expression, catalog, Some((storage, columns.txid)))
+        || !retained_scalar_calls(expression, columns)?
+        || super::predicate_safety::expression_properties(
             expression,
             columns,
             storage,
@@ -84,7 +83,44 @@ pub(super) fn before_input_end(
             super::predicate_safety::AnalysisStage::RuntimeProjection,
             columns.arena,
         )?
-        .volatile)
+        .volatile
+    {
+        return Ok(false);
+    }
+    let arena = columns.arena;
+    let mark = arena.mark();
+    let admitted = bound_input(expression, arena).map(|bound| {
+        !crate::sql::eval::routine_input_handoff_kept_subqueries(bound, Some(catalog))
+    });
+    // SAFETY: the probe keeps only its admission answer.
+    unsafe { arena.rewind_to(mark) };
+    admitted
+}
+
+/// The grouping's cast check has excluded user-defined conversions.
+fn bind_cast<'a>(
+    node: &'a Expr<'a>,
+    arena: &'a Arena,
+) -> Result<Option<&'a Expr<'a>>, crate::mem::arena::ArenaFull> {
+    let mut cast = *node;
+    let Expr::Cast {
+        operand, binding, ..
+    } = &mut cast
+    else {
+        return Ok(None);
+    };
+    if *binding == CastBinding::Builtin {
+        return Ok(None);
+    }
+    *operand =
+        crate::sql::ast::rewrite_expression(*operand, arena, &mut |node| bind_cast(node, arena))?;
+    *binding = CastBinding::Builtin;
+    Ok(Some(arena.alloc(cast)?))
+}
+
+fn bound_input<'a>(expression: &'a Expr<'a>, arena: &'a Arena) -> Result<&'a Expr<'a>, SqlError> {
+    crate::sql::ast::rewrite_expression(expression, arena, &mut |node| bind_cast(node, arena))
+        .map_err(|_| arena_full())
 }
 
 /// Whether an aggregate's state folds without a stored routine body: a
@@ -865,9 +901,10 @@ pub(super) struct GroupState<'a> {
     /// Each aggregate's state as initialized before any row.
     templates: &'a [AggState<'a>],
     keys: &'a [&'a Expr<'a>],
+    input_keys: &'a [&'a Expr<'a>],
     collations: &'a [Collation],
     set: GroupingSet<'a>,
-    aggregates: AggregateNodes<'a>,
+    aggregates: &'a [&'a Expr<'a>],
     pointers: &'a [*const Expr<'a>],
     having: Option<&'a Expr<'a>>,
     /// The input columns the aggregates read; other columns save as NULL.
@@ -1015,6 +1052,13 @@ impl<'a> GroupState<'a> {
         arena: &'a Arena,
     ) -> Result<Self, SqlError> {
         let keys = statement.group_by;
+        let input_keys = crate::sql::ast::rewrite_expressions(
+            keys,
+            arena,
+            &mut |node| bind_cast(node, arena),
+            &mut false,
+        )
+        .map_err(|_| arena_full())?;
         let collations = arena
             .alloc_slice_with(keys.len(), |_| Collation::None)
             .map_err(|_| arena_full())?;
@@ -1040,6 +1084,9 @@ impl<'a> GroupState<'a> {
         let expressions = arena
             .alloc_slice_with(aggregates.len(), |index| aggregates[index].1)
             .map_err(|_| arena_full())?;
+        for expression in expressions.iter_mut() {
+            *expression = bound_input(*expression, arena)?;
+        }
         let demand = &*arena
             .alloc(pax_column_demand(scope, from, expressions))
             .map_err(|_| arena_full())?;
@@ -1051,8 +1098,10 @@ impl<'a> GroupState<'a> {
             .map_err(|_| arena_full())?;
         let mut fixed = true;
         let mut stride = 0;
-        for ((template, layout), (_, node)) in
-            templates.iter_mut().zip(layouts.iter_mut()).zip(aggregates)
+        for ((template, layout), &node) in templates
+            .iter_mut()
+            .zip(layouts.iter_mut())
+            .zip(expressions.iter())
         {
             let columns = super::CatalogScopeCols {
                 scope,
@@ -1080,9 +1129,10 @@ impl<'a> GroupState<'a> {
             method,
             templates,
             keys,
+            input_keys,
             collations,
             set,
-            aggregates,
+            aggregates: expressions,
             pointers,
             having: statement.having,
             demand,
@@ -1182,7 +1232,7 @@ impl<'a> GroupState<'a> {
     }
 
     pub(super) fn requires_sorted_aggregation(&self) -> bool {
-        self.aggregates.iter().any(|&(_, aggregate)| {
+        self.aggregates.iter().any(|&aggregate| {
             matches!(aggregate, Expr::Call { distinct, order_by, .. }
                 if *distinct || !order_by.is_empty())
         })
@@ -1233,7 +1283,7 @@ impl<'a> GroupState<'a> {
         while pending.next < layouts.len() {
             let layout = layouts[pending.next];
             let template = &self.templates[pending.next];
-            let (_, node) = self.aggregates[pending.next];
+            let node = self.aggregates[pending.next];
             let end = pending.offset + state_bytes(layout);
             let saved = &mut self.states.as_mut_slice()[pending.offset..end];
             let (state, slots) = saved.split_at_mut(layout.bytes());
@@ -1295,7 +1345,7 @@ impl<'a> GroupState<'a> {
     where
         'a: 'work,
     {
-        for (key, &collation) in self.keys.iter().zip(self.collations) {
+        for (key, &collation) in self.input_keys.iter().zip(self.collations) {
             let value = crate::sql::eval::group_key_view(eval_full(key, work, params, row, hooks)?);
             storage.validate_text_collation(collation, &value)?;
             values.push(value).map_err(|_| arena_full())?;
@@ -1804,7 +1854,7 @@ fn fold_group<'t: 'w, 'w>(
     keys: &'w [&'w Expr<'w>],
     set: GroupingSet<'w>,
     templates: &[AggState<'t>],
-    aggregates: AggregateNodes<'w>,
+    aggregates: &'w [&'w Expr<'w>],
     scope: &QueryScope<'_>,
     storage: &Storage,
     txid: u32,
@@ -1860,7 +1910,7 @@ fn fold_group<'t: 'w, 'w>(
             visible: scope.n,
             arena: work,
         };
-        for (state, (_, node)) in states.iter_mut().zip(aggregates) {
+        for (state, &node) in states.iter_mut().zip(aggregates) {
             state.update(node, work, params, &row, &hooks)?;
         }
     }
@@ -1869,7 +1919,7 @@ fn fold_group<'t: 'w, 'w>(
         group: Some((keys, &*key_values, set)),
         ..hooks
     };
-    for (result, (state, (_, node))) in results.iter_mut().zip(states.iter_mut().zip(aggregates)) {
+    for (result, (state, &node)) in results.iter_mut().zip(states.iter_mut().zip(aggregates)) {
         state.initialize_direct_inputs(
             node,
             work,

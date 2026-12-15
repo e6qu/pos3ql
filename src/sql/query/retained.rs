@@ -801,7 +801,10 @@ fn validate_statement_casts(
         operand, type_name, ..
     } = expression
     {
-        let target = ColType::from_sql_name(type_name).expect("admitted builtin cast");
+        let Some(target) = ColType::from_sql_name(type_name) else {
+            *safe = false;
+            return Ok(());
+        };
         // An explicit array cast supplies the constructor's element type,
         // including ARRAY[], before whole-value cast lookup.
         let source = if matches!(operand, Expr::Array(_)) && matches!(target, ColType::Array(_)) {

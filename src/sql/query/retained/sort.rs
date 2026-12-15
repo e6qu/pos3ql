@@ -814,12 +814,13 @@ impl<'a> SortState<'a> {
         txid: u32,
         row: &[u8],
     ) -> Result<(), SqlError> {
+        let spills = storage.spill_attached();
         if let Some(heap) = &mut self.heap {
             let tuples = self
                 .tuples
                 .expect("bounded heap has a tuple layout")
                 .bounded(true);
-            return heap.push(
+            let offered = heap.push(
                 SizeSource { storage, txid },
                 &tuples,
                 self.keys,
@@ -827,6 +828,18 @@ impl<'a> SortState<'a> {
                 self.order.as_mut_slice(),
                 row,
             );
+            match offered {
+                Err(error) if spills && error.is_plan_build_exhausted() => {
+                    // The heap's winners still contain every row that can
+                    // reach the bound. Merge them with the remaining input.
+                    self.bytes = self.heap.take().expect("bounded heap").rows.into_buffer();
+                    self.order.clear();
+                    self.spill_rows(storage, txid)?;
+                    self.entries.clear();
+                    self.bytes.clear();
+                }
+                result => return result,
+            }
         }
         if let Some(batch) = &mut self.batches {
             let minimum = self.bound.map_or(MIN_INCREMENTAL_SORT_BATCH, |bound| {
@@ -847,7 +860,6 @@ impl<'a> SortState<'a> {
                 }
             }
         }
-        let spills = storage.spill_attached();
         if spills && !self.entries.is_empty() {
             let held = self.bytes.len()
                 + row.len()
@@ -873,20 +885,36 @@ impl<'a> SortState<'a> {
             && self.presorted.is_empty()
             && let (Some(tuples), Some(bound)) = (self.tuples, self.bound)
         {
-            let tuples = tuples.bounded(true);
-            // Retained tuple layouts specify their columns at planning, so
-            // sizing does not need the first row once the heap discards it.
-            if self.bounded.is_empty() {
-                self.bounded
-                    .push(tuples.model(None, Some(bound)))
-                    .map_err(sort_full)?;
+            match self.account_bounded_row(SizeSource { storage, txid }, tuples, bound, row) {
+                Err(error) if spills && error.is_plan_build_exhausted() => {
+                    self.order.clear();
+                    self.spill_rows(storage, txid)?;
+                }
+                accounted => accounted?,
             }
-            let model = &mut self.bounded.as_mut_slice()[0];
-            let source = SizeSource { storage, txid };
-            tuples.push(source, model, None, row)?;
-            if model.bounded() {
-                self.form_heap(source, &tuples, bound)?;
-            }
+        }
+        Ok(())
+    }
+
+    fn account_bounded_row(
+        &mut self,
+        source: SizeSource<'_>,
+        tuples: &instrument::SortTuples,
+        bound: usize,
+        row: &[u8],
+    ) -> Result<(), SqlError> {
+        let tuples = tuples.bounded(true);
+        // Retained tuple layouts specify their columns at planning, so
+        // sizing does not need the first row once the heap discards it.
+        if self.bounded.is_empty() {
+            self.bounded
+                .push(tuples.model(None, Some(bound)))
+                .map_err(sort_full)?;
+        }
+        let model = &mut self.bounded.as_mut_slice()[0];
+        tuples.push(source, model, None, row)?;
+        if model.bounded() {
+            self.form_heap(source, &tuples, bound)?;
         }
         Ok(())
     }

@@ -59,6 +59,10 @@ impl HeapRows {
         })
     }
 
+    pub(super) fn into_buffer(self) -> MutableSlice<u8> {
+        self.bytes
+    }
+
     pub(super) fn row<'s>(&'s self, entries: &[(u32, u32)], id: u32) -> &'s [u8] {
         let (start, length) = entries[id as usize];
         &self.bytes.as_slice()[start as usize..(start + length) as usize]

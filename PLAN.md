@@ -1717,7 +1717,9 @@ worker instead of the server.
    keeps the sorted rows and folds as requested (1160). A sequential table's
    fixed count states over integer or Boolean keys can resume hash grouping
    output in bucket order (1163). A bounded sort with a known tuple layout
-   reclaims the rows its heap discards as it reads them. An incremental sort
+   reclaims the rows its heap discards as it reads them. If the heap outgrows
+   its leases, object storage merges its winners with the remaining input.
+   An incremental sort
    releases each completed batch before filling the next, with one row of
    lookahead, when no consumer needs to rewind the sort or measure it.
    Sorted grouping returns completed input storage to the plan pool as it

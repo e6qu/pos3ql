@@ -623,6 +623,7 @@ pub(super) struct GroupState<'a> {
     /// and its row's columns.
     inputs: MutableSlice<(u32, u32)>,
     input_bytes: MutableSlice<u8>,
+    folded_bytes: usize,
     /// With fixed states: the groups' tree, its root and their states.
     tree: MutableSlice<TreeNode>,
     root: u32,
@@ -835,6 +836,7 @@ impl<'a> GroupState<'a> {
             demand,
             inputs: pool.lease(0).map_err(group_full)?,
             input_bytes: pool.lease(0).map_err(group_full)?,
+            folded_bytes: 0,
             tree: pool.lease(0).map_err(group_full)?,
             root: NO_NODE,
             states: pool.lease(0).map_err(group_full)?,
@@ -1220,14 +1222,17 @@ impl<'a> GroupState<'a> {
             self.phase = Phase::Output { next: 0 };
             return Ok(());
         }
-        let total = self.inputs.len();
         if self.pull_groups {
             self.groups.truncate(0);
             self.group_bytes.truncate(0);
         }
         // A query without GROUP BY has one group, even over no rows.
         let global = self.keys.is_empty();
-        while next < total || global && self.groups.is_empty() {
+        loop {
+            let total = self.inputs.len();
+            if next == total && (!global || !self.groups.is_empty()) {
+                break;
+            }
             check_timeout()?;
             let bytes = self.input_bytes.as_slice();
             let mut end = next;
@@ -1264,15 +1269,29 @@ impl<'a> GroupState<'a> {
             // SAFETY: the group's record was copied into its lease.
             unsafe { work.rewind_to(mark) };
             folded?;
+            self.folded_bytes += self.inputs.as_slice()[next..end]
+                .iter()
+                .map(|&(_, length)| length as usize)
+                .sum::<usize>();
             next = end;
+            let remaining = total - next;
+            if remaining == 0 {
+                self.inputs.clear();
+                self.input_bytes.clear();
+                self.folded_bytes = 0;
+                next = 0;
+            } else if next >= remaining
+                && self.folded_bytes >= self.input_bytes.len() - self.folded_bytes
+            {
+                compact_inputs(&mut self.inputs, &mut self.input_bytes, next);
+                self.folded_bytes = 0;
+                next = 0;
+            }
             self.phase = Phase::Folding { next };
             if self.pull_groups {
                 return Ok(());
             }
         }
-        let pool = storage.plan_build();
-        self.inputs = pool.lease(0).map_err(group_full)?;
-        self.input_bytes = pool.lease(0).map_err(group_full)?;
         self.phase = Phase::Output { next: 0 };
         Ok(())
     }
@@ -1389,6 +1408,37 @@ impl<'a> GroupState<'a> {
             }
         })
     }
+}
+
+/// Uses the folded group's slots to visit the remaining rows in byte order.
+/// The copies move left, leaving the entries in their original group order.
+fn compact_inputs(
+    entries: &mut MutableSlice<(u32, u32)>,
+    bytes: &mut MutableSlice<u8>,
+    folded: usize,
+) {
+    let (discarded, live) = entries.as_mut_slice().split_at_mut(folded);
+    let by_offset = &mut discarded[..live.len()];
+    for (index, (position, &(offset, _))) in by_offset.iter_mut().zip(live.iter()).enumerate() {
+        *position = (offset, index as u32);
+    }
+    by_offset.sort_unstable_by_key(|&(offset, _)| offset);
+    let mut end = 0;
+    for &(_, index) in by_offset.iter() {
+        let (offset, length) = &mut live[index as usize];
+        let start = *offset as usize;
+        bytes
+            .as_mut_slice()
+            .copy_within(start..start + *length as usize, end);
+        *offset = end as u32;
+        end += *length as usize;
+    }
+    let kept = live.len();
+    entries.as_mut_slice().copy_within(folded.., 0);
+    entries.truncate(kept);
+    bytes.truncate(end);
+    entries.shrink_to_fit();
+    bytes.shrink_to_fit();
 }
 
 fn encode_values<'w>(values: &[Datum<'_>], work: &'w Arena) -> Result<&'w [u8], SqlError> {

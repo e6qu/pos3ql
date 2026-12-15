@@ -1716,10 +1716,17 @@ worker instead of the server.
    Boolean transition states. Sorted grouping over a single unordered input
    keeps the sorted rows and folds as requested (1160). A sequential table's
    fixed count states over integer or Boolean keys can resume hash grouping
-   output in bucket order (1163). Early input release in
-   incremental and top-N sorts, hash aggregation with variable transition
-   states, `GROUP BY` state that streams instead of materializing, and other
-   `LATERAL` plans remain open. In object-store mode a retained sort past
+   output in bucket order (1163). A bounded sort with a known tuple layout
+   reclaims the rows its heap discards as it reads them. If the heap outgrows
+   its leases, object storage merges its winners with the remaining input.
+   An incremental sort
+   releases each completed batch before filling the next, with one row of
+   lookahead, when no consumer needs to rewind the sort or measure it.
+   Sorted grouping returns completed input storage to the plan pool as it
+   folds groups. Cursors can scroll over the saved results (1164).
+   Hash aggregation with variable transition states, grouping that streams
+   from presorted input, and other `LATERAL` plans remain open.
+   In object-store mode a retained sort past
    `work_mem` or its leases writes external runs, keeps only their handles
    across pauses, and merges them eight at a time, returning the last merge
    one row per call. Each merge keeps its run cursors, blocks, current rows

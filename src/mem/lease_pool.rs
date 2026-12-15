@@ -599,6 +599,28 @@ impl<T> MutableSlice<T> {
         self.len = self.len.min(len);
     }
 
+    /// Returns unused aligned blocks without moving the initialized values.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        if self.len == 0 {
+            self.clear();
+            return;
+        }
+        let reservation = self.reservation.as_mut().expect("nonempty lease");
+        let retained = rounded(self.len * size_of::<T>()).expect("initialized lease size");
+        if retained < reservation.range.bytes {
+            let mut state = self.pool.state.lock().expect("lease pool lock poisoned");
+            state.validate(*reservation);
+            let tail = Range {
+                start: reservation.range.start + retained,
+                bytes: reservation.range.bytes - retained,
+            };
+            reservation.range.bytes = retained;
+            state.descriptors[reservation.slot].range = Some(reservation.range);
+            state.return_range(tail);
+        }
+        self.capacity = self.len;
+    }
+
     /// Convert owned elements while retaining the same byte and descriptor
     /// reservation. A panic drops the converted prefix and untouched suffix.
     pub(crate) fn map_in_place<U>(self, mut convert: impl FnMut(T) -> U) -> MutableSlice<U> {
@@ -896,6 +918,26 @@ mod tests {
         let pool = LeasePool::new(&mut budget, Purpose::ROW_WORK, bytes, leases).unwrap();
         assert_eq!(budget.remaining(), 0);
         pool
+    }
+
+    #[test]
+    fn shrinking_a_live_lease_releases_its_tail_and_keeps_its_prefix() {
+        let pool = pool(256, 2);
+        crate::mem::guard::forbid_alloc(|| {
+            let mut lease = pool.lease::<u8>(192).unwrap();
+            lease.extend_from_slice(&[42; 33]).unwrap();
+            let address = lease.as_ptr();
+            let slot = lease.slot();
+            assert!(pool.lease::<u8>(192).is_err());
+            lease.shrink_to_fit();
+            assert_eq!(lease.as_ptr(), address);
+            assert_eq!(lease.slot(), slot);
+            let tail = pool.lease::<u8>(192).unwrap();
+            let saved = lease.freeze();
+            assert_eq!(saved.as_slice(), &[42; 33]);
+            drop((saved, tail));
+            assert!(pool.lease::<u8>(256).is_ok());
+        });
     }
 
     #[test]

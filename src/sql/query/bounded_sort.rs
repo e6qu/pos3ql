@@ -15,7 +15,7 @@
 use core::cmp::Ordering;
 
 use crate::mem::arena::{Arena, ArenaList};
-use crate::mem::lease_pool::{LeaseError, MutableSlice};
+use crate::mem::lease_pool::{LeaseError, LeasePool, MutableSlice};
 use crate::sql::eval::{SqlError, sqlstate};
 use crate::sql::exec::ProjectedValue;
 use crate::sql::pg_qsort::{self, HeapOffer};
@@ -38,7 +38,7 @@ fn sort_full(error: LeaseError) -> SqlError {
 }
 
 /// The heap's rows: each heap entry's bytes in `bytes`, by entry id.
-struct HeapRows {
+pub(super) struct HeapRows {
     bytes: MutableSlice<u8>,
     spare: MutableSlice<u8>,
     /// Bytes of rows no entry holds any more.
@@ -46,14 +46,44 @@ struct HeapRows {
 }
 
 impl HeapRows {
-    fn row<'s>(&'s self, entries: &[(u32, u32)], id: u32) -> &'s [u8] {
+    pub(super) fn new(pool: &std::sync::Arc<LeasePool>) -> Result<Self, SqlError> {
+        Self::from_buffer(pool.lease(0).map_err(sort_full)?)
+    }
+
+    pub(super) fn from_buffer(bytes: MutableSlice<u8>) -> Result<Self, SqlError> {
+        let spare = bytes.pool().lease(0).map_err(sort_full)?;
+        Ok(Self {
+            bytes,
+            spare,
+            garbage: 0,
+        })
+    }
+
+    pub(super) fn into_buffer(self) -> MutableSlice<u8> {
+        self.bytes
+    }
+
+    pub(super) fn row<'s>(&'s self, entries: &[(u32, u32)], id: u32) -> &'s [u8] {
         let (start, length) = entries[id as usize];
         &self.bytes.as_slice()[start as usize..(start + length) as usize]
     }
 
     /// Stores `row` as entry `id`'s, freeing the bytes it held.
-    fn store(&mut self, entries: &mut [(u32, u32)], id: u32, row: &[u8]) -> Result<(), SqlError> {
-        let held = entries[id as usize].1 as usize;
+    pub(super) fn store(
+        &mut self,
+        entries: &mut [(u32, u32)],
+        id: u32,
+        row: &[u8],
+    ) -> Result<(), SqlError> {
+        let entry = entries[id as usize];
+        let held = entry.1 as usize;
+        if row.len() <= held {
+            let at = entry.0 as usize;
+            self.bytes.as_mut_slice()[at..at + row.len()].copy_from_slice(row);
+            entries[id as usize].1 = row.len() as u32;
+            self.garbage += held - row.len();
+            return Ok(());
+        }
         if self.bytes.len() + row.len() > self.bytes.capacity_entries()
             && self.garbage >= self.bytes.len() / 2
         {
@@ -284,11 +314,7 @@ impl<'t, 'a> BoundedSort<'t, 'a> {
         // heap's arrays are in the arena's tail: the caller rewinds its
         // front after each row.
         let pool = self.source.storage.plan_build();
-        let mut rows = HeapRows {
-            bytes: pool.lease(0).map_err(sort_full)?,
-            spare: pool.lease(0).map_err(sort_full)?,
-            garbage: 0,
-        };
+        let mut rows = HeapRows::new(pool)?;
         let entries = self
             .arena
             .alloc_persistent_slice_with(self.bound, |_| (0u32, 0u32))
@@ -303,7 +329,6 @@ impl<'t, 'a> BoundedSort<'t, 'a> {
             charges[position] = self.tuples.chunk(self.source, first, row);
             *at = position as u32;
         }
-        rows.garbage = 0;
         let mut heap = Heap {
             order,
             count,

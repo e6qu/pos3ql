@@ -3563,9 +3563,10 @@ impl<'a> RetainedSelect<'a> {
     /// output, including any projections above it. A partially filled sort
     /// keeps its input position after a storage wait.
     pub(super) fn rewind_sort_output(&mut self, state_arena: &Arena) -> Result<bool, SqlError> {
-        let Some(sort) = self.plan.sort() else {
+        let Some(sort) = self.plan.sort_mut() else {
             return Ok(false);
         };
+        sort.keep_batches();
         if sort.filled() {
             self.plan.rewind(state_arena)?;
         }
@@ -4726,7 +4727,7 @@ impl<'a> RetainedSelect<'a> {
         {
             Some(
                 sort::SortState::new(storage, txid, statement, items, &scope, &columns, arena)?
-                    .with_presorted(prefix),
+                    .with_presorted(prefix)?,
             )
         } else {
             None

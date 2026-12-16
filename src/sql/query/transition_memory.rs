@@ -408,11 +408,16 @@ pub(crate) struct TransitionLog<'s> {
 impl<'s> TransitionLog<'s> {
     /// A grouped fold visits each group's rows in order. The hash table
     /// reads the resulting steps in the order the input arrived.
-    pub(crate) fn in_input_order(self, positions: &'s [u32]) -> Self {
-        debug_assert_eq!(positions.len() + 1, self.starts.len());
+    pub(crate) fn from_group_order(
+        starts: &'s [u32],
+        steps: &'s [MemoryStep],
+        positions: &'s [u32],
+    ) -> Self {
+        debug_assert_eq!(positions.len() + 1, starts.len());
         Self {
+            starts,
+            steps,
             row_order: Some(positions),
-            ..self
         }
     }
 

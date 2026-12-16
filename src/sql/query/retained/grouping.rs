@@ -30,6 +30,7 @@ use crate::sql::query::aggregate::{AggState, FixedState};
 // The materialized grouping's comparator, so both paths form the same groups
 // and keep the same first-row representatives.
 use crate::sql::query::group::compare_group_rows;
+use crate::sql::query::postgres_memory::MemoryStep;
 use crate::sql::query::transition_memory::{
     ModelledState, Observed, StateMemory, TransitionLog, TransitionModel,
 };
@@ -1650,70 +1651,84 @@ impl<'a> GroupState<'a> {
         let result = work
             .with_remaining_region(|work| {
                 let hash = self.hash_input.as_ref().expect("hash grouping order");
-                let mut ends = crate::mem::arena::ArenaList::new(work);
                 let total = self.inputs.len();
-                let mut at = 0;
-                while at < total {
-                    check_timeout()?;
-                    at = self.input_group_end(storage, txid, at)?;
-                    ends.push(at).map_err(|_| arena_full())?;
-                }
                 let group_of = work
                     .alloc_slice_with(total, |_| 0u32)
                     .map_err(|_| arena_full())?;
+                let measures_transitions = !hash.order.trace.is_empty();
+                let measured_rows = if measures_transitions { total } else { 0 };
                 let folded_at = work
-                    .alloc_slice_with(
-                        if hash.order.trace.is_empty() {
-                            0
-                        } else {
-                            total
-                        },
-                        |_| 0u32,
-                    )
+                    .alloc_slice_with(measured_rows, |_| 0u32)
                     .map_err(|_| arena_full())?;
-                let mut model = (!hash.order.trace.is_empty())
-                    .then(|| TransitionModel::new(work, hash.order.trace, ends.len(), total))
-                    .transpose()?;
+                let starts = work
+                    .alloc_slice_with(measured_rows + 1, |_| 0u32)
+                    .map_err(|_| arena_full())?;
+                let mut steps = storage
+                    .plan_build()
+                    .lease::<MemoryStep>(0)
+                    .map_err(group_full)?;
                 let bytes = self.input_bytes.as_slice();
                 let arrivals = hash.arrival.as_slice();
                 let mut start = 0;
-                for (group, &end) in ends.as_slice().iter().enumerate() {
+                while start < total {
                     check_timeout()?;
-                    for (offset, &(key, _)) in self.inputs.as_slice()[start..end].iter().enumerate()
+                    let group = self.groups.len();
+                    let end = self.input_group_end(storage, txid, start)?;
+                    for (position, &(row_offset, _)) in
+                        self.inputs.as_slice()[start..end].iter().enumerate()
                     {
                         let arrival = arrivals
-                            .binary_search(&key)
+                            .binary_search(&row_offset)
                             .expect("saved row has an arrival position");
                         group_of[arrival] = group as u32;
-                        if let Some(position) = folded_at.get_mut(arrival) {
-                            *position = (start + offset) as u32;
+                        if let Some(folded) = folded_at.get_mut(arrival) {
+                            *folded = (start + position) as u32;
                         }
                     }
-                    let mark = work.mark();
-                    let folded = fold_group(
-                        self.keys,
-                        self.set,
-                        self.templates,
-                        self.aggregates,
-                        scope,
-                        storage,
-                        txid,
-                        (start..end).map(|row| record(&self.inputs, bytes, row)),
-                        work,
-                        params,
-                        subqueries,
-                        |states| {
-                            if let Some(model) = model.as_mut() {
-                                model.row(group, |index| Ok(states[index].observed()))?;
+                    // The model's retained allocations live with this group's
+                    // scratch. Only its steps and the encoded output survive.
+                    work.with_remaining_region(|scratch| {
+                        let mut model = measures_transitions
+                            .then(|| {
+                                TransitionModel::new(scratch, hash.order.trace, 1, end - start)
+                            })
+                            .transpose()?;
+                        let row = fold_group(
+                            self.keys,
+                            self.set,
+                            self.templates,
+                            self.aggregates,
+                            scope,
+                            storage,
+                            txid,
+                            (start..end).map(|row| record(&self.inputs, bytes, row)),
+                            scratch,
+                            params,
+                            subqueries,
+                            |states| {
+                                if let Some(model) = model.as_mut() {
+                                    model.row(0, |index| Ok(states[index].observed()))?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        push_record(&mut self.groups, &mut self.group_bytes, row)?;
+                        if let Some(model) = model.as_ref() {
+                            let log = model.log();
+                            for (position, row_end) in
+                                starts[start + 1..=end].iter_mut().enumerate()
+                            {
+                                let row = log.row(position);
+                                let end =
+                                    steps.len().checked_add(row.len()).ok_or_else(arena_full)?;
+                                *row_end = u32::try_from(end).map_err(|_| arena_full())?;
+                                reserve(&mut steps, end)?;
+                                steps.extend_from_slice(row).map_err(group_full)?;
                             }
-                            Ok(())
-                        },
-                    )
-                    .and_then(|row| push_record(&mut self.groups, &mut self.group_bytes, row));
-                    // SAFETY: the saved group and the model's tail allocations
-                    // outlive the fold's input and state allocations.
-                    unsafe { work.rewind_to(mark) };
-                    folded?;
+                        }
+                        Ok::<_, SqlError>(())
+                    })
+                    .map_err(|_| arena_full())??;
                     start = end;
                 }
                 let keys = work
@@ -1728,9 +1743,9 @@ impl<'a> GroupState<'a> {
                     hash.order,
                     group_of,
                     keys,
-                    model
-                        .as_ref()
-                        .map(|model| model.log().in_input_order(folded_at)),
+                    measures_transitions.then(|| {
+                        TransitionLog::from_group_order(starts, steps.as_slice(), folded_at)
+                    }),
                     &mut self.order,
                 )
             })

@@ -36,6 +36,18 @@ WHERE false AND e.private_note IS NOT NULL;
 SELECT k.id FROM pull_keys k CROSS JOIN LATERAL (
     SELECT e.private_note FROM pull_entries e WHERE e.id = k.id LIMIT 1
 ) item;
+SELECT k.id FROM pull_keys k CROSS JOIN LATERAL (
+    SELECT e.private_note FROM pull_entries e WHERE e.id = k.id LIMIT 1
+) item LIMIT 0;
+SELECT item.id FROM (SELECT id, private_note FROM pull_entries) item;
+SELECT item.id FROM (
+    SELECT id, label FROM pull_entries WHERE id = 1
+    UNION ALL
+    SELECT id, private_note FROM pull_entries WHERE id = 2
+) item;
+SELECT k.id FROM pull_keys k CROSS JOIN LATERAL (
+    SELECT e.label FROM pull_entries e WHERE e.id = k.id LIMIT 1
+) item ORDER BY k.id;
 WITH pull_entries AS (SELECT 'query value'::text AS private_note)
 SELECT private_note FROM pull_entries;
 RESET ROLE;

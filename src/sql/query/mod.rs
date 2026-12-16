@@ -14,8 +14,8 @@ use crate::stack_format;
 use crate::storage::{ColumnMeta, Storage, TableDef};
 
 use super::ast::{
-    Expr, FrameBound, FromClause, OrderBy, QualName, Select, SelectItem, SetQuery, Stmt, TableRef,
-    WindowFrame,
+    Expr, FrameBound, FromClause, OrderBy, QualName, Select, SelectItem, SetQuery, SetTree, Stmt,
+    TableRef, WindowFrame,
 };
 use super::eval::{
     CatalogAccess, ColumnLookup, EvalHooks, PrivilegeRelation, SequenceAccess, SqlError, eval_full,
@@ -15107,7 +15107,6 @@ fn check_written_column_grants(
     arena: &Arena,
     outer: Option<&dyn ColumnLookup<'_>>,
 ) -> Result<(), SqlError> {
-    use crate::storage::{PrivilegeSet, ResolvedRelation};
     // The expanded query resolves references shadowed by a WITH name.
     if !statement.with.is_empty() {
         return Ok(());
@@ -15116,28 +15115,8 @@ fn check_written_column_grants(
     else {
         return Ok(());
     };
-    let restricted = core::iter::once(&from.base)
-        .chain(from.joins.iter().map(|join| &join.table))
-        .filter(|table| {
-            table.subquery.is_none() && table.cte.is_none() && !table.is_function_source()
-        })
-        .any(|table| {
-            let slot = if let Some(slot) = table.bound_table {
-                usize::from(slot)
-            } else if let Some(ResolvedRelation::Table(slot)) =
-                storage.resolve_relation(table.schema, table.table, txid)
-            {
-                slot
-            } else {
-                return false;
-            };
-            !storage.has_object_privilege(
-                storage.table_access_object(slot, txid),
-                table.authorization_role.map_or(role, usize::from),
-                PrivilegeSet::SELECT,
-                txid,
-            )
-        });
+    let restricted =
+        from_items(from).any(|table| source_requires_column_grants(table, storage, txid, role));
     if restricted {
         let mark = arena.mark();
         let checked = (|| {
@@ -15152,6 +15131,168 @@ fn check_written_column_grants(
         checked?;
     }
     Ok(())
+}
+
+fn from_items<'a>(from: &'a FromClause<'a>) -> impl Iterator<Item = &'a TableRef<'a>> {
+    core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table))
+}
+
+fn source_requires_column_grants(
+    table: &TableRef<'_>,
+    storage: &Storage,
+    txid: u32,
+    role: usize,
+) -> bool {
+    use crate::storage::{AccessClass, AccessObject, PrivilegeSet, ResolvedRelation};
+    if let Some(view) = table.view_access {
+        return !storage.has_object_privilege(
+            AccessObject {
+                class: AccessClass::View,
+                slot: view,
+            },
+            role,
+            PrivilegeSet::SELECT,
+            txid,
+        );
+    }
+    if table.subquery.is_some() || table.cte.is_some() || table.is_function_source() {
+        return false;
+    }
+    let role = table.authorization_role.map_or(role, usize::from);
+    if storage.role(role).attributes_to(txid).superuser {
+        return false;
+    }
+    let slot = if let Some(slot) = table.bound_table {
+        usize::from(slot)
+    } else if let Some(ResolvedRelation::Table(slot)) =
+        storage.resolve_relation(table.schema, table.table, txid)
+    {
+        slot
+    } else {
+        return false;
+    };
+    !storage.has_object_privilege(
+        storage.table_access_object(slot, txid),
+        role,
+        PrivilegeSet::SELECT,
+        txid,
+    )
+}
+
+/// A FROM subquery can lose its output expressions when it is pulled up or
+/// pruned. Check the original references with the types visible at its FROM
+/// position, even when execution would never open that subquery.
+fn check_derived_column_grants(
+    statement: &Select<'_>,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    outer: Option<&dyn ColumnLookup<'_>>,
+) -> Result<(), SqlError> {
+    fn set_requires_grants(tree: &SetTree<'_>, storage: &Storage, txid: u32, role: usize) -> bool {
+        match tree {
+            SetTree::Select(select) => body_requires_grants(select, storage, txid, role),
+            SetTree::Op { left, right, .. } => {
+                set_requires_grants(left, storage, txid, role)
+                    || set_requires_grants(right, storage, txid, role)
+            }
+        }
+    }
+
+    fn body_requires_grants(
+        select: &Select<'_>,
+        storage: &Storage,
+        txid: u32,
+        role: usize,
+    ) -> bool {
+        if !select.with.is_empty() {
+            return false;
+        }
+        if let Some(tree) = select.set_body {
+            return set_requires_grants(tree, storage, txid, role);
+        }
+        select.from.as_ref().is_some_and(|from| {
+            from_items(from).any(|table| {
+                source_requires_column_grants(table, storage, txid, role)
+                    || table
+                        .subquery
+                        .is_some_and(|body| body_requires_grants(body, storage, txid, role))
+            })
+        })
+    }
+
+    fn check_body(
+        body: &Select<'_>,
+        storage: &Storage,
+        txid: u32,
+        arena: &Arena,
+        outer: Option<&dyn ColumnLookup<'_>>,
+    ) -> Result<(), SqlError> {
+        fn check_set(
+            tree: &SetTree<'_>,
+            storage: &Storage,
+            txid: u32,
+            arena: &Arena,
+            outer: Option<&dyn ColumnLookup<'_>>,
+        ) -> Result<(), SqlError> {
+            match tree {
+                SetTree::Select(select) => check_body(select, storage, txid, arena, outer),
+                SetTree::Op { left, right, .. } => {
+                    check_set(left, storage, txid, arena, outer)?;
+                    check_set(right, storage, txid, arena, outer)
+                }
+            }
+        }
+        if !body.with.is_empty() {
+            return Ok(());
+        }
+        if let Some(tree) = body.set_body {
+            return check_set(tree, storage, txid, arena, outer);
+        }
+        check_written_column_grants(body, storage, txid, arena, outer)?;
+        check_derived_column_grants(body, storage, txid, arena, outer)
+    }
+
+    let (Some(from), Some(role)) = (statement.from.as_ref(), storage.current_role_slot(txid))
+    else {
+        return Ok(());
+    };
+    if !statement.with.is_empty() {
+        return Ok(());
+    }
+    let bodies = from_items(from)
+        .enumerate()
+        .filter_map(|(position, table)| {
+            let body = table.subquery?;
+            body_requires_grants(body, storage, txid, role).then_some((position, table, body))
+        });
+    let mut bodies = bodies.peekable();
+    if bodies.peek().is_none() {
+        return Ok(());
+    }
+    let mark = arena.mark();
+    let checked = (|| {
+        let siblings = QueryScope::resolve_schema(storage, from, txid, arena, outer)?;
+        let enclosing = outer.map(scope::OuterColumnTypes);
+        for (position, table, body) in bodies {
+            let can_read_left = table.lateral
+                && (position == 0 || !from.joins[position - 1].kind.is_right_or_full());
+            let context = scope::DerivedTableOuter {
+                siblings: &siblings,
+                preceding: position,
+                visible_from: if can_read_left { 0 } else { position },
+                lateral: table.lateral,
+                enclosing: enclosing
+                    .as_ref()
+                    .map(|columns| columns as &dyn ColumnLookup<'_>),
+            };
+            check_body(body, storage, txid, arena, Some(&context))?;
+        }
+        Ok(())
+    })();
+    // SAFETY: the authorization check returns no scratch data.
+    unsafe { arena.rewind_to(mark) };
+    checked
 }
 
 /// PostgreSQL names the domain `type_name`, not its base type, when no cast

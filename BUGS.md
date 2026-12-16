@@ -5,8 +5,9 @@ cold join or a cold sort or grouping. Ordered table queries keep the chosen
 index path in streams and cursors. The probe and the reader share the
 folded join grouping checks. A path scan checks grants for referenced
 columns even when its physical read decodes the whole row. Materializing a
-`LATERAL` query keeps those grant checks with its full-row reads. Joined readers
-use the same expression and key validation as other queries.
+`LATERAL` query keeps those grant checks with its full-row reads. FROM
+subqueries are checked before the planner can remove their written references.
+Joined readers use the same expression and key validation as other queries.
 Remaining executor work is tracked in [PLAN.md](PLAN.md).
 Host name resolution remains the only recorded blocked defect.
 

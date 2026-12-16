@@ -9248,9 +9248,9 @@ impl IndexScanKeys {
             .map_err(|_| arena_full())?;
         let mut start = 0;
         for (position, &end) in self.ends.iter().enumerate() {
-            let bytes = arena
-                .alloc_slice_copy(&self.encoded[start..end])
-                .map_err(|_| arena_full())?;
+            // The input lease stays live throughout the sort. Decode its
+            // keys in place so their payload does not also fill the scan arena.
+            let bytes = &self.encoded[start..end];
             for at in 0..width {
                 values[position * width + at] =
                     crate::sql::exec::decode_projected_col_record(bytes, at, arena)?;

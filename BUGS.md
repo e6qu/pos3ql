@@ -1,8 +1,13 @@
 # Blocked defects
 
-The 2026-12-15 review covered presorted grouping, its cursor and
-materialized `WITH` readers, and index key builds interrupted by storage
-reads. Remaining executor work is tracked in [PLAN.md](PLAN.md).
+The 2026-12-15 review covered saved numeric and copied aggregate values,
+hash grouping over sequential, indexed and joined inputs, and reads
+through simple queries, portals, cursors and materialized `WITH` readers.
+Checked builtin casts stay in the pull plan, and index candidate ordering
+reuses the saved key bytes during comparison. The routine handoff check
+keeps column-selective scans for statements without work to hand off.
+Interrupted index probes retain their repeated-download history.
+Remaining executor work is tracked in [PLAN.md](PLAN.md).
 Host name resolution remains the only recorded blocked defect.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.

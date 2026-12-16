@@ -2104,10 +2104,14 @@ fn pulled_query_space<'a>(
         unsafe { arena.rewind_to(mark) };
         source?
     };
-    let cold_scan = matches!(source, Some(StreamSource::Table(table))
+    let cold_scan = matches!(source,
+        Some(StreamSource::Table(table) | StreamSource::HashTable { table, .. })
         if storage.spill_generation_count(table) > 0);
     let bytes = match source {
         Some(StreamSource::Table(table)) => positions(table),
+        Some(StreamSource::HashTable { table, scan_bytes }) => {
+            positions(table).and_then(|bytes| bytes.checked_add(scan_bytes))
+        }
         Some(StreamSource::Generated) | None => Some(0),
         Some(StreamSource::Appended { tables, plan_bytes }) => tables
             .iter()

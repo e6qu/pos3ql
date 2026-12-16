@@ -82,6 +82,8 @@ pub(crate) struct PathScan<'a> {
     candidates: Option<CandidateRows<'a>>,
     index_keys: Option<super::super::index_paths::KeyReader<'a>>,
     ordering: Option<IndexScanKeys>,
+    /// The caller keeps this scan's open state across a storage wait.
+    retain_open: bool,
     rows: Rows,
     state: State,
     /// A row read successfully whose qualification may still be waiting.
@@ -275,6 +277,7 @@ impl<'a> PathScan<'a> {
             candidates: None,
             index_keys,
             ordering: None,
+            retain_open: false,
             rows: Rows::None,
             state: State::Done,
             input_mark: None,
@@ -286,6 +289,10 @@ impl<'a> PathScan<'a> {
             loops: None,
             removed: core::cell::Cell::new(0),
         })
+    }
+
+    pub(crate) fn retain_open_on_wait(&mut self) {
+        self.retain_open = true;
     }
 
     /// Ends the running execution; the next call to [`Self::next`] starts
@@ -416,7 +423,23 @@ impl<'a> PathScan<'a> {
             ));
         }
         let mark = arena.mark();
-        let found = self.find_rows(storage, arena, params, hooks, outer);
+        let found = {
+            // Until the candidate identities are saved, a range probe starts
+            // over on a wait. Retain its download history even in a stream.
+            let rereads =
+                if self.retain_open && self.path.kind != super::super::index_paths::ScanKind::Seq {
+                    storage.block_rereads()
+                } else {
+                    None
+                };
+            let found = self.find_rows(storage, arena, params, hooks, outer);
+            if found.is_ok()
+                && let Some(rereads) = rereads
+            {
+                rereads.finished();
+            }
+            found
+        };
         // SAFETY: the candidates are copied into the node's tail storage;
         // nothing else the search allocated is kept.
         unsafe { arena.rewind_to(mark) };

@@ -218,18 +218,21 @@ impl Engine {
         };
         // The probe resolved names in scratch memory only.
         unsafe { self.work.rewind_to(mark) };
-        // Only a `UNION ALL` opens before it runs. A grouping, sort or join
-        // runs in the general executor first and promotes when its output
-        // overflows: retained readers do not yet reproduce every analysis
-        // check and wait of that executor.
-        let opens = matches!(source, Ok(Some(query::StreamSource::Appended { .. }))) && set_query;
+        // A whole-statement UNION ALL or supported table hash grouping
+        // opens before running. Other results may promote while emitting.
+        let opens = matches!(source, Ok(Some(query::StreamSource::HashTable { .. })))
+            || matches!(source, Ok(Some(query::StreamSource::Appended { .. }))) && set_query;
+        // Conservative: every resident entry and every saved generation.
+        let table_position = |table| {
+            crate::storage::RowCursor::position_bytes(
+                self.shared.storage.resident_row_entries(table),
+                self.max_spill_generations_per_table,
+            )
+        };
         let positions = match source {
-            // Conservative: every resident entry and every saved generation.
-            Ok(Some(query::StreamSource::Table(table))) => {
-                crate::storage::RowCursor::position_bytes(
-                    self.shared.storage.resident_row_entries(table),
-                    self.max_spill_generations_per_table,
-                )
+            Ok(Some(query::StreamSource::Table(table))) => table_position(table),
+            Ok(Some(query::StreamSource::HashTable { table, scan_bytes })) => {
+                table_position(table).and_then(|bytes| bytes.checked_add(scan_bytes))
             }
             // A generator retains only its next value.
             Ok(Some(query::StreamSource::Generated)) => Some(0),
@@ -242,11 +245,7 @@ impl Engine {
                 .iter()
                 .flatten()
                 .try_fold(plan_bytes, |total, &table| {
-                    crate::storage::RowCursor::position_bytes(
-                        self.shared.storage.resident_row_entries(table),
-                        self.max_spill_generations_per_table,
-                    )
-                    .and_then(|bytes| total.checked_add(bytes))
+                    table_position(table).and_then(|bytes| total.checked_add(bytes))
                 }),
             _ => return Err(SpoolReason::Shape),
         };

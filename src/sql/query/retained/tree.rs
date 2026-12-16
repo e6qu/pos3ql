@@ -131,9 +131,8 @@ impl<'a> ScanNode<'a> {
     }
 }
 
-/// A chosen index path feeding a presorted grouping. The scan owns its
-/// qualification, so the first row of the next group stays qualified
-/// while the current group is returned.
+/// A chosen index or bitmap path feeding a grouping. The scan owns its
+/// qualification and retains the current row until the grouping consumes it.
 pub(super) struct GroupIndexScan<'a> {
     scan: crate::mem::arena::OwnedArenaSlice<'a, scan::PathScan<'a>>,
     params: &'a [Datum<'a>],

@@ -4985,7 +4985,8 @@ pub(crate) fn presorted_group_scan<'a>(
 /// A grouping PostgreSQL's planner hashes: its keys in the order
 /// `ExecBuildHash32FromAttrs` combines them (each the `GROUP BY` entry
 /// naming it first, and its type), and the buckets its table starts with.
-pub(crate) struct HashedGrouping {
+pub(crate) struct HashedGrouping<'a> {
+    pub(crate) scan: query::index_paths::ScanPath<'a>,
     pub(crate) entries: [usize; query::index_paths::MAX_ORDER_KEYS],
     pub(crate) types: [crate::sql::types::ColType; query::index_paths::MAX_ORDER_KEYS],
     pub(crate) len: usize,
@@ -5008,7 +5009,7 @@ pub(crate) fn grouping_strategy<'a>(
     from: &'a crate::sql::ast::FromClause<'a>,
     columns: &dyn crate::sql::exec::ColTypeResolver,
     arena: &'a Arena,
-) -> Result<Option<HashedGrouping>, SqlError> {
+) -> Result<Option<HashedGrouping<'a>>, SqlError> {
     let (width, _) = projected_shape(statement, Some(scope), None, storage, txid, false, arena)?;
     let Some(grouped) = grouped_scan_path(
         storage, txid, statement, distinct, scope, from, columns, width, arena,
@@ -5023,6 +5024,7 @@ pub(crate) fn grouping_strategy<'a>(
         return Ok(None);
     };
     Ok(Some(HashedGrouping {
+        scan: grouped.path,
         entries: grouped.entries,
         types: grouped.types,
         len: grouping.len,

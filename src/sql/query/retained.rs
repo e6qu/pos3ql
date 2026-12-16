@@ -110,6 +110,8 @@ pub(crate) enum LockedRow {
 pub(crate) enum StreamSource {
     /// One ordinary table: its retained read position grows with its rows.
     Table(usize),
+    /// A table whose hash grouping can open before it consumes the scan.
+    HashTable { table: usize, scan_bytes: usize },
     /// A builtin set-returning function: only its next value is retained.
     Generated,
     /// A join: the read positions of its physical tables; literal and
@@ -615,8 +617,25 @@ fn needs_row_handoff<'a>(
     items: &[SelectItem<'a>],
     predicate: Option<&'a Expr<'a>>,
     having: Option<&'a Expr<'a>>,
+    grouping: Option<grouping::GroupingPlan<'a>>,
+    keys: &[&Expr<'_>],
     catalog: &dyn crate::sql::eval::CatalogAccess,
 ) -> bool {
+    use crate::sql::eval::routine_input_handoff_kept_subqueries;
+    if predicate.is_some_and(|expression| {
+        routine_input_handoff_kept_subqueries(expression, Some(catalog), &|_| false)
+    }) {
+        return true;
+    }
+    let precomputed = |expression: &Expr<'_>| {
+        grouping.is_some_and(|group| {
+            keys.iter().any(|key| **key == *expression)
+                || group
+                    .aggregates
+                    .iter()
+                    .any(|&(node, _)| same_node(node, expression))
+        })
+    };
     items
         .iter()
         .filter_map(|item| match item {
@@ -625,10 +644,9 @@ fn needs_row_handoff<'a>(
             }
             SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => None,
         })
-        .chain(predicate)
         .chain(having)
         .any(|expression| {
-            crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
+            routine_input_handoff_kept_subqueries(expression, Some(catalog), &precomputed)
         })
 }
 
@@ -799,7 +817,10 @@ fn validate_statement_casts(
         operand, type_name, ..
     } = expression
     {
-        let target = ColType::from_sql_name(type_name).expect("admitted builtin cast");
+        let Some(target) = ColType::from_sql_name(type_name) else {
+            *safe = false;
+            return Ok(());
+        };
         // An explicit array cast supplies the constructor's element type,
         // including ARRAY[], before whole-value cast lookup.
         let source = if matches!(operand, Expr::Array(_)) && matches!(target, ColType::Array(_)) {
@@ -1663,12 +1684,13 @@ fn retained_join_scope<'a>(
                         && match aggregates {
                             Some(group) => {
                                 grouping::modeled_presorted(&model)
-                                    || grouping::independent_of_input_order(group, &columns, arena)
-                                        && (!group.needs_hash_order
-                                            || grouping::modeled_hash_order(
-                                                statement, &model, &columns,
-                                            )?
-                                            .is_some())
+                                    || grouping::admits_modeled_hash(
+                                        statement, group, &model, &columns, arena,
+                                    )?
+                                    || !group.needs_hash_order
+                                        && grouping::independent_of_input_order(
+                                            group, &columns, arena,
+                                        )
                             }
                             None => modeled_sort_admitted(&model),
                         }
@@ -3205,9 +3227,44 @@ impl<'a> RetainedSelect<'a> {
             arena,
         };
         let Some((statement, aggregates)) =
-            reader_grouping(statement, &columns, &catalog, true, false, arena)?
+            reader_grouping(statement, &columns, &catalog, true, true, arena)?
         else {
             return Ok(None);
+        };
+        let hash_scan_bytes = if let Some(group) = aggregates.filter(|group| group.needs_hash_order)
+        {
+            let folded = match super::fold_select_constants(statement, arena, storage, txid) {
+                Ok(folded) => folded,
+                Err(error) if error.requires_routine_engine() => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let Some((planned, Some(group))) = refolded_grouping(
+                statement,
+                folded,
+                Some(group),
+                &columns,
+                &catalog,
+                true,
+                arena,
+            )?
+            else {
+                return Ok(None);
+            };
+            if let Some(predicate) = planned.where_clause
+                && QueryScope::has_defaulted_gate(predicate, &columns, storage, txid, arena)?
+            {
+                return Ok(None);
+            }
+            let Some(hash) = grouping::table_hash_grouping(planned, group, &columns, arena)? else {
+                return Ok(None);
+            };
+            Some(if hash.indexed_input.is_some() {
+                core::mem::size_of::<super::scan::PathScan<'_>>()
+            } else {
+                0
+            })
+        } else {
+            None
         };
         if aggregates.is_none() {
             for expression in statement
@@ -3260,7 +3317,10 @@ impl<'a> RetainedSelect<'a> {
         if storage.row_security_applies(table, role, txid) {
             return Ok(None);
         }
-        Ok(Some(StreamSource::Table(table)))
+        Ok(Some(match hash_scan_bytes {
+            Some(scan_bytes) => StreamSource::HashTable { table, scan_bytes },
+            None => StreamSource::Table(table),
+        }))
     }
 
     /// [`Self::stream_source`] of a `UNION ALL` read as one appended
@@ -3299,6 +3359,10 @@ impl<'a> RetainedSelect<'a> {
             let leaf_tables =
                 match Self::stream_source(storage, txid, leaf, reader_bytes, arena, false)? {
                     Some(StreamSource::Table(table)) => {
+                        [Some(table), None, None, None, None, None, None, None]
+                    }
+                    Some(StreamSource::HashTable { table, scan_bytes }) => {
+                        plan_bytes = plan_bytes.saturating_add(scan_bytes);
                         [Some(table), None, None, None, None, None, None, None]
                     }
                     Some(StreamSource::Generated) => [None; MAX_RETAINED_SOURCES],
@@ -3871,7 +3935,7 @@ impl<'a> RetainedSelect<'a> {
             arena,
         };
         let can_hash_groups = statement_use == StatementUse::Pulled
-            || mode == RetainedMode::Cursor && reader_use == RetainedUse::Cursor;
+            || matches!(mode, RetainedMode::Cursor | RetainedMode::Branch);
         let explicit_grouping = !statement.group_by.is_empty();
         let Some((statement, aggregates)) = reader_grouping(
             statement,
@@ -4004,23 +4068,30 @@ impl<'a> RetainedSelect<'a> {
         else {
             return Ok(None);
         };
-        let hash_order = if let Some(group) = aggregates.filter(|group| group.needs_hash_order) {
-            let Some(hash) = grouping::table_hash_order(statement, group, &columns, arena)? else {
+        let has_group_index =
+            table.is_some_and(|slot| storage.indexes_for_slot(slot, txid).next().is_some());
+        let table_hash = if let Some(group) = aggregates
+            .filter(|group| explicit_grouping && (group.needs_hash_order || has_group_index))
+        {
+            let hash = grouping::table_hash_grouping(statement, group, &columns, arena)?;
+            if group.needs_hash_order && hash.is_none() {
                 return Ok(None);
-            };
-            Some(hash)
+            }
+            hash
         } else {
             None
         };
+        let (hash_order, hash_scan) =
+            table_hash.map_or((None, None), |hash| (hash.order, hash.indexed_input));
         let presorted_scan = if explicit_grouping
             && aggregates.is_some()
             && hash_order.is_none()
-            && let Some(table) = table
+            && hash_scan.is_none()
             && let Some(from) = from
             && statement
                 .where_clause
                 .is_none_or(|condition| !condition.contains_subquery())
-            && storage.indexes_for_slot(table, txid).next().is_some()
+            && has_group_index
         {
             let planned = group::planner_statement(statement, &scope, storage, txid, arena)?;
             crate::sql::explain::presorted_group_scan(
@@ -4029,6 +4100,7 @@ impl<'a> RetainedSelect<'a> {
         } else {
             None
         };
+        let grouped_scan = hash_scan.or(presorted_scan);
         if matches!(statement_use, StatementUse::Handoff | StatementUse::Cursor)
             && statement.from.is_some()
             && let Some(predicate) = statement.where_clause
@@ -4164,7 +4236,16 @@ impl<'a> RetainedSelect<'a> {
         let predicate = predicate
             .map(|predicate| bind_expression(predicate, arena, binding_columns, None))
             .transpose()?;
-        if handoff_only && !needs_row_handoff(items, predicate, statement.having, &catalog) {
+        if handoff_only
+            && !needs_row_handoff(
+                items,
+                predicate,
+                statement.having,
+                aggregates,
+                statement.group_by,
+                &catalog,
+            )
+        {
             return Ok(None);
         }
         if statement_use == StatementUse::WriteSource
@@ -4218,7 +4299,7 @@ impl<'a> RetainedSelect<'a> {
                 false,
             )?;
         }
-        let source = if presorted_scan.is_some() {
+        let source = if grouped_scan.is_some() {
             None
         } else if let Some(leaves) = appended {
             let definition = scope.defs.get(0).expect("appended result definition");
@@ -4335,11 +4416,12 @@ impl<'a> RetainedSelect<'a> {
                     &scope,
                     arena,
                 )?
-                .with_hash_order(storage, hash_order)?;
+                .with_hash_order(storage, hash_order, arena)?;
                 if presorted_scan.is_some() {
                     group.read_presorted();
                 } else if mode == RetainedMode::Cursor
                     && reader_use == RetainedUse::Cursor
+                    && !group.uses_hash_order()
                     && !statement.group_by.is_empty()
                     && table
                         .is_none_or(|slot| storage.indexes_for_slot(slot, txid).next().is_none())
@@ -4381,7 +4463,7 @@ impl<'a> RetainedSelect<'a> {
             .map(|mask| arena.alloc(mask).map(|mask| &*mask))
             .transpose()
             .map_err(|_| arena_full())?;
-        let (leaf, predicate) = if let Some(path) = presorted_scan {
+        let (leaf, predicate) = if let Some(path) = grouped_scan {
             let path = super::index_paths::ScanPath {
                 stop_after: None,
                 ..path
@@ -4390,7 +4472,7 @@ impl<'a> RetainedSelect<'a> {
                 catalog: Some(&catalog),
                 ..crate::sql::eval::NO_HOOKS
             };
-            let scan = super::scan::PathScan::new(
+            let mut scan = super::scan::PathScan::new(
                 storage,
                 txid,
                 from.expect("grouped table scan"),
@@ -4400,6 +4482,9 @@ impl<'a> RetainedSelect<'a> {
                 params,
                 &hooks,
             )?;
+            if mode == RetainedMode::Cursor {
+                scan.retain_open_on_wait();
+            }
             (
                 PlanNode::GroupIndexScan(GroupIndexScan::new(scan, params, arena)?),
                 None,
@@ -4639,7 +4724,16 @@ impl<'a> RetainedSelect<'a> {
         let predicate = predicate
             .map(|predicate| bind_expression(predicate, arena, binding_columns, None))
             .transpose()?;
-        if handoff_only && !needs_row_handoff(items, predicate, statement.having, &catalog) {
+        if handoff_only
+            && !needs_row_handoff(
+                items,
+                predicate,
+                statement.having,
+                aggregates,
+                statement.group_by,
+                &catalog,
+            )
+        {
             return Ok(None);
         }
         // PostgreSQL materializes a join under a scrollable cursor: revisited
@@ -4760,9 +4854,10 @@ impl<'a> RetainedSelect<'a> {
                     .map(|(_, _, presorted)| &model.sort_items[..usize::from(presorted)]);
                 let presorted_groups = aggregates.is_some() && grouping::modeled_presorted(&model);
                 let hash_order = if !presorted_groups
-                    && aggregates.is_some_and(|group| group.needs_hash_order)
+                    && let Some(group) = aggregates.filter(|group| group.needs_hash_order)
                 {
-                    let Some(hash) = grouping::modeled_hash_order(statement, &model, &columns)?
+                    let Some(hash) =
+                        grouping::modeled_hash_order(statement, group, &model, &columns, arena)?
                     else {
                         return Ok(None);
                     };
@@ -4806,7 +4901,7 @@ impl<'a> RetainedSelect<'a> {
                     &scope,
                     arena,
                 )?
-                .with_hash_order(storage, hash_order)?;
+                .with_hash_order(storage, hash_order, arena)?;
                 if presorted_groups {
                     group.read_presorted();
                 }

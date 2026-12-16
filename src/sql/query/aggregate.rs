@@ -13,6 +13,7 @@ use crate::sql::eval::{
     resolved_expression_collation, sqlstate,
 };
 use crate::sql::exec::MAX_PROJ;
+use crate::sql::numeric::Numeric;
 use crate::sql::types::Datum;
 use crate::sql_err;
 use crate::storage::Storage;
@@ -445,6 +446,8 @@ pub(crate) enum FixedState {
     Integer,
     /// `sum`/`avg` over `real` and `double precision`.
     Float,
+    /// `sum`/`avg` over numeric input, with the running total held by the caller.
+    Numeric,
     /// `sum`/`avg` over `interval`.
     Interval,
     /// `min`/`max` over types passed by value, and the bitwise aggregates
@@ -457,6 +460,8 @@ pub(crate) enum FixedState {
     Bool,
     /// Variance and standard deviation over floating-point input.
     Statistics,
+    /// Variance and standard deviation with an exact sum and sum of squares.
+    NumericStatistics,
     /// The two-argument statistical aggregates.
     Regression,
 }
@@ -468,12 +473,21 @@ impl FixedState {
             FixedState::Count => 0,
             FixedState::Integer => 1 + 16,
             FixedState::Float => 1 + 8 + 4,
+            FixedState::Numeric | FixedState::NumericStatistics => 1,
             FixedState::Interval => 1 + 3 * 16 + 1,
             FixedState::Value => FIXED_VALUE_BYTES,
             FixedState::Reference => 0,
             FixedState::Bool => 1,
             FixedState::Statistics => 1 + 2 * 8,
             FixedState::Regression => 5 * 8,
+        }
+    }
+
+    pub(crate) const fn value_slots(self) -> usize {
+        match self {
+            Self::Reference | Self::Numeric => 1,
+            Self::NumericStatistics => 2,
+            _ => 0,
         }
     }
 }
@@ -486,6 +500,14 @@ fn fixed_state_mismatch() -> SqlError {
         sqlstate::INTERNAL_ERROR,
         "aggregate state outgrew its fixed-size layout"
     )
+}
+
+fn held_numeric(value: Option<Datum<'_>>) -> Result<Option<Numeric<'_>>, SqlError> {
+    match value {
+        None => Ok(None),
+        Some(Datum::Numeric(value)) => Ok(Some(value)),
+        Some(_) => Err(fixed_state_mismatch()),
+    }
 }
 
 impl ArgKind {
@@ -1215,24 +1237,16 @@ impl<'a> AggState<'a> {
         held: &HeldValues,
         arena: &'a Arena,
     ) -> Result<(), SqlError> {
-        let numeric = |value: Option<Datum<'a>>| match value {
-            None => Ok(None),
-            Some(Datum::Numeric(value)) => Ok(Some(value)),
-            Some(_) => Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "a held numeric aggregate value changed type"
-            )),
-        };
         self.best = held.0[0].load(arena)?;
         // A held state does not keep how it was held.
-        self.sum_numeric = numeric(held.0[1].load(arena)?)?;
-        self.sum_sq_numeric = numeric(held.0[2].load(arena)?)?;
+        self.sum_numeric = held_numeric(held.0[1].load(arena)?)?;
+        self.sum_sq_numeric = held_numeric(held.0[2].load(arena)?)?;
         Ok(())
     }
 
     /// Whether a recycling scan may reclaim each input row's allocations
     /// after this aggregate folds it: its running values are plain data, as
-    /// any layout [`Self::fixed_state`] saves other than a reference.
+    /// any layout [`Self::fixed_state`] saves without held values.
     pub(crate) fn recycling_safe_for(
         &self,
         node: &Expr<'_>,
@@ -1241,7 +1255,7 @@ impl<'a> AggState<'a> {
         self.recycling_safe()
             || self
                 .fixed_state(node, columns)
-                .is_some_and(|layout| layout != FixedState::Reference)
+                .is_some_and(|layout| layout.value_slots() == 0)
     }
 
     pub(crate) fn recycling_safe(&self) -> bool {
@@ -1255,8 +1269,7 @@ impl<'a> AggState<'a> {
     /// The fixed-size layout this builtin aggregate's transition state can be
     /// saved in, decided from its kind and its arguments' static types before
     /// any row is read. `None` for a state that grows: `DISTINCT`, an
-    /// aggregate `ORDER BY`, custom, collecting, ordered-set and
-    /// numeric-accumulating aggregates.
+    /// aggregate `ORDER BY`, custom, collecting and ordered-set aggregates.
     pub(crate) fn fixed_state(
         &self,
         node: &Expr<'_>,
@@ -1280,6 +1293,7 @@ impl<'a> AggState<'a> {
             AggKind::Sum | AggKind::Avg => match argument {
                 oid::INT2 | oid::INT4 | oid::INT8 | oid::MONEY => Some(FixedState::Integer),
                 oid::FLOAT4 | oid::FLOAT8 => Some(FixedState::Float),
+                oid::NUMERIC => Some(FixedState::Numeric),
                 oid::INTERVAL => Some(FixedState::Interval),
                 _ => None,
             },
@@ -1313,7 +1327,13 @@ impl<'a> AggState<'a> {
             }
             AggKind::BoolAnd | AggKind::BoolOr => Some(FixedState::Bool),
             AggKind::VarPop | AggKind::VarSamp | AggKind::StddevPop | AggKind::StddevSamp => {
-                matches!(argument, oid::FLOAT4 | oid::FLOAT8).then_some(FixedState::Statistics)
+                match argument {
+                    oid::FLOAT4 | oid::FLOAT8 => Some(FixedState::Statistics),
+                    oid::INT2 | oid::INT4 | oid::INT8 | oid::NUMERIC => {
+                        Some(FixedState::NumericStatistics)
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -1321,33 +1341,38 @@ impl<'a> AggState<'a> {
 
     /// Folds one input row into the state saved in `saved`, using this state
     /// (initialized before any row, in an arena that outlives `arena`) for
-    /// everything but the running values. A [`FixedState::Reference`]
-    /// state's running value is read from and returned in `value`.
+    /// everything but the running values. Arena-backed running values go
+    /// through the caller's slots.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_fixed<'w>(
         &self,
         layout: FixedState,
         saved: &mut [u8],
-        value: &mut Option<Datum<'w>>,
+        values: &mut [Option<Datum<'w>>],
         node: &Expr<'w>,
         arena: &'w Arena,
         params: &[Datum<'w>],
         row: &impl ColumnLookup<'w>,
         hooks: &EvalHooks<'_, 'w>,
-    ) -> Result<(), SqlError>
+    ) -> Result<super::transition_memory::Observed<'w>, SqlError>
     where
         'a: 'w,
     {
         let mut state: AggState<'w> = self.shortened();
         state.load_fixed(layout, saved);
-        if layout == FixedState::Reference {
-            state.best = *value;
-        }
+        state.restore_fixed_values(layout, values)?;
         state.update(node, arena, params, row, hooks)?;
-        if layout == FixedState::Reference {
-            *value = state.best;
+        match layout {
+            FixedState::Reference => values[0] = state.best,
+            FixedState::Numeric => values[0] = state.sum_numeric.map(Datum::Numeric),
+            FixedState::NumericStatistics => {
+                values[0] = state.sum_numeric.map(Datum::Numeric);
+                values[1] = state.sum_sq_numeric.map(Datum::Numeric);
+            }
+            _ => {}
         }
-        state.save_fixed(layout, saved)
+        state.save_fixed(layout, saved)?;
+        Ok(state.observed())
     }
 
     /// The result of the state saved in `saved`.
@@ -1355,7 +1380,7 @@ impl<'a> AggState<'a> {
         &self,
         layout: FixedState,
         saved: &[u8],
-        value: Option<Datum<'w>>,
+        values: &[Option<Datum<'w>>],
         arena: &'w Arena,
         catalog: Option<&dyn crate::sql::eval::CatalogAccess>,
     ) -> Result<Datum<'w>, SqlError>
@@ -1364,9 +1389,7 @@ impl<'a> AggState<'a> {
     {
         let mut state: AggState<'w> = self.shortened();
         state.load_fixed(layout, saved);
-        if layout == FixedState::Reference {
-            state.best = value;
-        }
+        state.restore_fixed_values(layout, values)?;
         state.finish(arena, catalog)
     }
 
@@ -1402,6 +1425,23 @@ impl<'a> AggState<'a> {
         self.save_fixed(layout, out)
     }
 
+    fn restore_fixed_values(
+        &mut self,
+        layout: FixedState,
+        values: &[Option<Datum<'a>>],
+    ) -> Result<(), SqlError> {
+        match layout {
+            FixedState::Reference => self.best = values[0],
+            FixedState::Numeric => self.sum_numeric = held_numeric(values[0])?,
+            FixedState::NumericStatistics => {
+                self.sum_numeric = held_numeric(values[0])?;
+                self.sum_sq_numeric = held_numeric(values[1])?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn load_fixed(&mut self, layout: FixedState, bytes: &[u8]) {
         let mut reader = FixedReader { bytes, at: 0 };
         self.count = reader.u64();
@@ -1415,6 +1455,9 @@ impl<'a> AggState<'a> {
                 self.arg_kind = ArgKind::from_tag(reader.u8());
                 self.sum_float = reader.f64();
                 self.sum_float4 = f32::from_bits(reader.u32());
+            }
+            FixedState::Numeric | FixedState::NumericStatistics => {
+                self.arg_kind = ArgKind::from_tag(reader.u8());
             }
             FixedState::Interval => {
                 self.arg_kind = ArgKind::from_tag(reader.u8());
@@ -1453,7 +1496,8 @@ impl<'a> AggState<'a> {
         // Admission chose this layout from static types; a state that came to
         // hold anything else would not survive outside the statement arena.
         if self.sum_numeric.is_some()
-            || self.sum_sq_numeric.is_some()
+            && !matches!(layout, FixedState::Numeric | FixedState::NumericStatistics)
+            || self.sum_sq_numeric.is_some() && layout != FixedState::NumericStatistics
             || self.vals_len != 0
             || self.str_len != 0
             || self.ord_len != 0
@@ -1472,6 +1516,9 @@ impl<'a> AggState<'a> {
                 writer.put(&[self.arg_kind as u8]);
                 writer.put(&self.sum_float.to_le_bytes());
                 writer.put(&self.sum_float4.to_bits().to_le_bytes());
+            }
+            FixedState::Numeric | FixedState::NumericStatistics => {
+                writer.put(&[self.arg_kind as u8]);
             }
             FixedState::Interval => {
                 writer.put(&[self.arg_kind as u8]);

@@ -643,6 +643,14 @@ impl OwnedObjectStore {
         });
     }
 
+    /// The caller saved the result of a restartable build. Its downloads
+    /// no longer count against the scan that consumes that result.
+    pub(crate) fn finished_rereads(&mut self) {
+        if let Some(owner) = read_context().owner {
+            self.statement_progressed(owner);
+        }
+    }
+
     pub(crate) fn leave_atomic_reads(&mut self) {
         update_read_context(|context| {
             context.atomic_scopes = context
@@ -1736,7 +1744,8 @@ mod tests {
     /// A result stream's resumed row keeps only its re-reads' downloads: a
     /// scan that resumes on a new block each attempt never reads
     /// synchronously, while a run block a probe downloads a third time
-    /// reads the rest of the row synchronously. A new row forgets both.
+    /// reads the rest of the row synchronously. Saving the result of a
+    /// restartable build also clears its history before consuming it.
     #[test]
     fn resumed_stream_rows_count_only_their_rereads() {
         let mut config = network_config(9, "stream-rereads");
@@ -1760,7 +1769,9 @@ mod tests {
         }
         assert!(store.statement_repeats_download(owner, &run));
         store.leave_rereads();
-        store.begin_stream_row_reads(ReadOwner(1), false).unwrap();
+        store.set_read_owner(owner);
+        store.finished_rereads();
+        store.set_read_owner(None);
         assert!(!store.statement_reads_synchronously(owner));
         assert!(!store.statement_repeats_download(owner, &run));
     }

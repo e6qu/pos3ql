@@ -19402,18 +19402,13 @@ impl ExternalRunAccess {
     /// list probe reads its run from the first block whenever its row is
     /// evaluated again, so its downloads count toward the restart bound
     /// across the row's attempts.
-    pub(crate) fn rereads(&self) -> RunRereads<'_> {
+    pub(crate) fn rereads(&self) -> BlockRereads<'_> {
         // SAFETY: see `reader`.
         let blocks = unsafe { &*self.spill }
             .blocks
             .as_ref()
             .expect("external run access requires durable blocks");
-        blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .base_mut()
-            .enter_rereads();
-        RunRereads { blocks }
+        BlockRereads::enter(blocks)
     }
 
     pub(crate) fn with_blocks<R>(
@@ -19431,12 +19426,35 @@ impl ExternalRunAccess {
     }
 }
 
-#[must_use = "run reads count as re-reads only while the scope lives"]
-pub(crate) struct RunRereads<'a> {
+#[must_use = "block reads count as re-reads only while the scope lives"]
+pub(crate) struct BlockRereads<'a> {
     blocks: &'a std::sync::Arc<Mutex<crate::store::TieredStore<crate::store::OwnedObjectStore>>>,
 }
 
-impl Drop for RunRereads<'_> {
+impl<'a> BlockRereads<'a> {
+    fn enter(
+        blocks: &'a std::sync::Arc<
+            Mutex<crate::store::TieredStore<crate::store::OwnedObjectStore>>,
+        >,
+    ) -> Self {
+        blocks
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .enter_rereads();
+        Self { blocks }
+    }
+
+    pub(crate) fn finished(self) {
+        self.blocks
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .finished_rereads();
+    }
+}
+
+impl Drop for BlockRereads<'_> {
     fn drop(&mut self) {
         self.blocks
             .lock()
@@ -37912,6 +37930,13 @@ impl Storage {
         Ok(ExternalRunAccess {
             spill: std::sync::Arc::as_ptr(spill),
         })
+    }
+
+    /// Marks an operation that restarts its block reads after a wait. Even
+    /// inside a retained scan, the repeated downloads count toward the
+    /// statement's restart bound until the caller can save its progress.
+    pub(crate) fn block_rereads(&self) -> Option<BlockRereads<'_>> {
+        Some(BlockRereads::enter(self.spill.as_ref()?.blocks.as_ref()?))
     }
 
     /// Runs one short operation against the provider-neutral tiered block

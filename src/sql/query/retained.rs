@@ -450,6 +450,7 @@ fn retained_expression_with(
         | Expr::Str(_)
         | Expr::BoundLiteral { .. }
         | Expr::BitLit(_) => true,
+        Expr::WholeRow(_) => statement.is_some(),
         Expr::Unary {
             operator: UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot,
             operand,

@@ -6,6 +6,8 @@ null-extended sides in saved joined rows. The grouping folds saved input
 in scan order and replays its memory allocations in the order the hash
 table uses. The join retains whether each source contributed a row,
 including through plans that save and reread it.
+The grouped planner includes `HAVING` inputs and retains sources needed by
+whole-row or `tableoid` projections.
 Remaining executor work is tracked in [PLAN.md](PLAN.md).
 Host name resolution remains the only recorded blocked defect.
 

@@ -458,30 +458,34 @@ pub(crate) fn having_quals(
     use crate::sql::ast::BinaryOp;
     const DEFAULT_EQ_SEL: f64 = 0.005;
     const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
-    fn selectivity(condition: &Expr<'_>) -> Option<f64> {
-        match condition {
+    fn selectivity(
+        condition: &Expr<'_>,
+        aggregate: &impl Fn(&Expr<'_>) -> Result<bool, SqlError>,
+    ) -> Result<Option<f64>, SqlError> {
+        Ok(match condition {
             Expr::Binary {
                 operator: BinaryOp::And,
                 left,
                 right,
                 ..
-            } => Some(selectivity(left)? * selectivity(right)?),
+            } => selectivity(left, aggregate)?
+                .zip(selectivity(right, aggregate)?)
+                .map(|(left, right)| left * right),
             Expr::Binary {
                 operator: BinaryOp::Or,
                 left,
                 right,
                 ..
-            } => {
-                let (left, right) = (selectivity(left)?, selectivity(right)?);
-                Some(left + right - left * right)
-            }
+            } => selectivity(left, aggregate)?
+                .zip(selectivity(right, aggregate)?)
+                .map(|(left, right)| left + right - left * right),
             Expr::Binary {
                 operator,
                 left,
                 right,
                 ..
-            } if (left.is_aggregate_use() && right.is_constant(false))
-                || (right.is_aggregate_use() && left.is_constant(false)) =>
+            } if (right.is_constant(false) && aggregate(left)?)
+                || (left.is_constant(false) && aggregate(right)?) =>
             {
                 match operator {
                     BinaryOp::Eq => Some(DEFAULT_EQ_SEL),
@@ -493,12 +497,16 @@ pub(crate) fn having_quals(
                 }
             }
             _ => None,
-        }
+        })
     }
     if having.contains_subquery() {
         return Ok(None);
     }
-    let Some(selectivity) = selectivity(having) else {
+    // Scalar expressions of aggregates also have no restriction stats.
+    let aggregate = |expression: &Expr<'_>| {
+        crate::sql::query::expr_has_aggregate(expression, storage, txid, columns)
+    };
+    let Some(selectivity) = selectivity(having, &aggregate)? else {
         return Ok(None);
     };
     Ok(Some(QualCosts {

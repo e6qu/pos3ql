@@ -19608,7 +19608,7 @@ pub(super) fn streaming_pax_columns_ordered<'a>(
     )
 }
 
-fn streaming_pax_columns_with_keys<'a>(
+pub(super) fn streaming_pax_columns_with_keys<'a>(
     scope: &QueryScope<'a>,
     from: &'a FromClause<'a>,
     items: &'a [SelectItem<'a>],

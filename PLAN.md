@@ -1734,6 +1734,9 @@ worker instead of the server.
    their grouped stream before reading either input. A join keeps each
    source's presence through its stores and grouping, so a null-extended
    side has neither a whole-row value nor a `tableoid` (1168).
+   Group planning tracks those projected inputs and the columns a `HAVING`
+   expression reads. Scalar comparisons of aggregate results use
+   PostgreSQL's selectivity defaults for expressions without statistics.
    A bounded sort with a known tuple layout
    reclaims the rows its heap discards as it reads them. If the heap outgrows
    its leases, object storage merges its winners with the remaining input.

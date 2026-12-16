@@ -2134,6 +2134,7 @@ fn modeled_join_over<'p, 'a: 'p>(
     let referenced = (!windowed
         && written
             .from
+            .as_ref()
             .is_some_and(|source| core::ptr::eq(source, from)))
     .then(|| super::super::written_select_demand(written, scope, from));
     for (index, join) in from.joins.iter().enumerate() {

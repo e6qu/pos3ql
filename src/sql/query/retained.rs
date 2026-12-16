@@ -1811,7 +1811,10 @@ fn ordered_index_scan<'a>(
         }
     }
     let (storage, txid, scope) = (columns.storage, columns.txid, columns.scope);
-    let from = statement.from.expect("an ordered table scan has a source");
+    let from = statement
+        .from
+        .as_ref()
+        .expect("an ordered table scan has a source");
     let shape = super::ordered_scan_shape(storage, txid, statement, scope, from, params, arena)?;
     let needed = super::streaming_pax_columns_ordered(
         scope,

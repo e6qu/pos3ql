@@ -15112,7 +15112,8 @@ fn check_written_column_grants(
     if !statement.with.is_empty() {
         return Ok(());
     }
-    let (Some(from), Some(role)) = (statement.from, storage.current_role_slot(txid)) else {
+    let (Some(from), Some(role)) = (statement.from.as_ref(), storage.current_role_slot(txid))
+    else {
         return Ok(());
     };
     let restricted = core::iter::once(&from.base)

@@ -2119,7 +2119,9 @@ fn pulled_query_space<'a>(
             .try_fold(plan_bytes, |total, &table| {
                 positions(table).and_then(|bytes| total.checked_add(bytes))
             }),
-        Some(StreamSource::Join { tables, plan_bytes }) => {
+        Some(StreamSource::Join {
+            tables, plan_bytes, ..
+        }) => {
             tables
                 .iter()
                 .flatten()
@@ -14076,6 +14078,7 @@ fn window_row<'r, 'a>(
         values: scan::JoinRowValues::Flat {
             values: flat,
             offsets: offs,
+            present: &[],
         },
         rowids: &[],
         visible: scope.n,
@@ -22349,6 +22352,7 @@ impl<'a> ReturningJoin<'a> {
             values: scan::JoinRowValues::Flat {
                 values,
                 offsets: self.offsets,
+                present: &[],
             },
             rowids: self.rowids,
             visible: self.scope.n,

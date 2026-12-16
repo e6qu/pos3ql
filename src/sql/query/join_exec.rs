@@ -59,6 +59,7 @@ fn node(role: impl FnOnce(u16) -> super::instrument::Role, path: u32) -> super::
 struct BaseRow<'a> {
     values: &'a [Datum<'a>],
     rowid: Option<u64>,
+    present: bool,
 }
 
 /// A skew bucket (`HashSkewBucket`): its slot in the skew array.
@@ -417,6 +418,7 @@ impl<'a> JoinLayout<'a> {
                     values: JoinRowValues::Flat {
                         values: flat,
                         offsets,
+                        present: &[],
                     },
                     rowids: &[],
                     visible: n,
@@ -638,6 +640,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 *slot = Some(BaseRow {
                     values: nulls,
                     rowid: None,
+                    present: false,
                 });
                 if self.null_failing.contains(table as u32) {
                     self.fail_null_row(table);
@@ -669,9 +672,11 @@ impl<'r, 'a> JoinContext<'r, 'a> {
     ) -> Result<Datum<'a>, SqlError> {
         let mut scratch = self.scratch.borrow_mut();
         let values: &mut [Datum<'a>] = &mut scratch;
+        let mut present = [false; RELATION_NUMBERS];
         values.fill(Datum::Null);
         for (table, row) in bound.iter().enumerate().take(self.scope.n) {
             if let Some(row) = row {
+                present[table] = row.present;
                 let start = self.offsets[table];
                 let columns = self.columns_of(row.values);
                 values[start..start + columns.len()].copy_from_slice(columns);
@@ -682,6 +687,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             values: JoinRowValues::Flat {
                 values,
                 offsets: self.offsets,
+                present: &present[..self.scope.n],
             },
             rowids: &[],
             visible: self.scope.n,
@@ -701,8 +707,10 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             .arena
             .alloc_slice_with(self.width, |_| Datum::Null)
             .map_err(|_| arena_full())?;
+        let mut present = [false; RELATION_NUMBERS];
         for (table, row) in bound.iter().enumerate().take(self.scope.n) {
             if let Some(row) = row {
+                present[table] = row.present;
                 let start = self.offsets[table];
                 let columns = self.columns_of(row.values);
                 values[start..start + columns.len()].copy_from_slice(columns);
@@ -713,6 +721,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             values: JoinRowValues::Flat {
                 values,
                 offsets: self.offsets,
+                present: &present[..self.scope.n],
             },
             rowids: &[],
             visible: self.scope.n,
@@ -1088,6 +1097,7 @@ fn run_modeled_sorted<'a>(
             let JoinRowValues::Flat {
                 values,
                 offsets: row_offsets,
+                present,
             } = row.values
             else {
                 unreachable!("a modeled join's rows are flat")
@@ -1116,7 +1126,8 @@ fn run_modeled_sorted<'a>(
             let rowids = arena
                 .alloc_slice_copy(row.rowids)
                 .map_err(|_| arena_full())?;
-            held.push((&*values, &*rowids, &*key_values))
+            let present = arena.alloc_slice_copy(present).map_err(|_| arena_full())?;
+            held.push((&*values, &*rowids, &*key_values, &*present))
                 .map_err(|_| arena_full())?;
             Ok(true)
         },
@@ -1186,10 +1197,14 @@ fn run_modeled_sorted<'a>(
         out
     };
     for &at in order {
-        let (values, rowids, _) = rows[at as usize];
+        let (values, rowids, _, present) = rows[at as usize];
         if !visit(&JoinRow {
             scope,
-            values: JoinRowValues::Flat { values, offsets },
+            values: JoinRowValues::Flat {
+                values,
+                offsets,
+                present,
+            },
             rowids,
             visible: scope.n,
             arena,
@@ -1239,9 +1254,11 @@ pub(super) struct OutputRow<'a> {
     widths: &'a [usize],
     values: &'a mut [Datum<'a>],
     rowids: &'a mut [Option<u64>],
+    present: &'a mut [bool],
     written_offsets: &'a [usize],
     written_values: &'a mut [Datum<'a>],
     written_rowids: &'a mut [Option<u64>],
+    written_present: &'a mut [bool],
 }
 
 impl<'a> OutputRow<'a> {
@@ -1282,12 +1299,18 @@ impl<'a> OutputRow<'a> {
             rowids: arena
                 .alloc_slice_with(n, |_| None::<u64>)
                 .map_err(|_| arena_full())?,
+            present: arena
+                .alloc_slice_with(n, |_| false)
+                .map_err(|_| arena_full())?,
             written_offsets,
             written_values: arena
                 .alloc_slice_with(written_width, |_| Datum::Null)
                 .map_err(|_| arena_full())?,
             written_rowids: arena
                 .alloc_slice_with(written.n, |_| None::<u64>)
+                .map_err(|_| arena_full())?,
+            written_present: arena
+                .alloc_slice_with(written.n, |_| false)
                 .map_err(|_| arena_full())?,
         })
     }
@@ -1305,9 +1328,11 @@ impl<'a> OutputRow<'a> {
             widths,
             values,
             rowids,
+            present,
             written_offsets,
             written_values,
             written_rowids,
+            written_present,
         } = self;
         let n = offsets.len();
         for table in 0..n {
@@ -1319,17 +1344,20 @@ impl<'a> OutputRow<'a> {
                 let row = bound[usize::from(kept)].expect("the top join binds every relation");
                 values[start..start + columns].copy_from_slice(&row.values[..columns]);
                 rowids[table] = row.rowid;
+                present[table] = row.present;
                 continue;
             }
             // A removed join's relation reads as NULLs, which nothing reads.
             if model.plan.removed & Relids::of(table) != Relids::EMPTY {
                 values[start..start + columns].copy_from_slice(&nulls[table][..columns]);
                 rowids[table] = None;
+                present[table] = false;
                 continue;
             }
             let row = bound[table].expect("the top join binds every relation");
             values[start..start + columns].copy_from_slice(&row.values[..columns]);
             rowids[table] = row.rowid;
+            present[table] = row.present;
         }
         let Some(nested) = model.nested.as_ref() else {
             return;
@@ -1344,6 +1372,7 @@ impl<'a> OutputRow<'a> {
             let mut at = written_offsets[table];
             let members = leaf..leaf + count;
             leaf += count;
+            written_present[table] = members.clone().any(|member| present[member]);
             if !nested.joined.contains(table as u32) {
                 let width = widths[members.start];
                 written_values[at..at + width]
@@ -1361,8 +1390,7 @@ impl<'a> OutputRow<'a> {
                 }
             }
             for member in members {
-                let nulled =
-                    bound[member].is_none_or(|row| core::ptr::eq(row.values, nulls[member]));
+                let nulled = !present[member];
                 written_values[at] = Datum::Int4(i32::from(nulled));
                 at += 1;
             }
@@ -1386,6 +1414,7 @@ impl<'a> OutputRow<'a> {
                 values: JoinRowValues::Flat {
                     values: self.values,
                     offsets: self.offsets,
+                    present: self.present,
                 },
                 rowids: self.rowids,
                 visible: written.n,
@@ -1396,6 +1425,7 @@ impl<'a> OutputRow<'a> {
                 values: JoinRowValues::Flat {
                     values: self.written_values,
                     offsets: self.written_offsets,
+                    present: self.written_present,
                 },
                 rowids: self.written_rowids,
                 visible: written.n,

@@ -1,12 +1,11 @@
 # Blocked defects
 
-The 2026-12-15 review covered saved numeric and copied aggregate values,
-hash grouping over sequential, indexed and joined inputs, and reads
-through simple queries, portals, cursors and materialized `WITH` readers.
-Checked builtin casts stay in the pull plan, and index candidate ordering
-reuses the saved key bytes during comparison. The routine handoff check
-keeps column-selective scans for statements without work to hand off.
-Interrupted index probes retain their repeated-download history.
+The 2026-12-16 review covered hash spill order for `array_agg` and
+`string_agg`, grouped joins that open before reading cold inputs, and
+null-extended sides in saved joined rows. The grouping folds saved input
+in scan order and replays its memory allocations in the order the hash
+table uses. The join retains whether each source contributed a row,
+including through plans that save and reread it.
 Remaining executor work is tracked in [PLAN.md](PLAN.md).
 Host name resolution remains the only recorded blocked defect.
 

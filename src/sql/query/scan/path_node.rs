@@ -324,6 +324,7 @@ impl<'a> PathScan<'a> {
             values: JoinRowValues::Flat {
                 values: self.values,
                 offsets: &[0],
+                present: &[],
             },
             rowids: &self.rowid,
             visible: 1,

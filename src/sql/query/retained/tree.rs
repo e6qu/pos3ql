@@ -123,6 +123,7 @@ impl<'a> ScanNode<'a> {
             values: scan::JoinRowValues::Flat {
                 values: &values,
                 offsets: &[0],
+                present: &[],
             },
             rowids: &rowids,
             visible: scope.n,
@@ -206,6 +207,7 @@ impl<'a> GroupIndexScan<'a> {
             values: scan::JoinRowValues::Flat {
                 values: scan.values(),
                 offsets: &[0],
+                present: &[],
             },
             rowids: &[scan.rowid()],
             visible: 1,

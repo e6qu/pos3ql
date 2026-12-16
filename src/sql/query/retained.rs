@@ -122,6 +122,7 @@ pub(crate) enum StreamSource {
     Join {
         tables: [Option<usize>; MAX_RETAINED_SOURCES],
         plan_bytes: usize,
+        opens_hash_grouping: bool,
     },
     /// A `UNION ALL` read as one appended stream: the read positions of
     /// every query's physical tables, and its joins' records.
@@ -3108,7 +3109,7 @@ impl<'a> RetainedSelect<'a> {
             {
                 return Ok(None);
             }
-            let Some((scope, reader, statement, _)) = retained_join_scope(
+            let Some((scope, reader, statement, grouping)) = retained_join_scope(
                 storage, txid, statement, from, None, true, true, arena, arena,
             )?
             else {
@@ -3116,6 +3117,7 @@ impl<'a> RetainedSelect<'a> {
             };
             let mut tables = [None; MAX_RETAINED_SOURCES];
             let mut plan_bytes = 0;
+            let mut opens_hash_grouping = false;
             match reader {
                 JoinReader::Levels(shape) => {
                     for (table, item) in shape.items.iter().enumerate().take(scope.n) {
@@ -3125,6 +3127,17 @@ impl<'a> RetainedSelect<'a> {
                     }
                 }
                 JoinReader::Modeled => {
+                    let catalog = storage_catalog(storage, arena, txid);
+                    opens_hash_grouping = !has_cte_store
+                        && grouping.is_some_and(|group| group.needs_hash_order)
+                        && !needs_row_handoff(
+                            statement.items,
+                            statement.where_clause,
+                            statement.having,
+                            grouping,
+                            statement.group_by,
+                            &catalog,
+                        );
                     // The nodes' records, built in a block as large as the
                     // reader's memory and planned outside it, as the
                     // reader builds them; a plan they do not fit in is
@@ -3162,6 +3175,7 @@ impl<'a> RetainedSelect<'a> {
                             return Ok(Some(StreamSource::Join {
                                 tables,
                                 plan_bytes: usize::MAX,
+                                opens_hash_grouping,
                             }));
                         }
                         Err(error) => return Err(error),
@@ -3172,7 +3186,11 @@ impl<'a> RetainedSelect<'a> {
                     plan_bytes = resident.used();
                 }
             }
-            return Ok(Some(StreamSource::Join { tables, plan_bytes }));
+            return Ok(Some(StreamSource::Join {
+                tables,
+                plan_bytes,
+                opens_hash_grouping,
+            }));
         }
         let generated = from.joins.is_empty()
             && from.base.is_function_source()
@@ -3369,6 +3387,7 @@ impl<'a> RetainedSelect<'a> {
                     Some(StreamSource::Join {
                         tables,
                         plan_bytes: bytes,
+                        ..
                     }) => {
                         plan_bytes = plan_bytes.saturating_add(bytes);
                         tables
@@ -4618,6 +4637,7 @@ impl<'a> RetainedSelect<'a> {
         };
         // The join reads its folded conditions.
         let from = statement.from.as_ref().unwrap_or(from);
+        super::require_select_routine_execute(statement, &scope, arena, storage, txid)?;
         let demand = match (aggregates, &reader) {
             (_, JoinReader::Levels(shape))
                 if shape
@@ -4865,9 +4885,12 @@ impl<'a> RetainedSelect<'a> {
                 } else {
                     None
                 };
-                let modeled = super::join_exec::ModeledPull::new(
+                let mut modeled = super::join_exec::ModeledPull::new(
                     storage, txid, model, &scope, params, arena,
                 )?;
+                if mode == RetainedMode::Cursor {
+                    modeled.retain_scan_positions();
+                }
                 for table in modeled.tables(&scope) {
                     lock(table)?;
                 }

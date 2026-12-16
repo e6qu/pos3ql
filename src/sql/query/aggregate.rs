@@ -1266,6 +1266,15 @@ impl<'a> AggState<'a> {
         self.custom.is_none() && matches!(self.kind, AggKind::Count) && !self.distinct
     }
 
+    /// A growing builtin state whose inputs can be saved for retained hash
+    /// grouping. The planner still has to model its transition allocations.
+    pub(crate) fn collects_hash_inputs(&self) -> bool {
+        self.custom.is_none()
+            && !self.distinct
+            && !self.ordered
+            && matches!(self.kind, AggKind::StringAgg | AggKind::ArrayAgg)
+    }
+
     /// The fixed-size layout this builtin aggregate's transition state can be
     /// saved in, decided from its kind and its arguments' static types before
     /// any row is read. `None` for a state that grows: `DISTINCT`, an

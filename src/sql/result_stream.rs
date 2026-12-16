@@ -218,10 +218,19 @@ impl Engine {
         };
         // The probe resolved names in scratch memory only.
         unsafe { self.work.rewind_to(mark) };
-        // A whole-statement UNION ALL or supported table hash grouping
+        // A whole-statement UNION ALL or supported hash grouping
         // opens before running. Other results may promote while emitting.
-        let opens = matches!(source, Ok(Some(query::StreamSource::HashTable { .. })))
-            || matches!(source, Ok(Some(query::StreamSource::Appended { .. }))) && set_query;
+        let opens = matches!(
+            source,
+            Ok(Some(
+                query::StreamSource::HashTable { .. }
+                    | query::StreamSource::Join {
+                        opens_hash_grouping: true,
+                        ..
+                    }
+            ))
+        ) || matches!(source, Ok(Some(query::StreamSource::Appended { .. })))
+            && set_query;
         // Conservative: every resident entry and every saved generation.
         let table_position = |table| {
             crate::storage::RowCursor::position_bytes(
@@ -239,7 +248,9 @@ impl Engine {
             // Plus the records of a join plan's nodes, as the reader keeps
             // them.
             Ok(Some(
-                query::StreamSource::Join { tables, plan_bytes }
+                query::StreamSource::Join {
+                    tables, plan_bytes, ..
+                }
                 | query::StreamSource::Appended { tables, plan_bytes },
             )) => tables
                 .iter()

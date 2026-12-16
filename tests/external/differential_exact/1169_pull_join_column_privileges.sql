@@ -33,6 +33,8 @@ SELECT k.id FROM pull_keys k JOIN pull_entries e ON e.id = k.id
 WHERE e.private_note IS NOT NULL LIMIT 0;
 SELECT k.id FROM pull_keys k JOIN pull_entries e ON e.id = k.id
 WHERE false AND e.private_note IS NOT NULL;
+WITH pull_entries AS (SELECT 'query value'::text AS private_note)
+SELECT private_note FROM pull_entries;
 RESET ROLE;
 DROP TABLE pull_keys, pull_entries;
 DROP ROLE pull_column_reader;

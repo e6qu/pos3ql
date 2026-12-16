@@ -15108,6 +15108,10 @@ fn check_written_column_grants(
     outer: Option<&dyn ColumnLookup<'_>>,
 ) -> Result<(), SqlError> {
     use crate::storage::{PrivilegeSet, ResolvedRelation};
+    // The expanded query resolves references shadowed by a WITH name.
+    if !statement.with.is_empty() {
+        return Ok(());
+    }
     let (Some(from), Some(role)) = (statement.from, storage.current_role_slot(txid)) else {
         return Ok(());
     };

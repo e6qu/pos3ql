@@ -42,6 +42,8 @@ pub(crate) struct ModeledRel<'a> {
     /// The columns its scan reads, and those above it.
     pub(crate) read: u64,
     pub(crate) output: u64,
+    /// The written column references, before the planner prunes fields.
+    pub(crate) referenced: Option<u64>,
     /// Its paths, by the search's [`super::joins::PathKind::Scan`] number.
     pub(crate) paths: &'a [JoinCandidate],
     /// A `LATERAL` subquery's query, which its one path runs instead.
@@ -2079,6 +2081,7 @@ fn modeled_join_over<'p, 'a: 'p>(
     arena: &'a Arena,
     planning: &'p Arena,
 ) -> Result<Option<ModeledJoin<'a>>, SqlError> {
+    let written = statement;
     let statement = flatten_merged_statement(scope, statement, arena)?;
     let n = scope.n;
     // A query of one relation is planned here for its window functions.
@@ -2128,6 +2131,11 @@ fn modeled_join_over<'p, 'a: 'p>(
     };
     let methods = crate::sql::guc::planner_methods();
     let value = crate::sql::guc::planner_value;
+    let referenced = (!windowed
+        && written
+            .from
+            .is_some_and(|source| core::ptr::eq(source, from)))
+    .then(|| super::super::written_select_demand(written, scope, from));
     for (index, join) in from.joins.iter().enumerate() {
         if !matches!(
             join.kind,
@@ -4316,6 +4324,7 @@ fn modeled_join_over<'p, 'a: 'p>(
                     },
                     read: above,
                     output: above,
+                    referenced: None,
                     paths: &[],
                     lateral: Some(lateral),
                 });
@@ -4413,6 +4422,7 @@ fn modeled_join_over<'p, 'a: 'p>(
                     scan,
                     read,
                     output: above,
+                    referenced: referenced.and_then(|demand| demand.selected_mask(table)),
                     paths: &[],
                     lateral: None,
                 });

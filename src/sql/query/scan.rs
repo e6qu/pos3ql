@@ -36,7 +36,7 @@ use super::{
 };
 
 mod path_node;
-pub(crate) use path_node::PathScan;
+pub(crate) use path_node::{PathReadColumns, PathScan};
 
 #[derive(Clone, Copy)]
 struct TableSamplePlan {
@@ -1274,6 +1274,23 @@ impl PaxReadDemand {
 
     fn selected(columns: PaxColumnDemand) -> Self {
         Self(PaxReadMode::Selected(columns))
+    }
+
+    /// Permissions still use the written query's columns when a path node
+    /// decodes complete rows, including rows wider than its projection mask.
+    fn for_path_columns(referenced: ColumnSet) -> Self {
+        let mut columns = PaxColumnDemand::empty();
+        for column in referenced.iter() {
+            columns.observe(0, column);
+        }
+        if columns.has_wide_column {
+            Self(PaxReadMode::FullRow {
+                reason: PaxFullRowReason::WideColumn,
+                columns,
+            })
+        } else {
+            Self::selected(columns)
+        }
     }
 
     /// The selected PAX fields for `table`, if this scan has a proof.
@@ -7718,6 +7735,18 @@ pub(super) fn admit_sources(
     txid: u32,
     pax_demand: PaxReadDemand,
 ) -> Result<usize, SqlError> {
+    check_source_grants(storage, scope, txid, pax_demand, true)
+}
+
+/// Checks the written references during analysis, or admits the executing
+/// scan and locks its sources. Analysis may run in a plan probe.
+pub(super) fn check_source_grants(
+    storage: &Storage,
+    scope: &QueryScope<'_>,
+    txid: u32,
+    pax_demand: PaxReadDemand,
+    lock: bool,
+) -> Result<usize, SqlError> {
     let current_role = storage.current_role_slot(txid).ok_or_else(|| {
         sql_err!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -7836,12 +7865,14 @@ pub(super) fn admit_sources(
                     ));
                 }
             }
-            storage.lock_table(
-                txid,
-                scope.slots[table],
-                crate::sql::ast::TableLockMode::AccessShare,
-                false,
-            )?;
+            if lock {
+                storage.lock_table(
+                    txid,
+                    scope.slots[table],
+                    crate::sql::ast::TableLockMode::AccessShare,
+                    false,
+                )?;
+            }
         }
     }
     Ok(current_role)

@@ -101,6 +101,14 @@ pub(crate) struct PathScan<'a> {
     removed: core::cell::Cell<u64>,
 }
 
+/// The written columns a path scan must check permissions for. Its physical
+/// read of an entire row can include columns the statement never observes.
+pub(crate) enum PathReadColumns<'a> {
+    All,
+    Selected(ColumnSet),
+    Lateral(&'a [SelectItem<'a>]),
+}
+
 impl<'a> PathScan<'a> {
     /// Opens the sequential input of a planned LATERAL subquery. Its
     /// enclosing node applies the subquery's bounds after the filter.
@@ -144,6 +152,7 @@ impl<'a> PathScan<'a> {
             arena,
             &[],
             hooks,
+            PathReadColumns::Lateral(select.items),
         )
     }
 
@@ -165,6 +174,7 @@ impl<'a> PathScan<'a> {
         arena: &'a Arena,
         params: &[Datum<'a>],
         hooks: &EvalHooks<'_, 'a>,
+        read_columns: PathReadColumns<'a>,
     ) -> Result<Self, SqlError> {
         let scope = QueryScope::resolve_exec(
             storage,
@@ -181,12 +191,18 @@ impl<'a> PathScan<'a> {
                 "a chosen scan path reads one table"
             ));
         }
-        admit_sources(
-            storage,
-            &scope,
-            txid,
-            PaxReadDemand::full_row(PaxFullRowReason::WildcardProjection),
-        )?;
+        let demand = match read_columns {
+            PathReadColumns::All => PaxReadDemand::full_row(PaxFullRowReason::WildcardProjection),
+            PathReadColumns::Selected(columns) => PaxReadDemand::for_path_columns(columns),
+            PathReadColumns::Lateral(items) => super::super::streaming_pax_columns_with_keys(
+                &scope,
+                from,
+                items,
+                condition,
+                core::iter::empty(),
+            ),
+        };
+        admit_sources(storage, &scope, txid, demand)?;
         validate_materialized_view_reads(storage, &scope, condition, arena, txid)?;
         let filter = match condition {
             Some(condition) => {

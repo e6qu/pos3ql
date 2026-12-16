@@ -1732,10 +1732,13 @@ worker instead of the server.
    values. Cursors and materialized `WITH` readers use the resulting hash
    batch order. The spill fixture checks later batches from a table scan and
    rewinds a joined cursor across batches to revisit its first page (1168).
-   Simple queries over eligible modeled joins open
-   their grouped stream before reading either input. Stream admission plans
-   with the session's settings and confirms the chosen hash grouping before
-   opening (878, 941, 1168). A join keeps each
+   Simple queries over eligible modeled joins open their stream before a
+   cold read, including joins with a sort, grouping or sequential `LATERAL`
+   body. A cold table scan can feed a sort or grouping from the start when
+   it has no index the general executor could choose. Stream admission uses
+   the session's settings and shares the folded grouping checks with the
+   reader (878, 941, 1168). Scan nodes check the statement's column grants
+   even when they decode a full storage row (1169). A join keeps each
    source's presence through its stores and grouping, so a null-extended
    side has neither a whole-row value nor a `tableoid` (1168).
    Group planning tracks those projected inputs and the columns a `HAVING`
@@ -1832,8 +1835,9 @@ worker instead of the server.
   moves back (today it rereads from the first row).
 - [ ] In object-store mode a join or grouping opens as a stream before it
   runs: the retained readers report the general executor's analysis errors
-  and resume concurrent cold reads without stalling. Eligible hash groups
-  over a table or modeled join already open before reading their inputs.
+  and resume concurrent cold reads without stalling. Eligible hash groups,
+  modeled joins over cold input and sorts or groups on cold unindexed tables
+  already open before reading their inputs.
 - [x] Client `COMMIT` and implicit Query and Sync commits retain held cursor
   input and deferred foreign-key checks across pre-publication waits. Finished
   cursors and events are kept, and a canceled or expired commit rolls back

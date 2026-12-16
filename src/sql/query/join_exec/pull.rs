@@ -96,6 +96,7 @@ enum LoopPhase {
 #[derive(Clone, Copy)]
 struct StoredRel {
     rel: u8,
+    present: bool,
     start: u32,
     len: u32,
     rowid: Option<u64>,
@@ -177,6 +178,7 @@ impl<'a> MaterialStore<'a> {
             let (start, len) = pushed?;
             self.push_entry(StoredRel {
                 rel: table as u8,
+                present: row.present,
                 start,
                 len,
                 rowid: row.rowid,
@@ -197,6 +199,7 @@ impl<'a> MaterialStore<'a> {
         })?;
         self.push_entry(StoredRel {
             rel: table as u8,
+            present: row.present,
             start,
             len: KEPT,
             rowid: row.rowid,
@@ -247,6 +250,7 @@ impl<'a> MaterialStore<'a> {
             bound[table] = Some(BaseRow {
                 values,
                 rowid: rel.rowid,
+                present: rel.present,
             });
         }
         Ok(())
@@ -312,6 +316,7 @@ impl<'a> MaterialStore<'a> {
         let (start, len) = pushed?;
         self.push_entry(StoredRel {
             rel: 0,
+            present: true,
             start,
             len,
             rowid: None,
@@ -817,6 +822,16 @@ impl<'a> ModeledPull<'a> {
             ..crate::sql::eval::NO_HOOKS
         };
         Self::open(storage, txid, model, written, params, arena, &hooks, false)
+    }
+
+    /// The caller retains the plan itself across waits, so a saved index
+    /// candidate list is progress toward this statement's next row.
+    pub(crate) fn retain_scan_positions(&mut self) {
+        for node in self.records.as_mut_slice() {
+            if let Record::Scan { record, .. } = node {
+                record.node.retain_open_on_wait();
+            }
+        }
     }
 }
 
@@ -1695,7 +1710,11 @@ impl<'a> Step<'_, '_, 'a> {
             let (values, offsets) = cx.outer_values(self.bound, lateral.relids)?;
             let outer_row = JoinRow {
                 scope: cx.scope,
-                values: JoinRowValues::Flat { values, offsets },
+                values: JoinRowValues::Flat {
+                    values,
+                    offsets,
+                    present: &[],
+                },
                 rowids: &[],
                 visible: cx.scope.n,
                 arena: cx.arena,
@@ -1720,6 +1739,7 @@ impl<'a> Step<'_, '_, 'a> {
                     let (start, len) = pushed?;
                     store.push_entry(StoredRel {
                         rel: rel as u8,
+                        present: true,
                         start,
                         len,
                         rowid: None,
@@ -1749,6 +1769,7 @@ impl<'a> Step<'_, '_, 'a> {
         self.bound[rel] = Some(BaseRow {
             values,
             rowid: None,
+            present: true,
         });
         Ok(true)
     }
@@ -1780,6 +1801,7 @@ impl<'a> Step<'_, '_, 'a> {
                 values: JoinRowValues::Flat {
                     values: outer_values,
                     offsets: cx.offsets,
+                    present: &[],
                 },
                 rowids: &[],
                 visible: cx.scope.n,
@@ -1828,6 +1850,7 @@ impl<'a> Step<'_, '_, 'a> {
             Ok(BaseRow {
                 values,
                 rowid: node.rowid(),
+                present: true,
             })
         })();
         match projected {

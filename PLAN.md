@@ -1725,7 +1725,22 @@ worker instead of the server.
    paged portal or declared cursor can open the reader before the scan
    runs and resume after cold input waits. An output sort on the group
    keys preserves the scan's order within each group's transitions
-   (1163, 1166, 1167).
+   (1163, 1166, 1167). Hash grouping with scalar `array_agg` or text or
+   bytea `string_agg` saves the input rows and folds each group in scan
+   order. It feeds the hash memory model the resulting allocations in
+   original scan order, including filtered inputs, delimiters and copied
+   values. Cursors and materialized `WITH` readers use the resulting hash
+   batch order. The spill fixture checks later batches from a table scan and
+   rewinds a joined cursor across batches to revisit its first page (1168).
+   Simple queries over eligible modeled joins open
+   their grouped stream before reading either input. Stream admission plans
+   with the session's settings and confirms the chosen hash grouping before
+   opening (878, 941, 1168). A join keeps each
+   source's presence through its stores and grouping, so a null-extended
+   side has neither a whole-row value nor a `tableoid` (1168).
+   Group planning tracks those projected inputs and the columns a `HAVING`
+   expression reads. Scalar comparisons of aggregate results use
+   PostgreSQL's selectivity defaults for expressions without statistics.
    A bounded sort with a known tuple layout
    reclaims the rows its heap discards as it reads them. If the heap outgrows
    its leases, object storage merges its winners with the remaining input.
@@ -1744,8 +1759,8 @@ worker instead of the server.
    history across statement attempts. The retained index scan keeps its read
    position and compares keys in their leases. Long keys need no second copy
    in the reader's arena.
-   Replaying hash output order for collecting or custom transitions,
-   other presorted sources, and other `LATERAL` plans remain open.
+   Other collecting aggregates, custom transitions, other presorted
+   sources and other `LATERAL` plans remain open.
    In object-store mode a retained sort past
    `work_mem` or its leases writes external runs, keeps only their handles
    across pauses, and merges them eight at a time, returning the last merge
@@ -1809,7 +1824,7 @@ worker instead of the server.
   produce rows on demand, including across cold storage waits. Eligible
   ordered `WITH` queries and joins keep a retained sort. Grouped cursors
   keep their transitions and save returned rows for backward fetches
-  (1163, 1165–1167). An ordered DISTINCT cursor reads the deduplicated
+  (1163, 1165–1168). An ordered DISTINCT cursor reads the deduplicated
   output in key order and keeps it for backward fetches (142).
   Materialized producers that call routines or volatile built-ins still
   need a cursor input driver that can hand off their effects.
@@ -1817,7 +1832,8 @@ worker instead of the server.
   moves back (today it rereads from the first row).
 - [ ] In object-store mode a join or grouping opens as a stream before it
   runs: the retained readers report the general executor's analysis errors
-  and resume concurrent cold reads without stalling.
+  and resume concurrent cold reads without stalling. Eligible hash groups
+  over a table or modeled join already open before reading their inputs.
 - [x] Client `COMMIT` and implicit Query and Sync commits retain held cursor
   input and deferred foreign-key checks across pre-publication waits. Finished
   cursors and events are kept, and a canceled or expired commit rolls back

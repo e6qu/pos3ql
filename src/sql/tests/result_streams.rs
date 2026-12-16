@@ -150,6 +150,7 @@ enum ColdRequest {
     PagedLateral,
     GroupedJoin,
     HashedJoin,
+    HashedJoinQuery,
     /// A sequential hash grouping as a simple Query, or a paged portal
     /// over a chosen index path.
     HashedTable(ScanKind),
@@ -275,6 +276,11 @@ fn cold_hash_grouped_table_queries_open_before_scanning() {
         "result-stream-cold-hash-sequential",
         ColdRequest::HashedTable(ScanKind::Seq),
     );
+}
+
+#[test]
+fn cold_hash_grouped_join_queries_open_before_scanning() {
+    cold_result_stream("result-stream-cold-hash-join", ColdRequest::HashedJoinQuery);
 }
 
 #[test]
@@ -918,12 +924,16 @@ fn spilled_sorts_name_plan_build_bytes_when_their_merge_inputs_do_not_fit() {
 fn cold_result_stream(name: &str, request: ColdRequest) {
     const HASHED_JOIN: &str = "SELECT a.id, count(*), sum(a.id::numeric), min(b.code) FROM cold_orders a \
                                JOIN cold_orders b ON a.id = b.id GROUP BY a.id";
+    const COLLECTED_JOIN: &str = "SELECT a.id, array_agg(b.id), length(string_agg(b.code, '')) \
+                                  FROM cold_orders a JOIN cold_orders b ON a.id = b.id GROUP BY a.id";
     const HASHED_TABLE: &str =
         "SELECT id, count(*), sum(id::numeric), min(code) FROM cold_orders GROUP BY id";
-    const HASHED_INDEX: &str = "SELECT id, count(*), sum(id::numeric), min(code) \
+    const HASHED_INDEX: &str = "SELECT id, sum(id::numeric), min(code), array_agg(id), \
+                                      length(string_agg(code, '')) \
                                FROM cold_orders WHERE code >= 'a' GROUP BY id";
     let hash_query = match request {
         ColdRequest::HashedJoin => Some((HASHED_JOIN, None, &[][..])),
+        ColdRequest::HashedJoinQuery => Some((COLLECTED_JOIN, None, &[][..])),
         ColdRequest::HashedTable(ScanKind::Seq) => Some((HASHED_TABLE, Some("Seq Scan"), &[][..])),
         ColdRequest::HashedTable(ScanKind::Index) => Some((
             HASHED_INDEX,
@@ -1045,6 +1055,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::OrderedSemiJoin
             | ColdRequest::GroupedJoin
             | ColdRequest::HashedJoin
+            | ColdRequest::HashedJoinQuery
             | ColdRequest::HashedTable(_)
             | ColdRequest::PagedLateral
             | ColdRequest::PagedTopN
@@ -1167,6 +1178,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                 50,
             ),
             ColdRequest::HashedJoin => paged_request(HASHED_JOIN, 50),
+            ColdRequest::HashedJoinQuery => query(COLLECTED_JOIN),
             ColdRequest::HashedTable(_) => {
                 let (sql, _, settings) = hash_query.expect("hash grouping request");
                 if paged {
@@ -1312,12 +1324,21 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                 | ColdRequest::PagedTopN
                 | ColdRequest::GroupedJoin
                 | ColdRequest::HashedJoin
+                | ColdRequest::HashedJoinQuery
                 | ColdRequest::HashedTable(_)
                 | ColdRequest::SpilledSortQuery
                 | ColdRequest::PagedSpilledSort
                 | ColdRequest::PagedSpilledDistinctOn
                 | ColdRequest::PagedSpilledMerges
         );
+        if request == ColdRequest::HashedJoinQuery
+            && conn.parked_wait() == Some(StatementWait::ObjectIo)
+        {
+            assert!(
+                conn.result_stream_active(),
+                "hash join read before its stream opened"
+            );
+        }
         if conn.parked_wait() == Some(StatementWait::ObjectIo)
             && conn.result_stream_active()
             && (building_output || !paged || delivered > 50)
@@ -1434,6 +1455,10 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             // An attempt before opening would read the hash table's input
             // twice. A table scan can repeat just its last GET.
             assert!(gets <= fetched + 1, "{gets} GETs of {}", fetched);
+        }
+        ColdRequest::HashedJoinQuery => {
+            assert_eq!(kinds.iter().filter(|kind| **kind == b'T').count(), 1);
+            assert_eq!(response[kinds.len() - 2].1, b"SELECT 320\0");
         }
         ColdRequest::Select
         | ColdRequest::Derived

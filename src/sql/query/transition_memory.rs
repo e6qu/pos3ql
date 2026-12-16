@@ -402,11 +402,28 @@ pub(crate) struct TransitionModel<'a> {
 pub(crate) struct TransitionLog<'s> {
     starts: &'s [u32],
     steps: &'s [MemoryStep],
+    row_order: Option<&'s [u32]>,
 }
 
 impl<'s> TransitionLog<'s> {
+    /// A grouped fold visits each group's rows in order. The hash table
+    /// reads the resulting steps in the order the input arrived.
+    pub(crate) fn from_group_order(
+        starts: &'s [u32],
+        steps: &'s [MemoryStep],
+        positions: &'s [u32],
+    ) -> Self {
+        debug_assert_eq!(positions.len() + 1, starts.len());
+        Self {
+            starts,
+            steps,
+            row_order: Some(positions),
+        }
+    }
+
     /// The steps row `row`'s transitions took.
     pub(crate) fn row(&self, row: usize) -> &'s [MemoryStep] {
+        let row = self.row_order.map_or(row, |order| order[row] as usize);
         &self.steps[self.starts[row] as usize..self.starts[row + 1] as usize]
     }
 }
@@ -460,6 +477,7 @@ impl<'a> TransitionModel<'a> {
         TransitionLog {
             starts: &self.starts[..self.rows + 1],
             steps: self.steps.borrowed_slice(),
+            row_order: None,
         }
     }
 }

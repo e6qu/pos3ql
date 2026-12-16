@@ -5141,6 +5141,8 @@ pub(crate) enum JoinRowValues<'s, 'v> {
     Flat {
         values: &'s [Datum<'v>],
         offsets: &'s [usize],
+        /// A flag per source when the row can contain a null-extended side.
+        present: &'s [bool],
     },
 }
 
@@ -5195,7 +5197,11 @@ impl<'s, 'v> JoinRow<'s, 'v, '_> {
                 }
                 Some(bound.get(table)?.is_some())
             }
-            JoinRowValues::Flat { offsets, .. } => offsets.get(table).map(|_| true),
+            JoinRowValues::Flat {
+                offsets, present, ..
+            } => offsets
+                .get(table)
+                .map(|_| present.get(table).copied().unwrap_or(true)),
         }
     }
 
@@ -5230,9 +5236,14 @@ impl<'s, 'v> JoinRow<'s, 'v, '_> {
                 }
             }
             JoinRowValues::Flat {
-                values, offsets, ..
+                values,
+                offsets,
+                present,
             } => {
                 let start = *offsets.get(table)?;
+                if present.get(table) == Some(&false) {
+                    return Some(&[]);
+                }
                 let width = self.scope.stored_width(table);
                 Some(&values[start..start + width])
             }
@@ -5271,9 +5282,14 @@ impl<'v> JoinRow<'_, 'v, '_> {
                 }
             }
             JoinRowValues::Flat {
-                values, offsets, ..
+                values,
+                offsets,
+                present,
             } => {
                 offsets.get(table).ok_or_else(missing)?;
+                if present.get(table) == Some(&false) {
+                    return Ok(Datum::Null);
+                }
                 // A window row keeps each item's leaf oid after its columns.
                 let total = self.scope.stored_columns();
                 if values.len() == total + self.scope.n {

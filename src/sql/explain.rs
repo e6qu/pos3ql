@@ -4548,11 +4548,8 @@ struct GroupedScan<'a> {
 }
 
 /// [`GroupedScan`] of `statement`, or `None` when the query is outside the
-/// model: a `HAVING`, `LIMIT`, `DISTINCT`, window or set-returning list, a
-/// grouping key other than a column of the table, a select list computing
-/// more than aggregates, columns and constants, an `ORDER BY` sharing only
-/// part of its leading keys with the grouping, or a scan the model of
-/// [`query::index_paths`] leaves out.
+/// model. Grouping and ordering keys, aggregate costs, a `HAVING` condition
+/// and bounds must each have a plan the scan model can cost.
 #[expect(clippy::too_many_arguments, reason = "planner inputs are explicit")]
 fn grouped_scan_path<'a>(
     storage: &Storage,
@@ -4780,21 +4777,27 @@ fn grouped_scan_path<'a>(
             | query::index_paths::GroupVariable::Boolean(columns) => group_mask.union_with(columns),
         }
     }
-    let output = query::streaming_pax_columns_ordered(
+    let aggregate_keys = || {
+        statement
+            .having
+            .into_iter()
+            .chain(statement.order_by.iter().map(|order| order.expression))
+    };
+    let output = query::streaming_pax_columns_with_keys(
         scope,
         from,
         statement.items,
         None,
-        statement.order_by,
+        aggregate_keys(),
     )
     .selected_columns(0)
     .map(|set| set.union(group_mask));
-    let needed = query::streaming_pax_columns_ordered(
+    let needed = query::streaming_pax_columns_with_keys(
         scope,
         from,
         statement.items,
         statement.where_clause,
-        statement.order_by,
+        aggregate_keys(),
     )
     .selected_columns(0)
     .map(|set| set.union(group_mask));

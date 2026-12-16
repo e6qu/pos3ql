@@ -82,6 +82,7 @@ impl<'a> Step<'_, '_, 'a> {
             values: JoinRowValues::Flat {
                 values: outer,
                 offsets: cx.offsets,
+                present: &[],
             },
             rowids: &[],
             visible: cx.scope.n,
@@ -132,6 +133,7 @@ impl<'a> Step<'_, '_, 'a> {
         self.bound[table] = Some(BaseRow {
             values: output,
             rowid: None,
+            present: true,
         });
         record.projecting = false;
         record.remaining -= 1;

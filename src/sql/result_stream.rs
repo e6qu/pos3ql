@@ -107,6 +107,7 @@ impl Engine {
         txid: u32,
         source_len: usize,
         cursors: &cursor::CursorPool,
+        guc: &GucState,
     ) -> Result<StreamChoice, SpoolReason> {
         if let Stmt::FetchCursor {
             name,
@@ -129,6 +130,7 @@ impl Engine {
         if self.result_stream_bytes == 0 {
             return Err(SpoolReason::Capacity);
         }
+        let _settings = guc::enter_settings_scope(guc);
         let reader_bytes = ResultStream::query_bytes(self.result_stream_bytes);
         let mark = self.work.mark();
         // A UNION ALL statement, as opposed to a UNION ALL in FROM.
@@ -218,10 +220,19 @@ impl Engine {
         };
         // The probe resolved names in scratch memory only.
         unsafe { self.work.rewind_to(mark) };
-        // A whole-statement UNION ALL or supported table hash grouping
+        // A whole-statement UNION ALL or supported hash grouping
         // opens before running. Other results may promote while emitting.
-        let opens = matches!(source, Ok(Some(query::StreamSource::HashTable { .. })))
-            || matches!(source, Ok(Some(query::StreamSource::Appended { .. }))) && set_query;
+        let opens = matches!(
+            source,
+            Ok(Some(
+                query::StreamSource::HashTable { .. }
+                    | query::StreamSource::Join {
+                        opens_hash_grouping: true,
+                        ..
+                    }
+            ))
+        ) || matches!(source, Ok(Some(query::StreamSource::Appended { .. })))
+            && set_query;
         // Conservative: every resident entry and every saved generation.
         let table_position = |table| {
             crate::storage::RowCursor::position_bytes(
@@ -239,7 +250,9 @@ impl Engine {
             // Plus the records of a join plan's nodes, as the reader keeps
             // them.
             Ok(Some(
-                query::StreamSource::Join { tables, plan_bytes }
+                query::StreamSource::Join {
+                    tables, plan_bytes, ..
+                }
                 | query::StreamSource::Appended { tables, plan_bytes },
             )) => tables
                 .iter()
@@ -269,6 +282,10 @@ impl Engine {
     /// stream, or declines with the reason its output would spool. A
     /// statement re-run because its stream could not build spools for
     /// `Capacity`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stream admission inputs are explicit"
+    )]
     pub(super) fn arm_result_stream(
         &self,
         statement: &Stmt<'_>,
@@ -276,6 +293,7 @@ impl Engine {
         txid: u32,
         source_len: usize,
         cursors: &cursor::CursorPool,
+        guc: &GucState,
         responder: &mut Responder,
     ) -> Option<FetchStream> {
         if !responder.promotion_allowed() {
@@ -285,7 +303,7 @@ impl Engine {
             responder.decline_promotion(SpoolReason::Capacity);
             return None;
         }
-        match self.result_stream_choice(statement, typed_inputs, txid, source_len, cursors) {
+        match self.result_stream_choice(statement, typed_inputs, txid, source_len, cursors, guc) {
             Ok(StreamChoice::Promote) => {
                 if !responder.request_page_stream() {
                     responder.arm_promotion();

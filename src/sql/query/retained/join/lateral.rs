@@ -37,6 +37,7 @@ impl<'a> LateralPlan<'a> {
             values: scan::JoinRowValues::Flat {
                 values: &[],
                 offsets: &[],
+                present: &[],
             },
             rowids: &[],
             visible: table,
@@ -183,6 +184,7 @@ impl<'a> LateralScan<'a> {
             values: scan::JoinRowValues::Flat {
                 values: &values[..scope.row_width(0)],
                 offsets: &[0],
+                present: &[],
             },
             rowids: &[],
             visible: 1,

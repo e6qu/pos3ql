@@ -748,38 +748,74 @@ fn nonnullable(
 /// included, or `None` when it reads something other than the query's base
 /// columns.
 fn qual_vars(scope: &QueryScope<'_>, expression: &Expr<'_>) -> Option<VarList> {
+    read_vars(scope, expression, false)
+}
+
+/// A projected whole row needs its fields and null-extension information.
+/// A projected tableoid needs the source to stay in the join even when
+/// the rest of the output does not read it.
+fn read_vars(scope: &QueryScope<'_>, expression: &Expr<'_>, project: bool) -> Option<VarList> {
     let mut vars = VarList::default();
-    let mut ok = true;
-    let mut add = |qualifier: Option<&str>, name: &str| {
-        let var = match scope.probe_column(qualifier, name) {
-            Some(ResolvedColumn::Table(table, column)) => Some((table, column)),
-            Some(ResolvedColumn::Merged(merged)) => scope.merged_plain_var(merged),
-            _ => None,
+    let mut add = |table: usize, column: usize| {
+        column < 64 && vars.add((table as u8, column as u16)).is_some()
+    };
+    let mut reference = |qualifier: Option<&str>, name: &str, whole_row: bool| {
+        let resolved = (!whole_row)
+            .then(|| scope.probe_column(qualifier, name))
+            .flatten();
+        let fields = |table| {
+            scope
+                .defs
+                .stored(table)
+                .map(|definition| definition.columns().len())
         };
-        match var {
-            Some((table, column)) if column < 64 => {
-                ok &= vars.add((table as u8, column as u16)).is_some();
+        match resolved {
+            Some(ResolvedColumn::Table(table, column)) => add(table, column),
+            Some(ResolvedColumn::Merged(merged)) => scope
+                .merged_plain_var(merged)
+                .is_some_and(|(table, column)| add(table, column)),
+            Some(ResolvedColumn::TableOid(table)) if project => {
+                // Requiring a column keeps the relation in the plan.
+                fields(table).is_some_and(|width| width > 0) && add(table, 0)
             }
-            _ => ok = false,
+            None if project && qualifier.is_none() => {
+                scope.source(name).ok().is_some_and(|source| {
+                    fields(source.table).is_some_and(|width| {
+                        (1..=64).contains(&width)
+                            && (0..width).all(|column| add(source.table, column))
+                    })
+                })
+            }
+            _ => false,
         }
     };
-    expression.for_each_column_reference(&mut add);
-    let mut whole_row = false;
+    let mut resolved = true;
+    expression.for_each_column_reference(&mut |qualifier, name| {
+        resolved &= reference(qualifier, name, false);
+    });
     let _ = super::super::walk_expression_tree(expression, &mut |node| {
-        whole_row |= matches!(node, Expr::WholeRow(_));
+        if let Expr::WholeRow(name) = node {
+            resolved &= reference(None, name, true);
+        }
         if let Expr::Call {
             order_by, filter, ..
         } = node
         {
             for order in order_by.iter() {
-                order.expression.for_each_column_reference(&mut add);
+                order
+                    .expression
+                    .for_each_column_reference(&mut |qualifier, name| {
+                        resolved &= reference(qualifier, name, false);
+                    });
             }
             if let Some(filter) = filter {
-                filter.for_each_column_reference(&mut add);
+                filter.for_each_column_reference(&mut |qualifier, name| {
+                    resolved &= reference(qualifier, name, false);
+                });
             }
         }
     });
-    (ok && !whole_row && !expression.contains_subquery()).then_some(vars)
+    (resolved && !expression.contains_subquery()).then_some(vars)
 }
 
 /// The constant side of `column = constant`, as the model equates them.
@@ -2241,7 +2277,7 @@ fn modeled_join_over<'p, 'a: 'p>(
                 // An expression: the columns it reads, in the order it
                 // reads them (`pull_var_clause`), and its width and cost.
                 None => {
-                    let Some(vars) = qual_vars(scope, expression) else {
+                    let Some(vars) = read_vars(scope, expression, true) else {
                         return Ok(None);
                     };
                     let columns = crate::sql::query::CatalogScopeCols {
@@ -2322,12 +2358,18 @@ fn modeled_join_over<'p, 'a: 'p>(
                 txid,
                 arena: planning,
             };
-            match super::having_quals(condition, storage, txid, &columns, planning)? {
-                Some(quals) => Some(quals),
-                None => {
-                    return Ok(None);
-                }
+            let Some(quals) = super::having_quals(condition, storage, txid, &columns, planning)?
+            else {
+                return Ok(None);
+            };
+            let Some(vars) = read_vars(scope, condition, true) else {
+                return Ok(None);
+            };
+            for &(table, column) in vars.as_slice() {
+                output[usize::from(table)] |= 1 << column;
+                note(usize::from(table), usize::from(column));
             }
+            Some(quals)
         }
         None => None,
     };

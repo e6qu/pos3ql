@@ -1784,6 +1784,12 @@ fn ordered_index_scan<'a>(
     if statement.order_by.is_empty() || statement.distinct || !statement.distinct_on.is_empty() {
         return Ok(None);
     }
+    let can_read = |expression: &'a Expr<'a>| {
+        Ok::<_, SqlError>(
+            !expression.contains_subquery()
+                && grouping::before_input_end(expression, columns, catalog)?,
+        )
+    };
     for expression in statement
         .items
         .iter()
@@ -1792,11 +1798,15 @@ fn ordered_index_scan<'a>(
             _ => None,
         })
         .chain(statement.where_clause)
-        .chain(statement.order_by.iter().map(|order| order.expression))
     {
-        if expression.contains_subquery()
-            || !grouping::before_input_end(expression, columns, catalog)?
-        {
+        if !can_read(expression)? {
+            return Ok(None);
+        }
+    }
+    for order in statement.order_by {
+        let expression =
+            super::super::exec::resolve_order_expr_pub(order.expression, statement.items)?;
+        if !can_read(expression)? {
             return Ok(None);
         }
     }

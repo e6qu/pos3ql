@@ -4812,17 +4812,9 @@ impl<'a> RetainedSelect<'a> {
         };
         // The join reads its folded conditions.
         let from = statement.from.as_ref().unwrap_or(from);
-        let demand = match (aggregates, &reader) {
-            (_, JoinReader::Levels(shape))
-                if shape
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, Some(join::ItemShape::Lateral(_)))) =>
-            {
-                PaxReadDemand::full_row(scan::PaxFullRowReason::RetainedJoinRow)
-            }
-            (Some(_), _) => grouping::input_demand(&scope, from, statement, arena)?,
-            (None, _) => super::streaming_pax_columns_with_keys(
+        let demand = match aggregates {
+            Some(_) => grouping::input_demand(&scope, from, statement, arena)?,
+            None => super::streaming_pax_columns_with_keys(
                 &scope,
                 from,
                 statement.items,
@@ -4833,6 +4825,12 @@ impl<'a> RetainedSelect<'a> {
                     .map(|order| order.expression)
                     .chain(statement.distinct_on.iter().copied()),
             ),
+        };
+        let demand = if matches!(&reader, JoinReader::Levels(shape) if shape.items.iter().any(|item| matches!(item, Some(join::ItemShape::Lateral(_)))))
+        {
+            demand.decode_full(scan::PaxFullRowReason::RetainedJoinRow)
+        } else {
+            demand
         };
         scan::admit_sources(storage, &scope, txid, demand)?;
         let mut description = [ColDesc::new("", 0, 0); MAX_PROJ];

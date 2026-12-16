@@ -1840,7 +1840,8 @@ worker instead of the server.
   the written bounds (1170).
 - [x] Check written column grants for retained join and indexed scan paths.
   Query analysis checks references before constant folding. Scans may decode
-  complete rows when the role has grants on the referenced columns (1169).
+  complete rows when the role has grants on the referenced columns, including
+  when a `LATERAL` cursor saves its rows (1169).
 - [x] Client `COMMIT` and implicit Query and Sync commits retain held cursor
   input and deferred foreign-key checks across pre-publication waits. Finished
   cursors and events are kept, and a canceled or expired commit rolls back

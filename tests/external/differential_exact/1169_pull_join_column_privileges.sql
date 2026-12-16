@@ -33,6 +33,9 @@ SELECT k.id FROM pull_keys k JOIN pull_entries e ON e.id = k.id
 WHERE e.private_note IS NOT NULL LIMIT 0;
 SELECT k.id FROM pull_keys k JOIN pull_entries e ON e.id = k.id
 WHERE false AND e.private_note IS NOT NULL;
+SELECT k.id FROM pull_keys k CROSS JOIN LATERAL (
+    SELECT e.private_note FROM pull_entries e WHERE e.id = k.id LIMIT 1
+) item;
 WITH pull_entries AS (SELECT 'query value'::text AS private_note)
 SELECT private_note FROM pull_entries;
 RESET ROLE;

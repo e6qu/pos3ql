@@ -1733,7 +1733,9 @@ worker instead of the server.
    batch order. The spill fixture checks later batches from a table scan and
    rewinds a joined cursor across batches to revisit its first page (1168).
    Simple queries over eligible modeled joins open
-   their grouped stream before reading either input. A join keeps each
+   their grouped stream before reading either input. Stream admission plans
+   with the session's settings and confirms the chosen hash grouping before
+   opening (878, 941, 1168). A join keeps each
    source's presence through its stores and grouping, so a null-extended
    side has neither a whole-row value nor a `tableoid` (1168).
    Group planning tracks those projected inputs and the columns a `HAVING`

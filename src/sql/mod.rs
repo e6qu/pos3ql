@@ -15307,6 +15307,7 @@ impl Engine {
                     txn.txid,
                     source.len(),
                     cursors,
+                    guc,
                     responder,
                 );
                 // A stream opened before its statement runs reads under this
@@ -16036,6 +16037,7 @@ impl Engine {
                                             txn.txid,
                                             text.len(),
                                             cursors,
+                                            guc,
                                             responder,
                                         )
                                     } else {

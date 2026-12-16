@@ -3129,7 +3129,7 @@ impl<'a> RetainedSelect<'a> {
                 }
                 JoinReader::Modeled => {
                     let catalog = storage_catalog(storage, arena, txid);
-                    opens_hash_grouping = !has_cte_store
+                    let early_grouping = !has_cte_store
                         && grouping.is_some_and(|group| group.needs_hash_order)
                         && !needs_row_handoff(
                             statement.items,
@@ -3139,6 +3139,30 @@ impl<'a> RetainedSelect<'a> {
                             statement.group_by,
                             &catalog,
                         );
+                    let columns = CatalogScopeCols {
+                        scope: &scope,
+                        outer: None,
+                        storage,
+                        txid,
+                        arena,
+                    };
+                    let (statement, early_grouping) = if early_grouping {
+                        let folded =
+                            match super::fold_select_constants(statement, arena, storage, txid) {
+                                Ok(folded) => folded,
+                                Err(error) if error.requires_routine_engine() => return Ok(None),
+                                Err(error) => return Err(error),
+                            };
+                        let Some(planned) = refolded_grouping(
+                            statement, folded, grouping, &columns, &catalog, true, arena,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        planned
+                    } else {
+                        (statement, None)
+                    };
                     // The nodes' records, built in a block as large as the
                     // reader's memory and planned outside it, as the
                     // reader builds them; a plan they do not fit in is
@@ -3158,6 +3182,14 @@ impl<'a> RetainedSelect<'a> {
                     .and_then(|model| {
                         model
                             .map(|model| {
+                                if let Some(group) = early_grouping
+                                    && super::join_exec::pulls(&model)
+                                {
+                                    opens_hash_grouping = grouping::modeled_hash_order(
+                                        statement, group, &model, &columns, arena,
+                                    )?
+                                    .is_some();
+                                }
                                 super::join_exec::ModeledPull::new(
                                     storage,
                                     txid,

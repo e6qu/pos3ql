@@ -8,6 +8,8 @@ table uses. The join retains whether each source contributed a row,
 including through plans that save and reread it.
 The grouped planner includes `HAVING` inputs and retains sources needed by
 whole-row or `tableoid` projections.
+The stream probe uses the session's planner settings and confirms the
+chosen hash grouping before requesting an early stream.
 Remaining executor work is tracked in [PLAN.md](PLAN.md).
 Host name resolution remains the only recorded blocked defect.
 

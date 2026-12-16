@@ -61,8 +61,9 @@ FROM retained_collect_input a LEFT JOIN retained_collect_labels b ON a.k = b.k
 GROUP BY a.k;
 FETCH FORWARD 8 FROM joined_collect;
 MOVE FORWARD 90 FROM joined_collect;
-FETCH FORWARD 4 FROM joined_collect;
-FETCH PRIOR FROM joined_collect;
+-- Revisit the first page after crossing spill batches in both directions.
+MOVE BACKWARD 92 FROM joined_collect;
+FETCH FORWARD 2 FROM joined_collect;
 CLOSE joined_collect;
 COMMIT;
 RESET work_mem;

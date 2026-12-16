@@ -1730,7 +1730,9 @@ worker instead of the server.
    order. It feeds the hash memory model the resulting allocations in
    original scan order, including filtered inputs, delimiters and copied
    values. Cursors and materialized `WITH` readers use the resulting hash
-   batch order (1168). Simple queries over eligible modeled joins open
+   batch order. The spill fixture checks later batches from a table scan and
+   rewinds a joined cursor across batches to revisit its first page (1168).
+   Simple queries over eligible modeled joins open
    their grouped stream before reading either input. A join keeps each
    source's presence through its stores and grouping, so a null-extended
    side has neither a whole-row value nor a `tableoid` (1168).

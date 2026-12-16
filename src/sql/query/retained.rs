@@ -8,7 +8,7 @@ mod join;
 mod sort;
 mod tree;
 pub(crate) use join::MAX_RETAINED_SOURCES;
-use tree::{GroupIndexScan, PlanNode, PlanTree, Pull, ReaderState, ScanNode};
+use tree::{IndexScan, PlanNode, PlanTree, Pull, ReaderState, ScanNode};
 
 /// What a cursor-mode reader serves: a result stream returns its rows once,
 /// in order. A declared cursor also supports row locks and cursor movement.
@@ -1771,6 +1771,62 @@ fn modeled_grouping<'a>(
     Ok(Some((None, presorted)))
 }
 
+/// A read-only table's chosen index scan that supplies the complete
+/// requested order. Its unchanged output can be saved for backward fetches.
+fn ordered_index_scan<'a>(
+    statement: &'a Select<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+    catalog: &dyn crate::sql::eval::CatalogAccess,
+    params: &[Datum<'a>],
+    arena: &'a Arena,
+) -> Result<Option<super::index_paths::ScanPath<'a>>, SqlError> {
+    use super::index_paths::{ScanKind, SortKind};
+    if statement.order_by.is_empty() || statement.distinct || !statement.distinct_on.is_empty() {
+        return Ok(None);
+    }
+    for expression in statement
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expression, .. } => Some(*expression),
+            _ => None,
+        })
+        .chain(statement.where_clause)
+        .chain(statement.order_by.iter().map(|order| order.expression))
+    {
+        if expression.contains_subquery()
+            || !grouping::before_input_end(expression, columns, catalog)?
+        {
+            return Ok(None);
+        }
+    }
+    let (storage, txid, scope) = (columns.storage, columns.txid, columns.scope);
+    let from = statement.from.expect("an ordered table scan has a source");
+    let shape = super::ordered_scan_shape(storage, txid, statement, scope, from, params, arena)?;
+    let needed = super::streaming_pax_columns_ordered(
+        scope,
+        from,
+        statement.items,
+        statement.where_clause,
+        statement.order_by,
+    )
+    .selected_columns(0);
+    Ok(super::index_paths::scan_path(
+        storage,
+        scope,
+        txid,
+        statement.where_clause,
+        needed,
+        params,
+        arena,
+        shape,
+    )?
+    .chosen()
+    .filter(|path| {
+        matches!(path.kind, ScanKind::Index | ScanKind::IndexOnly) && path.sort == SortKind::None
+    }))
+}
+
 /// The modeled join evaluates the entire WHERE clause. Any remaining
 /// sublink or routine handoff needs a different execution path.
 fn pulled_join_admitted<'a>(
@@ -2620,6 +2676,7 @@ impl<'a> RetainedSelect<'a> {
         self.order.is_empty()
             && self.locking.is_empty()
             && !self.saves_scroll_output
+            && !matches!(self.plan.leaf(), PlanNode::IndexScan(_))
             && self.plan.sort().is_none()
             && self.plan.group().is_none()
             && self.branches().iter().flatten().all(Self::rewindable)
@@ -3068,11 +3125,12 @@ impl<'a> RetainedSelect<'a> {
                 debug_assert!(held.next().is_none(), "admission bounds appended tables");
             }
             None => {
-                tables[0] = matches!(
-                    self.plan.scan().map(|scan| &scan.source),
-                    Some(RetainedSource::Physical(_))
-                )
-                .then(|| self.scope.slots[0]);
+                let physical = matches!(self.plan.leaf(), PlanNode::IndexScan(_))
+                    || matches!(
+                        self.plan.scan().map(|scan| &scan.source),
+                        Some(RetainedSource::Physical(_))
+                    );
+                tables[0] = physical.then(|| self.scope.slots[0]);
             }
         }
         tables
@@ -3142,6 +3200,30 @@ impl<'a> RetainedSelect<'a> {
             let mut tables = [None; MAX_RETAINED_SOURCES];
             let mut plan_bytes = 0;
             let mut opens_before_read = false;
+            let catalog = storage_catalog(storage, arena, txid);
+            let hash_group = grouping.is_some_and(|group| group.needs_hash_order);
+            let may_open = !has_cte_store
+                && sublinks.is_empty()
+                && (hash_group || storage.spill_attached())
+                && [statement.limit, statement.offset]
+                    .into_iter()
+                    .flatten()
+                    .all(|bound| retained_bound(bound, &catalog))
+                && !needs_row_handoff(
+                    statement.items,
+                    statement.where_clause,
+                    statement.having,
+                    grouping,
+                    statement.group_by,
+                    &catalog,
+                );
+            let columns = CatalogScopeCols {
+                scope: &scope,
+                outer: None,
+                storage,
+                txid,
+                arena,
+            };
             match reader {
                 JoinReader::Levels(shape) => {
                     for (table, item) in shape.items.iter().enumerate().take(scope.n) {
@@ -3149,32 +3231,23 @@ impl<'a> RetainedSelect<'a> {
                             tables[table] = Some(scope.slots[table]);
                         }
                     }
+                    opens_before_read = may_open
+                        && shape.items[..scope.n].iter().all(|item| {
+                            matches!(
+                                item,
+                                Some(
+                                    join::ItemShape::Table
+                                        | join::ItemShape::Literals(_)
+                                        | join::ItemShape::Generated(_)
+                                )
+                            )
+                        })
+                        && fold_retained_grouping(
+                            statement, grouping, &columns, &catalog, true, arena,
+                        )?
+                        .is_some();
                 }
                 JoinReader::Modeled => {
-                    let catalog = storage_catalog(storage, arena, txid);
-                    let hash_group = grouping.is_some_and(|group| group.needs_hash_order);
-                    let may_open = !has_cte_store
-                        && sublinks.is_empty()
-                        && (hash_group || storage.spill_attached())
-                        && [statement.limit, statement.offset]
-                            .into_iter()
-                            .flatten()
-                            .all(|bound| retained_bound(bound, &catalog))
-                        && !needs_row_handoff(
-                            statement.items,
-                            statement.where_clause,
-                            statement.having,
-                            grouping,
-                            statement.group_by,
-                            &catalog,
-                        );
-                    let columns = CatalogScopeCols {
-                        scope: &scope,
-                        outer: None,
-                        storage,
-                        txid,
-                        arena,
-                    };
                     let (statement, grouping) = if may_open {
                         let Some(planned) = fold_retained_grouping(
                             statement, grouping, &columns, &catalog, true, arena,
@@ -3242,14 +3315,14 @@ impl<'a> RetainedSelect<'a> {
                     for (target, table) in tables.iter_mut().zip(modeled.tables(&scope)) {
                         *target = Some(table);
                     }
-                    opens_before_read &= hash_group
-                        || tables
-                            .iter()
-                            .flatten()
-                            .any(|&table| storage.spill_generation_count(table) > 0);
                     plan_bytes = resident.used();
                 }
             }
+            opens_before_read &= hash_group
+                || tables
+                    .iter()
+                    .flatten()
+                    .any(|&table| storage.spill_generation_count(table) > 0);
             return Ok(Some(StreamSource::Join {
                 tables,
                 plan_bytes,
@@ -3313,17 +3386,21 @@ impl<'a> RetainedSelect<'a> {
         else {
             return Ok(None);
         };
-        // A table's ordinary stream reads sequentially. Preserve the general
-        // executor's chosen index path unless the grouping keeps that path.
+        let indexed = !generated
+            && storage
+                .indexes_for_slot(scope.slots[0], txid)
+                .next()
+                .is_some();
+        let try_ordered_index = indexed
+            && !has_cte_store
+            && sublinks.is_empty()
+            && aggregates.is_none()
+            && sort::sorts(statement);
         let cold_build = !generated
             && !has_cte_store
             && sublinks.is_empty()
             && storage.spill_attached()
             && storage.spill_generation_count(scope.slots[0]) > 0
-            && storage
-                .indexes_for_slot(scope.slots[0], txid)
-                .next()
-                .is_none()
             && (aggregates.is_some() || sort::sorts(statement))
             && !needs_row_handoff(
                 statement.items,
@@ -3334,7 +3411,7 @@ impl<'a> RetainedSelect<'a> {
                 &catalog,
             );
         let hash_group = aggregates.is_some_and(|group| group.needs_hash_order);
-        let (statement, aggregates) = if cold_build || hash_group {
+        let (statement, aggregates) = if cold_build || hash_group || try_ordered_index {
             let Some((planned, aggregates)) =
                 fold_retained_grouping(statement, aggregates, &columns, &catalog, true, arena)?
             else {
@@ -3349,18 +3426,16 @@ impl<'a> RetainedSelect<'a> {
         } else {
             (statement, aggregates)
         };
-        let scan_bytes = if let Some(group) = aggregates.filter(|group| group.needs_hash_order) {
+        let ordered = try_ordered_index
+            && ordered_index_scan(statement, &columns, &catalog, &[], arena)?.is_some();
+        let indexed_scan = if let Some(group) = aggregates.filter(|group| group.needs_hash_order) {
             let Some(hash) = grouping::table_hash_grouping(statement, group, &columns, arena)?
             else {
                 return Ok(None);
             };
-            if hash.indexed_input.is_some() {
-                core::mem::size_of::<super::scan::PathScan<'_>>()
-            } else {
-                0
-            }
+            hash.indexed_input.is_some()
         } else {
-            0
+            ordered
         };
         if aggregates.is_none() {
             for expression in statement
@@ -3415,8 +3490,12 @@ impl<'a> RetainedSelect<'a> {
         }
         Ok(Some(StreamSource::Table {
             table,
-            scan_bytes,
-            opens_before_read: cold_build || hash_group,
+            scan_bytes: if indexed_scan {
+                core::mem::size_of::<super::scan::PathScan<'_>>()
+            } else {
+                0
+            },
+            opens_before_read: hash_group || cold_build && (!indexed || ordered),
         }))
     }
 
@@ -4191,6 +4270,17 @@ impl<'a> RetainedSelect<'a> {
             None
         };
         let grouped_scan = hash_scan.or(presorted_scan);
+        let ordered_scan = if mode == RetainedMode::Cursor
+            && self_sorts
+            && aggregates.is_none()
+            && !locks
+            && has_group_index
+        {
+            ordered_index_scan(statement, &columns, &catalog, params, arena)?
+        } else {
+            None
+        };
+        let chosen_scan = grouped_scan.or(ordered_scan);
         if matches!(statement_use, StatementUse::Handoff | StatementUse::Cursor)
             && statement.from.is_some()
             && let Some(predicate) = statement.where_clause
@@ -4389,7 +4479,7 @@ impl<'a> RetainedSelect<'a> {
                 false,
             )?;
         }
-        let source = if grouped_scan.is_some() {
+        let source = if chosen_scan.is_some() {
             None
         } else if let Some(leaves) = appended {
             let definition = scope.defs.get(0).expect("appended result definition");
@@ -4476,7 +4566,7 @@ impl<'a> RetainedSelect<'a> {
                 available: !eliminated,
             })
         };
-        let sort = if self_sorts && aggregates.is_none() {
+        let sort = if self_sorts && aggregates.is_none() && ordered_scan.is_none() {
             Some(sort::SortState::new(
                 storage,
                 txid,
@@ -4524,7 +4614,7 @@ impl<'a> RetainedSelect<'a> {
             }
             _ => None,
         };
-        let revisit = if grouping.is_some() || sort.is_some() {
+        let revisit = if grouping.is_some() || sort.is_some() || ordered_scan.is_some() {
             crate::sql::cursor::Revisit::SavedOutput
         } else {
             cursor_revisit(
@@ -4553,7 +4643,7 @@ impl<'a> RetainedSelect<'a> {
             .map(|mask| arena.alloc(mask).map(|mask| &*mask))
             .transpose()
             .map_err(|_| arena_full())?;
-        let (leaf, predicate) = if let Some(path) = grouped_scan {
+        let (leaf, predicate) = if let Some(path) = chosen_scan {
             let path = super::index_paths::ScanPath {
                 stop_after: None,
                 ..path
@@ -4565,7 +4655,7 @@ impl<'a> RetainedSelect<'a> {
             let mut scan = super::scan::PathScan::new(
                 storage,
                 txid,
-                from.expect("grouped table scan"),
+                from.expect("chosen table scan"),
                 statement.where_clause,
                 path,
                 arena,
@@ -4579,7 +4669,7 @@ impl<'a> RetainedSelect<'a> {
                 scan.retain_open_on_wait();
             }
             (
-                PlanNode::GroupIndexScan(GroupIndexScan::new(scan, params, arena)?),
+                PlanNode::IndexScan(IndexScan::new(scan, params, arena)?),
                 None,
             )
         } else {
@@ -4604,7 +4694,11 @@ impl<'a> RetainedSelect<'a> {
             description,
             sublinks,
             first_read: None,
-            one_time: statement.where_clause,
+            one_time: if ordered_scan.is_some() {
+                None
+            } else {
+                statement.where_clause
+            },
             filtered_out: false,
         }))
     }

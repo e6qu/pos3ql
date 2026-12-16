@@ -16791,32 +16791,9 @@ fn enter_scan_context<'a>(
                     ..index_paths::QueryShape::default()
                 })
             } else {
-                let shape = index_paths::query_shape(
-                    storage,
-                    txid,
-                    scope,
-                    statement.items,
-                    statement.order_by,
-                    (statement.limit, statement.offset),
-                    statement.cursor_fraction,
-                    params,
-                    arena,
-                )?;
-                Some(index_paths::QueryShape {
-                    stop_at_limit: statement.locking.is_empty(),
-                    only: from.base.inheritance == crate::sql::ast::RelationInheritance::Only,
-                    // The scan returns the columns the select list and
-                    // ordering read, as EXPLAIN plans it.
-                    output: streaming_pax_columns_ordered(
-                        scope,
-                        from,
-                        statement.items,
-                        None,
-                        statement.order_by,
-                    )
-                    .selected_columns(0),
-                    ..shape
-                })
+                Some(ordered_scan_shape(
+                    storage, txid, statement, scope, from, params, arena,
+                )?)
             };
             Some(index_paths::enter_query(
                 scope.slots[0],
@@ -16835,6 +16812,41 @@ fn enter_scan_context<'a>(
             None
         },
     )
+}
+
+fn ordered_scan_shape<'a>(
+    storage: &Storage,
+    txid: u32,
+    statement: &'a Select<'a>,
+    scope: &QueryScope<'a>,
+    from: &'a FromClause<'a>,
+    params: &[Datum<'a>],
+    arena: &'a Arena,
+) -> Result<index_paths::QueryShape<'a>, SqlError> {
+    let shape = index_paths::query_shape(
+        storage,
+        txid,
+        scope,
+        statement.items,
+        statement.order_by,
+        (statement.limit, statement.offset),
+        statement.cursor_fraction,
+        params,
+        arena,
+    )?;
+    Ok(index_paths::QueryShape {
+        stop_at_limit: statement.locking.is_empty(),
+        only: from.base.inheritance == crate::sql::ast::RelationInheritance::Only,
+        output: streaming_pax_columns_ordered(
+            scope,
+            from,
+            statement.items,
+            None,
+            statement.order_by,
+        )
+        .selected_columns(0),
+        ..shape
+    })
 }
 
 fn select_scan_bounds<'a>(

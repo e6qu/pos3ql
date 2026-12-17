@@ -175,6 +175,52 @@ enum Fill {
     Done,
 }
 
+pub(crate) const CURSOR_CHECKPOINTS: usize = 16;
+
+/// Keep checkpoints throughout the visited result in a fixed amount of
+/// storage. When the slots fill, double the spacing and keep every other
+/// checkpoint in place. A replay can reuse the checkpoints already visited.
+struct CheckpointRows {
+    rows: [usize; CURSOR_CHECKPOINTS],
+    spacing: usize,
+}
+
+impl CheckpointRows {
+    const fn new() -> Self {
+        Self {
+            rows: [0; CURSOR_CHECKPOINTS],
+            spacing: 64,
+        }
+    }
+
+    fn slot_for(&mut self, row: usize) -> Option<usize> {
+        if !row.is_multiple_of(self.spacing) || self.rows.contains(&row) {
+            return None;
+        }
+        if self.rows.iter().all(|row| *row != 0) {
+            self.spacing *= 2;
+            for saved in &mut self.rows {
+                if !saved.is_multiple_of(self.spacing) {
+                    *saved = 0;
+                }
+            }
+            if !row.is_multiple_of(self.spacing) {
+                return None;
+            }
+        }
+        self.rows.iter().position(|row| *row == 0)
+    }
+
+    fn before(&self, row: usize) -> Option<(usize, usize)> {
+        self.rows
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, saved)| saved != 0 && saved < row)
+            .max_by_key(|&(_, saved)| saved)
+    }
+}
+
 /// How a pending cursor's query runs on its first read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PendingFill {
@@ -216,10 +262,10 @@ struct CursorSlot {
     /// Logical input rows before the first saved row of the current fetch.
     row_base: usize,
     produced: usize,
+    checkpoints: CheckpointRows,
     /// An I/O retry must keep the current fetch's saved rows.
     request: Option<(FetchMotion, bool)>,
-    /// A windowed scroll cursor rereading its input from the first row:
-    /// rows `lo..=hi` are saved for the current fetch.
+    /// Rows saved for the current refill of a windowed scroll cursor.
     refill: Option<(usize, usize)>,
     /// The input's row count once it has ended; a windowed cursor that read
     /// its input again may have produced fewer rows since.
@@ -261,6 +307,7 @@ impl CursorSlot {
         self.locking = RowLocking::default();
         self.refill = None;
         self.input_rows = None;
+        self.checkpoints = CheckpointRows::new();
     }
 
     /// Rows the cursor knows of: all of them once the input has ended.
@@ -688,6 +735,7 @@ impl CursorPool {
                     .saturating_add(DESCRIPTION_BYTES)
                     .saturating_add(core::mem::size_of::<CursorSlot>())
                     .saturating_add(CursorQuery::ARENA_HEADER_BYTES)
+                    .saturating_add(CursorQuery::checkpoint_budget(config.cursor_query_bytes))
                     .saturating_add(row_capacity.saturating_mul(core::mem::size_of::<(u32, u32)>()))
                     .saturating_add(table_words(config).saturating_mul(8)),
             )
@@ -726,7 +774,7 @@ impl CursorPool {
                 tentative: false,
                 pinned: false,
                 failed: false,
-                query: CursorQuery::new(budget, config.cursor_query_bytes)?,
+                query: CursorQuery::for_sql_cursor(budget, config.cursor_query_bytes)?,
                 description: FixedBuf::new(budget, "cursor_description", DESCRIPTION_BYTES)?,
                 rows: FixedBuf::new(budget, "cursor_typed_rows", config.cursor_bytes)?,
                 spans: RowIndex::new(row_capacity),
@@ -736,6 +784,7 @@ impl CursorPool {
                 locking: RowLocking::default(),
                 row_base: 0,
                 produced: 0,
+                checkpoints: CheckpointRows::new(),
                 request: None,
                 refill: None,
                 input_rows: None,
@@ -1248,9 +1297,8 @@ impl CursorPool {
     }
 
     /// A scrollable cursor that keeps only its current fetch's rows: its
-    /// output cannot change when evaluated again and its input can return to
-    /// the first row, so backward motion rereads the input from the start
-    /// (with the cursor's snapshot) instead of saving every visited row.
+    /// output cannot change when evaluated again and its input can reread
+    /// earlier rows under the cursor's snapshot.
     pub(crate) fn windowed(&self, at: usize) -> bool {
         let slot = &self.slots[at];
         slot.scroll == CursorScroll::Scroll
@@ -1292,8 +1340,8 @@ impl CursorPool {
         (hi != 0 && (lo < first || hi > last)).then_some((lo as usize, hi as usize))
     }
 
-    /// Rereads a windowed cursor's input from the first row, saving rows
-    /// `lo..=hi`. The cursor keeps its position.
+    /// Refills the window from the latest input position preceding `lo`.
+    /// The cursor keeps its position and saves the rows `lo..=hi`.
     pub(crate) fn restart_window(
         &mut self,
         at: usize,
@@ -1301,11 +1349,22 @@ impl CursorPool {
         hi: usize,
     ) -> Result<(), SqlError> {
         let slot = &mut self.slots[at];
-        slot.query.rewind_source()?;
+        let checkpoint = slot.checkpoints.before(lo);
+        let input = match checkpoint {
+            Some((index, row)) if slot.produced >= lo || row > slot.produced => {
+                slot.query.restore_checkpoint(index)?;
+                row
+            }
+            _ if slot.produced < lo => slot.produced,
+            _ => {
+                slot.query.rewind_source()?;
+                0
+            }
+        };
         slot.rows.clear();
         slot.spans.clear();
-        slot.produced = 0;
-        slot.row_base = 0;
+        slot.produced = input;
+        slot.row_base = input;
         slot.refill = Some((lo, hi));
         Ok(())
     }
@@ -1607,6 +1666,15 @@ impl CursorPool {
         }
         // A windowed cursor replaces its window when the fetch reads input.
         if slot.scroll == CursorScroll::NoScroll || (windowed && needed > slot.produced) {
+            if windowed
+                && matches!(motion, FetchMotion::Absolute(_) | FetchMotion::Relative(_))
+                && needed != usize::MAX
+                && let Some((index, row)) = slot.checkpoints.before(needed)
+                && row > slot.produced
+            {
+                slot.query.restore_checkpoint(index)?;
+                slot.produced = row;
+            }
             slot.rows.clear();
             slot.spans.clear();
             slot.row_base = slot.produced;
@@ -1702,6 +1770,15 @@ impl CursorPool {
             })?;
         if !saved {
             slot.row_base = slot.produced;
+        }
+        let row = slot.produced;
+        if row.is_multiple_of(slot.checkpoints.spacing) && self.windowed(at) {
+            let slot = &mut self.slots[at];
+            if let Some(index) = slot.checkpoints.slot_for(row)
+                && slot.query.save_checkpoint(index)?
+            {
+                slot.checkpoints.rows[index] = row;
+            }
         }
         Ok(())
     }

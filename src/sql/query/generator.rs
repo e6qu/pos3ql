@@ -659,7 +659,53 @@ pub(crate) struct FunctionRows<'a> {
     ordinality: Option<i64>,
 }
 
+pub(super) struct FunctionCheckpoints<'a> {
+    calls: &'a mut [Option<RowGenerator<'a>>],
+    ordinality: &'a mut [Option<i64>],
+}
+
 impl<'a> FunctionRows<'a> {
+    pub(super) fn checkpoint_storage(
+        &self,
+        arena: &'a Arena,
+        count: usize,
+    ) -> Result<FunctionCheckpoints<'a>, SqlError> {
+        let calls = count.checked_mul(self.calls.len()).ok_or_else(arena_full)?;
+        Ok(FunctionCheckpoints {
+            calls: arena
+                .alloc_slice_with(calls, |_| None)
+                .map_err(|_| arena_full())?,
+            ordinality: arena
+                .alloc_slice_with(count, |_| None)
+                .map_err(|_| arena_full())?,
+        })
+    }
+
+    pub(super) fn save_position(&self, checkpoints: &mut FunctionCheckpoints<'a>, index: usize) {
+        let width = self.calls.len();
+        for (saved, (call, live)) in checkpoints.calls[index * width..(index + 1) * width]
+            .iter_mut()
+            .zip(self.calls.iter().zip(self.live.iter()))
+        {
+            *saved = live.then_some(*call);
+        }
+        checkpoints.ordinality[index] = self.ordinality;
+    }
+
+    pub(super) fn restore_position(&mut self, checkpoints: &FunctionCheckpoints<'a>, index: usize) {
+        let width = self.calls.len();
+        for (saved, (call, live)) in checkpoints.calls[index * width..(index + 1) * width]
+            .iter()
+            .zip(self.calls.iter_mut().zip(self.live.iter_mut()))
+        {
+            *live = saved.is_some();
+            if let Some(position) = saved {
+                *call = *position;
+            }
+        }
+        self.ordinality = checkpoints.ordinality[index];
+    }
+
     pub(crate) fn new(
         calls: &'a mut [RowGenerator<'a>],
         arena: &'a Arena,

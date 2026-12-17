@@ -3,6 +3,7 @@
 use super::*;
 use crate::mem::arena::ArenaMark;
 
+mod checkpoint;
 mod grouping;
 mod join;
 mod sort;
@@ -2727,6 +2728,23 @@ impl<'a> RetainedSelect<'a> {
             return Ok(());
         }
         self.plan.rewind(state_arena)
+    }
+
+    pub(crate) fn save_checkpoint(
+        &mut self,
+        state: &Arena,
+        positions: &'a Arena,
+        index: usize,
+    ) -> Result<bool, SqlError> {
+        self.plan.save_checkpoint(state, positions, index)
+    }
+
+    pub(crate) fn restore_checkpoint(
+        &mut self,
+        arena: &Arena,
+        index: usize,
+    ) -> Result<(), SqlError> {
+        self.plan.restore_checkpoint(arena, index)
     }
 
     /// Orders saved inputs, stored last first, so input 0 sorts first.

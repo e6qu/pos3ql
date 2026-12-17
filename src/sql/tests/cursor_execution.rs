@@ -2149,6 +2149,41 @@ fn cursor_retained_scroll_keeps_one_fetch_and_rereads_with_its_snapshot() {
 }
 
 #[test]
+fn scroll_cursor_seeks_to_saved_positions_with_filtered_and_bounded_input() {
+    let mut config = test_config("cursor-scroll-checkpoints");
+    config.cursor_bytes = 256;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE bookmark_input(id integer); INSERT INTO bookmark_input \
+         SELECT g FROM generate_series(1,400) g; BEGIN; \
+         DECLARE c SCROLL CURSOR FOR SELECT id FROM bookmark_input \
+         WHERE id % 2 = 0 OFFSET 3 LIMIT 150; MOVE 140 FROM c",
+        true,
+    );
+    for (sql, value, scanned) in [
+        ("FETCH ABSOLUTE 137 FROM c", "280", "304"),
+        ("FETCH ABSOLUTE 8 FROM c", "22", "326"),
+        ("FETCH ABSOLUTE 139 FROM c", "284", "348"),
+        ("FETCH ABSOLUTE -1 FROM c", "306", "414"),
+    ] {
+        assert_eq!(data_rows(&session.success(&mut engine, sql, true)), [value]);
+        assert_eq!(
+            data_rows(&session.success(
+                &mut engine,
+                "SELECT seq_tup_read FROM pg_stat_xact_user_tables WHERE relname='bookmark_input'",
+                true,
+            )),
+            [scanned],
+            "{sql}"
+        );
+    }
+    session.success(&mut engine, "CLOSE c; COMMIT", true);
+}
+
+#[test]
 fn cursor_retained_scroll_capacity_failure_releases_input_and_keeps_portal_failed() {
     let mut config = test_config("cursor-retained-scroll-capacity");
     config.cursor_bytes = 32;

@@ -249,7 +249,9 @@ use row_reads::RowReadView;
 pub(crate) use row_reads::RowReadVisitor;
 pub(crate) use row_reads::{LockedRowRecheck, RowRead, RowSelfChange};
 pub(crate) use row_scans::candidates::{CandidateCursor, Candidates};
-pub(crate) use row_scans::cursor::{CursorRow, CursorScratch, RowCursor, RowCursorBuffers};
+pub(crate) use row_scans::cursor::{
+    CursorRow, CursorScratch, RowCursor, RowCursorBuffers, RowCursorCheckpoints,
+};
 pub(crate) use row_scans::{CapturedRowScan, ValidationRead};
 #[cfg(test)]
 use row_versions::push_committed_version;
@@ -19638,6 +19640,7 @@ struct CheckpointRowIdentity {
     suppress_spill: bool,
 }
 
+#[derive(Clone, Copy)]
 struct SpillWalkProgress {
     identity: u64,
     initialized: usize,

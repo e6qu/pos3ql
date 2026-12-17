@@ -544,6 +544,89 @@ fn drive_until(
     }
 }
 
+#[test]
+fn scroll_cursor_restores_a_cold_spill_position() {
+    let name = "cursor-scroll-cold-checkpoint";
+    let mut config = test_config(name);
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("{name}-{}", std::process::id());
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.object_store_get_slots = 4;
+    config.object_store_hedge_after_ms = 0;
+    config.block_cache_bytes = 0;
+    config.disk_cache_bytes = 0;
+    config.max_spill_generations_per_table = 3;
+    config.memtable_bytes = 8 << 20;
+    config.cursor_bytes = 256;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let _namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 238);
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE cold_cursor(id integer, code text)",
+        false,
+    );
+    for (first, last) in [(1, 384), (385, 768)] {
+        session.success(&mut engine, &format!(
+            "INSERT INTO cold_cursor SELECT g, repeat(md5(g::text), 64) FROM generate_series({first}, {last}) g"
+        ), false);
+        assert!(engine.checkpoint().unwrap());
+    }
+    drop((session, engine));
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut network = config.clone();
+    let objects = HttpObjectServer::start(&mut network);
+    replace_uncached_blocks(&mut engine, &network);
+    let mut conn = Conn::new(&config, &mut budget).unwrap();
+    let (mut client, server) = socket_pair();
+    conn.open(server, 1).unwrap();
+    conn.enter_ready_for_tests(&engine);
+    let mut execute = |sql| {
+        let (response, _) = drive_until(
+            &mut engine,
+            &mut conn,
+            &mut client,
+            &query(sql),
+            b'Z',
+            &objects,
+        );
+        assert!(
+            messages(&response).iter().all(|message| message.0 != b'E'),
+            "{sql}: {response:?}"
+        );
+        response
+    };
+    execute(
+        "BEGIN; DECLARE c SCROLL CURSOR FOR SELECT id, length(code) FROM cold_cursor; MOVE 680 FROM c",
+    );
+    let gets = objects.requests.load(std::sync::atomic::Ordering::Relaxed);
+    for (sql, expected) in [
+        ("FETCH ABSOLUTE 137 FROM c", "137|2048"),
+        ("FETCH ABSOLUTE 601 FROM c", "601|2048"),
+        ("FETCH ABSOLUTE 389 FROM c", "389|2048"),
+    ] {
+        assert_eq!(data_rows(&execute(sql)), [expected]);
+    }
+    assert!(objects.requests.load(std::sync::atomic::Ordering::Relaxed) > gets);
+    assert_eq!(
+        data_rows(&execute(
+            "SELECT seq_tup_read FROM pg_stat_xact_user_tables WHERE relname='cold_cursor'"
+        )),
+        ["719"]
+    );
+    execute("CLOSE c; COMMIT");
+    drop(conn.close());
+    drop((engine, objects));
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
 /// With the block cache on, a list probe that finds its run's blocks
 /// evicted yields on their download like any other read, and the row's next
 /// attempt finds them in the cache: later rows probe the run without

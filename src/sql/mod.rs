@@ -3962,8 +3962,8 @@ pub(crate) fn fetch_trigger_cursor(
                     }
                     cursors.record_row(at, saved)?;
                 }
-                // A windowed scroll cursor returning to rows outside its
-                // window reads its input again from the first row.
+                // A scrollable cursor refills only the rows outside its window
+                // that the command needs.
                 match cursors.window_miss(at, motion, move_only) {
                     Some((first, last)) if refill.is_none() => {
                         cursors.restart_window(at, first, last)?;

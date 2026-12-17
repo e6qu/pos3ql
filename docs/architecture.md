@@ -670,8 +670,14 @@ branches in order, as PostgreSQL's Append node does. Each branch runs its
 own plan and coerces its rows to the combined column types. Its expressions
 must be non-volatile and call no routine body. Streams allow up to eight
 physical tables across the branches and open before executing the first one.
-A scrollable cursor can rewind eligible branches under its opening snapshot
-when it needs to refill a fetch window.
+A scrollable cursor can refill a fetch window under its opening snapshot.
+For eligible scans and append branches it keeps up to 16 input positions,
+starting at intervals of 64 output rows. When the positions fill it doubles
+the interval. A refill uses the nearest position before its first requested
+row, including the branch, remaining `LIMIT` and the spill merge position
+where applicable. A cursor gets a separate startup reserve of one eighth of
+`cursor_query_bytes`, capped at 64 KiB, for these positions. A branch whose
+positions exceed the reserve refills by rewinding its input.
 
 **Opening and capacity.** Eligibility and the reader share one admission
 function, decided from the query's shape before it runs, and promotion never

@@ -28,6 +28,7 @@ pub(super) struct ScanNode<'a> {
     pub(super) decoded_columns: Option<&'a [bool; MAX_COLUMNS]>,
     /// Optional workspace shared by the branches of a pulled query.
     pub(super) input_rows: Option<&'a Arena>,
+    checkpoints: super::checkpoint::ScanCheckpoints<'a>,
 }
 
 impl<'a> ScanNode<'a> {
@@ -40,6 +41,7 @@ impl<'a> ScanNode<'a> {
             pending: None,
             decoded_columns,
             input_rows: None,
+            checkpoints: super::checkpoint::ScanCheckpoints::Unstarted,
         }
     }
 
@@ -532,6 +534,36 @@ impl<'a> PlanTree<'a> {
             ..
         } = self;
         rewind(&mut slots[..*count], state, state_arena)
+    }
+
+    pub(super) fn save_checkpoint(
+        &mut self,
+        state: &Arena,
+        positions: &'a Arena,
+        index: usize,
+    ) -> Result<bool, SqlError> {
+        let RowBounds::Active { skip, remaining } = self.bounds() else {
+            return Ok(false);
+        };
+        let Some(scan) = self.scan_mut() else {
+            return Ok(false);
+        };
+        debug_assert!(scan.pending.is_none());
+        scan.checkpoints
+            .save(&mut scan.source, state, positions, index, (skip, remaining))
+    }
+
+    pub(super) fn restore_checkpoint(
+        &mut self,
+        arena: &Arena,
+        index: usize,
+    ) -> Result<(), SqlError> {
+        let scan = self.scan_mut().expect("a checkpointed plan has a scan");
+        debug_assert!(scan.pending.is_none());
+        let (skip, remaining) = scan.checkpoints.restore(&mut scan.source, arena, index)?;
+        *self.bounds_mut() = RowBounds::Active { skip, remaining };
+        self.state = ReaderState::Reading;
+        Ok(())
     }
 
     /// Starts generator sources: their constant arguments are evaluated

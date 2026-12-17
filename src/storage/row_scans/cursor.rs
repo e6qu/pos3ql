@@ -69,6 +69,60 @@ struct RowScanSource {
     spill: SpillWalkProgress,
 }
 
+#[derive(Clone, Copy)]
+struct RowCursorPosition {
+    resident: usize,
+    saved_done: bool,
+    spill: SpillWalkProgress,
+}
+
+#[derive(Clone, Copy)]
+struct MemberPosition {
+    ordinal: usize,
+    offset: usize,
+    raw_row: usize,
+    head_offset: usize,
+    head_raw_row: usize,
+    head: Option<(crate::store::SstKey, bool, u32)>,
+    done: bool,
+}
+
+impl MemberPosition {
+    fn save(cursor: &MemberCursor) -> Self {
+        Self {
+            ordinal: cursor.ordinal,
+            offset: cursor.offset,
+            raw_row: cursor.raw_row,
+            head_offset: cursor.head_offset,
+            head_raw_row: cursor.head_raw_row,
+            head: cursor.head,
+            done: cursor.done,
+        }
+    }
+
+    fn restore(self) -> MemberCursor {
+        MemberCursor {
+            ordinal: self.ordinal,
+            offset: self.offset,
+            raw_row: self.raw_row,
+            head_offset: self.head_offset,
+            head_raw_row: self.head_raw_row,
+            head: self.head,
+            done: self.done,
+            ..MemberCursor::EMPTY
+        }
+    }
+}
+
+/// A fixed set of positions in one captured scan. The snapshot and resident
+/// records stay in the scan. Restoring a spill position can reload its
+/// immutable block frames from storage.
+pub(crate) struct RowCursorCheckpoints<'a> {
+    positions: &'a mut [Option<RowCursorPosition>],
+    members: &'a mut [MemberPosition],
+    width: usize,
+}
+
 /// The scratch a row cursor reads through.
 pub(crate) enum CursorScratch<'b> {
     /// A resumable reader's own buffers, which keep an unfinished row's
@@ -147,6 +201,85 @@ fn cursor_capacity(error: crate::mem::arena::ArenaFull) -> SqlError {
 }
 
 impl RowCursor {
+    pub(crate) fn checkpoint_storage<'a>(
+        &self,
+        state: &Arena,
+        arena: &'a Arena,
+        count: usize,
+    ) -> Result<RowCursorCheckpoints<'a>, SqlError> {
+        let source = self.source.as_ref().expect("an open checkpointed scan");
+        let width = state
+            .retained_slice_mut(source.members)
+            .map_err(state_error)?
+            .len();
+        let members = count
+            .checked_mul(width)
+            .ok_or_else(crate::sql::eval::arena_full)?;
+        Ok(RowCursorCheckpoints {
+            positions: arena
+                .alloc_slice_with(count, |_| None)
+                .map_err(cursor_capacity)?,
+            members: arena
+                .alloc_slice_with(members, |_| MemberPosition::save(&MemberCursor::EMPTY))
+                .map_err(cursor_capacity)?,
+            width,
+        })
+    }
+
+    pub(crate) fn save_position(
+        &self,
+        arena: &Arena,
+        checkpoints: &mut RowCursorCheckpoints<'_>,
+        index: usize,
+    ) -> Result<(), SqlError> {
+        let source = self.source.as_ref().expect("an open checkpointed scan");
+        if !source.saved_done {
+            let members = arena
+                .retained_slice_mut(source.members)
+                .map_err(state_error)?;
+            let start = index * checkpoints.width;
+            for (position, member) in checkpoints.members[start..start + checkpoints.width]
+                .iter_mut()
+                .zip(members.iter())
+            {
+                *position = MemberPosition::save(member);
+            }
+        }
+        checkpoints.positions[index] = Some(RowCursorPosition {
+            resident: source.resident,
+            saved_done: source.saved_done,
+            spill: source.spill,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn restore_position(
+        &mut self,
+        arena: &Arena,
+        checkpoints: &RowCursorCheckpoints<'_>,
+        index: usize,
+    ) -> Result<(), SqlError> {
+        let source = self.source.as_mut().expect("an open checkpointed scan");
+        let position = checkpoints.positions[index].expect("a saved row cursor position");
+        if !position.saved_done {
+            let mut members = arena
+                .retained_slice_mut(source.members)
+                .map_err(state_error)?;
+            let start = index * checkpoints.width;
+            for (member, position) in members
+                .iter_mut()
+                .zip(&checkpoints.members[start..start + checkpoints.width])
+            {
+                *member = position.restore();
+            }
+        }
+        source.resident = position.resident;
+        source.saved_done = position.saved_done;
+        source.spill = position.spill;
+        source.done = false;
+        Ok(())
+    }
+
     /// Retained bytes a capture of `rows` resident rows and `members` saved
     /// generations needs.
     pub(crate) fn position_bytes(rows: usize, members: usize) -> Option<usize> {

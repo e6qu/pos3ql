@@ -1826,8 +1826,13 @@ worker instead of the server.
   output in key order and keeps it for backward fetches (142).
   Materialized producers that call routines or volatile built-ins still
   need a cursor input driver that can hand off their effects.
-- [ ] Retained position checkpoints bound a scrollable cursor's reread when it
-  moves back (today it rereads from the first row).
+- [x] Refill a scrollable cursor from saved positions in a retained table,
+  literal list, built-in generator or shared `WITH` scan, including eligible
+  `UNION ALL` branches. The cursor saves up to 16 positions under its opening
+  snapshot and widens their spacing as it advances. Tests count revisited
+  rows and reload earlier spill blocks after a cold read (1171).
+- [ ] Save restart positions for retained join trees whose scrollable cursors
+  currently refill by rewinding the join.
 - [x] Open a simple Query over a cold retained join before its first read.
   This includes the modeled hash, merge and nested-loop plans, sequential
   `LATERAL` inputs and retained join levels over physical, literal and

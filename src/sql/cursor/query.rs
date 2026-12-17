@@ -33,6 +33,8 @@ pub(crate) struct CursorQuery {
     // Deferred stores identify their owner by address, even when a cursor
     // slot is moved into or out of a portal.
     arena: Rc<Arena>,
+    /// Dedicated storage keeps optional positions from consuming row scratch.
+    checkpoint_arena: Option<Box<Arena>>,
     owner: crate::sql::type_input_plans::Owner,
     snapshot: Option<CursorSnapshot>,
     /// Keeps the external runs the retained source writes, such as an
@@ -226,10 +228,42 @@ impl CursorQuery {
             result_type_oids: None,
             statement: None,
             arena: Rc::new(Arena::new(budget, "cursor_query_bytes", bytes)?),
+            checkpoint_arena: None,
             owner: crate::sql::type_input_plans::Owner::Unlocated,
             snapshot: None,
             run_owner: None,
         })
+    }
+
+    const fn checkpoint_bytes(query_bytes: usize) -> usize {
+        let bytes = query_bytes / 8;
+        if bytes < 64 << 10 { bytes } else { 64 << 10 }
+    }
+
+    pub(super) const fn checkpoint_budget(query_bytes: usize) -> usize {
+        let bytes = Self::checkpoint_bytes(query_bytes);
+        if bytes == 0 {
+            0
+        } else {
+            bytes + core::mem::size_of::<Arena>()
+        }
+    }
+
+    pub(super) fn for_sql_cursor(budget: &mut Budget, bytes: usize) -> Result<Self, BudgetError> {
+        let mut query = Self::new(budget, bytes)?;
+        let checkpoint_bytes = Self::checkpoint_bytes(bytes);
+        if checkpoint_bytes != 0 {
+            budget.draw(
+                core::mem::size_of::<Arena>(),
+                "cursor checkpoint arena header",
+            )?;
+            query.checkpoint_arena = Some(Box::new(Arena::new(
+                budget,
+                "cursor checkpoints",
+                checkpoint_bytes,
+            )?));
+        }
+        Ok(query)
     }
 
     /// Selects the owner of the runs the retained source writes.
@@ -241,6 +275,9 @@ impl CursorQuery {
 
     pub(crate) fn clear(&mut self) {
         self.retained = None;
+        if let Some(arena) = self.checkpoint_arena.as_mut() {
+            arena.reset();
+        }
         self.retained_mark = None;
         self.result_type_oids = None;
         self.statement = None;
@@ -427,6 +464,9 @@ impl CursorQuery {
 
     pub(crate) fn finish_source(&mut self) {
         self.retained = None;
+        if let Some(arena) = self.checkpoint_arena.as_mut() {
+            arena.reset();
+        }
         self.retained_mark = None;
         self.bound = None;
         // Held rows keep their declared types after the query and its readers
@@ -755,6 +795,23 @@ impl CursorQuery {
         let source = self.retained.as_mut().expect("retained cursor input");
         let arena: &'static Arena = unsafe { &*Rc::as_ptr(&self.arena) };
         source.rewind(arena)
+    }
+
+    pub(super) fn save_checkpoint(&mut self, index: usize) -> Result<bool, SqlError> {
+        let Some(checkpoints) = self.checkpoint_arena.as_deref() else {
+            return Ok(false);
+        };
+        let source = self.retained.as_mut().expect("retained cursor input");
+        // SAFETY: both arena addresses are stable, and the plan is dropped
+        // before either cursor-owned arena is reset or freed.
+        let checkpoints: &'static Arena = unsafe { &*core::ptr::from_ref(checkpoints) };
+        let arena: &'static Arena = unsafe { &*Rc::as_ptr(&self.arena) };
+        source.save_checkpoint(arena, checkpoints, index)
+    }
+
+    pub(super) fn restore_checkpoint(&mut self, index: usize) -> Result<(), SqlError> {
+        let source = self.retained.as_mut().expect("retained cursor input");
+        source.restore_checkpoint(&self.arena, index)
     }
 
     pub(crate) fn source(&self) -> Option<&crate::sql::query::RetainedSelect<'static>> {

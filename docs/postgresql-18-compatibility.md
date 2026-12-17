@@ -2047,7 +2047,9 @@ describes which plans they steer.
 
 Each cursor reserves `cursor_bytes` for rows, `cursor_query_bytes` for its query,
 parameters with their declared types, and retained input positions, a 1,024-byte
-description, and `floor(cursor_bytes / 6)` row positions. Each saved row costs
+description, and `floor(cursor_bytes / 6)` row positions. The cursor also
+reserves one eighth of `cursor_query_bytes`, capped at 64 KiB, for scan
+checkpoints used by scrollable reads. Each saved row costs
 its data plus six bytes. Long column names can fill the description even when
 rows fit; raising `cursor_bytes` does not help there.
 
@@ -2058,7 +2060,8 @@ rows fit; raising `cursor_bytes` does not help there.
   cursor, buffer one batch in `cursor_bytes`, which is reused.
 - `SCROLL` without volatile functions, unordered and not locking: only the
   current fetch's rows stay in `cursor_bytes`; a top-level forward fetch
-  streams, and moving back reads the input again from its first row.
+  streams, and moving back refills the window from an eligible saved input
+  position or the start of the query.
 - Other `SCROLL` cursors keep every visited row in `cursor_bytes`, so history
   can exhaust it. When revisited rows are evaluated again, the history holds each row's input
   columns plus 17 bytes of row identity, and a volatile filter adds the rows it

@@ -209,7 +209,7 @@ impl RowCursor {
     ) -> Result<RowCursorCheckpoints<'a>, SqlError> {
         let source = self.source.as_ref().expect("an open checkpointed scan");
         let width = state
-            .retained_slice(source.members)
+            .retained_slice_mut(source.members)
             .map_err(state_error)?
             .len();
         let members = count
@@ -234,7 +234,9 @@ impl RowCursor {
     ) -> Result<(), SqlError> {
         let source = self.source.as_ref().expect("an open checkpointed scan");
         if !source.saved_done {
-            let members = arena.retained_slice(source.members).map_err(state_error)?;
+            let members = arena
+                .retained_slice_mut(source.members)
+                .map_err(state_error)?;
             let start = index * checkpoints.width;
             for (position, member) in checkpoints.members[start..start + checkpoints.width]
                 .iter_mut()

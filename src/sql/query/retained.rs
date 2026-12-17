@@ -4305,7 +4305,7 @@ impl<'a> RetainedSelect<'a> {
         };
         let grouped_scan = hash_scan.or(presorted_scan);
         let ordered_scan = if mode == RetainedMode::Cursor
-            && self_sorts
+            && sort::sorts(statement)
             && aggregates.is_none()
             && !locks
             && has_group_index
@@ -4313,6 +4313,13 @@ impl<'a> RetainedSelect<'a> {
             ordered_index_scan(statement, &columns, &catalog, params, arena)?
         } else {
             None
+        };
+        // A chosen index supplies the order for declared cursors as well as
+        // portals. Only the table reader that sorts keeps saved-input keys.
+        let (order, order_expressions) = if ordered_scan.is_some() {
+            (&[][..], &[][..])
+        } else {
+            (order, order_expressions)
         };
         let chosen_scan = grouped_scan.or(ordered_scan);
         if matches!(statement_use, StatementUse::Handoff | StatementUse::Cursor)

@@ -1,5 +1,11 @@
 # Blocked defects
 
+The 2026-12-17 follow-up fixed cursor seeks inside retained nested-loop and
+hash join levels. The saved position includes bound rows and outer join match
+flags. Ordered index cursors reuse their candidate list on a seek and refill
+one fetch window, so a long scan can move beyond the cursor's row buffer.
+An unqualified scan using a chosen index now counts against that index.
+
 The 2026-12-17 review fixed rereads from the start when a scrollable cursor
 revisits rows in a retained scan. Saved positions cover filtered and bounded
 reads, generated and shared query rows, and transitions between append

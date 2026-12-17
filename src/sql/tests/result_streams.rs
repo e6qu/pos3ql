@@ -622,6 +622,26 @@ fn scroll_cursor_restores_a_cold_spill_position() {
         ["719"]
     );
     execute("CLOSE c; COMMIT");
+    execute(
+        "BEGIN; DECLARE c SCROLL CURSOR FOR SELECT a.id, b.g \
+             FROM cold_cursor a LEFT JOIN generate_series(1,2) b(g) ON a.id + b.g > 0; \
+             MOVE 1216 FROM c",
+    );
+    let gets = objects.requests.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        data_rows(&execute(
+            "FETCH ABSOLUTE 277 FROM c; FETCH ABSOLUTE 1165 FROM c"
+        )),
+        ["139|1", "583|1"]
+    );
+    assert!(objects.requests.load(std::sync::atomic::Ordering::Relaxed) > gets);
+    assert_eq!(
+        data_rows(&execute(
+            "SELECT seq_tup_read FROM pg_stat_xact_user_tables WHERE relname='cold_cursor'"
+        )),
+        ["626"]
+    );
+    execute("CLOSE c; COMMIT");
     drop(conn.close());
     drop((engine, objects));
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);

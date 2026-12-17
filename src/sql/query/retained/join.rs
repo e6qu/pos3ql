@@ -14,6 +14,7 @@ use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::{Collation, JoinKind};
 use crate::sql::query::instrument::{self, Loop, Node, Role};
 
+mod checkpoint;
 mod lateral;
 
 /// Most FROM items a retained join reads; a larger join runs in the general
@@ -482,6 +483,7 @@ pub(super) struct JoinState<'a> {
     analysis: Option<OwnedArenaSlice<'a, LevelAnalysis>>,
     depth: usize,
     right: RightPass,
+    checkpoints: checkpoint::JoinCheckpoints<'a>,
 }
 
 fn source_ref<'a>(from: &'a FromClause<'a>, table: usize) -> &'a TableRef<'a> {
@@ -1049,6 +1051,7 @@ pub(super) fn open_levels<'a>(
             .transpose()
             .map_err(|_| arena_full())?,
         depth: 0,
+        checkpoints: checkpoint::JoinCheckpoints::Unstarted,
         right: if right_join {
             RightPass::Joining
         } else {
@@ -1707,19 +1710,15 @@ impl<'a> JoinState<'a> {
                     "retained join level has no current row"
                 )
             })?;
-            let (values, rowid) = match &pending.row {
+            let rowid = match &pending.row {
                 RetainedRow::Null => continue,
-                RetainedRow::Physical(row) => (
-                    work.alloc_slice_with(scope.row_width(level.table), |_| Datum::Null)
-                        .map_err(|_| arena_full())?,
-                    Some(row.rowid),
-                ),
-                _ => (
-                    work.alloc_slice_with(scope.row_width(level.table), |_| Datum::Null)
-                        .map_err(|_| arena_full())?,
-                    None,
-                ),
+                RetainedRow::Physical(row) => Some(row.rowid),
+                RetainedRow::Saved { rowid, .. } => *rowid,
+                _ => None,
             };
+            let values = work
+                .alloc_slice_with(scope.row_width(level.table), |_| Datum::Null)
+                .map_err(|_| arena_full())?;
             pending.decode_table(scope, level.table, values)?;
             bound[level.table] = Some(scan::BoundRow::Values { values });
             rowids[level.table] = rowid;

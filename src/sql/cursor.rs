@@ -1645,6 +1645,11 @@ impl CursorPool {
         self.slots[at].spans.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn checkpoint_before(&self, at: usize, row: usize) -> Option<usize> {
+        self.slots[at].checkpoints.before(row).map(|(_, row)| row)
+    }
+
     /// Starts a FETCH that may produce rows up to `needed`.
     pub(crate) fn begin_fetch(
         &mut self,

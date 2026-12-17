@@ -3552,6 +3552,111 @@ fn join_cursors_evaluate_rows_per_fetch_and_materialize_scrolled_output() {
 }
 
 #[test]
+fn scroll_cursor_restores_bound_rows_and_inner_positions_for_retained_joins() {
+    let mut config = test_config("cursor-join-checkpoints");
+    config.cursor_bytes = 256;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE join_checkpoint_outer(id int); \
+         INSERT INTO join_checkpoint_outer SELECT g FROM generate_series(1,300) g; \
+         BEGIN; DECLARE c SCROLL CURSOR FOR SELECT a.id, b.g FROM join_checkpoint_outer a \
+         LEFT JOIN generate_series(1,4) b(g) ON a.id + b.g > 0 OFFSET 1 LIMIT 1000; \
+         MOVE 700 FROM c",
+        true,
+    );
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "FETCH ABSOLUTE 655 FROM c; FETCH ABSOLUTE 65 FROM c; FETCH ABSOLUTE 697 FROM c; \
+             SELECT seq_tup_read FROM pg_stat_xact_user_tables WHERE relname='join_checkpoint_outer'",
+            true,
+        )),
+        ["164|4", "17|2", "175|2", "193"]
+    );
+    session.success(&mut engine, "CLOSE c; COMMIT", true);
+}
+
+#[test]
+fn scroll_cursor_restores_shared_join_probes_and_unmatched_rows() {
+    use crate::sql::cursor::FetchMotion;
+
+    let config = test_config("cursor-shared-join-checkpoints");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    for sql in [
+        "SET enable_hashjoin = on; SET enable_mergejoin = off; \
+         BEGIN; DECLARE c SCROLL CURSOR FOR WITH a AS MATERIALIZED (SELECT g AS k FROM generate_series(1,130) g), \
+         b AS MATERIALIZED (SELECT g AS k FROM generate_series(71,270) g) \
+         SELECT a.k, b.k FROM a FULL JOIN b ON a.k = b.k",
+        "BEGIN; DECLARE c SCROLL CURSOR FOR WITH src AS MATERIALIZED (SELECT g AS k FROM generate_series(1,4) g) \
+         SELECT a.k, b.n FROM generate_series(1,160) a(k) \
+         LEFT JOIN LATERAL (SELECT a.k * src.k AS n FROM src \
+         WHERE src.k >= a.k % 2 + 1 AND a.k % 13 <> 0 LIMIT 2 OFFSET 1) b ON true",
+    ] {
+        session.success(&mut engine, sql, true);
+        let (slot, _) = session
+            .cursors
+            .read_request("c", FetchMotion::All, false)
+            .unwrap()
+            .expect("retained join cursor");
+        let all = data_rows(&session.success(&mut engine, "FETCH ALL FROM c", true));
+        assert!(all.len() >= 256);
+        assert_eq!(session.cursors.checkpoint_before(slot, 251), Some(192));
+        for at in [251, 129, 165, 259, 70] {
+            let actual = data_rows(&session.success(
+                &mut engine,
+                &format!("FETCH ABSOLUTE {at} FROM c"),
+                true,
+            ));
+            assert_eq!(actual, all[at - 1..at], "{sql}");
+        }
+        assert_eq!(
+            data_rows(&session.success(&mut engine, "FETCH BACKWARD 3 FROM c", true)),
+            [all[68].clone(), all[67].clone(), all[66].clone()]
+        );
+        session.success(&mut engine, "CLOSE c; COMMIT", true);
+    }
+}
+
+#[test]
+fn ordered_index_cursor_reuses_candidates_when_seeking_beyond_its_fetch_buffer() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("index-cursor-checkpoints");
+    config.cursor_bytes = 256;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE index_checkpoint_input(id int, payload text); \
+         INSERT INTO index_checkpoint_input SELECT g, 'payload' FROM generate_series(1,400) g; \
+         CREATE INDEX ON index_checkpoint_input(id); ANALYZE index_checkpoint_input; \
+         SET enable_seqscan = off; SET enable_bitmapscan = off; BEGIN; \
+         DECLARE c CURSOR FOR SELECT id, length(payload) FROM index_checkpoint_input \
+         ORDER BY id DESC OFFSET 3 LIMIT 260; MOVE 240 FROM c",
+        true,
+    );
+    let (slot, _) = session
+        .cursors
+        .read_request("c", FetchMotion::Count(1), false)
+        .unwrap()
+        .expect("retained index cursor");
+    assert_eq!(session.cursors.checkpoint_before(slot, 233), Some(192));
+    assert_eq!(
+        data_rows(&session.success(&mut engine,
+            "FETCH ABSOLUTE 233 FROM c; FETCH ABSOLUTE 5 FROM c; FETCH ABSOLUTE 222 FROM c; \
+             SELECT idx_scan,idx_tup_fetch FROM pg_stat_xact_user_tables WHERE relname='index_checkpoint_input'", true)),
+        ["165|7", "393|7", "176|7", "1|322"]
+    );
+    session.success(&mut engine, "CLOSE c; COMMIT", true);
+}
+
+#[test]
 fn top_n_cursor_reads_wide_keys_in_a_small_plan_budget() {
     use crate::sql::cursor::FetchMotion;
 

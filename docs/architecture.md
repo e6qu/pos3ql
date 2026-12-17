@@ -675,7 +675,10 @@ For eligible scans and append branches it keeps up to 16 input positions,
 starting at intervals of 64 output rows. When the positions fill it doubles
 the interval. A refill uses the nearest position before its first requested
 row, including the branch, remaining `LIMIT` and the spill merge position
-where applicable. A cursor gets a separate startup reserve of one eighth of
+where applicable. Retained join levels also save their bound outer rows,
+hash probe position, `LATERAL` bounds and outer join match flags. An ordered
+index cursor keeps its candidate list and seeks within that same order.
+A cursor gets a separate startup reserve of one eighth of
 `cursor_query_bytes`, capped at 64 KiB, for these positions. A branch whose
 positions exceed the reserve refills by rewinding its input.
 

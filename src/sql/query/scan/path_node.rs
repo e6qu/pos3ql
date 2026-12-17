@@ -57,6 +57,20 @@ enum State {
     Done,
 }
 
+#[derive(Clone, Copy)]
+struct CursorPosition {
+    state: State,
+    remaining: Option<u64>,
+    candidate: Option<CandidateCursor>,
+}
+
+/// Positions within an unparameterized cursor's fixed candidate list, or
+/// within the sequential scan used by a single-row path.
+pub(crate) struct PathScanCheckpoints<'a> {
+    positions: &'a mut [CursorPosition],
+    sequential: Option<crate::storage::RowCursorCheckpoints<'a>>,
+}
+
 /// The nodes one execution counts in under `EXPLAIN ANALYZE`, open while it
 /// runs.
 #[allow(dead_code, reason = "the loops end when dropped")]
@@ -318,6 +332,118 @@ impl<'a> PathScan<'a> {
         self.ordering = None;
         self.state = State::Opening;
         self.input_mark = None;
+    }
+
+    /// Rewinds a cursor's unparameterized path under its opening snapshot.
+    /// Its candidate list and order were decided at the first read.
+    pub(crate) fn rewind_cursor(&mut self, state: &Arena) -> Result<(), SqlError> {
+        debug_assert!(self.input_mark.is_none() && self.ordering.is_none());
+        match self.rows {
+            Rows::Sequential => self
+                .sequential
+                .as_mut()
+                .expect("sequential cursor")
+                .rewind(state)?,
+            Rows::Candidates => self
+                .candidates
+                .as_mut()
+                .expect("cursor candidates")
+                .cursor
+                .rewind(),
+            Rows::None | Rows::Empty => return Ok(()),
+        }
+        self.remaining = self.path.stop_after.filter(|&rows| rows > 0);
+        self.state = State::Reading;
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint_storage<'p>(
+        &self,
+        state: &Arena,
+        arena: &'p Arena,
+        count: usize,
+    ) -> Result<PathScanCheckpoints<'p>, SqlError> {
+        let sequential = self
+            .sequential
+            .as_ref()
+            .map(|cursor| cursor.checkpoint_storage(state, arena, count))
+            .transpose()?;
+        let positions = arena
+            .alloc_slice_with(count, |_| CursorPosition {
+                state: State::Opening,
+                remaining: None,
+                candidate: None,
+            })
+            .map_err(|_| arena_full())?;
+        Ok(PathScanCheckpoints {
+            positions,
+            sequential,
+        })
+    }
+
+    pub(crate) fn save_cursor_position(
+        &self,
+        state: &Arena,
+        saved: &mut PathScanCheckpoints<'_>,
+        index: usize,
+    ) -> Result<(), SqlError> {
+        debug_assert!(self.input_mark.is_none() && self.ordering.is_none());
+        let candidate = match self.rows {
+            Rows::Sequential => {
+                self.sequential
+                    .as_ref()
+                    .expect("sequential cursor")
+                    .save_position(
+                        state,
+                        saved
+                            .sequential
+                            .as_mut()
+                            .expect("sequential cursor positions"),
+                        index,
+                    )?;
+                None
+            }
+            Rows::Candidates => Some(self.candidates.as_ref().expect("cursor candidates").cursor),
+            Rows::None | Rows::Empty => None,
+        };
+        saved.positions[index] = CursorPosition {
+            state: self.state,
+            remaining: self.remaining,
+            candidate,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn restore_cursor_position(
+        &mut self,
+        state: &Arena,
+        saved: &PathScanCheckpoints<'_>,
+        index: usize,
+    ) -> Result<(), SqlError> {
+        debug_assert!(self.input_mark.is_none() && self.ordering.is_none());
+        let position = saved.positions[index];
+        match self.rows {
+            Rows::Sequential => self
+                .sequential
+                .as_mut()
+                .expect("sequential cursor")
+                .restore_position(
+                    state,
+                    saved
+                        .sequential
+                        .as_ref()
+                        .expect("sequential cursor positions"),
+                    index,
+                )?,
+            Rows::Candidates => {
+                self.candidates.as_mut().expect("cursor candidates").cursor =
+                    position.candidate.expect("saved candidate position");
+            }
+            Rows::None | Rows::Empty => {}
+        }
+        self.state = position.state;
+        self.remaining = position.remaining;
+        Ok(())
     }
 
     pub(crate) fn has_input(&self) -> bool {
@@ -598,22 +724,28 @@ impl<'a> PathScan<'a> {
                 .alloc_persistent_slice_with(fill.max(rows.rowids.len() * 2), |_| 0u64)
                 .map_err(|_| arena_full())?;
         }
+        // An unqualified ordered path visits the entire chosen index. The
+        // candidate search only reports index statistics for range probes.
+        let (statistics, index_entries) = match &access {
+            Some(access) => (Some(access.statistics(storage)?), access.index_entries),
+            None if self.condition.is_none() && self.index_keys.is_some() => (
+                Some(storage.capture_index_statistics(txid, slot, self.path.index_oid)?),
+                fill,
+            ),
+            None => (None, 0),
+        };
         if access.as_ref().is_none_or(|access| access.scan_executed) {
-            let statistics = access
-                .as_ref()
-                .map(|access| access.statistics(storage))
-                .transpose()?;
             storage.record_relation_scan(
                 txid,
                 selected,
                 statistics.as_ref(),
-                access.as_ref().map_or(0, |access| access.index_entries),
+                index_entries,
                 crate::sql::datetime::now_micros(),
             )?;
         }
         rows.rowids[..fill].copy_from_slice(found);
         rows.len = fill;
-        rows.index = access.map(|access| access.statistics_ticket());
+        rows.index = statistics.as_ref().map(|statistics| statistics.ticket());
         rows.cursor = CandidateCursor::open(storage, slot, txid);
         rows.relation = selected;
         self.ordering = ordering;

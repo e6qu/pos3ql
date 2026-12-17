@@ -36,7 +36,7 @@ use super::{
 };
 
 mod path_node;
-pub(crate) use path_node::{PathReadColumns, PathScan};
+pub(crate) use path_node::{PathReadColumns, PathScan, PathScanCheckpoints};
 
 #[derive(Clone, Copy)]
 struct TableSamplePlan {
@@ -1181,10 +1181,6 @@ impl<'a> IndexedCandidates<'a> {
     }
 
     /// The index's statistics counter, which a scan keeps between reads.
-    pub(crate) fn statistics_ticket(&self) -> crate::storage::IndexStatisticsTicket {
-        self.statistics
-    }
-
     pub(crate) const fn scan_executed(&self) -> bool {
         self.scan_executed
     }

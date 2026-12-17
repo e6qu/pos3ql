@@ -2332,13 +2332,6 @@ fn observed_source_columns<'a>(
     order_exprs: &[Option<super::ResolvedSortKey<'a>>; MAX_PROJ],
     n_keys: usize,
 ) -> super::scan::PaxReadDemand {
-    // A pulled-up LATERAL subquery's recheck finds its source row again from
-    // every value it produced.
-    if scope.lateral[..scope.n].iter().any(|&lateral| lateral) {
-        return super::scan::PaxReadDemand::full_row(
-            super::scan::PaxFullRowReason::RetainedJoinRow,
-        );
-    }
     if statement
         .items
         .iter()
@@ -2374,7 +2367,14 @@ fn observed_source_columns<'a>(
         expressions[count] = expression.expect("resolved").expression;
         count += 1;
     }
-    pax_column_demand(scope, from, &expressions[..count])
+    let demand = pax_column_demand(scope, from, &expressions[..count]);
+    // A pulled-up LATERAL subquery's recheck finds its source row again from
+    // every value it produced. The grants still cover the written references.
+    if scope.lateral[..scope.n].iter().any(|&lateral| lateral) {
+        demand.decode_full(super::scan::PaxFullRowReason::RetainedJoinRow)
+    } else {
+        demand
+    }
 }
 
 /// The row-producing half of DISTINCT / ORDER BY execution: materialize

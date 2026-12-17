@@ -1732,10 +1732,8 @@ worker instead of the server.
    values. Cursors and materialized `WITH` readers use the resulting hash
    batch order. The spill fixture checks later batches from a table scan and
    rewinds a joined cursor across batches to revisit its first page (1168).
-   Simple queries over eligible modeled joins open
-   their grouped stream before reading either input. Stream admission plans
-   with the session's settings and confirms the chosen hash grouping before
-   opening (878, 941, 1168). A join keeps each
+   Stream admission uses the session's settings and shares the folded
+   grouping checks with the reader (878, 941, 1168). A join keeps each
    source's presence through its stores and grouping, so a null-extended
    side has neither a whole-row value nor a `tableoid` (1168).
    Group planning tracks those projected inputs and the columns a `HAVING`
@@ -1830,10 +1828,21 @@ worker instead of the server.
   need a cursor input driver that can hand off their effects.
 - [ ] Retained position checkpoints bound a scrollable cursor's reread when it
   moves back (today it rereads from the first row).
-- [ ] In object-store mode a join or grouping opens as a stream before it
-  runs: the retained readers report the general executor's analysis errors
-  and resume concurrent cold reads without stalling. Eligible hash groups
-  over a table or modeled join already open before reading their inputs.
+- [x] Open a simple Query over a cold retained join before its first read.
+  This includes the modeled hash, merge and nested-loop plans, sequential
+  `LATERAL` inputs and retained join levels over physical, literal and
+  builtin generator inputs. Retained sorts and groups over cold unindexed
+  tables also open before scanning. Cold-read tests check the first wait,
+  another reader's progress and the complete result.
+- [x] Keep a chosen Index Scan or Index Only Scan that supplies a simple
+  table query's full `ORDER BY`. Simple queries and paged portals keep the
+  scan across waits. Scrollable cursors traverse the saved output and apply
+  the written bounds (1170).
+- [x] Check written column grants for retained join and indexed scan paths.
+  Query analysis checks references before constant folding, subquery pull-up
+  and removal of unused subquery output. Scans may decode complete rows when
+  the role has grants on the referenced columns, including when a `LATERAL`
+  cursor saves its rows (1169).
 - [x] Client `COMMIT` and implicit Query and Sync commits retain held cursor
   input and deferred foreign-key checks across pre-publication waits. Finished
   cursors and events are kept, and a canceled or expired commit rolls back

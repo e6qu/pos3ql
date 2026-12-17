@@ -68,6 +68,7 @@ pub(crate) fn pull_up_subqueries<'a>(
     // assigns their levels before planning.
     let mut current =
         super::aggregate_levels::assign_aggregate_levels(select, storage, txid, arena)?;
+    super::check_derived_column_grants(current, storage, txid, arena, outer)?;
     current = spell_out_parenthesized_joins(current, storage, txid, arena, outer, false)?;
     current = flatten_parenthesized_joins(current, arena)?;
     let mut next = 0usize;

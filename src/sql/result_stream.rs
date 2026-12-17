@@ -220,16 +220,18 @@ impl Engine {
         };
         // The probe resolved names in scratch memory only.
         unsafe { self.work.rewind_to(mark) };
-        // A whole-statement UNION ALL or supported hash grouping
-        // opens before running. Other results may promote while emitting.
+        // A whole-statement UNION ALL and admitted builds or joins open
+        // before reading their inputs. Other results may promote while emitting.
         let opens = matches!(
             source,
             Ok(Some(
-                query::StreamSource::HashTable { .. }
-                    | query::StreamSource::Join {
-                        opens_hash_grouping: true,
-                        ..
-                    }
+                query::StreamSource::Table {
+                    opens_before_read: true,
+                    ..
+                } | query::StreamSource::Join {
+                    opens_before_read: true,
+                    ..
+                }
             ))
         ) || matches!(source, Ok(Some(query::StreamSource::Appended { .. })))
             && set_query;
@@ -241,10 +243,9 @@ impl Engine {
             )
         };
         let positions = match source {
-            Ok(Some(query::StreamSource::Table(table))) => table_position(table),
-            Ok(Some(query::StreamSource::HashTable { table, scan_bytes })) => {
-                table_position(table).and_then(|bytes| bytes.checked_add(scan_bytes))
-            }
+            Ok(Some(query::StreamSource::Table {
+                table, scan_bytes, ..
+            })) => table_position(table).and_then(|bytes| bytes.checked_add(scan_bytes)),
             // A generator retains only its next value.
             Ok(Some(query::StreamSource::Generated)) => Some(0),
             // Plus the records of a join plan's nodes, as the reader keeps

@@ -132,16 +132,16 @@ impl<'a> ScanNode<'a> {
     }
 }
 
-/// A chosen index or bitmap path feeding a grouping. The scan owns its
-/// qualification and retains the current row until the grouping consumes it.
-pub(super) struct GroupIndexScan<'a> {
+/// A chosen index or bitmap path. The scan owns its qualification and
+/// retains the current row until its consumer releases it.
+pub(super) struct IndexScan<'a> {
     scan: crate::mem::arena::OwnedArenaSlice<'a, scan::PathScan<'a>>,
     params: &'a [Datum<'a>],
     input: Option<ArenaMark>,
     current: bool,
 }
 
-impl<'a> GroupIndexScan<'a> {
+impl<'a> IndexScan<'a> {
     pub(super) fn new(
         mut scan: scan::PathScan<'a>,
         params: &[Datum<'a>],
@@ -151,7 +151,7 @@ impl<'a> GroupIndexScan<'a> {
         let mut scan = Some(scan);
         Ok(Self {
             scan: arena
-                .alloc_owned_slice_with(1, |_| scan.take().expect("one grouping scan"))
+                .alloc_owned_slice_with(1, |_| scan.take().expect("one index scan"))
                 .map_err(|_| arena_full())?,
             params: arena.alloc_slice_copy(params).map_err(|_| arena_full())?,
             input: None,
@@ -187,7 +187,7 @@ impl<'a> GroupIndexScan<'a> {
 
     fn release(&mut self, arena: &Arena) {
         if let Some(mark) = self.input.take() {
-            // SAFETY: the grouping dropped its input values. The scan
+            // SAFETY: the caller dropped its input values. The scan
             // overwrites its row before it next consults them.
             unsafe { arena.rewind_to(mark) };
         }
@@ -223,7 +223,7 @@ impl<'a> GroupIndexScan<'a> {
 )]
 pub(super) enum PlanNode<'a> {
     Scan(ScanNode<'a>),
-    GroupIndexScan(GroupIndexScan<'a>),
+    IndexScan(IndexScan<'a>),
     /// Nested-loop and hash join levels, each over its own scan.
     Join(join::JoinState<'a>),
     /// The plan PostgreSQL's join search chose, run by its pull nodes.
@@ -306,10 +306,7 @@ impl<'a> PlanTree<'a> {
     ) -> Result<Self, SqlError> {
         debug_assert!(matches!(
             leaf,
-            PlanNode::Scan(_)
-                | PlanNode::GroupIndexScan(_)
-                | PlanNode::Join(_)
-                | PlanNode::Modeled(_)
+            PlanNode::Scan(_) | PlanNode::IndexScan(_) | PlanNode::Join(_) | PlanNode::Modeled(_)
         ));
         debug_assert!(matches!(
             above,
@@ -473,7 +470,7 @@ impl<'a> PlanTree<'a> {
     pub(super) fn has_current(&self) -> bool {
         self.nodes().iter().any(|node| match node {
             PlanNode::Scan(scan) => scan.pending.is_some(),
-            PlanNode::GroupIndexScan(scan) => scan.current,
+            PlanNode::IndexScan(scan) => scan.current,
             PlanNode::Join(join) => join.has_pending(),
             PlanNode::Modeled(modeled) => modeled.has_pending(),
             PlanNode::Sort(sort) => sort.has_current(),
@@ -551,7 +548,7 @@ impl<'a> PlanTree<'a> {
                 start_generator_source(&mut scan.source, storage, txid, state_arena, params)
             }
             PlanNode::Join(join) => join.start_generators(storage, txid, state_arena, params),
-            PlanNode::Modeled(_) | PlanNode::GroupIndexScan(_) => Ok(()),
+            PlanNode::Modeled(_) | PlanNode::IndexScan(_) => Ok(()),
             _ => unreachable!("plan leaf is a scan or join"),
         }
     }
@@ -571,7 +568,7 @@ impl<'a> PlanTree<'a> {
 fn close_leaf(node: &mut PlanNode<'_>) {
     match node {
         PlanNode::Scan(scan) => scan.source.close(),
-        PlanNode::GroupIndexScan(scan) => scan.scan[0].stop(),
+        PlanNode::IndexScan(scan) => scan.scan[0].stop(),
         PlanNode::Join(join) => join.close(),
         PlanNode::Modeled(modeled) => modeled.close(),
         _ => unreachable!("plan leaf is a scan or join"),
@@ -699,7 +696,7 @@ fn advance<'a>(
             }
             Ok(true)
         }
-        PlanNode::GroupIndexScan(scan) => {
+        PlanNode::IndexScan(scan) => {
             if !start_leaf(state, None, pull)? {
                 return Ok(false);
             }
@@ -885,7 +882,7 @@ fn with_row<'work, 'a, R>(
     let (node, below) = nodes.split_last().expect("plan node");
     match node {
         PlanNode::Scan(scan) => scan.with_row(scope, work, each),
-        PlanNode::GroupIndexScan(scan) => scan.with_row(scope, work, each),
+        PlanNode::IndexScan(scan) => scan.with_row(scope, work, each),
         PlanNode::Join(join) => join.with_row(scope, work, scope.n, each),
         PlanNode::Modeled(modeled) => modeled.with_row(scope, work, each),
         PlanNode::Sort(sort) if sort.has_current() => sort.with_input_row(scope, work, each),
@@ -904,7 +901,7 @@ fn release(nodes: &mut [PlanNode<'_>], state_arena: &Arena) {
     let (node, below) = nodes.split_last_mut().expect("plan node");
     match node {
         PlanNode::Scan(scan) => scan.release(state_arena),
-        PlanNode::GroupIndexScan(scan) => scan.release(state_arena),
+        PlanNode::IndexScan(scan) => scan.release(state_arena),
         PlanNode::Join(join) => join.finish_row(state_arena),
         PlanNode::Modeled(modeled) => modeled.finish_row(),
         PlanNode::Sort(sort) => sort.finish_row(),
@@ -933,9 +930,9 @@ fn rewind(
             sort.rewind();
             Ok(())
         }
-        PlanNode::Group(_) | PlanNode::GroupIndexScan(_) => Err(sql_err!(
+        PlanNode::Group(_) | PlanNode::IndexScan(_) => Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
-            "a retained grouping cannot be rewound"
+            "a retained group or index scan reads backward from saved output"
         )),
         PlanNode::Scan(scan) => {
             scan.source.rewind(state_arena)?;

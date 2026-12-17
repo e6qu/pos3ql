@@ -14,8 +14,8 @@ use crate::stack_format;
 use crate::storage::{ColumnMeta, Storage, TableDef};
 
 use super::ast::{
-    Expr, FrameBound, FromClause, OrderBy, QualName, Select, SelectItem, SetQuery, Stmt, TableRef,
-    WindowFrame,
+    Expr, FrameBound, FromClause, OrderBy, QualName, Select, SelectItem, SetQuery, SetTree, Stmt,
+    TableRef, WindowFrame,
 };
 use super::eval::{
     CatalogAccess, ColumnLookup, EvalHooks, PrivilegeRelation, SequenceAccess, SqlError, eval_full,
@@ -85,8 +85,6 @@ pub(crate) use scan::Chained;
 #[cfg(test)]
 pub(crate) use scan::JOIN_CANDIDATES;
 pub use scan::JoinRow;
-#[cfg(test)]
-pub(crate) use scan::PathScan;
 pub(crate) use scan::predicate_is_implied;
 pub(crate) use scan::select_hash_join_plan;
 pub(crate) use scan::{
@@ -95,6 +93,8 @@ pub(crate) use scan::{
     index_leading_columns, ordered_index_access_plan, parameterized_index_access_plan,
     rowless_one_time_filter_passes,
 };
+#[cfg(test)]
+pub(crate) use scan::{PathReadColumns, PathScan};
 use scan::{
     PaxReadDemand, pax_column_demand, scan_source_recycling_retaining_match_with_pax_columns,
     scan_source_recycling_with_indexed_candidates, scan_source_recycling_with_pax_columns,
@@ -2089,7 +2089,11 @@ fn pulled_query_space<'a>(
         )
     };
     let source = if let Some(table) = subquery::table_list_scan(select, storage, txid) {
-        Some(StreamSource::Table(table))
+        Some(StreamSource::Table {
+            table,
+            scan_bytes: 0,
+            opens_before_read: false,
+        })
     } else {
         let mark = arena.mark();
         let source = RetainedSelect::stream_source(
@@ -2105,13 +2109,12 @@ fn pulled_query_space<'a>(
         source?
     };
     let cold_scan = matches!(source,
-        Some(StreamSource::Table(table) | StreamSource::HashTable { table, .. })
+        Some(StreamSource::Table { table, .. })
         if storage.spill_generation_count(table) > 0);
     let bytes = match source {
-        Some(StreamSource::Table(table)) => positions(table),
-        Some(StreamSource::HashTable { table, scan_bytes }) => {
-            positions(table).and_then(|bytes| bytes.checked_add(scan_bytes))
-        }
+        Some(StreamSource::Table {
+            table, scan_bytes, ..
+        }) => positions(table).and_then(|bytes| bytes.checked_add(scan_bytes)),
         Some(StreamSource::Generated) | None => Some(0),
         Some(StreamSource::Appended { tables, plan_bytes }) => tables
             .iter()
@@ -15065,6 +15068,7 @@ fn fold_select_constants_in<'a>(
         })?;
     }
     check_select_analysis(statement, storage, txid, arena)?;
+    check_written_column_grants(statement, storage, txid, arena, outer)?;
 
     let catalog = storage_catalog(storage, arena, txid);
     let Some(from) = &statement.from else {
@@ -15091,6 +15095,204 @@ fn fold_select_constants_in<'a>(
             fold_select_level(statement, arena, storage, txid, &catalog, None)
         }
     }
+}
+
+/// Check column grants before folding can remove a written reference. A
+/// table-level grant needs no column proof here, so most plans already have
+/// enough information and do not resolve a second scope.
+fn check_written_column_grants(
+    statement: &Select<'_>,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    outer: Option<&dyn ColumnLookup<'_>>,
+) -> Result<(), SqlError> {
+    // The expanded query resolves references shadowed by a WITH name.
+    if !statement.with.is_empty() {
+        return Ok(());
+    }
+    let (Some(from), Some(role)) = (statement.from.as_ref(), storage.current_role_slot(txid))
+    else {
+        return Ok(());
+    };
+    let restricted =
+        from_items(from).any(|table| source_requires_column_grants(table, storage, txid, role));
+    if restricted {
+        let mark = arena.mark();
+        let checked = (|| {
+            let scope =
+                QueryScope::resolve_schema_with_join_conditions(storage, from, txid, arena, outer)?;
+            let demand = written_select_demand(statement, &scope, from);
+            scan::check_source_grants(storage, &scope, txid, demand, false)?;
+            Ok::<_, SqlError>(())
+        })();
+        // SAFETY: the authorization check returns no scratch data.
+        unsafe { arena.rewind_to(mark) };
+        checked?;
+    }
+    Ok(())
+}
+
+fn from_items<'a>(from: &'a FromClause<'a>) -> impl Iterator<Item = &'a TableRef<'a>> {
+    core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table))
+}
+
+fn source_requires_column_grants(
+    table: &TableRef<'_>,
+    storage: &Storage,
+    txid: u32,
+    role: usize,
+) -> bool {
+    use crate::storage::{AccessClass, AccessObject, PrivilegeSet, ResolvedRelation};
+    if let Some(view) = table.view_access {
+        return !storage.has_object_privilege(
+            AccessObject {
+                class: AccessClass::View,
+                slot: view,
+            },
+            role,
+            PrivilegeSet::SELECT,
+            txid,
+        );
+    }
+    if table.subquery.is_some() || table.cte.is_some() || table.is_function_source() {
+        return false;
+    }
+    let role = table.authorization_role.map_or(role, usize::from);
+    if storage.role(role).attributes_to(txid).superuser {
+        return false;
+    }
+    let slot = if let Some(slot) = table.bound_table {
+        usize::from(slot)
+    } else if let Some(ResolvedRelation::Table(slot)) =
+        storage.resolve_relation(table.schema, table.table, txid)
+    {
+        slot
+    } else {
+        return false;
+    };
+    !storage.has_object_privilege(
+        storage.table_access_object(slot, txid),
+        role,
+        PrivilegeSet::SELECT,
+        txid,
+    )
+}
+
+/// A FROM subquery can lose its output expressions when it is pulled up or
+/// pruned. Check the original references with the types visible at its FROM
+/// position, even when execution would never open that subquery.
+fn check_derived_column_grants(
+    statement: &Select<'_>,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    outer: Option<&dyn ColumnLookup<'_>>,
+) -> Result<(), SqlError> {
+    fn set_requires_grants(tree: &SetTree<'_>, storage: &Storage, txid: u32, role: usize) -> bool {
+        match tree {
+            SetTree::Select(select) => body_requires_grants(select, storage, txid, role),
+            SetTree::Op { left, right, .. } => {
+                set_requires_grants(left, storage, txid, role)
+                    || set_requires_grants(right, storage, txid, role)
+            }
+        }
+    }
+
+    fn body_requires_grants(
+        select: &Select<'_>,
+        storage: &Storage,
+        txid: u32,
+        role: usize,
+    ) -> bool {
+        if !select.with.is_empty() {
+            return false;
+        }
+        if let Some(tree) = select.set_body {
+            return set_requires_grants(tree, storage, txid, role);
+        }
+        select.from.as_ref().is_some_and(|from| {
+            from_items(from).any(|table| {
+                source_requires_column_grants(table, storage, txid, role)
+                    || table
+                        .subquery
+                        .is_some_and(|body| body_requires_grants(body, storage, txid, role))
+            })
+        })
+    }
+
+    fn check_body(
+        body: &Select<'_>,
+        storage: &Storage,
+        txid: u32,
+        arena: &Arena,
+        outer: Option<&dyn ColumnLookup<'_>>,
+    ) -> Result<(), SqlError> {
+        fn check_set(
+            tree: &SetTree<'_>,
+            storage: &Storage,
+            txid: u32,
+            arena: &Arena,
+            outer: Option<&dyn ColumnLookup<'_>>,
+        ) -> Result<(), SqlError> {
+            match tree {
+                SetTree::Select(select) => check_body(select, storage, txid, arena, outer),
+                SetTree::Op { left, right, .. } => {
+                    check_set(left, storage, txid, arena, outer)?;
+                    check_set(right, storage, txid, arena, outer)
+                }
+            }
+        }
+        if !body.with.is_empty() {
+            return Ok(());
+        }
+        if let Some(tree) = body.set_body {
+            return check_set(tree, storage, txid, arena, outer);
+        }
+        check_written_column_grants(body, storage, txid, arena, outer)?;
+        check_derived_column_grants(body, storage, txid, arena, outer)
+    }
+
+    let (Some(from), Some(role)) = (statement.from.as_ref(), storage.current_role_slot(txid))
+    else {
+        return Ok(());
+    };
+    if !statement.with.is_empty() {
+        return Ok(());
+    }
+    let bodies = from_items(from)
+        .enumerate()
+        .filter_map(|(position, table)| {
+            let body = table.subquery?;
+            body_requires_grants(body, storage, txid, role).then_some((position, table, body))
+        });
+    let mut bodies = bodies.peekable();
+    if bodies.peek().is_none() {
+        return Ok(());
+    }
+    let mark = arena.mark();
+    let checked = (|| {
+        let siblings = QueryScope::resolve_schema(storage, from, txid, arena, outer)?;
+        let enclosing = outer.map(scope::OuterColumnTypes);
+        for (position, table, body) in bodies {
+            let can_read_left = table.lateral
+                && (position == 0 || !from.joins[position - 1].kind.is_right_or_full());
+            let context = scope::DerivedTableOuter {
+                siblings: &siblings,
+                preceding: position,
+                visible_from: if can_read_left { 0 } else { position },
+                lateral: table.lateral,
+                enclosing: enclosing
+                    .as_ref()
+                    .map(|columns| columns as &dyn ColumnLookup<'_>),
+            };
+            check_body(body, storage, txid, arena, Some(&context))?;
+        }
+        Ok(())
+    })();
+    // SAFETY: the authorization check returns no scratch data.
+    unsafe { arena.rewind_to(mark) };
+    checked
 }
 
 /// PostgreSQL names the domain `type_name`, not its base type, when no cast
@@ -16731,32 +16933,9 @@ fn enter_scan_context<'a>(
                     ..index_paths::QueryShape::default()
                 })
             } else {
-                let shape = index_paths::query_shape(
-                    storage,
-                    txid,
-                    scope,
-                    statement.items,
-                    statement.order_by,
-                    (statement.limit, statement.offset),
-                    statement.cursor_fraction,
-                    params,
-                    arena,
-                )?;
-                Some(index_paths::QueryShape {
-                    stop_at_limit: statement.locking.is_empty(),
-                    only: from.base.inheritance == crate::sql::ast::RelationInheritance::Only,
-                    // The scan returns the columns the select list and
-                    // ordering read, as EXPLAIN plans it.
-                    output: streaming_pax_columns_ordered(
-                        scope,
-                        from,
-                        statement.items,
-                        None,
-                        statement.order_by,
-                    )
-                    .selected_columns(0),
-                    ..shape
-                })
+                Some(ordered_scan_shape(
+                    storage, txid, statement, scope, from, params, arena,
+                )?)
             };
             Some(index_paths::enter_query(
                 scope.slots[0],
@@ -16775,6 +16954,41 @@ fn enter_scan_context<'a>(
             None
         },
     )
+}
+
+fn ordered_scan_shape<'a>(
+    storage: &Storage,
+    txid: u32,
+    statement: &'a Select<'a>,
+    scope: &QueryScope<'a>,
+    from: &'a FromClause<'a>,
+    params: &[Datum<'a>],
+    arena: &'a Arena,
+) -> Result<index_paths::QueryShape<'a>, SqlError> {
+    let shape = index_paths::query_shape(
+        storage,
+        txid,
+        scope,
+        statement.items,
+        statement.order_by,
+        (statement.limit, statement.offset),
+        statement.cursor_fraction,
+        params,
+        arena,
+    )?;
+    Ok(index_paths::QueryShape {
+        stop_at_limit: statement.locking.is_empty(),
+        only: from.base.inheritance == crate::sql::ast::RelationInheritance::Only,
+        output: streaming_pax_columns_ordered(
+            scope,
+            from,
+            statement.items,
+            None,
+            statement.order_by,
+        )
+        .selected_columns(0),
+        ..shape
+    })
 }
 
 fn select_scan_bounds<'a>(
@@ -19606,6 +19820,33 @@ pub(super) fn streaming_pax_columns_ordered<'a>(
         where_clause,
         order_by.iter().map(|order| order.expression),
     )
+}
+
+fn written_select_demand<'a>(
+    statement: &'a Select<'a>,
+    scope: &QueryScope<'a>,
+    from: &'a FromClause<'a>,
+) -> PaxReadDemand {
+    let keys = statement
+        .group_by
+        .iter()
+        .copied()
+        .chain(statement.having)
+        .chain(statement.distinct_on.iter().copied())
+        .chain(statement.order_by.iter().map(|order| order.expression))
+        .chain(statement.windows.iter().flat_map(|window| {
+            window
+                .partition_by
+                .iter()
+                .copied()
+                .chain(window.order_by.iter().map(|order| order.expression))
+        }))
+        .chain(statement.limit)
+        .chain(statement.offset);
+    if !statement.grouping_sets.is_empty() || keys.clone().count() > MAX_PROJ {
+        return PaxReadDemand::full_row(scan::PaxFullRowReason::UnprovableExpression);
+    }
+    streaming_pax_columns_with_keys(scope, from, statement.items, statement.where_clause, keys)
 }
 
 pub(super) fn streaming_pax_columns_with_keys<'a>(

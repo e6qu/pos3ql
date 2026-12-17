@@ -937,6 +937,14 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
                         arena,
                         params,
                         hooks,
+                        modeled.referenced.map_or(
+                            super::super::scan::PathReadColumns::All,
+                            |mask| {
+                                super::super::scan::PathReadColumns::Selected(
+                                    crate::storage::ColumnSet::from_low_word(mask),
+                                )
+                            },
+                        ),
                     )?;
                     // Its first execution starts at its first read.
                     node.rescan();

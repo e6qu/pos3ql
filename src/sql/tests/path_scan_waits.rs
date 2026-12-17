@@ -12,8 +12,8 @@
 
 use super::object_reads::{replace_uncached_blocks, reply};
 use super::*;
-use crate::sql::query::PathScan;
 use crate::sql::query::index_paths::{IndexKeyOrder, ScanKind, ScanPath, SortKind};
+use crate::sql::query::{PathReadColumns, PathScan};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +144,7 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
             &arena,
             &params,
             &crate::sql::eval::NO_HOOKS,
+            PathReadColumns::All,
         )
         .unwrap()
     };

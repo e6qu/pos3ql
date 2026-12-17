@@ -8,7 +8,7 @@ mod join;
 mod sort;
 mod tree;
 pub(crate) use join::MAX_RETAINED_SOURCES;
-use tree::{GroupIndexScan, PlanNode, PlanTree, Pull, ReaderState, ScanNode};
+use tree::{IndexScan, PlanNode, PlanTree, Pull, ReaderState, ScanNode};
 
 /// What a cursor-mode reader serves: a result stream returns its rows once,
 /// in order. A declared cursor also supports row locks and cursor movement.
@@ -108,10 +108,12 @@ pub(crate) enum LockedRow {
 /// What a result stream reads, as decided before its statement runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamSource {
-    /// One ordinary table: its retained read position grows with its rows.
-    Table(usize),
-    /// A table whose hash grouping can open before it consumes the scan.
-    HashTable { table: usize, scan_bytes: usize },
+    /// One table's read position and any retained index scan over it.
+    Table {
+        table: usize,
+        scan_bytes: usize,
+        opens_before_read: bool,
+    },
     /// A builtin set-returning function: only its next value is retained.
     Generated,
     /// A join: the read positions of its physical tables; literal and
@@ -122,7 +124,7 @@ pub(crate) enum StreamSource {
     Join {
         tables: [Option<usize>; MAX_RETAINED_SOURCES],
         plan_bytes: usize,
-        opens_hash_grouping: bool,
+        opens_before_read: bool,
     },
     /// A `UNION ALL` read as one appended stream: the read positions of
     /// every query's physical tables, and its joins' records.
@@ -1504,20 +1506,24 @@ fn scope_expressions_retained(
     Ok(true)
 }
 
-/// The grouping of `folded`, the constant-folded form of a statement
-/// admitted with `plan`: folding rebuilds an aggregate call whose arguments
-/// fold, and grouped evaluation finds each call by its address. `None`
-/// leaves the statement to the general executor.
+/// Fold a retained statement's constants and bind grouping to the resulting
+/// calls. Folding can rebuild an aggregate whose arguments fold, and grouped
+/// evaluation finds each call by its address.
 #[allow(clippy::type_complexity)]
-fn refolded_grouping<'a>(
+fn fold_retained_grouping<'a>(
     admitted: &'a Select<'a>,
-    folded: &'a Select<'a>,
     plan: Option<grouping::GroupingPlan<'a>>,
     columns: &CatalogScopeCols<'_, 'a, '_, '_>,
     catalog: &dyn super::super::eval::CatalogAccess,
     join_hash_order: bool,
     arena: &'a Arena,
 ) -> Result<Option<(&'a Select<'a>, Option<grouping::GroupingPlan<'a>>)>, SqlError> {
+    let folded = match super::fold_select_constants(admitted, arena, columns.storage, columns.txid)
+    {
+        Ok(folded) => folded,
+        Err(error) if error.requires_routine_engine() => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let Some(plan) = plan else {
         return Ok(Some((folded, None)));
     };
@@ -1746,6 +1752,92 @@ fn modeled_sort_admitted(model: &super::index_paths::join_query::ModeledJoin<'_>
         .upper
         .sort
         .is_none_or(|(_, _, presorted)| usize::from(presorted) <= model.sort_items.len())
+}
+
+/// A modeled join can supply grouping order through either its own
+/// presorted rows or a hash table replayed by the grouping reader.
+fn modeled_grouping<'a>(
+    statement: &'a Select<'a>,
+    group: Option<grouping::GroupingPlan<'a>>,
+    model: &super::index_paths::join_query::ModeledJoin<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+    arena: &'a Arena,
+) -> Result<Option<(Option<grouping::HashOrder<'a>>, bool)>, SqlError> {
+    let presorted = group.is_some() && grouping::modeled_presorted(model);
+    if !presorted && let Some(group) = group.filter(|group| group.needs_hash_order) {
+        return grouping::modeled_hash_order(statement, group, model, columns, arena)
+            .map(|order| order.map(|order| (Some(order), false)));
+    }
+    Ok(Some((None, presorted)))
+}
+
+/// A read-only table's chosen index scan that supplies the complete
+/// requested order. Its unchanged output can be saved for backward fetches.
+fn ordered_index_scan<'a>(
+    statement: &'a Select<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+    catalog: &dyn crate::sql::eval::CatalogAccess,
+    params: &[Datum<'a>],
+    arena: &'a Arena,
+) -> Result<Option<super::index_paths::ScanPath<'a>>, SqlError> {
+    use super::index_paths::{ScanKind, SortKind};
+    if statement.order_by.is_empty() || statement.distinct || !statement.distinct_on.is_empty() {
+        return Ok(None);
+    }
+    let can_read = |expression: &'a Expr<'a>| {
+        Ok::<_, SqlError>(
+            !expression.contains_subquery()
+                && grouping::before_input_end(expression, columns, catalog)?,
+        )
+    };
+    for expression in statement
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expression, .. } => Some(*expression),
+            _ => None,
+        })
+        .chain(statement.where_clause)
+    {
+        if !can_read(expression)? {
+            return Ok(None);
+        }
+    }
+    for order in statement.order_by {
+        let expression =
+            super::super::exec::resolve_order_expr_pub(order.expression, statement.items)?;
+        if !can_read(expression)? {
+            return Ok(None);
+        }
+    }
+    let (storage, txid, scope) = (columns.storage, columns.txid, columns.scope);
+    let from = statement
+        .from
+        .as_ref()
+        .expect("an ordered table scan has a source");
+    let shape = super::ordered_scan_shape(storage, txid, statement, scope, from, params, arena)?;
+    let needed = super::streaming_pax_columns_ordered(
+        scope,
+        from,
+        statement.items,
+        statement.where_clause,
+        statement.order_by,
+    )
+    .selected_columns(0);
+    Ok(super::index_paths::scan_path(
+        storage,
+        scope,
+        txid,
+        statement.where_clause,
+        needed,
+        params,
+        arena,
+        shape,
+    )?
+    .chosen()
+    .filter(|path| {
+        matches!(path.kind, ScanKind::Index | ScanKind::IndexOnly) && path.sort == SortKind::None
+    }))
 }
 
 /// The modeled join evaluates the entire WHERE clause. Any remaining
@@ -2597,6 +2689,7 @@ impl<'a> RetainedSelect<'a> {
         self.order.is_empty()
             && self.locking.is_empty()
             && !self.saves_scroll_output
+            && !matches!(self.plan.leaf(), PlanNode::IndexScan(_))
             && self.plan.sort().is_none()
             && self.plan.group().is_none()
             && self.branches().iter().flatten().all(Self::rewindable)
@@ -3045,11 +3138,12 @@ impl<'a> RetainedSelect<'a> {
                 debug_assert!(held.next().is_none(), "admission bounds appended tables");
             }
             None => {
-                tables[0] = matches!(
-                    self.plan.scan().map(|scan| &scan.source),
-                    Some(RetainedSource::Physical(_))
-                )
-                .then(|| self.scope.slots[0]);
+                let physical = matches!(self.plan.leaf(), PlanNode::IndexScan(_))
+                    || matches!(
+                        self.plan.scan().map(|scan| &scan.source),
+                        Some(RetainedSource::Physical(_))
+                    );
+                tables[0] = physical.then(|| self.scope.slots[0]);
             }
         }
         tables
@@ -3100,9 +3194,9 @@ impl<'a> RetainedSelect<'a> {
         if let Some(leaves) = appended_leaves(statement, arena)? {
             return Self::appended_source(storage, txid, statement, leaves, reader_bytes, arena);
         }
-        if statement_sublinks(statement, storage, txid, arena)?.is_none() {
+        let Some(sublinks) = statement_sublinks(statement, storage, txid, arena)? else {
             return Ok(None);
-        }
+        };
         if !from.joins.is_empty() {
             if !has_cte_store
                 && (from.base.cte.is_some()
@@ -3118,7 +3212,31 @@ impl<'a> RetainedSelect<'a> {
             };
             let mut tables = [None; MAX_RETAINED_SOURCES];
             let mut plan_bytes = 0;
-            let mut opens_hash_grouping = false;
+            let mut opens_before_read = false;
+            let catalog = storage_catalog(storage, arena, txid);
+            let hash_group = grouping.is_some_and(|group| group.needs_hash_order);
+            let may_open = !has_cte_store
+                && sublinks.is_empty()
+                && (hash_group || storage.spill_attached())
+                && [statement.limit, statement.offset]
+                    .into_iter()
+                    .flatten()
+                    .all(|bound| retained_bound(bound, &catalog))
+                && !needs_row_handoff(
+                    statement.items,
+                    statement.where_clause,
+                    statement.having,
+                    grouping,
+                    statement.group_by,
+                    &catalog,
+                );
+            let columns = CatalogScopeCols {
+                scope: &scope,
+                outer: None,
+                storage,
+                txid,
+                arena,
+            };
             match reader {
                 JoinReader::Levels(shape) => {
                     for (table, item) in shape.items.iter().enumerate().take(scope.n) {
@@ -3126,42 +3244,33 @@ impl<'a> RetainedSelect<'a> {
                             tables[table] = Some(scope.slots[table]);
                         }
                     }
+                    opens_before_read = may_open
+                        && shape.items[..scope.n].iter().all(|item| {
+                            matches!(
+                                item,
+                                Some(
+                                    join::ItemShape::Table
+                                        | join::ItemShape::Literals(_)
+                                        | join::ItemShape::Generated(_)
+                                )
+                            )
+                        })
+                        && fold_retained_grouping(
+                            statement, grouping, &columns, &catalog, true, arena,
+                        )?
+                        .is_some();
                 }
                 JoinReader::Modeled => {
-                    let catalog = storage_catalog(storage, arena, txid);
-                    let early_grouping = !has_cte_store
-                        && grouping.is_some_and(|group| group.needs_hash_order)
-                        && !needs_row_handoff(
-                            statement.items,
-                            statement.where_clause,
-                            statement.having,
-                            grouping,
-                            statement.group_by,
-                            &catalog,
-                        );
-                    let columns = CatalogScopeCols {
-                        scope: &scope,
-                        outer: None,
-                        storage,
-                        txid,
-                        arena,
-                    };
-                    let (statement, early_grouping) = if early_grouping {
-                        let folded =
-                            match super::fold_select_constants(statement, arena, storage, txid) {
-                                Ok(folded) => folded,
-                                Err(error) if error.requires_routine_engine() => return Ok(None),
-                                Err(error) => return Err(error),
-                            };
-                        let Some(planned) = refolded_grouping(
-                            statement, folded, grouping, &columns, &catalog, true, arena,
+                    let (statement, grouping) = if may_open {
+                        let Some(planned) = fold_retained_grouping(
+                            statement, grouping, &columns, &catalog, true, arena,
                         )?
                         else {
                             return Ok(None);
                         };
                         planned
                     } else {
-                        (statement, None)
+                        (statement, grouping)
                     };
                     // The nodes' records, built in a block as large as the
                     // reader's memory and planned outside it, as the
@@ -3180,26 +3289,29 @@ impl<'a> RetainedSelect<'a> {
                         arena,
                     )
                     .and_then(|model| {
-                        model
-                            .map(|model| {
-                                if let Some(group) = early_grouping
-                                    && super::join_exec::pulls(&model)
-                                {
-                                    opens_hash_grouping = grouping::modeled_hash_order(
-                                        statement, group, &model, &columns, arena,
-                                    )?
-                                    .is_some();
-                                }
-                                super::join_exec::ModeledPull::new(
-                                    storage,
-                                    txid,
-                                    model,
-                                    &scope,
-                                    &[],
-                                    resident,
-                                )
-                            })
-                            .transpose()
+                        let Some(model) = model.filter(|model| {
+                            super::join_exec::pulls(model)
+                                && (grouping.is_some() || modeled_sort_admitted(model))
+                        }) else {
+                            return Ok(None);
+                        };
+                        if may_open {
+                            if modeled_grouping(statement, grouping, &model, &columns, arena)?
+                                .is_none()
+                            {
+                                return Ok(None);
+                            }
+                            opens_before_read = true;
+                        }
+                        super::join_exec::ModeledPull::new(
+                            storage,
+                            txid,
+                            model,
+                            &scope,
+                            &[],
+                            resident,
+                        )
+                        .map(Some)
                     });
                     let modeled = match built {
                         Ok(Some(modeled)) => modeled,
@@ -3208,7 +3320,7 @@ impl<'a> RetainedSelect<'a> {
                             return Ok(Some(StreamSource::Join {
                                 tables,
                                 plan_bytes: usize::MAX,
-                                opens_hash_grouping,
+                                opens_before_read,
                             }));
                         }
                         Err(error) => return Err(error),
@@ -3219,10 +3331,15 @@ impl<'a> RetainedSelect<'a> {
                     plan_bytes = resident.used();
                 }
             }
+            opens_before_read &= hash_group
+                || tables
+                    .iter()
+                    .flatten()
+                    .any(|&table| storage.spill_generation_count(table) > 0);
             return Ok(Some(StreamSource::Join {
                 tables,
                 plan_bytes,
-                opens_hash_grouping,
+                opens_before_read,
             }));
         }
         let generated = from.joins.is_empty()
@@ -3282,22 +3399,34 @@ impl<'a> RetainedSelect<'a> {
         else {
             return Ok(None);
         };
-        let hash_scan_bytes = if let Some(group) = aggregates.filter(|group| group.needs_hash_order)
-        {
-            let folded = match super::fold_select_constants(statement, arena, storage, txid) {
-                Ok(folded) => folded,
-                Err(error) if error.requires_routine_engine() => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            let Some((planned, Some(group))) = refolded_grouping(
-                statement,
-                folded,
-                Some(group),
-                &columns,
+        let indexed = !generated
+            && storage
+                .indexes_for_slot(scope.slots[0], txid)
+                .next()
+                .is_some();
+        let try_ordered_index = indexed
+            && !has_cte_store
+            && sublinks.is_empty()
+            && aggregates.is_none()
+            && sort::sorts(statement);
+        let cold_build = !generated
+            && !has_cte_store
+            && sublinks.is_empty()
+            && storage.spill_attached()
+            && storage.spill_generation_count(scope.slots[0]) > 0
+            && (aggregates.is_some() || sort::sorts(statement))
+            && !needs_row_handoff(
+                statement.items,
+                statement.where_clause,
+                statement.having,
+                aggregates,
+                statement.group_by,
                 &catalog,
-                true,
-                arena,
-            )?
+            );
+        let hash_group = aggregates.is_some_and(|group| group.needs_hash_order);
+        let (statement, aggregates) = if cold_build || hash_group || try_ordered_index {
+            let Some((planned, aggregates)) =
+                fold_retained_grouping(statement, aggregates, &columns, &catalog, true, arena)?
             else {
                 return Ok(None);
             };
@@ -3306,16 +3435,20 @@ impl<'a> RetainedSelect<'a> {
             {
                 return Ok(None);
             }
-            let Some(hash) = grouping::table_hash_grouping(planned, group, &columns, arena)? else {
+            (planned, aggregates)
+        } else {
+            (statement, aggregates)
+        };
+        let ordered = try_ordered_index
+            && ordered_index_scan(statement, &columns, &catalog, &[], arena)?.is_some();
+        let indexed_scan = if let Some(group) = aggregates.filter(|group| group.needs_hash_order) {
+            let Some(hash) = grouping::table_hash_grouping(statement, group, &columns, arena)?
+            else {
                 return Ok(None);
             };
-            Some(if hash.indexed_input.is_some() {
-                core::mem::size_of::<super::scan::PathScan<'_>>()
-            } else {
-                0
-            })
+            hash.indexed_input.is_some()
         } else {
-            None
+            ordered
         };
         if aggregates.is_none() {
             for expression in statement
@@ -3368,9 +3501,14 @@ impl<'a> RetainedSelect<'a> {
         if storage.row_security_applies(table, role, txid) {
             return Ok(None);
         }
-        Ok(Some(match hash_scan_bytes {
-            Some(scan_bytes) => StreamSource::HashTable { table, scan_bytes },
-            None => StreamSource::Table(table),
+        Ok(Some(StreamSource::Table {
+            table,
+            scan_bytes: if indexed_scan {
+                core::mem::size_of::<super::scan::PathScan<'_>>()
+            } else {
+                0
+            },
+            opens_before_read: hash_group || cold_build && (!indexed || ordered),
         }))
     }
 
@@ -3409,10 +3547,9 @@ impl<'a> RetainedSelect<'a> {
             }
             let leaf_tables =
                 match Self::stream_source(storage, txid, leaf, reader_bytes, arena, false)? {
-                    Some(StreamSource::Table(table)) => {
-                        [Some(table), None, None, None, None, None, None, None]
-                    }
-                    Some(StreamSource::HashTable { table, scan_bytes }) => {
+                    Some(StreamSource::Table {
+                        table, scan_bytes, ..
+                    }) => {
                         plan_bytes = plan_bytes.saturating_add(scan_bytes);
                         [Some(table), None, None, None, None, None, None, None]
                     }
@@ -4102,15 +4239,8 @@ impl<'a> RetainedSelect<'a> {
         };
         check_select_types(statement, &scope, storage, txid, arena, None)?;
         super::check_key_types(statement, &scope, arena, storage, txid)?;
-        // A constant that calls a routine folds where routines run.
-        let folded = match super::fold_select_constants(statement, arena, storage, txid) {
-            Ok(statement) => statement,
-            Err(error) if error.requires_routine_engine() => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let Some((statement, aggregates)) = refolded_grouping(
+        let Some((statement, aggregates)) = fold_retained_grouping(
             statement,
-            folded,
             aggregates,
             &columns,
             &catalog,
@@ -4153,6 +4283,17 @@ impl<'a> RetainedSelect<'a> {
             None
         };
         let grouped_scan = hash_scan.or(presorted_scan);
+        let ordered_scan = if mode == RetainedMode::Cursor
+            && self_sorts
+            && aggregates.is_none()
+            && !locks
+            && has_group_index
+        {
+            ordered_index_scan(statement, &columns, &catalog, params, arena)?
+        } else {
+            None
+        };
+        let chosen_scan = grouped_scan.or(ordered_scan);
         if matches!(statement_use, StatementUse::Handoff | StatementUse::Cursor)
             && statement.from.is_some()
             && let Some(predicate) = statement.where_clause
@@ -4351,7 +4492,7 @@ impl<'a> RetainedSelect<'a> {
                 false,
             )?;
         }
-        let source = if grouped_scan.is_some() {
+        let source = if chosen_scan.is_some() {
             None
         } else if let Some(leaves) = appended {
             let definition = scope.defs.get(0).expect("appended result definition");
@@ -4438,7 +4579,7 @@ impl<'a> RetainedSelect<'a> {
                 available: !eliminated,
             })
         };
-        let sort = if self_sorts && aggregates.is_none() {
+        let sort = if self_sorts && aggregates.is_none() && ordered_scan.is_none() {
             Some(sort::SortState::new(
                 storage,
                 txid,
@@ -4486,7 +4627,7 @@ impl<'a> RetainedSelect<'a> {
             }
             _ => None,
         };
-        let revisit = if grouping.is_some() || sort.is_some() {
+        let revisit = if grouping.is_some() || sort.is_some() || ordered_scan.is_some() {
             crate::sql::cursor::Revisit::SavedOutput
         } else {
             cursor_revisit(
@@ -4515,7 +4656,7 @@ impl<'a> RetainedSelect<'a> {
             .map(|mask| arena.alloc(mask).map(|mask| &*mask))
             .transpose()
             .map_err(|_| arena_full())?;
-        let (leaf, predicate) = if let Some(path) = grouped_scan {
+        let (leaf, predicate) = if let Some(path) = chosen_scan {
             let path = super::index_paths::ScanPath {
                 stop_after: None,
                 ..path
@@ -4527,18 +4668,21 @@ impl<'a> RetainedSelect<'a> {
             let mut scan = super::scan::PathScan::new(
                 storage,
                 txid,
-                from.expect("grouped table scan"),
+                from.expect("chosen table scan"),
                 statement.where_clause,
                 path,
                 arena,
                 params,
                 &hooks,
+                demand
+                    .and_then(|demand| demand.selected_columns(0))
+                    .map_or(scan::PathReadColumns::All, scan::PathReadColumns::Selected),
             )?;
             if mode == RetainedMode::Cursor {
                 scan.retain_open_on_wait();
             }
             (
-                PlanNode::GroupIndexScan(GroupIndexScan::new(scan, params, arena)?),
+                PlanNode::IndexScan(IndexScan::new(scan, params, arena)?),
                 None,
             )
         } else {
@@ -4563,7 +4707,11 @@ impl<'a> RetainedSelect<'a> {
             description,
             sublinks,
             first_read: None,
-            one_time: statement.where_clause,
+            one_time: if ordered_scan.is_some() {
+                None
+            } else {
+                statement.where_clause
+            },
             filtered_out: false,
         }))
     }
@@ -4656,32 +4804,17 @@ impl<'a> RetainedSelect<'a> {
         }
         let binding_columns = Some(&columns);
         check_select_types(statement, &scope, storage, txid, arena, None)?;
-        // A constant that calls a routine folds where routines run.
-        let folded = match super::fold_select_constants(statement, arena, storage, txid) {
-            Ok(statement) => statement,
-            Err(error) if error.requires_routine_engine() => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let Some((statement, aggregates)) = refolded_grouping(
-            statement, folded, aggregates, &columns, &catalog, true, arena,
-        )?
+        super::check_key_types(statement, &scope, arena, storage, txid)?;
+        let Some((statement, aggregates)) =
+            fold_retained_grouping(statement, aggregates, &columns, &catalog, true, arena)?
         else {
             return Ok(None);
         };
         // The join reads its folded conditions.
         let from = statement.from.as_ref().unwrap_or(from);
-        super::require_select_routine_execute(statement, &scope, arena, storage, txid)?;
-        let demand = match (aggregates, &reader) {
-            (_, JoinReader::Levels(shape))
-                if shape
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, Some(join::ItemShape::Lateral(_)))) =>
-            {
-                PaxReadDemand::full_row(scan::PaxFullRowReason::RetainedJoinRow)
-            }
-            (Some(_), _) => grouping::input_demand(&scope, from, statement, arena)?,
-            (None, _) => super::streaming_pax_columns_with_keys(
+        let demand = match aggregates {
+            Some(_) => grouping::input_demand(&scope, from, statement, arena)?,
+            None => super::streaming_pax_columns_with_keys(
                 &scope,
                 from,
                 statement.items,
@@ -4692,6 +4825,12 @@ impl<'a> RetainedSelect<'a> {
                     .map(|order| order.expression)
                     .chain(statement.distinct_on.iter().copied()),
             ),
+        };
+        let demand = if matches!(&reader, JoinReader::Levels(shape) if shape.items.iter().any(|item| matches!(item, Some(join::ItemShape::Lateral(_)))))
+        {
+            demand.decode_full(scan::PaxFullRowReason::RetainedJoinRow)
+        } else {
+            demand
         };
         scan::admit_sources(storage, &scope, txid, demand)?;
         let mut description = [ColDesc::new("", 0, 0); MAX_PROJ];
@@ -4905,18 +5044,10 @@ impl<'a> RetainedSelect<'a> {
                     .upper
                     .sort
                     .map(|(_, _, presorted)| &model.sort_items[..usize::from(presorted)]);
-                let presorted_groups = aggregates.is_some() && grouping::modeled_presorted(&model);
-                let hash_order = if !presorted_groups
-                    && let Some(group) = aggregates.filter(|group| group.needs_hash_order)
-                {
-                    let Some(hash) =
-                        grouping::modeled_hash_order(statement, group, &model, &columns, arena)?
-                    else {
-                        return Ok(None);
-                    };
-                    Some(hash)
-                } else {
-                    None
+                let Some((hash_order, presorted_groups)) =
+                    modeled_grouping(statement, aggregates, &model, &columns, arena)?
+                else {
+                    return Ok(None);
                 };
                 let mut modeled = super::join_exec::ModeledPull::new(
                     storage, txid, model, &scope, params, arena,

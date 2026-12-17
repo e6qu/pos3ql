@@ -36,7 +36,7 @@ use super::{
 };
 
 mod path_node;
-pub(crate) use path_node::PathScan;
+pub(crate) use path_node::{PathReadColumns, PathScan};
 
 #[derive(Clone, Copy)]
 struct TableSamplePlan {
@@ -1259,7 +1259,7 @@ pub(crate) struct PaxReadDemand(PaxReadMode);
 enum PaxReadMode {
     FullRow {
         reason: PaxFullRowReason,
-        columns: PaxColumnDemand,
+        columns: Option<PaxColumnDemand>,
     },
     Selected(PaxColumnDemand),
 }
@@ -1268,12 +1268,47 @@ impl PaxReadDemand {
     pub(super) const fn full_row(reason: PaxFullRowReason) -> Self {
         Self(PaxReadMode::FullRow {
             reason,
-            columns: PaxColumnDemand::empty(),
+            columns: None,
         })
     }
 
     fn selected(columns: PaxColumnDemand) -> Self {
         Self(PaxReadMode::Selected(columns))
+    }
+
+    /// Permissions still use the written query's columns when a path node
+    /// decodes complete rows, including rows wider than its projection mask.
+    fn for_path_columns(referenced: ColumnSet) -> Self {
+        let mut columns = PaxColumnDemand::empty();
+        for column in referenced.iter() {
+            columns.observe(0, column);
+        }
+        Self::from_columns(columns)
+    }
+
+    fn from_columns(columns: PaxColumnDemand) -> Self {
+        let demand = Self::selected(columns);
+        if columns.has_wide_column {
+            demand.decode_full(PaxFullRowReason::WideColumn)
+        } else {
+            demand
+        }
+    }
+
+    /// Retain the SQL-visible references when the executor needs a complete
+    /// physical row to save or to compare again later.
+    pub(super) fn decode_full(self, reason: PaxFullRowReason) -> Self {
+        match self.0 {
+            PaxReadMode::Selected(columns)
+            | PaxReadMode::FullRow {
+                columns: Some(columns),
+                ..
+            } => Self(PaxReadMode::FullRow {
+                reason,
+                columns: Some(columns),
+            }),
+            PaxReadMode::FullRow { columns: None, .. } => self,
+        }
     }
 
     /// The selected PAX fields for `table`, if this scan has a proof.
@@ -1284,42 +1319,35 @@ impl PaxReadDemand {
         }
     }
 
-    /// The columns this scan reads, when the query walker proved the
-    /// complete set; a wide column still needs a full physical row but its
-    /// demand is exact.
-    pub(crate) fn selected_columns(self, table: usize) -> Option<ColumnSet> {
-        match self.0 {
+    /// The columns a reader can keep selectively, including wide columns
+    /// whose physical decoding still reads the complete row.
+    pub(crate) fn selected_columns(&self, table: usize) -> Option<ColumnSet> {
+        match &self.0 {
             PaxReadMode::Selected(columns)
             | PaxReadMode::FullRow {
                 reason: PaxFullRowReason::WideColumn,
-                columns,
-            } => Some(columns.referenced(table)),
+                columns: Some(columns),
+            } => Some(columns.referenced[table]),
             PaxReadMode::FullRow { .. } => None,
         }
     }
 
     pub(super) fn references_column(&self, table: usize, column: usize, n_columns: usize) -> bool {
-        match &self.0 {
-            PaxReadMode::Selected(columns)
-            | PaxReadMode::FullRow {
-                reason: PaxFullRowReason::WideColumn,
-                columns,
-            } => columns.referenced[table].contains(column),
-            PaxReadMode::FullRow { .. } => column < n_columns,
-        }
+        self.selected_columns(table)
+            .map_or(column < n_columns, |columns| columns.contains(column))
     }
 
     /// SQL-visible columns proven to be referenced by this scan. Physical
     /// decoding may still require a full row when one lies beyond the compact
     /// PAX mask.
     fn referenced_columns(self, table: usize, n_columns: usize) -> ColumnSet {
-        match self.0 {
+        match &self.0 {
             PaxReadMode::Selected(columns)
             | PaxReadMode::FullRow {
-                reason: PaxFullRowReason::WideColumn,
-                columns,
-            } => columns.referenced(table),
-            PaxReadMode::FullRow { .. } => ColumnSet::all(n_columns),
+                columns: Some(columns),
+                ..
+            } => columns.referenced[table],
+            PaxReadMode::FullRow { columns: None, .. } => ColumnSet::all(n_columns),
         }
     }
 }
@@ -1348,10 +1376,6 @@ impl PaxColumnDemand {
     pub(crate) fn mask(self, table: usize) -> u64 {
         self.masks[table]
     }
-
-    fn referenced(self, table: usize) -> ColumnSet {
-        self.referenced[table]
-    }
 }
 
 /// Builds the complete physical-column demand for a source scan.
@@ -1371,11 +1395,7 @@ pub(super) fn pax_column_demand(
         return PaxReadDemand::full_row(PaxFullRowReason::IncompleteScope);
     }
     match pax_column_demand_bounded(scope, from, expressions) {
-        Some(columns) if columns.has_wide_column => PaxReadDemand(PaxReadMode::FullRow {
-            reason: PaxFullRowReason::WideColumn,
-            columns,
-        }),
-        Some(columns) => PaxReadDemand::selected(columns),
+        Some(columns) => PaxReadDemand::from_columns(columns),
         None => PaxReadDemand::full_row(PaxFullRowReason::UnprovableExpression),
     }
 }
@@ -7718,6 +7738,18 @@ pub(super) fn admit_sources(
     txid: u32,
     pax_demand: PaxReadDemand,
 ) -> Result<usize, SqlError> {
+    check_source_grants(storage, scope, txid, pax_demand, true)
+}
+
+/// Checks the written references during analysis, or admits the executing
+/// scan and locks its sources. Analysis may run in a plan probe.
+pub(super) fn check_source_grants(
+    storage: &Storage,
+    scope: &QueryScope<'_>,
+    txid: u32,
+    pax_demand: PaxReadDemand,
+    lock: bool,
+) -> Result<usize, SqlError> {
     let current_role = storage.current_role_slot(txid).ok_or_else(|| {
         sql_err!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -7836,12 +7868,14 @@ pub(super) fn admit_sources(
                     ));
                 }
             }
-            storage.lock_table(
-                txid,
-                scope.slots[table],
-                crate::sql::ast::TableLockMode::AccessShare,
-                false,
-            )?;
+            if lock {
+                storage.lock_table(
+                    txid,
+                    scope.slots[table],
+                    crate::sql::ast::TableLockMode::AccessShare,
+                    false,
+                )?;
+            }
         }
     }
     Ok(current_role)

@@ -3814,8 +3814,8 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
         (
             "SET enable_indexscan = off",
             "seek_outer a CROSS JOIN LATERAL (SELECT id FROM seek_inner i \
-             WHERE i.k = a.k + 40 AND a.id % 17 <> 0 LIMIT 2 OFFSET 1) b",
-            &["Nested Loop", "Limit"][..],
+             WHERE i.id >= a.id LIMIT 2 OFFSET 1) b",
+            &["Nested Loop", "Limit", "Seq Scan on seek_inner"][..],
             440,
             "b.id",
         ),
@@ -3853,7 +3853,7 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
             .cursors
             .read_request("c", FetchMotion::All, false)
             .unwrap()
-            .expect("retained cost-planned cursor");
+            .unwrap_or_else(|| panic!("expected a retained cursor for {select}"));
         assert!(
             session.cursors.windowed(slot),
             "{source}: expected a refillable cursor"

@@ -1099,7 +1099,8 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
             // read lies above the frontier taken before the first one.
             unsafe { state_arena.rewind_to(base) };
         }
-        for record in self.records.iter_mut() {
+        let model: &ModeledJoin<'a> = self.model.borrow();
+        for (id, record) in self.records.iter_mut().enumerate() {
             match record {
                 Record::Idle => {}
                 Record::Scan {
@@ -1121,8 +1122,8 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
                     *phase = LoopPhase::Outer;
                     *matched = false;
                 }
-                // A store whose input was not read to its end is read
-                // again from the first row.
+                // A partial store or one built for an older outer binding
+                // must read its input again.
                 Record::Material {
                     store,
                     filled,
@@ -1130,8 +1131,9 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
                     mark,
                     ..
                 } => {
-                    if !*filled {
+                    if !*filled || model.plan.path(id as u32).param != Relids::EMPTY {
                         store.clear();
+                        *filled = false;
                     }
                     *at = 0;
                     *mark = None;
@@ -1406,6 +1408,7 @@ impl<'a> Step<'_, '_, 'a> {
                                 self.set_loop(id, LoopPhase::Done, false);
                                 return Ok(false);
                             }
+                            self.invalidate_material(inner, self.cx.model.plan.path(outer).relids);
                             self.rescan(inner);
                             self.set_loop(id, LoopPhase::Inner, false);
                         }
@@ -1531,6 +1534,44 @@ impl<'a> Step<'_, '_, 'a> {
         if let Record::NestLoop { phase, matched } = &mut self.records[id as usize] {
             *phase = to;
             *matched = met;
+        }
+    }
+
+    /// An outer binding can change a materialized input several joins
+    /// below it. Replaying a store for another row of the immediate outer
+    /// input keeps it when that input does not supply the changed values.
+    fn invalidate_material(&mut self, id: u32, changed: Relids) {
+        let path = self.cx.model.plan.path(id);
+        if path.param & changed == Relids::EMPTY {
+            return;
+        }
+        match path.kind {
+            PathKind::Material { input } => {
+                let Record::Material {
+                    store,
+                    filled,
+                    at,
+                    mark,
+                    ..
+                } = &mut self.records[id as usize]
+                else {
+                    unreachable!("a materialize's record");
+                };
+                store.clear();
+                (*filled, *at, *mark) = (false, 0, None);
+                self.invalidate_material(input, changed);
+                self.rescan(input);
+            }
+            PathKind::Unique { input, .. } | PathKind::Memoize { input, .. } => {
+                self.invalidate_material(input, changed);
+            }
+            PathKind::NestLoop { outer, inner, .. }
+            | PathKind::HashJoin { outer, inner, .. }
+            | PathKind::MergeJoin { outer, inner, .. } => {
+                self.invalidate_material(outer, changed);
+                self.invalidate_material(inner, changed);
+            }
+            PathKind::Scan { .. } | PathKind::Dummy => {}
         }
     }
 

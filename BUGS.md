@@ -6,6 +6,8 @@ Single-batch hash joins and merge joins with reusable inputs can resume
 probing or revisit an unmatched row from a saved position. `Memoize` saves
 the unread rows of a cache hit and can continue a miss from its input.
 Saved positions and restored bindings fit inside the cursor's existing reserve.
+Nested `Materialize` inputs discard their saved rows when an ancestor
+updates a binding they read.
 
 The 2026-12-17 follow-up fixed cursor seeks inside retained nested-loop and
 hash join levels. The saved position includes bound rows and outer join match

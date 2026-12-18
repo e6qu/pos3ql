@@ -1836,7 +1836,7 @@ worker instead of the server.
   hash probe and outer join match flags. Cold tests verify that seeking can
   resume inside the join without rereading the outer table from the start.
 - [x] Refill cursor windows inside the cost planner's nested loops, including
-  parameterized index scans, completed `Materialize` and `Unique` inputs, and
+  parameterized index scans, reusable `Materialize` and `Unique` inputs, and
   sequential `LATERAL` scans. The cursor saves candidates for the current
   outer binding and can reopen a spilled scan at its saved position.
 - [x] Save the current probe and match flags of a single-batch hash join,
@@ -1847,7 +1847,8 @@ worker instead of the server.
   rows even if its cache entry is later evicted. A saved miss continues
   its input for that outer binding.
 - [ ] Save positions inside multi-batch hash joins and joins whose stored
-  inputs change with outer parameters.
+  inputs change with outer parameters. Nested `Materialize` inputs rebuild
+  when an ancestor updates a binding they read.
 - [x] Open a simple Query over a cold retained join before its first read.
   This includes the modeled hash, merge and nested-loop plans, sequential
   `LATERAL` inputs and retained join levels over physical, literal and

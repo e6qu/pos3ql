@@ -16,8 +16,8 @@ const NONE: u32 = u32::MAX;
 const COMPACT_SLACK: usize = 64 * 1024;
 
 /// `ExecMemoize`'s states.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
+#[derive(Clone, Copy)]
+enum Status<'a> {
     /// `MEMO_CACHE_LOOKUP`: the next call looks the key up.
     Lookup,
     /// A miss reads its input's first row into `entry` (or past the
@@ -26,7 +26,7 @@ enum Status {
     /// `MEMO_CACHE_FETCH_NEXT_TUPLE`: a complete entry's rows return.
     Fetch,
     /// Returns unread rows copied before the cache could evict them.
-    Restored,
+    Restored(CachedRows<'a>),
     /// `MEMO_FILLING_CACHE`.
     Filling,
     /// `MEMO_CACHE_BYPASS_MODE`: the entry overflowed the cache.
@@ -75,7 +75,7 @@ struct Cache<'a> {
 
 /// A `Memoize` node's state between rows.
 pub(super) struct MemoRecord<'a> {
-    status: Status,
+    status: Status<'a>,
     cache: Option<Cache<'a>>,
     /// Where its cache lives.
     space: Space<'a>,
@@ -83,7 +83,6 @@ pub(super) struct MemoRecord<'a> {
     entry: u32,
     /// The next row of a complete entry a read returns.
     at: u32,
-    restored: Option<CachedRows<'a>>,
     mark: Option<ArenaMark>,
     pub(super) stats: crate::sql::query::instrument::MemoizeStats,
 }
@@ -142,7 +141,6 @@ impl<'a> MemoRecord<'a> {
             space,
             entry: NONE,
             at: 0,
-            restored: None,
             mark: None,
             stats: Default::default(),
         }
@@ -152,7 +150,6 @@ impl<'a> MemoRecord<'a> {
     pub(super) fn rescan(&mut self) {
         self.status = Status::Lookup;
         self.entry = NONE;
-        self.restored = None;
         self.mark = None;
     }
 
@@ -165,7 +162,7 @@ impl<'a> MemoRecord<'a> {
             Status::Filling | Status::Bypass => return Ok(Some(Position::Input)),
             Status::End => return Ok(Some(Position::End)),
             Status::Lookup | Status::First { .. } => return Ok(None),
-            Status::Restored => self.restored.expect("restored cache rows"),
+            Status::Restored(rows) => rows,
             Status::Fetch => {
                 let cache = self.cache.as_ref().expect("a cache");
                 let entry = cache.entries.as_slice()[self.entry as usize];
@@ -198,9 +195,8 @@ impl<'a> MemoRecord<'a> {
             Position::Input => Status::Bypass,
             Position::End => Status::End,
             Position::Cached(rows) => {
-                self.restored = Some(rows.copy_into(arena)?);
                 self.mark = Some(row_start);
-                Status::Restored
+                Status::Restored(rows.copy_into(arena)?)
             }
         };
         Ok(())
@@ -505,11 +501,9 @@ impl<'a> Step<'_, '_, 'a> {
                     cache.store.load(first, width, cx, self.bound)?;
                     return Ok(true);
                 }
-                Status::Restored => {
-                    let rows = record.restored.expect("restored cache rows");
+                Status::Restored(rows) => {
                     if record.at >= rows.count {
                         record.status = Status::End;
-                        record.restored = None;
                         return Ok(false);
                     }
                     Step::release(cx.arena, self.keep, &mut record.mark);

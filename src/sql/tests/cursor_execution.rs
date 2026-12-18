@@ -3879,6 +3879,53 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
 }
 
 #[test]
+fn nested_materialize_restarts_when_an_ancestor_binding_changes() {
+    let config = test_config("cursor-materialize-ancestor-binding");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE binding(a int); INSERT INTO binding VALUES (1), (2), (3); \
+         CREATE TABLE repeated(b int); INSERT INTO repeated SELECT generate_series(1,96); \
+         CREATE TABLE lookup(a int, payload text); INSERT INTO lookup VALUES (1,'one'), (2,'two'); \
+         ANALYZE binding, repeated, lookup",
+        true,
+    );
+    let select = "SELECT a.a, b.b, c.payload FROM binding a LEFT JOIN \
+                  (repeated b LEFT JOIN LATERAL \
+                   (SELECT payload FROM lookup l WHERE l.a = a.a LIMIT 1) c ON true) ON true";
+    let plan = data_rows(&session.success(
+        &mut engine,
+        &format!("EXPLAIN (COSTS OFF) DECLARE c SCROLL CURSOR FOR {select}"),
+        true,
+    ));
+    assert!(
+        plan.iter()
+            .filter(|line| line.contains("Materialize"))
+            .count()
+            >= 2,
+        "{plan:?}"
+    );
+    session.success(
+        &mut engine,
+        &format!("BEGIN; DECLARE c SCROLL CURSOR FOR {select}; MOVE 100 FROM c"),
+        true,
+    );
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "FETCH NEXT FROM c; \
+             SELECT seq_scan FROM pg_stat_xact_user_tables WHERE relname='lookup'; \
+             FETCH ABSOLUTE 50 FROM c; FETCH ABSOLUTE 195 FROM c; FETCH ABSOLUTE 98 FROM c; \
+             CLOSE c; COMMIT",
+            true,
+        )),
+        ["2|5|two", "2", "1|50|one", "3|3|NULL", "2|2|two"]
+    );
+}
+
+#[test]
 fn cursor_queries_run_at_their_first_read_with_the_opening_snapshot() {
     let config = test_config("cursor-opening-snapshot");
     let mut budget = test_engine_budget(&config, 1 << 29);

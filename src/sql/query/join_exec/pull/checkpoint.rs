@@ -50,12 +50,12 @@ enum NodePosition<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct HashPosition<'a> {
-    phase: HashPhase,
-    probe: Option<HashProbe>,
-    at: usize,
-    fill: &'a [u32],
-    matched: &'a [u8],
+enum HashPosition<'a> {
+    Probe {
+        probe: Option<HashProbe>,
+        matched: Option<&'a [u8]>,
+    },
+    Fill(&'a [u32]),
 }
 
 #[derive(Clone, Copy)]
@@ -247,7 +247,7 @@ impl<'p> Capture<'_, '_, 'p> {
                     at, filled: true, ..
                 },
                 PathKind::Material { .. },
-            ) => NodePosition::Material(*at),
+            ) if path.param == Relids::EMPTY => NodePosition::Material(*at),
             (Record::Unique { rows, at, .. }, PathKind::Unique { input, .. })
                 if rows.arranged && self.model.plan.path(input).param == Relids::EMPTY =>
             {
@@ -263,24 +263,42 @@ impl<'p> Capture<'_, '_, 'p> {
                 }
                 NodePosition::Memo(arena.alloc(saved)?)
             }
-            (Record::HashJoin(hash), PathKind::HashJoin { outer, inner, .. }) => {
+            (
+                Record::HashJoin(hash),
+                PathKind::HashJoin {
+                    outer,
+                    inner,
+                    jointype,
+                    ..
+                },
+            ) => {
                 if hash.phase == HashPhase::Done {
                     NodePosition::HashDone
                 } else {
                     if !hash.frozen || self.model.plan.path(inner).param != Relids::EMPTY {
                         return Err(CaptureError::Unsupported);
                     }
-                    if hash.phase == HashPhase::Probe {
-                        self.path(outer)?;
-                    }
-                    let table = hash.table.as_ref().expect("a kept hash table");
-                    NodePosition::Hash(arena.alloc(HashPosition {
-                        phase: hash.phase,
-                        probe: hash.probe,
-                        at: hash.at,
-                        fill: arena.alloc_slice_copy(hash.fill.as_slice())?,
-                        matched: table.save_matches(arena)?,
-                    })?)
+                    let saved = match hash.phase {
+                        HashPhase::Probe => {
+                            self.path(outer)?;
+                            let table = hash.table.as_ref().expect("a kept hash table");
+                            let matched = (jointype.fills_inner()
+                                || jointype == JoinType::RightSemi)
+                                .then(|| table.save_matches(arena))
+                                .transpose()?;
+                            HashPosition::Probe {
+                                probe: hash.probe,
+                                matched,
+                            }
+                        }
+                        HashPhase::Fill {
+                            then: AfterFill::Done,
+                        } => HashPosition::Fill(
+                            arena.alloc_slice_copy(&hash.fill.as_slice()[hash.at..])?,
+                        ),
+                        _ => return Err(CaptureError::Unsupported),
+                    };
+                    NodePosition::Hash(arena.alloc(saved)?)
                 }
             }
             (Record::MergeJoin(merge), PathKind::MergeJoin { outer, inner, .. }) => {
@@ -408,17 +426,25 @@ impl<'a> ModeledPull<'a> {
                     *mark = Some(row_start);
                 }
                 (Record::HashJoin(hash), NodePosition::Hash(saved)) => {
-                    hash.phase = saved.phase;
-                    hash.probe = saved.probe;
-                    hash.at = saved.at;
                     hash.inner_mark = Some(row_start);
-                    hash.fill
-                        .extend_from_slice(saved.fill)
-                        .map_err(store_full)?;
-                    hash.table
-                        .as_mut()
-                        .expect("a kept hash table")
-                        .restore_matches(saved.matched);
+                    match *saved {
+                        HashPosition::Probe { probe, matched } => {
+                            hash.phase = HashPhase::Probe;
+                            hash.probe = probe;
+                            if let Some(matched) = matched {
+                                hash.table
+                                    .as_mut()
+                                    .expect("a kept hash table")
+                                    .restore_matches(matched);
+                            }
+                        }
+                        HashPosition::Fill(fill) => {
+                            hash.phase = HashPhase::Fill {
+                                then: AfterFill::Done,
+                            };
+                            hash.fill.extend_from_slice(fill).map_err(store_full)?;
+                        }
+                    }
                 }
                 (Record::HashJoin(hash), NodePosition::HashDone) => hash.phase = HashPhase::Done,
                 (Record::MergeJoin(merge), NodePosition::Merge(saved)) => {

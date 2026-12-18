@@ -76,6 +76,16 @@ struct RowCursorPosition {
     spill: SpillWalkProgress,
 }
 
+impl RowCursorPosition {
+    fn save(source: &RowScanSource) -> Self {
+        Self {
+            resident: source.resident,
+            saved_done: source.saved_done,
+            spill: source.spill,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct MemberPosition {
     ordinal: usize,
@@ -121,6 +131,12 @@ pub(crate) struct RowCursorCheckpoints<'a> {
     positions: &'a mut [Option<RowCursorPosition>],
     members: &'a mut [MemberPosition],
     width: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RowCursorBookmark<'a> {
+    position: RowCursorPosition,
+    members: &'a [MemberPosition],
 }
 
 /// The scratch a row cursor reads through.
@@ -245,12 +261,30 @@ impl RowCursor {
                 *position = MemberPosition::save(member);
             }
         }
-        checkpoints.positions[index] = Some(RowCursorPosition {
-            resident: source.resident,
-            saved_done: source.saved_done,
-            spill: source.spill,
-        });
+        checkpoints.positions[index] = Some(RowCursorPosition::save(source));
         Ok(())
+    }
+
+    pub(crate) fn bookmark<'a>(
+        &self,
+        state: &Arena,
+        arena: &'a Arena,
+    ) -> Result<RowCursorBookmark<'a>, SqlError> {
+        let source = self.source.as_ref().expect("an open checkpointed scan");
+        let members = if source.saved_done {
+            &[][..]
+        } else {
+            let members = state
+                .retained_slice_mut(source.members)
+                .map_err(state_error)?;
+            arena
+                .alloc_slice_with(members.len(), |index| MemberPosition::save(&members[index]))
+                .map_err(cursor_capacity)?
+        };
+        Ok(RowCursorBookmark {
+            position: RowCursorPosition::save(source),
+            members,
+        })
     }
 
     pub(crate) fn restore_position(
@@ -259,17 +293,32 @@ impl RowCursor {
         checkpoints: &RowCursorCheckpoints<'_>,
         index: usize,
     ) -> Result<(), SqlError> {
+        let start = index * checkpoints.width;
+        self.restore_bookmark(
+            arena,
+            RowCursorBookmark {
+                position: checkpoints.positions[index].expect("a saved row cursor position"),
+                members: &checkpoints.members[start..start + checkpoints.width],
+            },
+        )
+    }
+
+    pub(crate) fn restore_bookmark(
+        &mut self,
+        arena: &Arena,
+        bookmark: RowCursorBookmark<'_>,
+    ) -> Result<(), SqlError> {
         let source = self.source.as_mut().expect("an open checkpointed scan");
-        let position = checkpoints.positions[index].expect("a saved row cursor position");
+        let RowCursorBookmark {
+            position,
+            members: saved,
+        } = bookmark;
         if !position.saved_done {
             let mut members = arena
                 .retained_slice_mut(source.members)
                 .map_err(state_error)?;
-            let start = index * checkpoints.width;
-            for (member, position) in members
-                .iter_mut()
-                .zip(&checkpoints.members[start..start + checkpoints.width])
-            {
+            debug_assert_eq!(members.len(), saved.len());
+            for (member, position) in members.iter_mut().zip(saved) {
                 *member = position.restore();
             }
         }

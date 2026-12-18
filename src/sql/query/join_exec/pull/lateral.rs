@@ -3,6 +3,14 @@
 
 use super::*;
 use crate::sql::query::index_paths::join_query::LateralRel;
+use crate::sql::query::scan::PathBookmark;
+
+#[derive(Clone, Copy)]
+pub(super) struct Position<'a> {
+    scan: PathBookmark<'a>,
+    skip: u64,
+    remaining: u64,
+}
 
 pub(super) struct LateralScan<'a> {
     scan: ScanRecord<'a>,
@@ -62,6 +70,32 @@ impl<'a> LateralScan<'a> {
 
     pub(super) fn stop(&mut self) {
         self.scan.node.stop();
+    }
+
+    pub(super) fn bookmark<'p>(
+        &self,
+        state: &Arena,
+        arena: &'p Arena,
+    ) -> Result<Position<'p>, SqlError> {
+        debug_assert!(!self.projecting);
+        Ok(Position {
+            scan: self.scan.node.bookmark(state, arena, false)?,
+            skip: self.skip,
+            remaining: self.remaining,
+        })
+    }
+
+    pub(super) fn restore_bookmark(
+        &mut self,
+        state: &Arena,
+        position: Position<'_>,
+        row_start: ArenaMark,
+    ) -> Result<(), SqlError> {
+        self.scan.node.restore_bookmark(state, position.scan)?;
+        self.skip = position.skip;
+        self.remaining = position.remaining;
+        self.mark = Some(row_start);
+        Ok(())
     }
 }
 

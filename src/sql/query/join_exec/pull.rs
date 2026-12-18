@@ -45,6 +45,7 @@ use std::sync::Arc;
 
 use super::super::instrument;
 
+mod checkpoint;
 mod hash;
 mod lateral;
 mod list;
@@ -232,28 +233,33 @@ impl<'a> MaterialStore<'a> {
                 bound[table] = Some(kept.as_slice()[rel.start as usize]);
                 continue;
             }
-            // The values read the row's bytes, copied out of the store.
-            let bytes = cx
-                .arena
-                .alloc_slice_copy(
-                    &self.bytes.as_slice()[rel.start as usize..(rel.start + rel.len) as usize],
-                )
-                .map_err(|_| arena_full())?;
-            let count = cx.scope.stored_width(table) + cx.model.expressions.len();
-            let values = cx
-                .arena
-                .alloc_slice_with(count, |_| Datum::Null)
-                .map_err(|_| arena_full())?;
-            for (column, value) in values.iter_mut().enumerate() {
-                *value = crate::sql::exec::decode_projected_col_record(bytes, column, cx.arena)?;
-            }
-            bound[table] = Some(BaseRow {
-                values,
-                rowid: rel.rowid,
-                present: rel.present,
-            });
+            bound[table] = Some(Self::load_encoded(*rel, self.bytes.as_slice(), cx)?);
         }
         Ok(())
+    }
+
+    fn load_encoded(
+        rel: StoredRel,
+        bytes: &[u8],
+        cx: JoinContext<'_, 'a>,
+    ) -> Result<BaseRow<'a>, SqlError> {
+        let bytes = cx
+            .arena
+            .alloc_slice_copy(&bytes[rel.start as usize..(rel.start + rel.len) as usize])
+            .map_err(|_| arena_full())?;
+        let count = cx.scope.stored_width(usize::from(rel.rel)) + cx.model.expressions.len();
+        let values = cx
+            .arena
+            .alloc_slice_with(count, |_| Datum::Null)
+            .map_err(|_| arena_full())?;
+        for (column, value) in values.iter_mut().enumerate() {
+            *value = crate::sql::exec::decode_projected_col_record(bytes, column, cx.arena)?;
+        }
+        Ok(BaseRow {
+            values,
+            rowid: rel.rowid,
+            present: rel.present,
+        })
     }
 
     /// Appends `bytes`, growing the store geometrically: each move copies
@@ -801,6 +807,7 @@ pub(crate) struct ModeledPull<'a, M: Borrow<ModeledJoin<'a>> = ModeledJoin<'a>> 
     /// A joined row is ready and the reader has not finished with it.
     current: bool,
     done: bool,
+    checkpoints: Option<checkpoint::Checkpoints<'a>>,
 }
 
 impl<'a> ModeledPull<'a> {
@@ -1032,6 +1039,7 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
             base: None,
             current: false,
             done: false,
+            checkpoints: None,
         })
     }
 
@@ -1091,7 +1099,8 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
             // read lies above the frontier taken before the first one.
             unsafe { state_arena.rewind_to(base) };
         }
-        for record in self.records.iter_mut() {
+        let model: &ModeledJoin<'a> = self.model.borrow();
+        for (id, record) in self.records.iter_mut().enumerate() {
             match record {
                 Record::Idle => {}
                 Record::Scan {
@@ -1113,8 +1122,8 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
                     *phase = LoopPhase::Outer;
                     *matched = false;
                 }
-                // A store whose input was not read to its end is read
-                // again from the first row.
+                // A partial store or one built for an older outer binding
+                // must read its input again.
                 Record::Material {
                     store,
                     filled,
@@ -1122,8 +1131,9 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
                     mark,
                     ..
                 } => {
-                    if !*filled {
+                    if !*filled || model.plan.path(id as u32).param != Relids::EMPTY {
                         store.clear();
+                        *filled = false;
                     }
                     *at = 0;
                     *mark = None;
@@ -1398,6 +1408,7 @@ impl<'a> Step<'_, '_, 'a> {
                                 self.set_loop(id, LoopPhase::Done, false);
                                 return Ok(false);
                             }
+                            self.invalidate_material(inner, self.cx.model.plan.path(outer).relids);
                             self.rescan(inner);
                             self.set_loop(id, LoopPhase::Inner, false);
                         }
@@ -1523,6 +1534,44 @@ impl<'a> Step<'_, '_, 'a> {
         if let Record::NestLoop { phase, matched } = &mut self.records[id as usize] {
             *phase = to;
             *matched = met;
+        }
+    }
+
+    /// An outer binding can change a materialized input several joins
+    /// below it. Replaying a store for another row of the immediate outer
+    /// input keeps it when that input does not supply the changed values.
+    fn invalidate_material(&mut self, id: u32, changed: Relids) {
+        let path = self.cx.model.plan.path(id);
+        if path.param & changed == Relids::EMPTY {
+            return;
+        }
+        match path.kind {
+            PathKind::Material { input } => {
+                let Record::Material {
+                    store,
+                    filled,
+                    at,
+                    mark,
+                    ..
+                } = &mut self.records[id as usize]
+                else {
+                    unreachable!("a materialize's record");
+                };
+                store.clear();
+                (*filled, *at, *mark) = (false, 0, None);
+                self.invalidate_material(input, changed);
+                self.rescan(input);
+            }
+            PathKind::Unique { input, .. } | PathKind::Memoize { input, .. } => {
+                self.invalidate_material(input, changed);
+            }
+            PathKind::NestLoop { outer, inner, .. }
+            | PathKind::HashJoin { outer, inner, .. }
+            | PathKind::MergeJoin { outer, inner, .. } => {
+                self.invalidate_material(outer, changed);
+                self.invalidate_material(inner, changed);
+            }
+            PathKind::Scan { .. } | PathKind::Dummy => {}
         }
     }
 
@@ -2068,6 +2117,7 @@ impl<'a> Step<'_, '_, 'a> {
                     let record = hash_record(self.records, id);
                     let table = record.table.as_mut().expect("a built table");
                     table.finish_build()?;
+                    record.frozen = table.batches == 1;
                     let nodes = &mut self.nodes[id as usize];
                     nodes.sides[0].rows(table.total as u64);
                     nodes.sides[0].hash_table(table.figures());
@@ -2075,7 +2125,6 @@ impl<'a> Step<'_, '_, 'a> {
                     if table.total == 0 && !fill_outer {
                         // A rescan probes the empty table with every outer
                         // row.
-                        record.frozen = table.batches == 1;
                         record.phase = HashPhase::Done;
                         continue;
                     }

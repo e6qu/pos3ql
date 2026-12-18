@@ -129,6 +129,42 @@ pub(super) struct BatchStore<'a> {
 }
 
 impl<'a> BatchStore<'a> {
+    pub(super) fn save_matches<'p>(&self, arena: &'p Arena) -> Result<&'p [u8], SqlError> {
+        let flags = arena
+            .alloc_slice_with(
+                (self.memory.len() + self.skew_rows.len()).div_ceil(8),
+                |_| 0,
+            )
+            .map_err(|_| arena_full())?;
+        let matches = self
+            .memory
+            .as_slice()
+            .iter()
+            .map(|row| row.matched)
+            .chain(self.skew_rows.as_slice().iter().map(|row| row.matched));
+        for (index, matched) in matches.enumerate() {
+            flags[index / 8] |= u8::from(matched) << (index % 8);
+        }
+        Ok(flags)
+    }
+
+    pub(super) fn restore_matches(&mut self, flags: &[u8]) {
+        let matches = self
+            .memory
+            .as_mut_slice()
+            .iter_mut()
+            .map(|row| &mut row.matched)
+            .chain(
+                self.skew_rows
+                    .as_mut_slice()
+                    .iter_mut()
+                    .map(|row| &mut row.matched),
+            );
+        for (index, matched) in matches.enumerate() {
+            *matched = flags[index / 8] & (1 << (index % 8)) != 0;
+        }
+    }
+
     pub(super) fn new(
         space: &Space<'a>,
         sizing: crate::sql::query::index_paths::joins::HashSizing,

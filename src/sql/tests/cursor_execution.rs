@@ -3770,6 +3770,253 @@ fn modeled_nested_loop_cursors_read_their_plan_as_they_fetch() {
 }
 
 #[test]
+fn scroll_cursor_seeks_inside_cost_planned_joins() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-cost-planned-join-checkpoints");
+    config.cursor_bytes = 4 << 10;
+    config.cursor_query_bytes = 512 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE seek_outer(id int, k int); CREATE TABLE seek_inner(id int, k int, payload text); \
+         INSERT INTO seek_outer SELECT g, (g-1)/3+1 FROM generate_series(1,300) g; \
+         INSERT INTO seek_inner SELECT g, (g-1)/3+41, repeat('x', 400) FROM generate_series(1,300) g; \
+         CREATE INDEX seek_inner_key ON seek_inner(k); ANALYZE seek_outer, seek_inner; \
+         SET enable_memoize = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off",
+        true,
+    );
+    for (settings, source, plan_nodes, limit, value) in [
+        (
+            "SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_seqscan = off",
+            "seek_outer a LEFT JOIN seek_inner b ON a.k = b.k",
+            &["Nested Loop", "Index Scan using seek_inner_key"][..],
+            440,
+            "b.id",
+        ),
+        (
+            "SET enable_memoize = on; SET work_mem = '64kB'; SET hash_mem_multiplier = 1",
+            "seek_outer a LEFT JOIN seek_inner b ON a.k = b.k",
+            &["Nested Loop", "Memoize"][..],
+            640,
+            "b.id + length(b.payload)",
+        ),
+        (
+            "SET enable_seqscan = on; SET enable_indexscan = off; SET enable_memoize = off; \
+             RESET work_mem; RESET hash_mem_multiplier",
+            "seek_outer a LEFT JOIN seek_inner b ON b.k <= a.k AND b.k >= a.k",
+            &["Nested Loop", "Materialize"][..],
+            440,
+            "b.id",
+        ),
+        (
+            "SET enable_indexscan = off",
+            "seek_outer a CROSS JOIN LATERAL (SELECT id FROM seek_inner i \
+             WHERE i.id >= a.id LIMIT 2 OFFSET 1) b",
+            &["Nested Loop", "Limit", "Seq Scan on seek_inner"][..],
+            440,
+            "b.id",
+        ),
+        (
+            "SET enable_nestloop = off; SET enable_mergejoin = on",
+            "seek_outer a FULL JOIN seek_inner b ON a.k = b.k",
+            &["Merge Full Join"][..],
+            760,
+            "b.id",
+        ),
+        (
+            "SET enable_mergejoin = off; SET enable_hashjoin = on",
+            "seek_outer a FULL JOIN seek_inner b ON a.k = b.k",
+            &["Hash Full Join"][..],
+            760,
+            "b.id",
+        ),
+    ] {
+        let select = format!("SELECT a.id,{value} FROM {source} LIMIT {limit} OFFSET 6");
+        let explain = session.success(
+            &mut engine,
+            &format!("{settings}; EXPLAIN (COSTS OFF) DECLARE c SCROLL CURSOR FOR {select}"),
+            true,
+        );
+        let explain = data_rows(&explain).join("\n");
+        for node in plan_nodes {
+            assert!(explain.contains(node), "{node} missing in {explain}");
+        }
+        session.success(
+            &mut engine,
+            &format!("BEGIN; DECLARE c SCROLL CURSOR FOR {select}"),
+            true,
+        );
+        let (slot, _) = session
+            .cursors
+            .read_request("c", FetchMotion::All, false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected a retained cursor for {select}"));
+        assert!(
+            session.cursors.windowed(slot),
+            "{source}: expected a refillable cursor"
+        );
+        // The session harness buffers each FETCH in the cursor. Keep the
+        // reference reads bounded so the later seeks must refill windows.
+        let mut all = Vec::with_capacity(limit);
+        for start in (0..limit).step_by(64) {
+            let count = (limit - start).min(64);
+            let rows = data_rows(&session.success(
+                &mut engine,
+                &format!("FETCH FORWARD {count} FROM c"),
+                true,
+            ));
+            assert_eq!(rows.len(), count, "{source}");
+            all.extend(rows);
+        }
+        assert_eq!(all.len(), limit, "{source}");
+        for at in [321, 129, limit - 4, 251, 70] {
+            assert_eq!(
+                session.cursors.checkpoint_before(slot, at),
+                Some((at - 1) / 64 * 64),
+                "{source}"
+            );
+            let rows = data_rows(&session.success(
+                &mut engine,
+                &format!("FETCH ABSOLUTE {at} FROM c"),
+                true,
+            ));
+            assert_eq!(rows, all[at - 1..at], "{source}");
+        }
+        assert_eq!(
+            data_rows(&session.success(&mut engine, "FETCH BACKWARD 3 FROM c", true)),
+            [all[68].clone(), all[67].clone(), all[66].clone()],
+            "{source}"
+        );
+        session.success(&mut engine, "CLOSE c; COMMIT", true);
+    }
+}
+
+#[test]
+fn nested_materialize_restarts_when_an_ancestor_binding_changes() {
+    use crate::sql::eval::ColumnLookup;
+    use crate::sql::query::QueryScope;
+    use crate::sql::query::index_paths::join_query::modeled_join;
+    use crate::sql::query::index_paths::joins::{ClauseList, JoinType, Path, PathKind, Relids};
+    use crate::sql::query::join_exec::{ModeledPull, pulls};
+    use crate::storage::CursorScratch;
+
+    let config = test_config("cursor-materialize-ancestor-binding");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE binding(a int); INSERT INTO binding VALUES (1), (2), (3); \
+         CREATE TABLE repeated(b int); INSERT INTO repeated VALUES (1), (2); \
+         CREATE TABLE lookup(a int, payload text); INSERT INTO lookup VALUES (1,'one'), (2,'two'); \
+         ANALYZE binding, repeated, lookup",
+        true,
+    );
+    let arena = Arena::new(&mut budget, "dependent materialize rows", 2 << 20).unwrap();
+    let planning = Arena::new(&mut budget, "dependent materialize planning", 8 << 20).unwrap();
+    let work = Arena::new(&mut budget, "dependent materialize output", 1 << 20).unwrap();
+    let storage = &engine.storage;
+    let _snapshot = storage.nested_statement_snapshot(storage.lsn());
+    let select = crate::sql::parser::parse_query(
+        "SELECT a.a, b.b, c.payload FROM binding a CROSS JOIN repeated b CROSS JOIN LATERAL \
+         (SELECT payload FROM lookup l WHERE l.a = a.a LIMIT 1) c",
+        &arena,
+    )
+    .unwrap();
+    let scope = QueryScope::resolve_schema_with_join_conditions(
+        storage,
+        select.from.as_ref().unwrap(),
+        0,
+        &arena,
+        None,
+    )
+    .unwrap();
+    let mut model = modeled_join(storage, 0, select, &scope, &[], &arena, &planning)
+        .unwrap()
+        .expect("a cost-planned lateral query");
+    assert!(pulls(&model));
+    let scan = |wanted| {
+        *model
+            .plan
+            .paths
+            .iter()
+            .find(|path| matches!(path.kind, PathKind::Scan { rel, .. } if rel == wanted))
+            .unwrap()
+    };
+    let (a, b, c) = (scan(0), scan(1), scan(2));
+    assert_eq!(c.param, a.relids);
+    // Choose a fixed tree to exercise a materialized input of the lower
+    // loop that reads the higher loop's row. Keep the planner's scan paths.
+    let loop_path = |outer, inner| PathKind::NestLoop {
+        jointype: JoinType::Left,
+        outer,
+        inner,
+        clauses: ClauseList::EMPTY,
+        inner_unique: false,
+    };
+    let top = model.plan.paths[model.plan.top as usize];
+    model.plan.paths = arena
+        .alloc_slice_copy(&[
+            a,
+            b,
+            c,
+            Path {
+                kind: PathKind::Material { input: 2 },
+                ..c
+            },
+            Path {
+                kind: loop_path(1, 3),
+                relids: b.relids | c.relids,
+                ..c
+            },
+            Path {
+                kind: loop_path(0, 4),
+                param: Relids::EMPTY,
+                ..top
+            },
+        ])
+        .unwrap();
+    model.plan.top = 5;
+    let mut pull = ModeledPull::new(storage, 0, model, &scope, &[], &arena).unwrap();
+    for _ in 0..2 {
+        let mut rows = Vec::new();
+        while pull
+            .prepare_row(storage, &scope, &arena, CursorScratch::Statement, &work)
+            .unwrap()
+        {
+            rows.push(
+                pull.with_row(&scope, &work, |row| {
+                    let Datum::Int4(a) = row.lookup(Some("a"), "a")? else {
+                        panic!("binding id")
+                    };
+                    let Datum::Int4(b) = row.lookup(Some("b"), "b")? else {
+                        panic!("repeated id")
+                    };
+                    let payload = match row.lookup(Some("c"), "payload")? {
+                        Datum::Text(value) => value,
+                        Datum::Null => "NULL",
+                        other => panic!("a text payload: {other:?}"),
+                    };
+                    Ok(format!("{a}|{b}|{payload}"))
+                })
+                .unwrap(),
+            );
+            pull.finish_row();
+        }
+        assert_eq!(
+            rows,
+            [
+                "1|1|one", "1|2|one", "2|1|two", "2|2|two", "3|1|NULL", "3|2|NULL"
+            ]
+        );
+        pull.rewind(&arena).unwrap();
+    }
+}
+
+#[test]
 fn cursor_queries_run_at_their_first_read_with_the_opening_snapshot() {
     let config = test_config("cursor-opening-snapshot");
     let mut budget = test_engine_budget(&config, 1 << 29);

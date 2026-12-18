@@ -560,6 +560,7 @@ fn scroll_cursor_restores_a_cold_spill_position() {
     config.max_spill_generations_per_table = 3;
     config.memtable_bytes = 8 << 20;
     config.cursor_bytes = 256;
+    config.cursor_query_bytes = 512 << 10;
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
     let _namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 238);
     let mut budget = test_engine_budget(&config, 1 << 29);
@@ -567,7 +568,8 @@ fn scroll_cursor_restores_a_cold_spill_position() {
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
-        "CREATE TABLE cold_cursor(id integer, code text)",
+        "CREATE TABLE cold_cursor(id integer, code text); \
+         CREATE TABLE cold_cursor_inner(g integer); INSERT INTO cold_cursor_inner VALUES (1), (2)",
         false,
     );
     for (first, last) in [(1, 384), (385, 768)] {
@@ -576,6 +578,8 @@ fn scroll_cursor_restores_a_cold_spill_position() {
         ), false);
         assert!(engine.checkpoint().unwrap());
     }
+    session.success(&mut engine, "ANALYZE cold_cursor, cold_cursor_inner", false);
+    assert!(engine.checkpoint().unwrap());
     drop((session, engine));
     std::fs::remove_dir_all(&config.data_dir).unwrap();
 
@@ -626,6 +630,31 @@ fn scroll_cursor_restores_a_cold_spill_position() {
         "BEGIN; DECLARE c SCROLL CURSOR FOR SELECT a.id, b.g \
              FROM cold_cursor a LEFT JOIN generate_series(1,2) b(g) ON a.id + b.g > 0; \
              MOVE 1216 FROM c",
+    );
+    let gets = objects.requests.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        data_rows(&execute(
+            "FETCH ABSOLUTE 277 FROM c; FETCH ABSOLUTE 1165 FROM c"
+        )),
+        ["139|1", "583|1"]
+    );
+    assert!(objects.requests.load(std::sync::atomic::Ordering::Relaxed) > gets);
+    assert_eq!(
+        data_rows(&execute(
+            "SELECT seq_tup_read FROM pg_stat_xact_user_tables WHERE relname='cold_cursor'"
+        )),
+        ["626"]
+    );
+    execute("CLOSE c; COMMIT");
+    let plan = data_rows(&execute(
+        "EXPLAIN (COSTS OFF) DECLARE c SCROLL CURSOR FOR SELECT a.id, b.g \
+         FROM cold_cursor a LEFT JOIN cold_cursor_inner b ON a.id + b.g > 0",
+    ));
+    assert!(plan.iter().any(|line| line.contains("Nested Loop")));
+    execute(
+        "BEGIN; DECLARE c SCROLL CURSOR FOR SELECT a.id, b.g \
+         FROM cold_cursor a LEFT JOIN cold_cursor_inner b ON a.id + b.g > 0; \
+         MOVE 1216 FROM c",
     );
     let gets = objects.requests.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(

@@ -9,6 +9,7 @@
 //! in it (`ExecMarkPos`, `ExecRestrPos`): its rows are decoded into the
 //! arena above the current outer row, whose next read releases them.
 
+use super::checkpoint::{RowWriter, SavedRow};
 use super::*;
 
 /// `ExecMergeJoin`'s states, and the end PostgreSQL returns NULL at.
@@ -26,6 +27,19 @@ enum Phase {
     EndOuter,
     EndInner,
     Done,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Position<'a> {
+    phase: Phase,
+    outer_current: bool,
+    outer_next: usize,
+    inner_at: Option<usize>,
+    inner_next: usize,
+    marked: Option<usize>,
+    matched_outer: bool,
+    matched_inner: bool,
+    outer_row: &'a [Option<SavedRow<'a>>],
 }
 
 /// A merge join's state between rows.
@@ -220,6 +234,8 @@ impl<'a> MergeRecord<'a> {
         self.outer_mark = None;
         self.inner_mark = None;
         self.inner_loaded = None;
+        self.outer_row.fill(None);
+        self.inner_row.fill(None);
         self.counts = Counts::NONE;
         // A store whose input was not read to its end is read again too.
         let outer_cleared = match &mut self.outer_sorted {
@@ -239,6 +255,55 @@ impl<'a> MergeRecord<'a> {
             }
         }
         (outer_cleared, inner_cleared)
+    }
+
+    pub(super) fn reads_outer(&self) -> bool {
+        self.outer_sorted.is_none() && !matches!(self.phase, Phase::EndOuter | Phase::Done)
+    }
+
+    pub(super) fn can_bookmark(&self, outer_param: Relids, inner_param: Relids) -> bool {
+        inner_param == Relids::EMPTY
+            && (self.outer_sorted.is_none() || outer_param == Relids::EMPTY)
+    }
+
+    pub(super) fn bookmark<'p>(&self, rows: &mut RowWriter<'p>) -> Result<Position<'p>, SqlError> {
+        Ok(Position {
+            phase: self.phase,
+            outer_current: self.outer_current,
+            outer_next: self.outer_next,
+            inner_at: self.inner_at,
+            inner_next: self.inner_next,
+            marked: self.marked,
+            matched_outer: self.matched_outer,
+            matched_inner: self.matched_inner,
+            outer_row: if self.outer_current {
+                rows.save(self.outer_row)?
+            } else {
+                &[]
+            },
+        })
+    }
+
+    pub(super) fn restore_bookmark(
+        &mut self,
+        position: Position<'_>,
+        restored: &'a Arena,
+        row_start: ArenaMark,
+    ) -> Result<(), SqlError> {
+        self.phase = position.phase;
+        self.outer_current = position.outer_current;
+        self.outer_next = position.outer_next;
+        self.inner_at = position.inner_at;
+        self.inner_next = position.inner_next;
+        self.marked = position.marked;
+        self.matched_outer = position.matched_outer;
+        self.matched_inner = position.matched_inner;
+        self.outer_mark = self.outer_current.then_some(row_start);
+        self.inner_mark = self.inner_at.map(|_| row_start);
+        if self.outer_current {
+            checkpoint::restore_rows(self.outer_row, position.outer_row, restored)?;
+        }
+        Ok(())
     }
 }
 

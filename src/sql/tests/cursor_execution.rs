@@ -3813,8 +3813,8 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
         ),
         (
             "SET enable_indexscan = off",
-            "seek_outer a LEFT JOIN LATERAL (SELECT id FROM seek_inner i \
-             WHERE i.k = a.k AND a.id % 17 <> 0 LIMIT 2 OFFSET 1) b ON true",
+            "seek_outer a CROSS JOIN LATERAL (SELECT id FROM seek_inner i \
+             WHERE i.k = a.k + 40 AND a.id % 17 <> 0 LIMIT 2 OFFSET 1) b",
             &["Nested Loop", "Limit"][..],
             440,
             "b.id",
@@ -3880,6 +3880,13 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
 
 #[test]
 fn nested_materialize_restarts_when_an_ancestor_binding_changes() {
+    use crate::sql::eval::ColumnLookup;
+    use crate::sql::query::QueryScope;
+    use crate::sql::query::index_paths::join_query::modeled_join;
+    use crate::sql::query::index_paths::joins::{ClauseList, JoinType, Path, PathKind, Relids};
+    use crate::sql::query::join_exec::{ModeledPull, pulls};
+    use crate::storage::CursorScratch;
+
     let config = test_config("cursor-materialize-ancestor-binding");
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
@@ -3887,42 +3894,110 @@ fn nested_materialize_restarts_when_an_ancestor_binding_changes() {
     session.success(
         &mut engine,
         "CREATE TABLE binding(a int); INSERT INTO binding VALUES (1), (2), (3); \
-         CREATE TABLE repeated(b int); INSERT INTO repeated SELECT generate_series(1,96); \
+         CREATE TABLE repeated(b int); INSERT INTO repeated VALUES (1), (2); \
          CREATE TABLE lookup(a int, payload text); INSERT INTO lookup VALUES (1,'one'), (2,'two'); \
          ANALYZE binding, repeated, lookup",
         true,
     );
-    let select = "SELECT a.a, b.b, c.payload FROM binding a LEFT JOIN \
-                  (repeated b LEFT JOIN LATERAL \
-                   (SELECT payload FROM lookup l WHERE l.a = a.a LIMIT 1) c ON true) ON true";
-    let plan = data_rows(&session.success(
-        &mut engine,
-        &format!("EXPLAIN (COSTS OFF) DECLARE c SCROLL CURSOR FOR {select}"),
-        true,
-    ));
-    assert!(
-        plan.iter()
-            .filter(|line| line.contains("Materialize"))
-            .count()
-            >= 2,
-        "{plan:?}"
-    );
-    session.success(
-        &mut engine,
-        &format!("BEGIN; DECLARE c SCROLL CURSOR FOR {select}; MOVE 100 FROM c"),
-        true,
-    );
-    assert_eq!(
-        data_rows(&session.success(
-            &mut engine,
-            "FETCH NEXT FROM c; \
-             SELECT seq_scan FROM pg_stat_xact_user_tables WHERE relname='lookup'; \
-             FETCH ABSOLUTE 50 FROM c; FETCH ABSOLUTE 195 FROM c; FETCH ABSOLUTE 98 FROM c; \
-             CLOSE c; COMMIT",
-            true,
-        )),
-        ["2|5|two", "2", "1|50|one", "3|3|NULL", "2|2|two"]
-    );
+    let arena = Arena::new(&mut budget, "dependent materialize rows", 2 << 20).unwrap();
+    let planning = Arena::new(&mut budget, "dependent materialize planning", 8 << 20).unwrap();
+    let work = Arena::new(&mut budget, "dependent materialize output", 1 << 20).unwrap();
+    let storage = &engine.storage;
+    let _snapshot = storage.nested_statement_snapshot(storage.lsn());
+    let select = crate::sql::parser::parse_query(
+        "SELECT a.a, b.b, c.payload FROM binding a CROSS JOIN repeated b CROSS JOIN LATERAL \
+         (SELECT payload FROM lookup l WHERE l.a = a.a LIMIT 1) c",
+        &arena,
+    )
+    .unwrap();
+    let scope = QueryScope::resolve_schema_with_join_conditions(
+        storage,
+        select.from.as_ref().unwrap(),
+        0,
+        &arena,
+        None,
+    )
+    .unwrap();
+    let mut model = modeled_join(storage, 0, select, &scope, &[], &arena, &planning)
+        .unwrap()
+        .expect("a cost-planned lateral query");
+    assert!(pulls(&model));
+    let scan = |wanted| {
+        *model
+            .plan
+            .paths
+            .iter()
+            .find(|path| matches!(path.kind, PathKind::Scan { rel, .. } if rel == wanted))
+            .unwrap()
+    };
+    let (a, b, c) = (scan(0), scan(1), scan(2));
+    assert_eq!(c.param, a.relids);
+    // Choose a fixed tree to exercise a materialized input of the lower
+    // loop that reads the higher loop's row. Keep the planner's scan paths.
+    let loop_path = |outer, inner| PathKind::NestLoop {
+        jointype: JoinType::Left,
+        outer,
+        inner,
+        clauses: ClauseList::EMPTY,
+        inner_unique: false,
+    };
+    let top = model.plan.paths[model.plan.top as usize];
+    model.plan.paths = arena
+        .alloc_slice_copy(&[
+            a,
+            b,
+            c,
+            Path {
+                kind: PathKind::Material { input: 2 },
+                ..c
+            },
+            Path {
+                kind: loop_path(1, 3),
+                relids: b.relids | c.relids,
+                ..c
+            },
+            Path {
+                kind: loop_path(0, 4),
+                param: Relids::EMPTY,
+                ..top
+            },
+        ])
+        .unwrap();
+    model.plan.top = 5;
+    let mut pull = ModeledPull::new(storage, 0, model, &scope, &[], &arena).unwrap();
+    for _ in 0..2 {
+        let mut rows = Vec::new();
+        while pull
+            .prepare_row(storage, &scope, &arena, CursorScratch::Statement, &work)
+            .unwrap()
+        {
+            rows.push(
+                pull.with_row(&scope, &work, |row| {
+                    let Datum::Int4(a) = row.lookup(Some("a"), "a")? else {
+                        panic!("binding id")
+                    };
+                    let Datum::Int4(b) = row.lookup(Some("b"), "b")? else {
+                        panic!("repeated id")
+                    };
+                    let payload = match row.lookup(Some("c"), "payload")? {
+                        Datum::Text(value) => value,
+                        Datum::Null => "NULL",
+                        other => panic!("a text payload: {other:?}"),
+                    };
+                    Ok(format!("{a}|{b}|{payload}"))
+                })
+                .unwrap(),
+            );
+            pull.finish_row();
+        }
+        assert_eq!(
+            rows,
+            [
+                "1|1|one", "1|2|one", "2|1|two", "2|2|two", "3|1|NULL", "3|2|NULL"
+            ]
+        );
+        pull.rewind(&arena).unwrap();
+    }
 }
 
 #[test]

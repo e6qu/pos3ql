@@ -1835,8 +1835,16 @@ worker instead of the server.
   levels. Each checkpoint keeps the bound rows, shared `LATERAL` inputs,
   hash probe and outer join match flags. Cold tests verify that seeking can
   resume inside the join without rereading the outer table from the start.
-- [ ] Save restart positions for joins run by the cost planner's node tree,
-  including parameterized scans, hash batches and merge joins.
+- [x] Refill cursor windows inside the cost planner's nested loops, including
+  parameterized index scans, completed `Materialize` and `Unique` inputs, and
+  sequential `LATERAL` scans. The cursor saves candidates for the current
+  outer binding and can reopen a spilled scan at its saved position.
+- [x] Save the current probe and match flags of a single-batch hash join,
+  and the current and marked rows of a merge join with reusable input
+  stores. Tests revisit duplicates, unmatched rows and cold input windows
+  after later reads have advanced the join.
+- [ ] Save positions inside multi-batch hash joins, mutable `Memoize`
+  caches and joins whose stored inputs change with outer parameters.
 - [x] Open a simple Query over a cold retained join before its first read.
   This includes the modeled hash, merge and nested-loop plans, sequential
   `LATERAL` inputs and retained join levels over physical, literal and

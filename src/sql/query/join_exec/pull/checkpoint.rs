@@ -1,0 +1,405 @@
+//! Positions in a cost-planned cursor. A checkpoint keeps the part of the
+//! plan that can still be read without a rescan, and copies its live rows.
+//! Finished stores stay with the plan. Each slot can be reused independently.
+
+use super::*;
+use crate::mem::arena::ArenaFull;
+use crate::sql::cursor::CURSOR_CHECKPOINTS;
+use crate::sql::eval::sqlstate;
+use crate::sql::exec::{decode_projected_row_into, encode_projected_pub};
+use crate::sql::query::scan::PathBookmark;
+use crate::sql::types::RecordField;
+
+pub(super) struct Checkpoints<'a> {
+    slots: &'a mut [Slot<'a>],
+    restored: &'a Arena,
+    restored_start: ArenaMark,
+}
+
+#[derive(Clone, Copy)]
+struct Slot<'a> {
+    arena: &'a Arena,
+    start: ArenaMark,
+    position: Option<Position<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct Position<'a> {
+    bound: &'a [Option<SavedRow<'a>>],
+    nodes: Option<&'a Node<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct Node<'a> {
+    id: u32,
+    position: NodePosition<'a>,
+    next: Option<&'a Node<'a>>,
+}
+
+#[derive(Clone, Copy)]
+enum NodePosition<'a> {
+    Scan(&'a PathBookmark<'a>),
+    Lateral(&'a lateral::Position<'a>),
+    NestLoop(LoopPhase, bool),
+    Material(usize),
+    Unique(usize),
+    Hash(&'a HashPosition<'a>),
+    HashDone,
+    Merge(&'a merge::Position<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct HashPosition<'a> {
+    phase: HashPhase,
+    probe: Option<HashProbe>,
+    at: usize,
+    fill: &'a [u32],
+    matched: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SavedRow<'a> {
+    values: &'a [u8],
+    width: usize,
+    rowid: Option<u64>,
+    present: bool,
+}
+
+pub(super) struct RowWriter<'a> {
+    arena: &'a Arena,
+    restore_bytes: usize,
+}
+
+impl<'a> RowWriter<'a> {
+    pub(super) fn save(
+        &mut self,
+        bound: &[Option<BaseRow<'_>>],
+    ) -> Result<&'a [Option<SavedRow<'a>>], SqlError> {
+        let saved = self
+            .arena
+            .alloc_slice_with(bound.len(), |_| None)
+            .map_err(|_| arena_full())?;
+        for (out, row) in saved.iter_mut().zip(bound) {
+            if let Some(row) = row {
+                let values = encode_projected_pub(row.values, self.arena)?;
+                let width = row.values.len();
+                let bytes = values
+                    .len()
+                    .saturating_add(array_bytes::<Datum>(width))
+                    .saturating_add(record_fields_bytes(row.values.iter().copied()));
+                self.restore_bytes = self
+                    .restore_bytes
+                    .checked_sub(bytes)
+                    .ok_or_else(arena_full)?;
+                *out = Some(SavedRow {
+                    values,
+                    width,
+                    rowid: row.rowid,
+                    present: row.present,
+                });
+            }
+        }
+        Ok(saved)
+    }
+}
+
+/// Include padding before each allocation so any restore order fits.
+fn array_bytes<T>(count: usize) -> usize {
+    count
+        .saturating_mul(size_of::<T>())
+        .saturating_add(align_of::<T>() - 1)
+}
+
+fn record_fields_bytes<'a>(values: impl Iterator<Item = Datum<'a>>) -> usize {
+    values.map(record_bytes).fold(0, usize::saturating_add)
+}
+
+fn record_bytes(value: Datum<'_>) -> usize {
+    match value {
+        Datum::Record(fields) | Datum::Composite { fields, .. } => {
+            array_bytes::<RecordField>(fields.len())
+                .saturating_add(record_fields_bytes(fields.iter().map(|field| field.value)))
+        }
+        _ => 0,
+    }
+}
+
+pub(super) fn restore_rows<'a>(
+    bound: &mut [Option<BaseRow<'a>>],
+    saved: &[Option<SavedRow<'_>>],
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    for (out, row) in bound.iter_mut().zip(saved) {
+        *out = if let Some(row) = row {
+            let bytes = arena
+                .alloc_slice_copy(row.values)
+                .map_err(|_| arena_full())?;
+            let values = arena
+                .alloc_slice_with(row.width, |_| Datum::Null)
+                .map_err(|_| arena_full())?;
+            decode_projected_row_into(bytes, arena, values)?;
+            Some(BaseRow {
+                values,
+                rowid: row.rowid,
+                present: row.present,
+            })
+        } else {
+            None
+        };
+    }
+    Ok(())
+}
+
+impl<'a> Checkpoints<'a> {
+    fn allocate(arena: &'a Arena) -> Result<Self, ArenaFull> {
+        // Leave space for the plan's row bounds and sibling append branches.
+        // An entire slot can be copied into the larger restore block.
+        let share = arena.remaining() / (CURSOR_CHECKPOINTS + 6);
+        let bytes = share.saturating_sub(size_of::<Arena>() + size_of::<Slot>() + 32);
+        let restored = arena.alloc_front_block(4 * bytes)?;
+        let first = arena.alloc_front_block(bytes)?;
+        let slots = arena.alloc_slice_with(CURSOR_CHECKPOINTS, |_| Slot {
+            arena: first,
+            start: first.mark(),
+            position: None,
+        })?;
+        for slot in &mut slots[1..] {
+            slot.arena = arena.alloc_front_block(bytes)?;
+            slot.start = slot.arena.mark();
+        }
+        Ok(Self {
+            slots,
+            restored,
+            restored_start: restored.mark(),
+        })
+    }
+}
+
+enum CaptureError {
+    Unsupported,
+    Sql(SqlError),
+}
+
+impl From<SqlError> for CaptureError {
+    fn from(error: SqlError) -> Self {
+        Self::Sql(error)
+    }
+}
+
+impl From<ArenaFull> for CaptureError {
+    fn from(_: ArenaFull) -> Self {
+        Self::Sql(arena_full())
+    }
+}
+
+struct Capture<'s, 'a, 'p> {
+    model: &'s ModeledJoin<'a>,
+    records: &'s [Record<'a>],
+    state: &'s Arena,
+    rows: RowWriter<'p>,
+    head: Option<&'p Node<'p>>,
+}
+
+impl<'p> Capture<'_, '_, 'p> {
+    fn path(&mut self, id: u32) -> Result<(), CaptureError> {
+        let arena = self.rows.arena;
+        let path = self.model.plan.path(id);
+        let position = match (&self.records[id as usize], path.kind) {
+            (Record::Idle, PathKind::Unique { input, .. }) => return self.path(input),
+            (Record::Idle, PathKind::Dummy) => return Ok(()),
+            (
+                Record::Scan {
+                    record, projecting, ..
+                },
+                PathKind::Scan { .. },
+            ) => {
+                debug_assert!(!projecting);
+                NodePosition::Scan(arena.alloc(record.node.bookmark(
+                    self.state,
+                    arena,
+                    record.param != Relids::EMPTY,
+                )?)?)
+            }
+            (Record::RetainedLateral(lateral), PathKind::Scan { .. }) => {
+                NodePosition::Lateral(arena.alloc(lateral.bookmark(self.state, arena)?)?)
+            }
+            (Record::NestLoop { phase, matched }, PathKind::NestLoop { outer, inner, .. }) => {
+                if *phase != LoopPhase::Done {
+                    self.path(outer)?;
+                }
+                if *phase == LoopPhase::Inner {
+                    self.path(inner)?;
+                }
+                NodePosition::NestLoop(*phase, *matched)
+            }
+            (
+                Record::Material {
+                    at, filled: true, ..
+                },
+                PathKind::Material { .. },
+            ) => NodePosition::Material(*at),
+            (Record::Unique { rows, at, .. }, PathKind::Unique { input, .. })
+                if rows.arranged && self.model.plan.path(input).param == Relids::EMPTY =>
+            {
+                NodePosition::Unique(*at)
+            }
+            (Record::HashJoin(hash), PathKind::HashJoin { outer, inner, .. }) => {
+                if hash.phase == HashPhase::Done {
+                    NodePosition::HashDone
+                } else {
+                    if !hash.frozen || self.model.plan.path(inner).param != Relids::EMPTY {
+                        return Err(CaptureError::Unsupported);
+                    }
+                    if hash.phase == HashPhase::Probe {
+                        self.path(outer)?;
+                    }
+                    let table = hash.table.as_ref().expect("a kept hash table");
+                    NodePosition::Hash(arena.alloc(HashPosition {
+                        phase: hash.phase,
+                        probe: hash.probe,
+                        at: hash.at,
+                        fill: arena.alloc_slice_copy(hash.fill.as_slice())?,
+                        matched: table.save_matches(arena)?,
+                    })?)
+                }
+            }
+            (Record::MergeJoin(merge), PathKind::MergeJoin { outer, inner, .. }) => {
+                if !merge.can_bookmark(
+                    self.model.plan.path(outer).param,
+                    self.model.plan.path(inner).param,
+                ) {
+                    return Err(CaptureError::Unsupported);
+                }
+                if merge.reads_outer() {
+                    self.path(outer)?;
+                }
+                NodePosition::Merge(arena.alloc(merge.bookmark(&mut self.rows)?)?)
+            }
+            _ => return Err(CaptureError::Unsupported),
+        };
+        self.head = Some(arena.alloc(Node {
+            id,
+            position,
+            next: self.head,
+        })?);
+        Ok(())
+    }
+}
+
+impl<'a> ModeledPull<'a> {
+    pub(crate) fn save_checkpoint(
+        &mut self,
+        state: &Arena,
+        arena: &'a Arena,
+        index: usize,
+    ) -> Result<bool, SqlError> {
+        debug_assert!(!self.current && !self.done);
+        let mark = arena.mark();
+        let fresh = self.checkpoints.is_none();
+        if fresh {
+            let Ok(saved) = Checkpoints::allocate(arena) else {
+                // SAFETY: the failed allocation returned no references.
+                unsafe { arena.rewind_to(mark) };
+                return Ok(false);
+            };
+            self.checkpoints = Some(saved);
+        }
+        let checkpoints = self.checkpoints.as_mut().expect("allocated checkpoints");
+        let slot = &mut checkpoints.slots[index];
+        slot.position = None;
+        // SAFETY: the previous position in this slot is no longer reachable.
+        // Running nodes use the copies in the independent restore block.
+        unsafe { slot.arena.rewind_to(slot.start) };
+        let mut capture = Capture {
+            model: &self.model,
+            records: self.records.as_slice(),
+            state,
+            rows: RowWriter {
+                arena: slot.arena,
+                restore_bytes: checkpoints.restored.capacity(),
+            },
+            head: None,
+        };
+        let result = capture.path(self.model.plan.top).and_then(|()| {
+            Ok(Position {
+                bound: capture.rows.save(self.bound)?,
+                nodes: capture.head,
+            })
+        });
+        if fresh && result.is_err() {
+            self.checkpoints = None;
+            // SAFETY: this plan has not published a position, and no
+            // running node refers to the slots or the restore block.
+            unsafe { arena.rewind_to(mark) };
+        }
+        match result {
+            Ok(saved) => {
+                self.checkpoints
+                    .as_mut()
+                    .expect("allocated checkpoints")
+                    .slots[index]
+                    .position = Some(saved);
+                Ok(true)
+            }
+            Err(CaptureError::Unsupported) => Ok(false),
+            Err(CaptureError::Sql(error)) if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED => {
+                Ok(false)
+            }
+            Err(CaptureError::Sql(error)) => Err(error),
+        }
+    }
+
+    pub(crate) fn restore_checkpoint(
+        &mut self,
+        state: &Arena,
+        index: usize,
+    ) -> Result<(), SqlError> {
+        self.rewind(state)?;
+        let checkpoints = self.checkpoints.as_ref().expect("published checkpoints");
+        let position = checkpoints.slots[index]
+            .position
+            .expect("published join position");
+        // SAFETY: rewind released the previous bindings. The saved rows
+        // live in slot memory and the restore block is separate.
+        unsafe { checkpoints.restored.rewind_to(checkpoints.restored_start) };
+        restore_rows(self.bound, position.bound, checkpoints.restored)?;
+        let mut next = position.nodes;
+        while let Some(node) = next {
+            match (
+                &mut self.records.as_mut_slice()[node.id as usize],
+                node.position,
+            ) {
+                (Record::Scan { record, .. }, NodePosition::Scan(saved)) => {
+                    record.node.restore_bookmark(state, *saved)?;
+                }
+                (Record::RetainedLateral(lateral), NodePosition::Lateral(saved)) => {
+                    lateral.restore_bookmark(state, *saved)?;
+                }
+                (Record::NestLoop { phase, matched }, NodePosition::NestLoop(saved, met)) => {
+                    (*phase, *matched) = (saved, met);
+                }
+                (Record::Material { at, .. }, NodePosition::Material(saved))
+                | (Record::Unique { at, .. }, NodePosition::Unique(saved)) => *at = saved,
+                (Record::HashJoin(hash), NodePosition::Hash(saved)) => {
+                    hash.phase = saved.phase;
+                    hash.probe = saved.probe;
+                    hash.at = saved.at;
+                    hash.fill
+                        .extend_from_slice(saved.fill)
+                        .map_err(store_full)?;
+                    hash.table
+                        .as_mut()
+                        .expect("a kept hash table")
+                        .restore_matches(saved.matched);
+                }
+                (Record::HashJoin(hash), NodePosition::HashDone) => hash.phase = HashPhase::Done,
+                (Record::MergeJoin(merge), NodePosition::Merge(saved)) => {
+                    merge.restore_bookmark(*saved, checkpoints.restored)?;
+                }
+                _ => unreachable!("a saved position belongs to the same plan node"),
+            }
+            next = node.next;
+        }
+        Ok(())
+    }
+}

@@ -71,6 +71,28 @@ pub(crate) struct PathScanCheckpoints<'a> {
     sequential: Option<crate::storage::RowCursorCheckpoints<'a>>,
 }
 
+#[derive(Clone, Copy)]
+enum ReadPosition<'a> {
+    Unopened,
+    Empty,
+    Sequential(crate::storage::RowCursorBookmark<'a>),
+    Candidates {
+        cursor: CandidateCursor,
+        relation: crate::storage::SelectedRelation,
+        index: Option<crate::storage::IndexStatisticsTicket>,
+        len: usize,
+        /// A parameterized scan can replace its list at every outer row.
+        rowids: Option<&'a [u64]>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PathBookmark<'a> {
+    input: ReadPosition<'a>,
+    state: State,
+    remaining: Option<u64>,
+}
+
 /// The nodes one execution counts in under `EXPLAIN ANALYZE`, open while it
 /// runs.
 #[allow(dead_code, reason = "the loops end when dropped")]
@@ -441,6 +463,90 @@ impl<'a> PathScan<'a> {
             }
             Rows::None | Rows::Empty => {}
         }
+        self.state = position.state;
+        self.remaining = position.remaining;
+        Ok(())
+    }
+
+    pub(crate) fn bookmark<'p>(
+        &self,
+        state: &Arena,
+        arena: &'p Arena,
+        parameterized: bool,
+    ) -> Result<PathBookmark<'p>, SqlError> {
+        debug_assert!(self.input_mark.is_none() && self.ordering.is_none());
+        let input = match (self.state, self.rows) {
+            (State::Opening, _) | (_, Rows::None) => ReadPosition::Unopened,
+            (_, Rows::Empty) => ReadPosition::Empty,
+            (_, Rows::Sequential) => ReadPosition::Sequential(
+                self.sequential
+                    .as_ref()
+                    .expect("sequential scan")
+                    .bookmark(state, arena)?,
+            ),
+            (_, Rows::Candidates) => {
+                let rows = self.candidates.as_ref().expect("scan candidates");
+                let rowids = if parameterized {
+                    Some(
+                        &*arena
+                            .alloc_slice_copy(&rows.rowids[..rows.len])
+                            .map_err(|_| arena_full())?,
+                    )
+                } else {
+                    None
+                };
+                ReadPosition::Candidates {
+                    cursor: rows.cursor,
+                    relation: rows.relation,
+                    index: rows.index,
+                    len: rows.len,
+                    rowids,
+                }
+            }
+        };
+        Ok(PathBookmark {
+            input,
+            state: self.state,
+            remaining: self.remaining,
+        })
+    }
+
+    pub(crate) fn restore_bookmark(
+        &mut self,
+        state: &Arena,
+        position: PathBookmark<'_>,
+    ) -> Result<(), SqlError> {
+        debug_assert!(self.input_mark.is_none() && self.ordering.is_none());
+        self.rows = match position.input {
+            ReadPosition::Unopened => Rows::None,
+            ReadPosition::Empty => Rows::Empty,
+            ReadPosition::Sequential(bookmark) => {
+                self.sequential
+                    .as_mut()
+                    .expect("sequential scan")
+                    .restore_bookmark(state, bookmark)?;
+                Rows::Sequential
+            }
+            ReadPosition::Candidates {
+                cursor,
+                relation,
+                index,
+                len,
+                rowids,
+            } => {
+                let rows = self.candidates.as_mut().expect("scan candidates");
+                if let Some(rowids) = rowids {
+                    rows.rowids[..len].copy_from_slice(rowids);
+                } else {
+                    debug_assert_eq!(rows.len, len);
+                }
+                rows.cursor = cursor;
+                rows.relation = relation;
+                rows.index = index;
+                rows.len = len;
+                Rows::Candidates
+            }
+        };
         self.state = position.state;
         self.remaining = position.remaining;
         Ok(())

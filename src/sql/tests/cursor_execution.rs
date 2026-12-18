@@ -3770,6 +3770,101 @@ fn modeled_nested_loop_cursors_read_their_plan_as_they_fetch() {
 }
 
 #[test]
+fn scroll_cursor_seeks_inside_cost_planned_joins() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-cost-planned-join-checkpoints");
+    config.cursor_bytes = 256;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE seek_outer(id int, k int); CREATE TABLE seek_inner(id int, k int); \
+         INSERT INTO seek_outer SELECT g, (g-1)/3+1 FROM generate_series(1,300) g; \
+         INSERT INTO seek_inner SELECT g, (g-1)/3+41 FROM generate_series(1,300) g; \
+         CREATE INDEX seek_inner_key ON seek_inner(k); ANALYZE seek_outer, seek_inner; \
+         SET enable_memoize = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off",
+        true,
+    );
+    for (settings, source, plan_nodes, limit) in [
+        (
+            "SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_seqscan = off",
+            "seek_outer a LEFT JOIN seek_inner b ON a.k = b.k",
+            &["Nested Loop", "Index Scan using seek_inner_key"][..],
+            440,
+        ),
+        (
+            "SET enable_seqscan = on; SET enable_indexscan = off",
+            "seek_outer a LEFT JOIN seek_inner b ON b.k <= a.k AND b.k >= a.k",
+            &["Nested Loop", "Materialize"][..],
+            440,
+        ),
+        (
+            "SET enable_indexscan = off",
+            "seek_outer a LEFT JOIN LATERAL (SELECT id FROM seek_inner i \
+             WHERE i.k = a.k AND a.id % 17 <> 0 LIMIT 2 OFFSET 1) b ON true",
+            &["Nested Loop", "Limit"][..],
+            440,
+        ),
+        (
+            "SET enable_nestloop = off; SET enable_mergejoin = on",
+            "seek_outer a FULL JOIN seek_inner b ON a.k = b.k",
+            &["Merge Full Join"][..],
+            760,
+        ),
+        (
+            "SET enable_mergejoin = off; SET enable_hashjoin = on",
+            "seek_outer a FULL JOIN seek_inner b ON a.k = b.k",
+            &["Hash Full Join"][..],
+            760,
+        ),
+    ] {
+        let select = format!("SELECT a.id,b.id FROM {source} LIMIT {limit} OFFSET 1");
+        let explain = session.success(
+            &mut engine,
+            &format!("{settings}; EXPLAIN (COSTS OFF) DECLARE c SCROLL CURSOR FOR {select}"),
+            true,
+        );
+        let explain = data_rows(&explain).join("\n");
+        for node in plan_nodes {
+            assert!(explain.contains(node), "{node} missing in {explain}");
+        }
+        session.success(
+            &mut engine,
+            &format!("BEGIN; DECLARE c SCROLL CURSOR FOR {select}"),
+            true,
+        );
+        let (slot, _) = session
+            .cursors
+            .read_request("c", FetchMotion::All, false)
+            .unwrap()
+            .expect("retained cost-planned cursor");
+        let all = data_rows(&session.success(&mut engine, "FETCH ALL FROM c", true));
+        assert_eq!(all.len(), limit, "{source}");
+        for at in [385, 137, limit - 4, 251, 70] {
+            assert_eq!(
+                session.cursors.checkpoint_before(slot, at),
+                Some((at - 1) / 64 * 64),
+                "{source}"
+            );
+            let rows = data_rows(&session.success(
+                &mut engine,
+                &format!("FETCH ABSOLUTE {at} FROM c"),
+                true,
+            ));
+            assert_eq!(rows, all[at - 1..at], "{source}");
+        }
+        assert_eq!(
+            data_rows(&session.success(&mut engine, "FETCH BACKWARD 3 FROM c", true)),
+            [all[68].clone(), all[67].clone(), all[66].clone()],
+            "{source}"
+        );
+        session.success(&mut engine, "CLOSE c; COMMIT", true);
+    }
+}
+
+#[test]
 fn cursor_queries_run_at_their_first_read_with_the_opening_snapshot() {
     let config = test_config("cursor-opening-snapshot");
     let mut budget = test_engine_budget(&config, 1 << 29);

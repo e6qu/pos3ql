@@ -45,6 +45,7 @@ use std::sync::Arc;
 
 use super::super::instrument;
 
+mod checkpoint;
 mod hash;
 mod lateral;
 mod list;
@@ -801,6 +802,7 @@ pub(crate) struct ModeledPull<'a, M: Borrow<ModeledJoin<'a>> = ModeledJoin<'a>> 
     /// A joined row is ready and the reader has not finished with it.
     current: bool,
     done: bool,
+    checkpoints: Option<checkpoint::Checkpoints<'a>>,
 }
 
 impl<'a> ModeledPull<'a> {
@@ -1032,6 +1034,7 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
             base: None,
             current: false,
             done: false,
+            checkpoints: None,
         })
     }
 
@@ -2068,6 +2071,7 @@ impl<'a> Step<'_, '_, 'a> {
                     let record = hash_record(self.records, id);
                     let table = record.table.as_mut().expect("a built table");
                     table.finish_build()?;
+                    record.frozen = table.batches == 1;
                     let nodes = &mut self.nodes[id as usize];
                     nodes.sides[0].rows(table.total as u64);
                     nodes.sides[0].hash_table(table.figures());
@@ -2075,7 +2079,6 @@ impl<'a> Step<'_, '_, 'a> {
                     if table.total == 0 && !fill_outer {
                         // A rescan probes the empty table with every outer
                         // row.
-                        record.frozen = table.batches == 1;
                         record.phase = HashPhase::Done;
                         continue;
                     }

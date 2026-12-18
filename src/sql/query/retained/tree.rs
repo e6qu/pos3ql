@@ -590,6 +590,7 @@ impl<'a> PlanTree<'a> {
             }
             PlanNode::IndexScan(scan) => scan.save_checkpoint(state, positions, index)?,
             PlanNode::Join(join) => join.save_checkpoint(scope, state, positions, index)?,
+            PlanNode::Modeled(join) => join.save_checkpoint(state, positions, index)?,
             _ => false,
         };
         if !saved {
@@ -626,6 +627,7 @@ impl<'a> PlanTree<'a> {
                 )?;
             }
             PlanNode::Join(join) => join.restore_checkpoint(arena, index)?,
+            PlanNode::Modeled(join) => join.restore_checkpoint(arena, index)?,
             _ => unreachable!("a plan with a published checkpoint"),
         }
         let (skip, remaining) = self.checkpoint_bounds.as_ref().expect("saved bounds")[index];

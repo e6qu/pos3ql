@@ -36,7 +36,7 @@ use super::{
 };
 
 mod path_node;
-pub(crate) use path_node::{PathReadColumns, PathScan, PathScanCheckpoints};
+pub(crate) use path_node::{PathBookmark, PathReadColumns, PathScan, PathScanCheckpoints};
 
 #[derive(Clone, Copy)]
 struct TableSamplePlan {

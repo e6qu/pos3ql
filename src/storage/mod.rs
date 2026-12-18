@@ -250,7 +250,7 @@ pub(crate) use row_reads::RowReadVisitor;
 pub(crate) use row_reads::{LockedRowRecheck, RowRead, RowSelfChange};
 pub(crate) use row_scans::candidates::{CandidateCursor, Candidates};
 pub(crate) use row_scans::cursor::{
-    CursorRow, CursorScratch, RowCursor, RowCursorBuffers, RowCursorCheckpoints,
+    CursorRow, CursorScratch, RowCursor, RowCursorBookmark, RowCursorBuffers, RowCursorCheckpoints,
 };
 pub(crate) use row_scans::{CapturedRowScan, ValidationRead};
 #[cfg(test)]

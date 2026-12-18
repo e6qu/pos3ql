@@ -185,23 +185,6 @@ impl<'a> Checkpoints<'a> {
     }
 }
 
-enum CaptureError {
-    Unsupported,
-    Sql(SqlError),
-}
-
-impl From<SqlError> for CaptureError {
-    fn from(error: SqlError) -> Self {
-        Self::Sql(error)
-    }
-}
-
-impl From<ArenaFull> for CaptureError {
-    fn from(_: ArenaFull) -> Self {
-        Self::Sql(arena_full())
-    }
-}
-
 struct Capture<'s, 'a, 'p> {
     model: &'s ModeledJoin<'a>,
     records: &'s [Record<'a>],
@@ -211,12 +194,13 @@ struct Capture<'s, 'a, 'p> {
 }
 
 impl<'p> Capture<'_, '_, 'p> {
-    fn path(&mut self, id: u32) -> Result<(), CaptureError> {
+    /// Returns whether every live node of the path can be saved.
+    fn path(&mut self, id: u32) -> Result<bool, SqlError> {
         let arena = self.rows.arena;
         let path = self.model.plan.path(id);
         let position = match (&self.records[id as usize], path.kind) {
             (Record::Idle, PathKind::Unique { input, .. }) => return self.path(input),
-            (Record::Idle, PathKind::Dummy) => return Ok(()),
+            (Record::Idle, PathKind::Dummy) => return Ok(true),
             (
                 Record::Scan {
                     record, projecting, ..
@@ -224,21 +208,22 @@ impl<'p> Capture<'_, '_, 'p> {
                 PathKind::Scan { .. },
             ) => {
                 debug_assert!(!projecting);
-                NodePosition::Scan(arena.alloc(record.node.bookmark(
-                    self.state,
-                    arena,
-                    record.param != Relids::EMPTY,
-                )?)?)
+                let saved =
+                    record
+                        .node
+                        .bookmark(self.state, arena, record.param != Relids::EMPTY)?;
+                NodePosition::Scan(arena.alloc(saved).map_err(|_| arena_full())?)
             }
             (Record::RetainedLateral(lateral), PathKind::Scan { .. }) => {
-                NodePosition::Lateral(arena.alloc(lateral.bookmark(self.state, arena)?)?)
+                let saved = lateral.bookmark(self.state, arena)?;
+                NodePosition::Lateral(arena.alloc(saved).map_err(|_| arena_full())?)
             }
             (Record::NestLoop { phase, matched }, PathKind::NestLoop { outer, inner, .. }) => {
-                if *phase != LoopPhase::Done {
-                    self.path(outer)?;
+                if *phase != LoopPhase::Done && !self.path(outer)? {
+                    return Ok(false);
                 }
-                if *phase == LoopPhase::Inner {
-                    self.path(inner)?;
+                if *phase == LoopPhase::Inner && !self.path(inner)? {
+                    return Ok(false);
                 }
                 NodePosition::NestLoop(*phase, *matched)
             }
@@ -255,13 +240,13 @@ impl<'p> Capture<'_, '_, 'p> {
             }
             (Record::Memoize(memo), PathKind::Memoize { input, .. }) => {
                 let width = relation_count(path.relids, self.model.rels.len());
-                let saved = memo
-                    .bookmark(&mut self.rows, width)?
-                    .ok_or(CaptureError::Unsupported)?;
-                if matches!(saved, memo::Position::Input) {
-                    self.path(input)?;
+                let Some(saved) = memo.bookmark(&mut self.rows, width)? else {
+                    return Ok(false);
+                };
+                if matches!(saved, memo::Position::Input) && !self.path(input)? {
+                    return Ok(false);
                 }
-                NodePosition::Memo(arena.alloc(saved)?)
+                NodePosition::Memo(arena.alloc(saved).map_err(|_| arena_full())?)
             }
             (
                 Record::HashJoin(hash),
@@ -276,11 +261,13 @@ impl<'p> Capture<'_, '_, 'p> {
                     NodePosition::HashDone
                 } else {
                     if !hash.frozen || self.model.plan.path(inner).param != Relids::EMPTY {
-                        return Err(CaptureError::Unsupported);
+                        return Ok(false);
                     }
                     let saved = match hash.phase {
                         HashPhase::Probe => {
-                            self.path(outer)?;
+                            if !self.path(outer)? {
+                                return Ok(false);
+                            }
                             let table = hash.table.as_ref().expect("a kept hash table");
                             let matched = (jointype.fills_inner()
                                 || jointype == JoinType::RightSemi)
@@ -294,11 +281,13 @@ impl<'p> Capture<'_, '_, 'p> {
                         HashPhase::Fill {
                             then: AfterFill::Done,
                         } => HashPosition::Fill(
-                            arena.alloc_slice_copy(&hash.fill.as_slice()[hash.at..])?,
+                            arena
+                                .alloc_slice_copy(&hash.fill.as_slice()[hash.at..])
+                                .map_err(|_| arena_full())?,
                         ),
-                        _ => return Err(CaptureError::Unsupported),
+                        _ => return Ok(false),
                     };
-                    NodePosition::Hash(arena.alloc(saved)?)
+                    NodePosition::Hash(arena.alloc(saved).map_err(|_| arena_full())?)
                 }
             }
             (Record::MergeJoin(merge), PathKind::MergeJoin { outer, inner, .. }) => {
@@ -306,21 +295,26 @@ impl<'p> Capture<'_, '_, 'p> {
                     self.model.plan.path(outer).param,
                     self.model.plan.path(inner).param,
                 ) {
-                    return Err(CaptureError::Unsupported);
+                    return Ok(false);
                 }
-                if merge.reads_outer() {
-                    self.path(outer)?;
+                if merge.reads_outer() && !self.path(outer)? {
+                    return Ok(false);
                 }
-                NodePosition::Merge(arena.alloc(merge.bookmark(&mut self.rows)?)?)
+                let saved = merge.bookmark(&mut self.rows)?;
+                NodePosition::Merge(arena.alloc(saved).map_err(|_| arena_full())?)
             }
-            _ => return Err(CaptureError::Unsupported),
+            _ => return Ok(false),
         };
-        self.head = Some(arena.alloc(Node {
-            id,
-            position,
-            next: self.head,
-        })?);
-        Ok(())
+        self.head = Some(
+            arena
+                .alloc(Node {
+                    id,
+                    position,
+                    next: self.head,
+                })
+                .map_err(|_| arena_full())?,
+        );
+        Ok(true)
     }
 }
 
@@ -358,20 +352,24 @@ impl<'a> ModeledPull<'a> {
             },
             head: None,
         };
-        let result = capture.path(self.model.plan.top).and_then(|()| {
-            Ok(Position {
-                bound: capture.rows.save(self.bound)?,
-                nodes: capture.head,
-            })
+        let result = capture.path(self.model.plan.top).and_then(|saved| {
+            if saved {
+                Ok(Some(Position {
+                    bound: capture.rows.save(self.bound)?,
+                    nodes: capture.head,
+                }))
+            } else {
+                Ok(None)
+            }
         });
-        if fresh && result.is_err() {
+        if fresh && !matches!(result, Ok(Some(_))) {
             self.checkpoints = None;
             // SAFETY: this plan has not published a position, and no
             // running node refers to the slots or the restore block.
             unsafe { arena.rewind_to(mark) };
         }
         match result {
-            Ok(saved) => {
+            Ok(Some(saved)) => {
                 self.checkpoints
                     .as_mut()
                     .expect("allocated checkpoints")
@@ -379,11 +377,9 @@ impl<'a> ModeledPull<'a> {
                     .position = Some(saved);
                 Ok(true)
             }
-            Err(CaptureError::Unsupported) => Ok(false),
-            Err(CaptureError::Sql(error)) if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED => {
-                Ok(false)
-            }
-            Err(CaptureError::Sql(error)) => Err(error),
+            Ok(None) => Ok(false),
+            Err(error) if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED => Ok(false),
+            Err(error) => Err(error),
         }
     }
 

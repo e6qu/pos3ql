@@ -2690,7 +2690,6 @@ impl<'a> RetainedSelect<'a> {
         self.order.is_empty()
             && self.locking.is_empty()
             && !self.saves_scroll_output
-            && !matches!(self.plan.leaf(), PlanNode::IndexScan(_))
             && self.plan.sort().is_none()
             && self.plan.group().is_none()
             && self.branches().iter().flatten().all(Self::rewindable)
@@ -2736,7 +2735,8 @@ impl<'a> RetainedSelect<'a> {
         positions: &'a Arena,
         index: usize,
     ) -> Result<bool, SqlError> {
-        self.plan.save_checkpoint(state, positions, index)
+        self.plan
+            .save_checkpoint(&self.scope, state, positions, index)
     }
 
     pub(crate) fn restore_checkpoint(
@@ -3108,6 +3108,9 @@ impl<'a> RetainedSelect<'a> {
         // a sort can scan backward.
         if self.plan.sort().is_some() {
             return self.locking.is_empty() && !matches!(self.plan.state, ReaderState::Eliminated);
+        }
+        if matches!(self.plan.leaf(), PlanNode::IndexScan(_)) && self.plan.group().is_none() {
+            return self.locking.is_empty() && !self.eliminated();
         }
         self.locking.is_empty()
             && matches!(
@@ -4302,7 +4305,7 @@ impl<'a> RetainedSelect<'a> {
         };
         let grouped_scan = hash_scan.or(presorted_scan);
         let ordered_scan = if mode == RetainedMode::Cursor
-            && self_sorts
+            && sort::sorts(statement)
             && aggregates.is_none()
             && !locks
             && has_group_index
@@ -4310,6 +4313,13 @@ impl<'a> RetainedSelect<'a> {
             ordered_index_scan(statement, &columns, &catalog, params, arena)?
         } else {
             None
+        };
+        // A chosen index supplies the order for declared cursors as well as
+        // portals. Only the table reader that sorts keeps saved-input keys.
+        let (order, order_expressions) = if ordered_scan.is_some() {
+            (&[][..], &[][..])
+        } else {
+            (order, order_expressions)
         };
         let chosen_scan = grouped_scan.or(ordered_scan);
         if matches!(statement_use, StatementUse::Handoff | StatementUse::Cursor)

@@ -1831,8 +1831,12 @@ worker instead of the server.
   `UNION ALL` branches. The cursor saves up to 16 positions under its opening
   snapshot and widens their spacing as it advances. Tests count revisited
   rows and reload earlier spill blocks after a cold read (1171).
-- [ ] Save restart positions for retained join trees whose scrollable cursors
-  currently refill by rewinding the join.
+- [x] Refill windows from checkpoints in retained nested-loop and hash join
+  levels. Each checkpoint keeps the bound rows, shared `LATERAL` inputs,
+  hash probe and outer join match flags. Cold tests verify that seeking can
+  resume inside the join without rereading the outer table from the start.
+- [ ] Save restart positions for joins run by the cost planner's node tree,
+  including parameterized scans, hash batches and merge joins.
 - [x] Open a simple Query over a cold retained join before its first read.
   This includes the modeled hash, merge and nested-loop plans, sequential
   `LATERAL` inputs and retained join levels over physical, literal and
@@ -1841,8 +1845,9 @@ worker instead of the server.
   another reader's progress and the complete result.
 - [x] Keep a chosen Index Scan or Index Only Scan that supplies a simple
   table query's full `ORDER BY`. Simple queries and paged portals keep the
-  scan across waits. Scrollable cursors traverse the saved output and apply
-  the written bounds (1170).
+  scan across waits. Scrollable cursors keep the original candidate order
+  and apply the written bounds, refilling a window even when the complete
+  result exceeds the cursor's fetch buffer (1170, 1172).
 - [x] Check written column grants for retained join and indexed scan paths.
   Query analysis checks references before constant folding, subquery pull-up
   and removal of unused subquery output. Scans may decode complete rows when

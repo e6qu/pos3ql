@@ -28,7 +28,7 @@ pub(super) struct ScanNode<'a> {
     pub(super) decoded_columns: Option<&'a [bool; MAX_COLUMNS]>,
     /// Optional workspace shared by the branches of a pulled query.
     pub(super) input_rows: Option<&'a Arena>,
-    checkpoints: super::checkpoint::ScanCheckpoints<'a>,
+    pub(super) checkpoints: super::checkpoint::InputCheckpoints<'a>,
 }
 
 impl<'a> ScanNode<'a> {
@@ -41,7 +41,7 @@ impl<'a> ScanNode<'a> {
             pending: None,
             decoded_columns,
             input_rows: None,
-            checkpoints: super::checkpoint::ScanCheckpoints::Unstarted,
+            checkpoints: super::checkpoint::InputCheckpoints::Unstarted,
         }
     }
 
@@ -141,6 +141,7 @@ pub(super) struct IndexScan<'a> {
     params: &'a [Datum<'a>],
     input: Option<ArenaMark>,
     current: bool,
+    checkpoints: Option<scan::PathScanCheckpoints<'a>>,
 }
 
 impl<'a> IndexScan<'a> {
@@ -158,6 +159,7 @@ impl<'a> IndexScan<'a> {
             params: arena.alloc_slice_copy(params).map_err(|_| arena_full())?,
             input: None,
             current: false,
+            checkpoints: None,
         })
     }
 
@@ -194,6 +196,37 @@ impl<'a> IndexScan<'a> {
             unsafe { arena.rewind_to(mark) };
         }
         self.current = false;
+    }
+
+    fn save_checkpoint(
+        &mut self,
+        state: &Arena,
+        arena: &'a Arena,
+        index: usize,
+    ) -> Result<bool, SqlError> {
+        debug_assert!(!self.current);
+        if self.checkpoints.is_none() {
+            let mark = arena.mark();
+            match self.scan[0].checkpoint_storage(
+                state,
+                arena,
+                crate::sql::cursor::CURSOR_CHECKPOINTS,
+            ) {
+                Ok(checkpoints) => self.checkpoints = Some(checkpoints),
+                Err(error) if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED => {
+                    // SAFETY: the failed allocation returned no references.
+                    unsafe { arena.rewind_to(mark) };
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.scan[0].save_cursor_position(
+            state,
+            self.checkpoints.as_mut().expect("cursor positions"),
+            index,
+        )?;
+        Ok(true)
     }
 
     fn with_row<'work, R>(
@@ -287,6 +320,7 @@ pub(super) struct PlanTree<'a> {
     slots: [PlanNode<'a>; MAX_PLAN_NODES],
     count: usize,
     pub(super) state: ReaderState,
+    checkpoint_bounds: Option<&'a mut [(u64, u64)]>,
     /// A scrollable cursor keeps its finished input open to read it again.
     pub(super) keep_finished: bool,
 }
@@ -346,6 +380,7 @@ impl<'a> PlanTree<'a> {
                 ReaderState::Unstarted
             },
             keep_finished: false,
+            checkpoint_bounds: None,
         };
         if let RowBounds::Active { skip, remaining } = bounds {
             plan.set_sort_bound(skip, remaining);
@@ -504,6 +539,7 @@ impl<'a> PlanTree<'a> {
             count,
             state,
             keep_finished,
+            ..
         } = self;
         advance(&mut slots[..*count], state, *keep_finished, pull)
     }
@@ -538,6 +574,7 @@ impl<'a> PlanTree<'a> {
 
     pub(super) fn save_checkpoint(
         &mut self,
+        scope: &QueryScope<'a>,
         state: &Arena,
         positions: &'a Arena,
         index: usize,
@@ -545,12 +582,29 @@ impl<'a> PlanTree<'a> {
         let RowBounds::Active { skip, remaining } = self.bounds() else {
             return Ok(false);
         };
-        let Some(scan) = self.scan_mut() else {
+        let saved = match self.leaf_mut() {
+            PlanNode::Scan(scan) => {
+                debug_assert!(scan.pending.is_none());
+                scan.checkpoints
+                    .save(&mut scan.source, state, positions, index)?
+            }
+            PlanNode::IndexScan(scan) => scan.save_checkpoint(state, positions, index)?,
+            PlanNode::Join(join) => join.save_checkpoint(scope, state, positions, index)?,
+            _ => false,
+        };
+        if !saved {
+            return Ok(false);
+        }
+        if self.checkpoint_bounds.is_none() {
+            self.checkpoint_bounds = positions
+                .alloc_slice_with(crate::sql::cursor::CURSOR_CHECKPOINTS, |_| (0, 0))
+                .ok();
+        }
+        let Some(bounds) = self.checkpoint_bounds.as_mut() else {
             return Ok(false);
         };
-        debug_assert!(scan.pending.is_none());
-        scan.checkpoints
-            .save(&mut scan.source, state, positions, index, (skip, remaining))
+        bounds[index] = (skip, remaining);
+        Ok(true)
     }
 
     pub(super) fn restore_checkpoint(
@@ -558,9 +612,23 @@ impl<'a> PlanTree<'a> {
         arena: &Arena,
         index: usize,
     ) -> Result<(), SqlError> {
-        let scan = self.scan_mut().expect("a checkpointed plan has a scan");
-        debug_assert!(scan.pending.is_none());
-        let (skip, remaining) = scan.checkpoints.restore(&mut scan.source, arena, index)?;
+        match self.leaf_mut() {
+            PlanNode::Scan(scan) => {
+                debug_assert!(scan.pending.is_none());
+                scan.checkpoints.restore(&mut scan.source, arena, index)?;
+            }
+            PlanNode::IndexScan(scan) => {
+                debug_assert!(!scan.current);
+                scan.scan[0].restore_cursor_position(
+                    arena,
+                    scan.checkpoints.as_ref().expect("saved index position"),
+                    index,
+                )?;
+            }
+            PlanNode::Join(join) => join.restore_checkpoint(arena, index)?,
+            _ => unreachable!("a plan with a published checkpoint"),
+        }
+        let (skip, remaining) = self.checkpoint_bounds.as_ref().expect("saved bounds")[index];
         *self.bounds_mut() = RowBounds::Active { skip, remaining };
         self.state = ReaderState::Reading;
         Ok(())
@@ -962,10 +1030,16 @@ fn rewind(
             sort.rewind();
             Ok(())
         }
-        PlanNode::Group(_) | PlanNode::IndexScan(_) => Err(sql_err!(
+        PlanNode::Group(_) => Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
-            "a retained group or index scan reads backward from saved output"
+            "a retained group reads backward from saved output"
         )),
+        PlanNode::IndexScan(scan) => {
+            debug_assert!(!scan.current);
+            scan.scan[0].rewind_cursor(state_arena)?;
+            *state = ReaderState::Reading;
+            Ok(())
+        }
         PlanNode::Scan(scan) => {
             scan.source.rewind(state_arena)?;
             // PostgreSQL counts a scrollable scan once, however it moves;

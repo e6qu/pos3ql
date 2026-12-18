@@ -85,7 +85,7 @@ impl<'a> LateralPlan<'a> {
 
 pub(super) struct LateralScan<'a> {
     plan: LateralPlan<'a>,
-    bounds: Option<(u64, u64)>,
+    pub(super) bounds: Option<(u64, u64)>,
 }
 
 impl<'a> LateralScan<'a> {

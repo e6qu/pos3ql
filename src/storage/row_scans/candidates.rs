@@ -41,6 +41,7 @@ impl Candidates<'_, '_, '_> {
 /// How far one index, index-only or bitmap scan has read its candidates.
 /// Visibility is fixed when the cursor opens: the command and commit
 /// snapshots are captured then, as a scan's snapshot is.
+#[derive(Clone, Copy)]
 pub(crate) struct CandidateCursor {
     table: usize,
     txid: u32,
@@ -50,6 +51,10 @@ pub(crate) struct CandidateCursor {
 }
 
 impl CandidateCursor {
+    pub(crate) fn rewind(&mut self) {
+        self.next = 0;
+    }
+
     /// Opens before the first candidate. Nothing is read.
     pub(crate) fn open(storage: &Storage, table: usize, txid: u32) -> Self {
         Self {

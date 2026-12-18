@@ -3774,7 +3774,7 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
     use crate::sql::cursor::FetchMotion;
 
     let mut config = test_config("cursor-cost-planned-join-checkpoints");
-    config.cursor_bytes = 256;
+    config.cursor_bytes = 4 << 10;
     config.cursor_query_bytes = 512 << 10;
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
@@ -3854,9 +3854,25 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
             .read_request("c", FetchMotion::All, false)
             .unwrap()
             .expect("retained cost-planned cursor");
-        let all = data_rows(&session.success(&mut engine, "FETCH ALL FROM c", true));
+        assert!(
+            session.cursors.windowed(slot),
+            "{source}: expected a refillable cursor"
+        );
+        // The session harness buffers each FETCH in the cursor. Keep the
+        // reference reads bounded so the later seeks must refill windows.
+        let mut all = Vec::with_capacity(limit);
+        for start in (0..limit).step_by(64) {
+            let count = (limit - start).min(64);
+            let rows = data_rows(&session.success(
+                &mut engine,
+                &format!("FETCH FORWARD {count} FROM c"),
+                true,
+            ));
+            assert_eq!(rows.len(), count, "{source}");
+            all.extend(rows);
+        }
         assert_eq!(all.len(), limit, "{source}");
-        for at in [385, 129, limit - 4, 251, 70] {
+        for at in [321, 129, limit - 4, 251, 70] {
             assert_eq!(
                 session.cursors.checkpoint_before(slot, at),
                 Some((at - 1) / 64 * 64),

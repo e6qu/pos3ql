@@ -233,28 +233,33 @@ impl<'a> MaterialStore<'a> {
                 bound[table] = Some(kept.as_slice()[rel.start as usize]);
                 continue;
             }
-            // The values read the row's bytes, copied out of the store.
-            let bytes = cx
-                .arena
-                .alloc_slice_copy(
-                    &self.bytes.as_slice()[rel.start as usize..(rel.start + rel.len) as usize],
-                )
-                .map_err(|_| arena_full())?;
-            let count = cx.scope.stored_width(table) + cx.model.expressions.len();
-            let values = cx
-                .arena
-                .alloc_slice_with(count, |_| Datum::Null)
-                .map_err(|_| arena_full())?;
-            for (column, value) in values.iter_mut().enumerate() {
-                *value = crate::sql::exec::decode_projected_col_record(bytes, column, cx.arena)?;
-            }
-            bound[table] = Some(BaseRow {
-                values,
-                rowid: rel.rowid,
-                present: rel.present,
-            });
+            bound[table] = Some(Self::load_encoded(*rel, self.bytes.as_slice(), cx)?);
         }
         Ok(())
+    }
+
+    fn load_encoded(
+        rel: StoredRel,
+        bytes: &[u8],
+        cx: JoinContext<'_, 'a>,
+    ) -> Result<BaseRow<'a>, SqlError> {
+        let bytes = cx
+            .arena
+            .alloc_slice_copy(&bytes[rel.start as usize..(rel.start + rel.len) as usize])
+            .map_err(|_| arena_full())?;
+        let count = cx.scope.stored_width(usize::from(rel.rel)) + cx.model.expressions.len();
+        let values = cx
+            .arena
+            .alloc_slice_with(count, |_| Datum::Null)
+            .map_err(|_| arena_full())?;
+        for (column, value) in values.iter_mut().enumerate() {
+            *value = crate::sql::exec::decode_projected_col_record(bytes, column, cx.arena)?;
+        }
+        Ok(BaseRow {
+            values,
+            rowid: rel.rowid,
+            present: rel.present,
+        })
     }
 
     /// Appends `bytes`, growing the store geometrically: each move copies

@@ -685,6 +685,8 @@ saved candidate list with its outer binding. Completed `Materialize` and
 match state, and a merge join with reusable stores saves the active and
 marked positions. Live bindings are copied into a separate restore block
 so that recycling a checkpoint slot leaves the running join intact.
+A `Memoize` hit saves its unread rows independently of the cache. A miss
+resumes the input for the saved binding.
 A cursor gets a separate startup reserve of one eighth of
 `cursor_query_bytes`, capped at 64 KiB, for these positions. A branch whose
 positions exceed the reserve refills by rewinding its input.

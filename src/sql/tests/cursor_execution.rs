@@ -3775,30 +3775,41 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
 
     let mut config = test_config("cursor-cost-planned-join-checkpoints");
     config.cursor_bytes = 256;
+    config.cursor_query_bytes = 512 << 10;
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
-        "CREATE TABLE seek_outer(id int, k int); CREATE TABLE seek_inner(id int, k int); \
+        "CREATE TABLE seek_outer(id int, k int); CREATE TABLE seek_inner(id int, k int, payload text); \
          INSERT INTO seek_outer SELECT g, (g-1)/3+1 FROM generate_series(1,300) g; \
-         INSERT INTO seek_inner SELECT g, (g-1)/3+41 FROM generate_series(1,300) g; \
+         INSERT INTO seek_inner SELECT g, (g-1)/3+41, repeat('x', 400) FROM generate_series(1,300) g; \
          CREATE INDEX seek_inner_key ON seek_inner(k); ANALYZE seek_outer, seek_inner; \
          SET enable_memoize = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off",
         true,
     );
-    for (settings, source, plan_nodes, limit) in [
+    for (settings, source, plan_nodes, limit, value) in [
         (
             "SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_seqscan = off",
             "seek_outer a LEFT JOIN seek_inner b ON a.k = b.k",
             &["Nested Loop", "Index Scan using seek_inner_key"][..],
             440,
+            "b.id",
         ),
         (
-            "SET enable_seqscan = on; SET enable_indexscan = off",
+            "SET enable_memoize = on; SET work_mem = '64kB'; SET hash_mem_multiplier = 1",
+            "seek_outer a LEFT JOIN seek_inner b ON a.k = b.k",
+            &["Nested Loop", "Memoize"][..],
+            640,
+            "b.id + length(b.payload)",
+        ),
+        (
+            "SET enable_seqscan = on; SET enable_indexscan = off; SET enable_memoize = off; \
+             RESET work_mem; RESET hash_mem_multiplier",
             "seek_outer a LEFT JOIN seek_inner b ON b.k <= a.k AND b.k >= a.k",
             &["Nested Loop", "Materialize"][..],
             440,
+            "b.id",
         ),
         (
             "SET enable_indexscan = off",
@@ -3806,21 +3817,24 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
              WHERE i.k = a.k AND a.id % 17 <> 0 LIMIT 2 OFFSET 1) b ON true",
             &["Nested Loop", "Limit"][..],
             440,
+            "b.id",
         ),
         (
             "SET enable_nestloop = off; SET enable_mergejoin = on",
             "seek_outer a FULL JOIN seek_inner b ON a.k = b.k",
             &["Merge Full Join"][..],
             760,
+            "b.id",
         ),
         (
             "SET enable_mergejoin = off; SET enable_hashjoin = on",
             "seek_outer a FULL JOIN seek_inner b ON a.k = b.k",
             &["Hash Full Join"][..],
             760,
+            "b.id",
         ),
     ] {
-        let select = format!("SELECT a.id,b.id FROM {source} LIMIT {limit} OFFSET 1");
+        let select = format!("SELECT a.id,{value} FROM {source} LIMIT {limit} OFFSET 6");
         let explain = session.success(
             &mut engine,
             &format!("{settings}; EXPLAIN (COSTS OFF) DECLARE c SCROLL CURSOR FOR {select}"),
@@ -3842,7 +3856,7 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
             .expect("retained cost-planned cursor");
         let all = data_rows(&session.success(&mut engine, "FETCH ALL FROM c", true));
         assert_eq!(all.len(), limit, "{source}");
-        for at in [385, 137, limit - 4, 251, 70] {
+        for at in [385, 129, limit - 4, 251, 70] {
             assert_eq!(
                 session.cursors.checkpoint_before(slot, at),
                 Some((at - 1) / 64 * 64),

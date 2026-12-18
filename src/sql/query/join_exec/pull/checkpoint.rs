@@ -46,6 +46,7 @@ enum NodePosition<'a> {
     Hash(&'a HashPosition<'a>),
     HashDone,
     Merge(&'a merge::Position<'a>),
+    Memo(&'a memo::Position<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +72,18 @@ pub(super) struct RowWriter<'a> {
 }
 
 impl<'a> RowWriter<'a> {
+    pub(super) fn arena(&self) -> &'a Arena {
+        self.arena
+    }
+
+    pub(super) fn reserve_restore(&mut self, bytes: usize) -> Result<(), SqlError> {
+        self.restore_bytes = self
+            .restore_bytes
+            .checked_sub(bytes)
+            .ok_or_else(arena_full)?;
+        Ok(())
+    }
+
     pub(super) fn save(
         &mut self,
         bound: &[Option<BaseRow<'_>>],
@@ -87,10 +100,7 @@ impl<'a> RowWriter<'a> {
                     .len()
                     .saturating_add(array_bytes::<Datum>(width))
                     .saturating_add(record_fields_bytes(row.values.iter().copied()));
-                self.restore_bytes = self
-                    .restore_bytes
-                    .checked_sub(bytes)
-                    .ok_or_else(arena_full)?;
+                self.reserve_restore(bytes)?;
                 *out = Some(SavedRow {
                     values,
                     width,
@@ -104,7 +114,7 @@ impl<'a> RowWriter<'a> {
 }
 
 /// Include padding before each allocation so any restore order fits.
-fn array_bytes<T>(count: usize) -> usize {
+pub(super) fn array_bytes<T>(count: usize) -> usize {
     count
         .saturating_mul(size_of::<T>())
         .saturating_add(align_of::<T>() - 1)
@@ -243,6 +253,16 @@ impl<'p> Capture<'_, '_, 'p> {
             {
                 NodePosition::Unique(*at)
             }
+            (Record::Memoize(memo), PathKind::Memoize { input, .. }) => {
+                let width = relation_count(path.relids, self.model.rels.len());
+                let saved = memo
+                    .bookmark(&mut self.rows, width)?
+                    .ok_or(CaptureError::Unsupported)?;
+                if matches!(saved, memo::Position::Input) {
+                    self.path(input)?;
+                }
+                NodePosition::Memo(arena.alloc(saved)?)
+            }
             (Record::HashJoin(hash), PathKind::HashJoin { outer, inner, .. }) => {
                 if hash.phase == HashPhase::Done {
                     NodePosition::HashDone
@@ -363,27 +383,35 @@ impl<'a> ModeledPull<'a> {
         // live in slot memory and the restore block is separate.
         unsafe { checkpoints.restored.rewind_to(checkpoints.restored_start) };
         restore_rows(self.bound, position.bound, checkpoints.restored)?;
+        // The restored bindings live outside the scan arena. Each live node
+        // can release rows read after it from this common frontier.
+        let row_start = state.mark();
         let mut next = position.nodes;
         while let Some(node) = next {
             match (
                 &mut self.records.as_mut_slice()[node.id as usize],
                 node.position,
             ) {
-                (Record::Scan { record, .. }, NodePosition::Scan(saved)) => {
+                (Record::Scan { record, mark, .. }, NodePosition::Scan(saved)) => {
                     record.node.restore_bookmark(state, *saved)?;
+                    *mark = Some(row_start);
                 }
                 (Record::RetainedLateral(lateral), NodePosition::Lateral(saved)) => {
-                    lateral.restore_bookmark(state, *saved)?;
+                    lateral.restore_bookmark(state, *saved, row_start)?;
                 }
                 (Record::NestLoop { phase, matched }, NodePosition::NestLoop(saved, met)) => {
                     (*phase, *matched) = (saved, met);
                 }
-                (Record::Material { at, .. }, NodePosition::Material(saved))
-                | (Record::Unique { at, .. }, NodePosition::Unique(saved)) => *at = saved,
+                (Record::Material { at, mark, .. }, NodePosition::Material(saved))
+                | (Record::Unique { at, mark, .. }, NodePosition::Unique(saved)) => {
+                    *at = saved;
+                    *mark = Some(row_start);
+                }
                 (Record::HashJoin(hash), NodePosition::Hash(saved)) => {
                     hash.phase = saved.phase;
                     hash.probe = saved.probe;
                     hash.at = saved.at;
+                    hash.inner_mark = Some(row_start);
                     hash.fill
                         .extend_from_slice(saved.fill)
                         .map_err(store_full)?;
@@ -394,7 +422,10 @@ impl<'a> ModeledPull<'a> {
                 }
                 (Record::HashJoin(hash), NodePosition::HashDone) => hash.phase = HashPhase::Done,
                 (Record::MergeJoin(merge), NodePosition::Merge(saved)) => {
-                    merge.restore_bookmark(*saved, checkpoints.restored)?;
+                    merge.restore_bookmark(*saved, checkpoints.restored, row_start)?;
+                }
+                (Record::Memoize(memo), NodePosition::Memo(saved)) => {
+                    memo.restore_bookmark(row_start, *saved, checkpoints.restored)?;
                 }
                 _ => unreachable!("a saved position belongs to the same plan node"),
             }

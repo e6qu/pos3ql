@@ -25,6 +25,8 @@ enum Status {
     First { entry: u32 },
     /// `MEMO_CACHE_FETCH_NEXT_TUPLE`: a complete entry's rows return.
     Fetch,
+    /// Returns unread rows copied before the cache could evict them.
+    Restored,
     /// `MEMO_FILLING_CACHE`.
     Filling,
     /// `MEMO_CACHE_BYPASS_MODE`: the entry overflowed the cache.
@@ -81,8 +83,55 @@ pub(super) struct MemoRecord<'a> {
     entry: u32,
     /// The next row of a complete entry a read returns.
     at: u32,
+    restored: Option<CachedRows<'a>>,
     mark: Option<ArenaMark>,
     pub(super) stats: crate::sql::query::instrument::MemoizeStats,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CachedRows<'a> {
+    entries: &'a [StoredRel],
+    bytes: &'a [u8],
+    count: u32,
+}
+
+impl<'a> CachedRows<'a> {
+    fn suffix(self, skip: u32, width: usize) -> Self {
+        Self {
+            entries: &self.entries[skip as usize * width..],
+            count: self.count - skip,
+            ..self
+        }
+    }
+
+    fn copy_into<'p>(self, arena: &'p Arena) -> Result<CachedRows<'p>, SqlError> {
+        let (start, end) = self
+            .entries
+            .first()
+            .zip(self.entries.last())
+            .map_or((0, 0), |(first, last)| (first.start, last.start + last.len));
+        let bytes = arena
+            .alloc_slice_copy(&self.bytes[start as usize..end as usize])
+            .map_err(|_| arena_full())?;
+        let entries = arena
+            .alloc_slice_with(self.entries.len(), |i| StoredRel {
+                start: self.entries[i].start - start,
+                ..self.entries[i]
+            })
+            .map_err(|_| arena_full())?;
+        Ok(CachedRows {
+            entries,
+            bytes,
+            count: self.count,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Position<'a> {
+    Input,
+    Cached(CachedRows<'a>),
+    End,
 }
 
 impl<'a> MemoRecord<'a> {
@@ -93,6 +142,7 @@ impl<'a> MemoRecord<'a> {
             space,
             entry: NONE,
             at: 0,
+            restored: None,
             mark: None,
             stats: Default::default(),
         }
@@ -102,7 +152,58 @@ impl<'a> MemoRecord<'a> {
     pub(super) fn rescan(&mut self) {
         self.status = Status::Lookup;
         self.entry = NONE;
+        self.restored = None;
         self.mark = None;
+    }
+
+    pub(super) fn bookmark<'p>(
+        &self,
+        writer: &mut checkpoint::RowWriter<'p>,
+        width: usize,
+    ) -> Result<Option<Position<'p>>, SqlError> {
+        let cached = match self.status {
+            Status::Filling | Status::Bypass => return Ok(Some(Position::Input)),
+            Status::End => return Ok(Some(Position::End)),
+            Status::Lookup | Status::First { .. } => return Ok(None),
+            Status::Restored => self.restored.expect("restored cache rows"),
+            Status::Fetch => {
+                let cache = self.cache.as_ref().expect("a cache");
+                let entry = cache.entries.as_slice()[self.entry as usize];
+                let first = entry.first as usize;
+                CachedRows {
+                    entries: &cache.store.entries.as_slice()
+                        [first..first + entry.rows as usize * width],
+                    bytes: cache.store.bytes.as_slice(),
+                    count: entry.rows,
+                }
+            }
+        };
+        let saved = cached.suffix(self.at, width).copy_into(writer.arena())?;
+        writer.reserve_restore(
+            saved.bytes.len() + checkpoint::array_bytes::<StoredRel>(saved.entries.len()),
+        )?;
+        Ok(Some(Position::Cached(saved)))
+    }
+
+    pub(super) fn restore_bookmark(
+        &mut self,
+        row_start: ArenaMark,
+        saved: Position<'_>,
+        arena: &'a Arena,
+    ) -> Result<(), SqlError> {
+        self.at = 0;
+        self.status = match saved {
+            // The input's position is saved separately. It can finish the
+            // current key without modifying an entry the cache has reused.
+            Position::Input => Status::Bypass,
+            Position::End => Status::End,
+            Position::Cached(rows) => {
+                self.restored = Some(rows.copy_into(arena)?);
+                self.mark = Some(row_start);
+                Status::Restored
+            }
+        };
+        Ok(())
     }
 }
 
@@ -402,6 +503,22 @@ impl<'a> Step<'_, '_, 'a> {
                     let first = entry.first as usize + record.at as usize * width;
                     record.at += 1;
                     cache.store.load(first, width, cx, self.bound)?;
+                    return Ok(true);
+                }
+                Status::Restored => {
+                    let rows = record.restored.expect("restored cache rows");
+                    if record.at >= rows.count {
+                        record.status = Status::End;
+                        record.restored = None;
+                        return Ok(false);
+                    }
+                    Step::release(cx.arena, self.keep, &mut record.mark);
+                    let first = record.at as usize * width;
+                    record.at += 1;
+                    for &rel in &rows.entries[first..first + width] {
+                        self.bound[usize::from(rel.rel)] =
+                            Some(MaterialStore::load_encoded(rel, rows.bytes, cx)?);
+                    }
                     return Ok(true);
                 }
                 Status::Filling => {

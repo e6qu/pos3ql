@@ -288,6 +288,7 @@ impl<'a> MergeRecord<'a> {
         &mut self,
         position: Position<'_>,
         restored: &'a Arena,
+        row_start: ArenaMark,
     ) -> Result<(), SqlError> {
         self.phase = position.phase;
         self.outer_current = position.outer_current;
@@ -297,6 +298,8 @@ impl<'a> MergeRecord<'a> {
         self.marked = position.marked;
         self.matched_outer = position.matched_outer;
         self.matched_inner = position.matched_inner;
+        self.outer_mark = self.outer_current.then_some(row_start);
+        self.inner_mark = self.inner_at.map(|_| row_start);
         if self.outer_current {
             checkpoint::restore_rows(self.outer_row, position.outer_row, restored)?;
         }

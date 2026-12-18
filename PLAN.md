@@ -1843,8 +1843,11 @@ worker instead of the server.
   and the current and marked rows of a merge join with reusable input
   stores. Tests revisit duplicates, unmatched rows and cold input windows
   after later reads have advanced the join.
-- [ ] Save positions inside multi-batch hash joins, mutable `Memoize`
-  caches and joins whose stored inputs change with outer parameters.
+- [x] Refill after a `Memoize` hit or miss. A saved hit keeps the unread
+  rows even if its cache entry is later evicted. A saved miss continues
+  its input for that outer binding.
+- [ ] Save positions inside multi-batch hash joins and joins whose stored
+  inputs change with outer parameters.
 - [x] Open a simple Query over a cold retained join before its first read.
   This includes the modeled hash, merge and nested-loop plans, sequential
   `LATERAL` inputs and retained join levels over physical, literal and

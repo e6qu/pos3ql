@@ -89,10 +89,12 @@ impl<'a> LateralScan<'a> {
         &mut self,
         state: &Arena,
         position: Position<'_>,
+        row_start: ArenaMark,
     ) -> Result<(), SqlError> {
         self.scan.node.restore_bookmark(state, position.scan)?;
         self.skip = position.skip;
         self.remaining = position.remaining;
+        self.mark = Some(row_start);
         Ok(())
     }
 }

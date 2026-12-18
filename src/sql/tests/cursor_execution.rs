@@ -3895,15 +3895,108 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
 }
 
 #[test]
-fn nested_materialize_restarts_when_an_ancestor_binding_changes() {
+fn scroll_cursor_uses_saved_hash_batches_across_seeks() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-batched-hash-checkpoints");
+    config.cursor_bytes = 4 << 10;
+    config.cursor_query_bytes = 512 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE batch_left(id int, k int, payload text); \
+         CREATE TABLE batch_right(id int, k int, payload text); \
+         INSERT INTO batch_left SELECT g, (g-1)/2+1, repeat('l', 300+g%11) FROM generate_series(1,560) g; \
+         INSERT INTO batch_right SELECT g, (g-1)/2+141, repeat('r', 300+g%13) FROM generate_series(1,560) g; \
+         ANALYZE batch_left, batch_right; SET enable_mergejoin = off; \
+         SET enable_nestloop = off; SET work_mem = '64kB'; SET hash_mem_multiplier = 1",
+        true,
+    );
+    let select = "SELECT a.id,b.id,length(a.payload),length(b.payload) \
+                  FROM batch_left a FULL JOIN batch_right b ON a.k = b.k OFFSET 6";
+    let explain = data_rows(&session.success(
+        &mut engine,
+        &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {select}"),
+        true,
+    ));
+    assert!(
+        explain.iter().any(|line| line.contains("Hash Full Join")),
+        "{explain:?}"
+    );
+    assert!(
+        explain
+            .iter()
+            .filter_map(|line| line.split_once("Batches: "))
+            .filter_map(|(_, text)| text.split_whitespace().next()?.parse::<u32>().ok())
+            .any(|batches| batches > 1),
+        "{explain:?}"
+    );
+    session.success(
+        &mut engine,
+        &format!("BEGIN; DECLARE c SCROLL CURSOR FOR {select}"),
+        true,
+    );
+    let (slot, _) = session
+        .cursors
+        .read_request("c", FetchMotion::All, false)
+        .unwrap()
+        .expect("a retained batched hash join");
+    assert!(session.cursors.windowed(slot));
+    let mut all = Vec::new();
+    for _ in 0..18 {
+        all.extend(data_rows(&session.success(
+            &mut engine,
+            "FETCH FORWARD 64 FROM c",
+            true,
+        )));
+    }
+    assert_eq!(all.len(), 1114);
+    // The positions have widened to 128 rows. These first seeks land in
+    // batches whose outer inputs are already stored.
+    for at in [901, 1101, 770, 1002] {
+        assert_eq!(
+            session.cursors.checkpoint_before(slot, at),
+            Some((at - 1) / 128 * 128)
+        );
+        assert_eq!(
+            data_rows(&session.success(&mut engine, &format!("FETCH ABSOLUTE {at} FROM c"), true)),
+            all[at - 1..at]
+        );
+    }
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "SELECT seq_tup_read FROM pg_stat_xact_user_tables \
+             WHERE relname IN ('batch_left','batch_right') ORDER BY relname",
+            true
+        )),
+        ["560", "560"]
+    );
+    // Rewind with no preceding position, then seek forward using the
+    // older batch journal. The journal must also survive ordinary rewinds.
+    for at in [1, 129, 517, 1100, 71, 1089] {
+        assert_eq!(
+            data_rows(&session.success(&mut engine, &format!("FETCH ABSOLUTE {at} FROM c"), true)),
+            all[at - 1..at]
+        );
+    }
+    session.success(&mut engine, "CLOSE c; COMMIT", true);
+}
+
+#[test]
+fn cursors_restore_join_stores_for_earlier_outer_bindings() {
     use crate::sql::eval::ColumnLookup;
     use crate::sql::query::QueryScope;
     use crate::sql::query::index_paths::join_query::modeled_join;
-    use crate::sql::query::index_paths::joins::{ClauseList, JoinType, Path, PathKind, Relids};
+    use crate::sql::query::index_paths::joins::{
+        ClauseList, JoinType, Keys, MAX_KEYS, Member, Path, PathKind, Relids, UniqueMethod,
+    };
     use crate::sql::query::join_exec::{ModeledPull, pulls};
     use crate::storage::CursorScratch;
 
-    let config = test_config("cursor-materialize-ancestor-binding");
+    let config = test_config("cursor-join-store-ancestor-binding");
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
@@ -3915,9 +4008,12 @@ fn nested_materialize_restarts_when_an_ancestor_binding_changes() {
          ANALYZE binding, repeated, lookup",
         true,
     );
-    let arena = Arena::new(&mut budget, "dependent materialize rows", 2 << 20).unwrap();
-    let planning = Arena::new(&mut budget, "dependent materialize planning", 8 << 20).unwrap();
-    let work = Arena::new(&mut budget, "dependent materialize output", 1 << 20).unwrap();
+    let arena = Arena::new(&mut budget, "dependent join rows", 2 << 20).unwrap();
+    let planning = Arena::new(&mut budget, "dependent join planning", 8 << 20).unwrap();
+    let work = Arena::new(&mut budget, "dependent join output", 1 << 20).unwrap();
+    let positions: [Arena; 4] = core::array::from_fn(|_| {
+        Arena::new(&mut budget, "dependent join checkpoints", 64 << 10).unwrap()
+    });
     let storage = &engine.storage;
     let _snapshot = storage.nested_statement_snapshot(storage.lsn());
     let select = crate::sql::parser::parse_query(
@@ -3934,22 +4030,6 @@ fn nested_materialize_restarts_when_an_ancestor_binding_changes() {
         None,
     )
     .unwrap();
-    let mut model = modeled_join(storage, 0, select, &scope, &[], &arena, &planning)
-        .unwrap()
-        .expect("a cost-planned lateral query");
-    assert!(pulls(&model));
-    let scan = |wanted| {
-        *model
-            .plan
-            .paths
-            .iter()
-            .find(|path| matches!(path.kind, PathKind::Scan { rel, .. } if rel == wanted))
-            .unwrap()
-    };
-    let (a, b, c) = (scan(0), scan(1), scan(2));
-    assert_eq!(c.param, a.relids);
-    // Choose a fixed tree to exercise a materialized input of the lower
-    // loop that reads the higher loop's row. Keep the planner's scan paths.
     let loop_path = |outer, inner| PathKind::NestLoop {
         jointype: JoinType::Left,
         outer,
@@ -3957,62 +4037,128 @@ fn nested_materialize_restarts_when_an_ancestor_binding_changes() {
         clauses: ClauseList::EMPTY,
         inner_unique: false,
     };
-    let top = model.plan.paths[model.plan.top as usize];
-    model.plan.paths = arena
-        .alloc_slice_copy(&[
-            a,
-            b,
-            c,
-            Path {
-                kind: PathKind::Material { input: 2 },
-                ..c
+    let expected = [
+        "1|1|one", "1|2|one", "2|1|two", "2|2|two", "3|1|NULL", "3|2|NULL",
+    ];
+    // Fix the shape independently of plan costs. The lower inputs
+    // cross-match and the lateral scan reads the highest loop's row.
+    for (positions, (store, lower)) in positions.iter().zip([
+        (PathKind::Material { input: 2 }, loop_path(1, 3)),
+        (
+            PathKind::Unique {
+                input: 2,
+                keys: 0,
+                key_count: 1,
+                method: UniqueMethod::Sort,
             },
-            Path {
-                kind: loop_path(1, 3),
-                relids: b.relids | c.relids,
-                ..c
+            loop_path(1, 3),
+        ),
+        (
+            PathKind::Dummy,
+            PathKind::HashJoin {
+                jointype: JoinType::Left,
+                outer: 1,
+                inner: 2,
+                clauses: ClauseList::EMPTY,
+                hash: ClauseList::EMPTY,
+                batches: 1,
+                inner_unique: false,
             },
-            Path {
-                kind: loop_path(0, 4),
-                param: Relids::EMPTY,
-                ..top
+        ),
+        (
+            PathKind::Dummy,
+            PathKind::MergeJoin {
+                jointype: JoinType::Left,
+                outer: 1,
+                inner: 2,
+                clauses: ClauseList::EMPTY,
+                merge: ClauseList::EMPTY,
+                outer_sort: Keys::NONE,
+                inner_sort: Keys::NONE,
+                materialize_inner: false,
+                inner_unique: false,
+                descending: 0,
+                nulls_first: 0,
             },
-        ])
-        .unwrap();
-    model.plan.top = 5;
-    let mut pull = ModeledPull::new(storage, 0, model, &scope, &[], &arena).unwrap();
-    for _ in 0..2 {
-        let mut rows = Vec::new();
-        while pull
-            .prepare_row(storage, &scope, &arena, CursorScratch::Statement, &work)
+        ),
+    ]) {
+        let mut model = modeled_join(storage, 0, select, &scope, &[], &arena, &planning)
             .unwrap()
-        {
-            rows.push(
-                pull.with_row(&scope, &work, |row| {
-                    let Datum::Int4(a) = row.lookup(Some("a"), "a")? else {
-                        panic!("binding id")
-                    };
-                    let Datum::Int4(b) = row.lookup(Some("b"), "b")? else {
-                        panic!("repeated id")
-                    };
-                    let payload = match row.lookup(Some("c"), "payload")? {
-                        Datum::Text(value) => value,
-                        Datum::Null => "NULL",
-                        other => panic!("a text payload: {other:?}"),
-                    };
-                    Ok(format!("{a}|{b}|{payload}"))
-                })
-                .unwrap(),
-            );
-            pull.finish_row();
+            .expect("a cost-planned lateral query");
+        assert!(pulls(&model));
+        let scan = |wanted| {
+            *model
+                .plan
+                .paths
+                .iter()
+                .find(|path| matches!(path.kind, PathKind::Scan { rel, .. } if rel == wanted))
+                .unwrap()
+        };
+        let (a, b, c) = (scan(0), scan(1), scan(2));
+        assert_eq!(c.param, a.relids);
+        let top = model.plan.paths[model.plan.top as usize];
+        model.plan.member_keys = arena
+            .alloc_slice_copy(&[[Member::plain(2, 0); MAX_KEYS]])
+            .unwrap();
+        model.plan.paths = arena
+            .alloc_slice_copy(&[
+                a,
+                b,
+                c,
+                Path { kind: store, ..c },
+                Path {
+                    kind: lower,
+                    relids: b.relids | c.relids,
+                    ..c
+                },
+                Path {
+                    kind: loop_path(0, 4),
+                    param: Relids::EMPTY,
+                    ..top
+                },
+            ])
+            .unwrap();
+        model.plan.top = 5;
+        let mut pull = ModeledPull::new(storage, 0, model, &scope, &[], &arena).unwrap();
+        for (pass, start) in [0, 3, 1, 5, 1, 0].into_iter().enumerate() {
+            if start != 0 {
+                pull.restore_checkpoint(&arena, start / 2).unwrap();
+            } else if pass != 0 {
+                pull.rewind(&arena).unwrap();
+            }
+            let mut rows = Vec::new();
+            while pull
+                .prepare_row(storage, &scope, &arena, CursorScratch::Statement, &work)
+                .unwrap()
+            {
+                rows.push(
+                    pull.with_row(&scope, &work, |row| {
+                        let Datum::Int4(a) = row.lookup(Some("a"), "a")? else {
+                            panic!("binding id")
+                        };
+                        let Datum::Int4(b) = row.lookup(Some("b"), "b")? else {
+                            panic!("repeated id")
+                        };
+                        let payload = match row.lookup(Some("c"), "payload")? {
+                            Datum::Text(value) => value,
+                            Datum::Null => "NULL",
+                            other => panic!("a text payload: {other:?}"),
+                        };
+                        Ok(format!("{a}|{b}|{payload}"))
+                    })
+                    .unwrap(),
+                );
+                pull.finish_row();
+                if pass == 0 && !rows.len().is_multiple_of(2) {
+                    assert!(
+                        pull.save_checkpoint(&arena, positions, rows.len() / 2)
+                            .unwrap(),
+                        "{lower:?}"
+                    );
+                }
+            }
+            assert_eq!(rows, expected[start..], "{lower:?}, row {start}");
         }
-        assert_eq!(
-            rows,
-            [
-                "1|1|one", "1|2|one", "2|1|two", "2|2|two", "3|1|NULL", "3|2|NULL"
-            ]
-        );
-        pull.rewind(&arena).unwrap();
     }
 }
 

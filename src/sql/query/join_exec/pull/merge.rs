@@ -9,7 +9,7 @@
 //! in it (`ExecMarkPos`, `ExecRestrPos`): its rows are decoded into the
 //! arena above the current outer row, whose next read releases them.
 
-use super::checkpoint::{RowWriter, SavedRow};
+use super::checkpoint::{OrderedPosition, RowWriter, SavedRow};
 use super::*;
 
 /// `ExecMergeJoin`'s states, and the end PostgreSQL returns NULL at.
@@ -40,6 +40,8 @@ pub(super) struct Position<'a> {
     matched_outer: bool,
     matched_inner: bool,
     outer_row: &'a [Option<SavedRow<'a>>],
+    sorted_outer: Option<&'a OrderedPosition<'a>>,
+    inner: Option<&'a OrderedPosition<'a>>,
 }
 
 /// A merge join's state between rows.
@@ -261,12 +263,21 @@ impl<'a> MergeRecord<'a> {
         self.outer_sorted.is_none() && !matches!(self.phase, Phase::EndOuter | Phase::Done)
     }
 
-    pub(super) fn can_bookmark(&self, outer_param: Relids, inner_param: Relids) -> bool {
-        inner_param == Relids::EMPTY
-            && (self.outer_sorted.is_none() || outer_param == Relids::EMPTY)
-    }
-
-    pub(super) fn bookmark<'p>(&self, rows: &mut RowWriter<'p>) -> Result<Position<'p>, SqlError> {
+    pub(super) fn bookmark<'p>(
+        &self,
+        rows: &mut RowWriter<'p>,
+        outer_param: Relids,
+        inner_param: Relids,
+    ) -> Result<Position<'p>, SqlError> {
+        let sorted_outer = self
+            .outer_sorted
+            .as_ref()
+            .filter(|_| outer_param != Relids::EMPTY)
+            .map(|outer| OrderedPosition::save(outer, rows.arena()))
+            .transpose()?;
+        let inner = (inner_param != Relids::EMPTY)
+            .then(|| OrderedPosition::save(&self.inner, rows.arena()))
+            .transpose()?;
         Ok(Position {
             phase: self.phase,
             outer_current: self.outer_current,
@@ -281,6 +292,8 @@ impl<'a> MergeRecord<'a> {
             } else {
                 &[]
             },
+            sorted_outer,
+            inner,
         })
     }
 
@@ -290,6 +303,12 @@ impl<'a> MergeRecord<'a> {
         restored: &'a Arena,
         row_start: ArenaMark,
     ) -> Result<(), SqlError> {
+        if let Some(saved) = position.sorted_outer {
+            saved.restore(self.outer_sorted.as_mut().expect("a saved outer sort"))?;
+        }
+        if let Some(saved) = position.inner {
+            saved.restore(&mut self.inner)?;
+        }
         self.phase = position.phase;
         self.outer_current = position.outer_current;
         self.outer_next = position.outer_next;

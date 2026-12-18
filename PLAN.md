@@ -1846,9 +1846,16 @@ worker instead of the server.
 - [x] Refill after a `Memoize` hit or miss. A saved hit keeps the unread
   rows even if its cache entry is later evicted. A saved miss continues
   its input for that outer binding.
-- [ ] Save positions inside multi-batch hash joins and joins whose stored
-  inputs change with outer parameters. Nested `Materialize` inputs rebuild
-  when an ancestor updates a binding they read.
+- [x] Resume a multi-batch hash join with parameter-independent inputs.
+  Its cursor saves build order and deferred outer rows once. On a seek it
+  restores the saved batch and its match flags without rescanning the inputs
+  for earlier batches. Tests use a 64 KiB hash limit and check read counts.
+- [x] Keep the contents and next positions of `Materialize`, sorted or
+  hashed `Unique`, merge input stores, and one-batch hash tables that
+  rebuild for a new outer binding. The checkpoint restores the versions
+  it saved after those stores have been rebuilt.
+- [ ] Checkpoint multi-batch hash joins whose inputs change with an outer
+  binding. The batch journal is shared by positions for one fixed input.
 - [x] Open a simple Query over a cold retained join before its first read.
   This includes the modeled hash, merge and nested-loop plans, sequential
   `LATERAL` inputs and retained join levels over physical, literal and

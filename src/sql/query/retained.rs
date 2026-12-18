@@ -2697,14 +2697,23 @@ impl<'a> RetainedSelect<'a> {
 
     /// Keeps the input readable after its last row, so a scrollable cursor
     /// can [`Self::rewind`] it.
-    pub(crate) fn keep_finished_input(&mut self) {
+    pub(crate) fn keep_finished_input(&mut self, positions: Option<&'a Arena>) {
         self.plan.keep_finished = true;
-        if let Some(scan) = self.plan.scan_mut()
-            && let RetainedSource::Append { branches, .. } = &mut scan.source
-        {
-            for branch in branches.iter_mut().flatten() {
-                branch.keep_finished_input();
+        let positions = positions.filter(|_| self.rewindable());
+        match self.plan.leaf_mut() {
+            PlanNode::Scan(scan) => {
+                if let RetainedSource::Append { branches, .. } = &mut scan.source {
+                    for branch in branches.iter_mut().flatten() {
+                        branch.keep_finished_input(positions);
+                    }
+                }
             }
+            PlanNode::Modeled(modeled) => {
+                if let Some(positions) = positions {
+                    modeled.retain_hash_batches(positions);
+                }
+            }
+            _ => {}
         }
     }
 

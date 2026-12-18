@@ -1109,10 +1109,8 @@ impl CursorPool {
                 CursorScroll::NoScroll
             };
         }
-        if slot.scroll == CursorScroll::Scroll
-            && let Some(source) = slot.query.retained.as_mut()
-        {
-            source.keep_finished_input();
+        if slot.scroll == CursorScroll::Scroll {
+            slot.query.keep_finished_input();
         }
         if slot.query.retained.is_none() {
             slot.fill = Fill::Pending;

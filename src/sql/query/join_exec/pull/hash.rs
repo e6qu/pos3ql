@@ -6,6 +6,9 @@
 
 use super::*;
 
+mod replay;
+pub(super) use replay::{Position, ReplayRows};
+
 /// A row the table holds: its encoding's first relation in the node's
 /// store, its hash value, and its size as `spaceUsed` counts it
 /// (`HJTUPLE_OVERHEAD` and the minimal tuple).
@@ -128,7 +131,65 @@ pub(super) struct BatchStore<'a> {
     index: NodeList<'a, u32>,
 }
 
+/// A finished one-batch table needs only its candidates and probe order.
+/// A restored parameterized table is discarded before the next build.
+#[derive(Clone, Copy)]
+pub(super) struct ProbeTable<'a> {
+    buckets: u32,
+    memory: &'a [Kept],
+    index: &'a [u32],
+}
+
+impl ProbeTable<'_> {
+    pub(super) fn restore<'a>(self, arena: &'a Arena) -> Result<BatchStore<'a>, SqlError> {
+        let sizing = crate::sql::query::index_paths::joins::HashSizing {
+            buckets: self.buckets,
+            batches: 1,
+            skew_mcvs: 0,
+            space_allowed: 0.0,
+        };
+        let mut table = BatchStore::new(&Space::Arena(arena), sizing)?;
+        table
+            .memory
+            .reserve_exact(self.memory.len())
+            .map_err(table_full)?;
+        table
+            .memory
+            .extend_from_slice(self.memory)
+            .map_err(table_full)?;
+        table
+            .index
+            .reserve_exact(self.index.len())
+            .map_err(table_full)?;
+        table
+            .index
+            .extend_from_slice(self.index)
+            .map_err(table_full)?;
+        table.total = self.memory.len();
+        Ok(table)
+    }
+}
+
 impl<'a> BatchStore<'a> {
+    pub(super) fn save_probe<'p>(
+        &self,
+        writer: &mut checkpoint::RowWriter<'p>,
+    ) -> Result<ProbeTable<'p>, SqlError> {
+        debug_assert_eq!(self.batches, 1);
+        writer.reserve_restore(checkpoint::array_bytes::<Kept>(self.memory.len()))?;
+        writer.reserve_restore(checkpoint::array_bytes::<u32>(self.index.len()))?;
+        let arena = writer.arena();
+        Ok(ProbeTable {
+            buckets: self.buckets,
+            memory: arena
+                .alloc_slice_copy(self.memory.as_slice())
+                .map_err(|_| arena_full())?,
+            index: arena
+                .alloc_slice_copy(self.index.as_slice())
+                .map_err(|_| arena_full())?,
+        })
+    }
+
     pub(super) fn save_matches<'p>(&self, arena: &'p Arena) -> Result<&'p [u8], SqlError> {
         let flags = arena
             .alloc_slice_with(
@@ -308,6 +369,16 @@ impl<'a> BatchStore<'a> {
     /// Saves an outer row of hash `hashed.hash` to its batch's file.
     pub(super) fn save_outer(&mut self, batch: u32, hashed: Hashed) -> Result<(), SqlError> {
         self.save(batch, true, hashed)
+    }
+
+    /// Routes a saved outer row again if loading its batch split it.
+    pub(super) fn route_outer(&mut self, saved: Saved) -> Result<bool, SqlError> {
+        let batch = self.batch_of(saved.hashed.hash);
+        if batch == self.current {
+            return Ok(false);
+        }
+        self.save_outer(batch, saved.hashed)?;
+        Ok(true)
     }
 
     /// `MultiExecPrivateHash`'s insert: into a skew bucket, else
@@ -572,7 +643,7 @@ impl<'a> BatchStore<'a> {
     pub(super) fn unmatched(&self, out: &mut NodeList<'_, u32>) -> Result<(), SqlError> {
         out.clear();
         let rows = self.memory.as_slice();
-        let mut order = self.memory.sibling::<u32>().map_err(table_full)?;
+        let mut order = out.sibling::<u32>().map_err(table_full)?;
         order.reserve_exact(rows.len()).map_err(table_full)?;
         for at in 0..rows.len() {
             order.push_reserved(at as u32).map_err(table_full)?;

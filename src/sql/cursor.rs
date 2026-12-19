@@ -176,6 +176,13 @@ enum Fill {
 }
 
 pub(crate) const CURSOR_CHECKPOINTS: usize = 16;
+pub(crate) const CURSOR_REBUILT_CHECKPOINTS: usize = 4;
+
+#[derive(Clone, Copy)]
+pub(crate) struct CheckpointStorage<'a> {
+    pub(crate) arena: &'a Arena,
+    pub(crate) slots: usize,
+}
 
 /// Keep checkpoints throughout the visited result in a fixed amount of
 /// storage. When the slots fill, double the spacing and keep every other
@@ -183,6 +190,7 @@ pub(crate) const CURSOR_CHECKPOINTS: usize = 16;
 struct CheckpointRows {
     rows: [usize; CURSOR_CHECKPOINTS],
     spacing: usize,
+    limit: usize,
 }
 
 impl CheckpointRows {
@@ -190,16 +198,18 @@ impl CheckpointRows {
         Self {
             rows: [0; CURSOR_CHECKPOINTS],
             spacing: 64,
+            limit: CURSOR_CHECKPOINTS,
         }
     }
 
     fn slot_for(&mut self, row: usize) -> Option<usize> {
-        if !row.is_multiple_of(self.spacing) || self.rows.contains(&row) {
+        let rows = &mut self.rows[..self.limit];
+        if !row.is_multiple_of(self.spacing) || rows.contains(&row) {
             return None;
         }
-        if self.rows.iter().all(|row| *row != 0) {
+        if rows.iter().all(|row| *row != 0) {
             self.spacing *= 2;
-            for saved in &mut self.rows {
+            for saved in &mut *rows {
                 if !saved.is_multiple_of(self.spacing) {
                     *saved = 0;
                 }
@@ -208,7 +218,7 @@ impl CheckpointRows {
                 return None;
             }
         }
-        self.rows.iter().position(|row| *row == 0)
+        rows.iter().position(|row| *row == 0)
     }
 
     fn before(&self, row: usize) -> Option<(usize, usize)> {
@@ -1110,7 +1120,7 @@ impl CursorPool {
             };
         }
         if slot.scroll == CursorScroll::Scroll {
-            slot.query.keep_finished_input();
+            slot.checkpoints.limit = slot.query.keep_finished_input();
         }
         if slot.query.retained.is_none() {
             slot.fill = Fill::Pending;
@@ -2525,6 +2535,20 @@ mod ownership_tests {
 ))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilt_positions_widen_spacing_when_the_four_slots_fill() {
+        let mut positions = CheckpointRows::new();
+        positions.limit = CURSOR_REBUILT_CHECKPOINTS;
+        for row in [64, 128, 192, 256] {
+            let slot = positions.slot_for(row).unwrap();
+            positions.rows[slot] = row;
+        }
+        assert_eq!(positions.slot_for(320), None);
+        assert_eq!(positions.before(320), Some((3, 256)));
+        assert_eq!(positions.before(128), None);
+        assert_eq!(positions.slot_for(384), Some(0));
+    }
 
     #[test]
     fn configured_cursor_budget_saturates_before_wrapping() {

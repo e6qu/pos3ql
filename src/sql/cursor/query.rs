@@ -35,6 +35,8 @@ pub(crate) struct CursorQuery {
     arena: Rc<Arena>,
     /// Dedicated storage keeps optional positions from consuming row scratch.
     checkpoint_arena: Option<Box<Arena>>,
+    rebuilt_checkpoint_arena: Option<Box<Arena>>,
+    rebuilt_checkpoints: bool,
     owner: crate::sql::type_input_plans::Owner,
     snapshot: Option<CursorSnapshot>,
     /// Keeps the external runs the retained source writes, such as an
@@ -229,6 +231,8 @@ impl CursorQuery {
             statement: None,
             arena: Rc::new(Arena::new(budget, "cursor_query_bytes", bytes)?),
             checkpoint_arena: None,
+            rebuilt_checkpoint_arena: None,
+            rebuilt_checkpoints: false,
             owner: crate::sql::type_input_plans::Owner::Unlocated,
             snapshot: None,
             run_owner: None,
@@ -240,13 +244,22 @@ impl CursorQuery {
         if bytes < 64 << 10 { bytes } else { 64 << 10 }
     }
 
-    pub(super) const fn checkpoint_budget(query_bytes: usize) -> usize {
-        let bytes = Self::checkpoint_bytes(query_bytes);
-        if bytes == 0 {
+    const fn rebuilt_checkpoint_bytes(query_bytes: usize) -> usize {
+        if query_bytes < 64 << 10 {
             0
+        } else if query_bytes >= 512 << 10 {
+            1 << 20
         } else {
-            bytes + core::mem::size_of::<Arena>()
+            query_bytes * 2
         }
+    }
+
+    pub(super) const fn checkpoint_budget(query_bytes: usize) -> usize {
+        let small = Self::checkpoint_bytes(query_bytes);
+        let large = Self::rebuilt_checkpoint_bytes(query_bytes);
+        small
+            + large
+            + ((small != 0) as usize + (large != 0) as usize) * core::mem::size_of::<Arena>()
     }
 
     pub(super) fn for_sql_cursor(budget: &mut Budget, bytes: usize) -> Result<Self, BudgetError> {
@@ -261,6 +274,18 @@ impl CursorQuery {
                 budget,
                 "cursor checkpoints",
                 checkpoint_bytes,
+            )?));
+        }
+        let batch_bytes = Self::rebuilt_checkpoint_bytes(bytes);
+        if batch_bytes != 0 {
+            budget.draw(
+                core::mem::size_of::<Arena>(),
+                "cursor rebuilt join checkpoints",
+            )?;
+            query.rebuilt_checkpoint_arena = Some(Box::new(Arena::new(
+                budget,
+                "cursor rebuilt join checkpoints",
+                batch_bytes,
             )?));
         }
         Ok(query)
@@ -278,6 +303,10 @@ impl CursorQuery {
         if let Some(arena) = self.checkpoint_arena.as_mut() {
             arena.reset();
         }
+        if let Some(arena) = self.rebuilt_checkpoint_arena.as_mut() {
+            arena.reset();
+        }
+        self.rebuilt_checkpoints = false;
         self.retained_mark = None;
         self.result_type_oids = None;
         self.statement = None;
@@ -798,7 +827,15 @@ impl CursorQuery {
     }
 
     pub(super) fn save_checkpoint(&mut self, index: usize) -> Result<bool, SqlError> {
-        let Some(checkpoints) = self.checkpoint_arena.as_deref() else {
+        let (arena, slots) = if self.rebuilt_checkpoints {
+            (
+                self.rebuilt_checkpoint_arena.as_deref(),
+                CURSOR_REBUILT_CHECKPOINTS,
+            )
+        } else {
+            (self.checkpoint_arena.as_deref(), CURSOR_CHECKPOINTS)
+        };
+        let Some(checkpoints) = arena else {
             return Ok(false);
         };
         let source = self.retained.as_mut().expect("retained cursor input");
@@ -806,10 +843,17 @@ impl CursorQuery {
         // before either cursor-owned arena is reset or freed.
         let checkpoints: &'static Arena = unsafe { &*core::ptr::from_ref(checkpoints) };
         let arena: &'static Arena = unsafe { &*Rc::as_ptr(&self.arena) };
-        source.save_checkpoint(arena, checkpoints, index)
+        source.save_checkpoint(
+            arena,
+            CheckpointStorage {
+                arena: checkpoints,
+                slots,
+            },
+            index,
+        )
     }
 
-    pub(super) fn keep_finished_input(&mut self) {
+    pub(super) fn keep_finished_input(&mut self) -> usize {
         if let Some(source) = self.retained.as_mut() {
             // SAFETY: the checkpoint arena stays in place and the retained
             // source drops before that arena is reset or freed.
@@ -818,6 +862,13 @@ impl CursorQuery {
                 .as_deref()
                 .map(|arena| unsafe { &*core::ptr::from_ref(arena) });
             source.keep_finished_input(positions);
+            self.rebuilt_checkpoints =
+                self.rebuilt_checkpoint_arena.is_some() && source.rewinds_rebuilt_stores();
+        }
+        if self.rebuilt_checkpoints {
+            CURSOR_REBUILT_CHECKPOINTS
+        } else {
+            CURSOR_CHECKPOINTS
         }
     }
 

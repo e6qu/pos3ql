@@ -1851,11 +1851,11 @@ worker instead of the server.
   restores the saved batch and its match flags without rescanning the inputs
   for earlier batches. Tests use a 64 KiB hash limit and check read counts.
 - [x] Keep the contents and next positions of `Materialize`, sorted or
-  hashed `Unique`, merge input stores, and one-batch hash tables that
-  rebuild for a new outer binding. The checkpoint restores the versions
-  it saved after those stores have been rebuilt.
-- [ ] Checkpoint multi-batch hash joins whose inputs change with an outer
-  binding. The batch journal is shared by positions for one fixed input.
+  hashed `Unique`, merge input stores, and hash joins that rebuild for a
+  new outer binding. A multi-batch hash position keeps the active table,
+  unmatched rows, and pending partitions for its own binding. A bounded
+  reserve for larger positions keeps up to four of them per cursor. Tests
+  restore earlier batches after later bindings and reuse a live slot.
 - [x] Open a simple Query over a cold retained join before its first read.
   This includes the modeled hash, merge and nested-loop plans, sequential
   `LATERAL` inputs and retained join levels over physical, literal and

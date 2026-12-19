@@ -2,7 +2,7 @@
 //! cursor row. The plan keeps the enclosing limit and join positions.
 
 use super::*;
-use crate::sql::cursor::CURSOR_CHECKPOINTS;
+use crate::sql::cursor::CheckpointStorage;
 
 pub(super) enum InputCheckpoints<'a> {
     Unstarted,
@@ -16,21 +16,21 @@ impl<'a> InputCheckpoints<'a> {
     fn allocate(
         source: &RetainedSource<'a>,
         state: &Arena,
-        arena: &'a Arena,
+        CheckpointStorage { arena, slots }: CheckpointStorage<'a>,
     ) -> Result<Self, SqlError> {
         Ok(match source {
             RetainedSource::Physical(cursor) => {
-                Self::Physical(cursor.checkpoint_storage(state, arena, CURSOR_CHECKPOINTS)?)
+                Self::Physical(cursor.checkpoint_storage(state, arena, slots)?)
             }
             RetainedSource::Generated { generator, .. } => Self::Generated(
                 generator
                     .as_ref()
                     .expect("a checkpoint follows a generated row")
-                    .checkpoint_storage(arena, CURSOR_CHECKPOINTS)?,
+                    .checkpoint_storage(arena, slots)?,
             ),
             _ => Self::Ordinal(
                 arena
-                    .alloc_slice_with(CURSOR_CHECKPOINTS, |_| 0)
+                    .alloc_slice_with(slots, |_| 0)
                     .map_err(|_| arena_full())?,
             ),
         })
@@ -40,12 +40,13 @@ impl<'a> InputCheckpoints<'a> {
         &mut self,
         input: &mut RetainedSource<'a>,
         state: &Arena,
-        arena: &'a Arena,
+        storage: CheckpointStorage<'a>,
         index: usize,
     ) -> Result<bool, SqlError> {
+        let arena = storage.arena;
         if matches!(self, Self::Unstarted) {
             let mark = arena.mark();
-            *self = match Self::allocate(input, state, arena) {
+            *self = match Self::allocate(input, state, storage) {
                 Ok(checkpoints) => checkpoints,
                 Err(error) if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED => {
                     Self::Unavailable
@@ -77,7 +78,7 @@ impl<'a> InputCheckpoints<'a> {
             ) => positions[index] = *next,
             (RetainedSource::Append { branches, next, .. }, Self::Ordinal(positions)) => {
                 let branch = branches[*next].as_mut().expect("an active append branch");
-                if !branch.save_checkpoint(state, arena, index)? {
+                if !branch.save_checkpoint(state, storage, index)? {
                     return Ok(false);
                 }
                 positions[index] = *next;

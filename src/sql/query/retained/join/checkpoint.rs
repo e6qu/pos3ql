@@ -2,7 +2,7 @@
 //! level will read next. Hash build rows are immutable once probing starts.
 
 use super::*;
-use crate::sql::cursor::CURSOR_CHECKPOINTS;
+use crate::sql::cursor::CheckpointStorage;
 
 const MAX_SAVED_BYTES_PER_POSITION: usize = 768;
 
@@ -86,12 +86,15 @@ impl PositionWriter<'_> {
 }
 
 impl<'a> SavedPositions<'a> {
-    fn allocate(arena: &'a Arena, levels: usize) -> Result<Self, crate::mem::arena::ArenaFull> {
-        let joins = arena.alloc_slice_with(CURSOR_CHECKPOINTS, |_| JoinPosition {
+    fn allocate(
+        CheckpointStorage { arena, slots }: CheckpointStorage<'a>,
+        levels: usize,
+    ) -> Result<Self, crate::mem::arena::ArenaFull> {
+        let joins = arena.alloc_slice_with(slots, |_| JoinPosition {
             depth: 0,
             right: RightPass::None,
         })?;
-        let levels = arena.alloc_slice_with(CURSOR_CHECKPOINTS * levels, |_| LevelPosition {
+        let levels = arena.alloc_slice_with(slots * levels, |_| LevelPosition {
             matched: false,
             lateral_bounds: None,
             hash: None,
@@ -100,9 +103,8 @@ impl<'a> SavedPositions<'a> {
         })?;
         // Leave room for the restored row block, its header and the limit's
         // own positions.
-        let bytes_per_position =
-            MAX_SAVED_BYTES_PER_POSITION.min(arena.remaining() / (CURSOR_CHECKPOINTS + 4));
-        let bytes = arena.alloc_slice_with(CURSOR_CHECKPOINTS * bytes_per_position, |_| 0)?;
+        let bytes_per_position = MAX_SAVED_BYTES_PER_POSITION.min(arena.remaining() / (slots + 4));
+        let bytes = arena.alloc_slice_with(slots * bytes_per_position, |_| 0)?;
         let restored = arena.alloc_front_block(bytes_per_position)?;
         let restored_start = restored.mark();
         Ok(Self {
@@ -161,7 +163,7 @@ impl<'a> JoinState<'a> {
         &mut self,
         scope: &QueryScope<'a>,
         state: &Arena,
-        arena: &'a Arena,
+        storage: CheckpointStorage<'a>,
         index: usize,
     ) -> Result<bool, SqlError> {
         debug_assert_eq!(self.depth + 1, self.levels.len());
@@ -173,16 +175,16 @@ impl<'a> JoinState<'a> {
             if !level
                 .scan
                 .checkpoints
-                .save(&mut level.scan.source, state, arena, index)?
+                .save(&mut level.scan.source, state, storage, index)?
             {
                 return Ok(false);
             }
         }
         if matches!(self.checkpoints, JoinCheckpoints::Unstarted) {
-            let mark = arena.mark();
-            let Ok(saved) = SavedPositions::allocate(arena, self.levels.len()) else {
+            let mark = storage.arena.mark();
+            let Ok(saved) = SavedPositions::allocate(storage, self.levels.len()) else {
                 // SAFETY: the failed allocation returned no references.
-                unsafe { arena.rewind_to(mark) };
+                unsafe { storage.arena.rewind_to(mark) };
                 self.checkpoints = JoinCheckpoints::Unavailable;
                 return Ok(false);
             };

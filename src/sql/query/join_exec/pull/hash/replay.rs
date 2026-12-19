@@ -15,6 +15,7 @@ pub(in super::super) struct ReplayRows<'a> {
     /// into the journal discards those unreferenced rows.
     tail: Option<(usize, usize)>,
     untracked: bool,
+    skew_start: ArenaMark,
     skew: Option<InitialSkew<'a>>,
 }
 
@@ -57,6 +58,7 @@ impl<'a> ReplayRows<'a> {
             outer: 0,
             tail: None,
             untracked: false,
+            skew_start: arena.mark(),
             skew: None,
         })
     }
@@ -64,15 +66,15 @@ impl<'a> ReplayRows<'a> {
     /// Statistic updates after DECLARE cannot affect an already built
     /// table's skew buckets when it is reconstructed.
     pub(in super::super) fn remember_layout(&mut self, table: &BatchStore<'_>) -> bool {
-        if !table.skew_enabled {
+        if !table.state.skew_enabled {
             return true;
         }
         let Ok(slots) = self.arena.alloc_slice_copy(table.skew.as_slice()) else {
             return false;
         };
         self.skew = Some(InitialSkew {
-            length: table.skew_length,
-            space: table.skew_used - 16 * slots.len(),
+            length: table.state.skew_length,
+            space: table.state.skew_used - 16 * slots.len(),
             slots,
         });
         true
@@ -99,6 +101,10 @@ impl<'a> ReplayRows<'a> {
     pub(in super::super) fn restart(&mut self) {
         if self.inner.is_none() {
             self.len = 0;
+            self.skew = None;
+            // SAFETY: the unfinished build published no position, and the
+            // journal rows were allocated before this mark.
+            unsafe { self.arena.rewind_to(self.skew_start) };
         }
         self.outer = 0;
         self.untracked = false;
@@ -185,7 +191,7 @@ impl<'a> Position<'a> {
         }
         Ok(Self {
             phase: record.phase,
-            batch: table.current,
+            batch: table.state.current,
             outer: record.replay.as_ref().expect("a batch journal").outer,
             at: record.at,
             probe: record.probe,
@@ -240,27 +246,32 @@ impl<'a> Step<'_, '_, 'a> {
         }
         for &row in replay.inner() {
             table.insert(row)?;
-            table.total += 1;
+            table.state.total += 1;
         }
         table.finish_build()?;
         let fill_outer = jointype.fills_outer();
         let fill_inner = jointype.fills_inner();
-        if table.total == 0 && !fill_outer {
+        if table.state.total == 0 && !fill_outer {
             record.phase = HashPhase::Done;
             return Ok(());
         }
-        record.outer_start = table.batches;
+        record.outer_start = table.state.batches;
         replay.outer = saved.outer;
         for &row in &replay.outer()[..saved.outer] {
             table.save_outer(table.batch_of(row.hash), row)?;
         }
-        while table.current < saved.batch {
+        while table.state.current < saved.batch {
             for row in record.outer_rows.as_slice() {
                 table.route_outer(*row)?;
             }
-            table.skew_enabled = false;
+            table.state.skew_enabled = false;
             let batch = table
-                .next_batch(table.current, record.outer_start, fill_outer, fill_inner)
+                .next_batch(
+                    table.state.current,
+                    record.outer_start,
+                    fill_outer,
+                    fill_inner,
+                )
                 .filter(|&batch| batch <= saved.batch)
                 .ok_or_else(|| {
                     crate::sql_err!(

@@ -18,6 +18,7 @@
 
 use super::super::instrument::{self, Role};
 use super::*;
+use crate::sql::cursor::CheckpointStorage;
 
 /// One table position, literal list, generator call or FROM-less row, and
 /// its current row.
@@ -201,17 +202,13 @@ impl<'a> IndexScan<'a> {
     fn save_checkpoint(
         &mut self,
         state: &Arena,
-        arena: &'a Arena,
+        CheckpointStorage { arena, slots }: CheckpointStorage<'a>,
         index: usize,
     ) -> Result<bool, SqlError> {
         debug_assert!(!self.current);
         if self.checkpoints.is_none() {
             let mark = arena.mark();
-            match self.scan[0].checkpoint_storage(
-                state,
-                arena,
-                crate::sql::cursor::CURSOR_CHECKPOINTS,
-            ) {
+            match self.scan[0].checkpoint_storage(state, arena, slots) {
                 Ok(checkpoints) => self.checkpoints = Some(checkpoints),
                 Err(error) if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED => {
                     // SAFETY: the failed allocation returned no references.
@@ -576,7 +573,7 @@ impl<'a> PlanTree<'a> {
         &mut self,
         scope: &QueryScope<'a>,
         state: &Arena,
-        positions: &'a Arena,
+        positions: CheckpointStorage<'a>,
         index: usize,
     ) -> Result<bool, SqlError> {
         let RowBounds::Active { skip, remaining } = self.bounds() else {
@@ -598,7 +595,8 @@ impl<'a> PlanTree<'a> {
         }
         if self.checkpoint_bounds.is_none() {
             self.checkpoint_bounds = positions
-                .alloc_slice_with(crate::sql::cursor::CURSOR_CHECKPOINTS, |_| (0, 0))
+                .arena
+                .alloc_slice_with(positions.slots, |_| (0, 0))
                 .ok();
         }
         let Some(bounds) = self.checkpoint_bounds.as_mut() else {

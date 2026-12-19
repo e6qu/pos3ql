@@ -10,8 +10,8 @@
 //! every inner one with it. A `Materialize` keeps its input's rows encoded
 //! in `plan_build_bytes` leases and reads them again at each rescan.
 //!
-//! No record holds a `Storage` or `Arena` reference: every call takes them,
-//! so a retained reader keeping the nodes between calls borrows neither.
+//! Each call supplies storage and its row workspace. A scrollable cursor
+//! owns the checkpoint memory its records use between calls.
 //!
 //! A hash join keeps its table in leases too ([`hash::BatchStore`]), its
 //! inner rows and the outer rows it saves to later batches encoded in its
@@ -669,6 +669,10 @@ struct HashRecord<'a> {
     /// row read from the store.
     outer_mark: Option<ArenaMark>,
     inner_mark: Option<ArenaMark>,
+    replay: Option<hash::ReplayRows<'a>>,
+    resume: Option<hash::Position<'a>>,
+    /// The table points into the cursor's reusable restore block.
+    restored_table: bool,
 }
 
 impl<'a> HashRecord<'a> {
@@ -686,6 +690,9 @@ impl<'a> HashRecord<'a> {
             outer_start: 0,
             outer_mark: None,
             inner_mark: None,
+            replay: None,
+            resume: None,
+            restored_table: false,
         })
     }
 
@@ -699,6 +706,15 @@ impl<'a> HashRecord<'a> {
         self.at = 0;
         self.outer_mark = None;
         self.inner_mark = None;
+        self.resume = None;
+        if let Some(replay) = &mut self.replay {
+            replay.restart();
+        }
+        if self.restored_table {
+            self.table = None;
+            self.restored_table = false;
+            self.frozen = false;
+        }
         if rebuild {
             self.frozen = false;
         }
@@ -811,6 +827,39 @@ pub(crate) struct ModeledPull<'a, M: Borrow<ModeledJoin<'a>> = ModeledJoin<'a>> 
 }
 
 impl<'a> ModeledPull<'a> {
+    /// Reserve part of the cursor's fixed checkpoint arena for ordered
+    /// hash inputs whose rows stay the same across rescans.
+    pub(crate) fn retain_hash_batches(&mut self, positions: &'a Arena) {
+        if self
+            .model
+            .quals
+            .iter()
+            .any(|qual| qual.contains_volatile_function().is_some() || qual.calls_routine())
+        {
+            return;
+        }
+        let count = self
+            .records
+            .iter()
+            .zip(self.model.plan.paths)
+            .filter(|(record, path)| {
+                matches!(record, Record::HashJoin(_)) && path.param == Relids::EMPTY
+            })
+            .count();
+        if count == 0 {
+            return;
+        }
+        let bytes = (positions.remaining() / 3 / count).saturating_sub(size_of::<Arena>() + 16);
+        for (record, path) in self.records.iter_mut().zip(self.model.plan.paths) {
+            if let Record::HashJoin(hash) = record
+                && path.param == Relids::EMPTY
+                && hash.replay.is_none()
+            {
+                hash.replay = hash::ReplayRows::new(positions, bytes);
+            }
+        }
+    }
+
     /// The pull nodes of `model` a retained reader reads, whose relations
     /// resolve in `written` (the query's FROM clause) through
     /// [`ModeledJoin::scope`]. Every scan's node is made here, before any
@@ -2040,11 +2089,23 @@ impl<'a> Step<'_, '_, 'a> {
         let (join_quals, other_quals) = cx.split(clauses, path.relids, jointype, hash);
         let quals = (&join_quals, &other_quals);
         let (fill_outer, fill_inner) = (jointype.fills_outer(), jointype.fills_inner());
+        let sizing = || {
+            super::super::index_paths::joins::choose_hash_table_size(
+                inner_path.rows,
+                inner_path.width,
+                cx.skewed(&keys),
+                cx.model.plan.settings,
+            )
+        };
         loop {
             let record = hash_record(self.records, id);
             match record.phase {
                 HashPhase::Done => return Ok(false),
                 HashPhase::Start => {
+                    if record.replay.as_ref().is_some_and(hash::ReplayRows::ready) {
+                        self.restore_hash_batch(id, sizing(), jointype)?;
+                        continue;
+                    }
                     if record.frozen {
                         let table = record.table.as_mut().expect("a kept table");
                         table.reset_matches();
@@ -2080,18 +2141,18 @@ impl<'a> Step<'_, '_, 'a> {
                 }
                 HashPhase::Build { outer_pending } => {
                     if record.table.is_none() {
-                        let sizing = super::super::index_paths::joins::choose_hash_table_size(
-                            inner_path.rows,
-                            inner_path.width,
-                            cx.skewed(&keys),
-                            cx.model.plan.settings,
-                        );
+                        let sizing = sizing();
                         let mut table = hash::BatchStore::new(&record.space, sizing)?;
                         // `ExecHashBuildSkewHash`: the outer key's most common
                         // values, when the join hashes one key of a stored
                         // column into several batches.
                         if sizing.batches > 1 && cx.skewed(&keys) {
                             cx.build_skew(&mut table, keys[0].0, sizing)?;
+                        }
+                        if let Some(replay) = &mut record.replay
+                            && !replay.remember_layout(&table)
+                        {
+                            record.replay = None;
                         }
                         record.table = Some(table);
                         let nodes = &mut self.nodes[id as usize];
@@ -2107,17 +2168,28 @@ impl<'a> Step<'_, '_, 'a> {
                         let record = hash_record(self.records, id);
                         let row = record.store.save(cx, self.bound, inner_relids)?;
                         let table = record.table.as_mut().expect("a table being built");
-                        table.insert(hash::Hashed {
+                        let hashed = hash::Hashed {
                             row,
                             hash: value,
                             size,
-                        })?;
+                        };
+                        table.insert(hashed)?;
                         table.total += 1;
+                        if let Some(replay) = &mut record.replay
+                            && !replay.push_inner(hashed)
+                        {
+                            record.replay = None;
+                        }
                     }
                     let record = hash_record(self.records, id);
                     let table = record.table.as_mut().expect("a built table");
                     table.finish_build()?;
                     record.frozen = table.batches == 1;
+                    if record.frozen {
+                        record.replay = None;
+                    } else if let Some(replay) = &mut record.replay {
+                        replay.finish_inner();
+                    }
                     let nodes = &mut self.nodes[id as usize];
                     nodes.sides[0].rows(table.total as u64);
                     nodes.sides[0].hash_table(table.figures());
@@ -2215,9 +2287,7 @@ impl<'a> Step<'_, '_, 'a> {
                         record.at += 1;
                         // Batches grew since the row was saved: it moves on
                         // to its new batch.
-                        let batch = table.batch_of(saved.hashed.hash);
-                        if batch != table.current {
-                            table.save_outer(batch, saved.hashed)?;
+                        if table.route_outer(saved)? {
                             continue;
                         }
                         Self::release(cx.arena, self.keep, &mut record.outer_mark);
@@ -2262,15 +2332,16 @@ impl<'a> Step<'_, '_, 'a> {
         let skew = table.skew_bucket(value);
         if skew.is_none() && table.batch_of(value) != 0 {
             let batch = table.batch_of(value);
-            let row = record.store.save(cx, self.bound, outer_relids)?;
-            table.save_outer(
-                batch,
+            let hashed = if let Some(replay) = &mut record.replay {
+                replay.save_outer(&mut record.store, cx, self.bound, outer_relids, value)?
+            } else {
                 hash::Hashed {
-                    row,
+                    row: record.store.save(cx, self.bound, outer_relids)?,
                     hash: value,
                     size: 0,
-                },
-            )?;
+                }
+            };
+            table.save_outer(batch, hashed)?;
             return Ok(false);
         }
         let chain = table.chain(Some(value), skew);

@@ -687,6 +687,12 @@ marked positions. Live bindings are copied into a separate restore block
 so that recycling a checkpoint slot leaves the running join intact.
 A `Memoize` hit saves its unread rows independently of the cache. A miss
 resumes the input for the saved binding.
+A store that rebuilds for a different outer binding keeps its contents in
+the saved position. This covers `Materialize`, `Unique`, merge inputs, and
+one-batch hash tables. A multi-batch hash join with fixed inputs uses up to a
+third of the position reserve to share an ordered journal of build rows and
+deferred outer rows. It reconstructs the saved batch from those row handles.
+When the journal fills during probing, earlier positions remain usable.
 A cursor gets a separate startup reserve of one eighth of
 `cursor_query_bytes`, capped at 64 KiB, for these positions. A branch whose
 positions exceed the reserve refills by rewinding its input.

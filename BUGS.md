@@ -1,5 +1,10 @@
 # Blocked defects
 
+The 2026-12-18 follow-up fixed cursor rereads through multi-batch hash joins
+with fixed inputs and through stores rebuilt for new outer bindings. The
+hash reader restores a batch from its saved input handles. A checkpoint of
+a rebuilt store keeps the rows and order from its own binding.
+
 The 2026-12-18 follow-up fixed cursor rereads through the cost planner's
 nested loops, including parameterized scans and sequential `LATERAL`.
 Single-batch hash joins and merge joins with reusable inputs can resume

@@ -809,6 +809,18 @@ impl CursorQuery {
         source.save_checkpoint(arena, checkpoints, index)
     }
 
+    pub(super) fn keep_finished_input(&mut self) {
+        if let Some(source) = self.retained.as_mut() {
+            // SAFETY: the checkpoint arena stays in place and the retained
+            // source drops before that arena is reset or freed.
+            let positions = self
+                .checkpoint_arena
+                .as_deref()
+                .map(|arena| unsafe { &*core::ptr::from_ref(arena) });
+            source.keep_finished_input(positions);
+        }
+    }
+
     pub(super) fn restore_checkpoint(&mut self, index: usize) -> Result<(), SqlError> {
         let source = self.retained.as_mut().expect("retained cursor input");
         source.restore_checkpoint(&self.arena, index)

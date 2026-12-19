@@ -41,9 +41,11 @@ enum NodePosition<'a> {
     Scan(&'a PathBookmark<'a>),
     Lateral(&'a lateral::Position<'a>),
     NestLoop(LoopPhase, bool),
-    Material(usize),
-    Unique(usize),
+    Material(usize, Option<&'a StorePosition<'a>>),
+    Unique(usize, Option<&'a OrderedPosition<'a>>),
     Hash(&'a HashPosition<'a>),
+    HashBatch(&'a hash::Position<'a>),
+    ParameterizedHash(&'a ParameterizedHash<'a>),
     HashDone,
     Merge(&'a merge::Position<'a>),
     Memo(&'a memo::Position<'a>),
@@ -56,6 +58,88 @@ enum HashPosition<'a> {
         matched: Option<&'a [u8]>,
     },
     Fill(&'a [u32]),
+}
+
+#[derive(Clone, Copy)]
+struct ParameterizedHash<'a> {
+    rows: StorePosition<'a>,
+    position: ParameterizedProbe<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum ParameterizedProbe<'a> {
+    Probe {
+        probe: Option<HashProbe>,
+        table: hash::ProbeTable<'a>,
+    },
+    Fill(&'a [u32]),
+}
+
+#[derive(Clone, Copy)]
+struct StorePosition<'a> {
+    entries: &'a [StoredRel],
+    bytes: &'a [u8],
+}
+
+impl<'a> StorePosition<'a> {
+    fn save(store: &MaterialStore<'_>, arena: &'a Arena) -> Result<Self, SqlError> {
+        debug_assert!(store.releases());
+        Ok(Self {
+            entries: arena
+                .alloc_slice_copy(store.entries.as_slice())
+                .map_err(|_| arena_full())?,
+            bytes: arena
+                .alloc_slice_copy(store.bytes.as_slice())
+                .map_err(|_| arena_full())?,
+        })
+    }
+
+    fn restore(self, store: &mut MaterialStore<'_>) -> Result<(), SqlError> {
+        store.clear();
+        store
+            .entries
+            .extend_from_slice(self.entries)
+            .map_err(store_full)?;
+        store
+            .bytes
+            .extend_from_slice(self.bytes)
+            .map_err(store_full)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OrderedPosition<'a> {
+    rows: StorePosition<'a>,
+    order: &'a [u32],
+    filled: bool,
+    arranged: bool,
+}
+
+impl<'a> OrderedPosition<'a> {
+    pub(super) fn save(rows: &OrderedRows<'_>, arena: &'a Arena) -> Result<&'a Self, SqlError> {
+        arena
+            .alloc(Self {
+                rows: StorePosition::save(&rows.store, arena)?,
+                order: arena
+                    .alloc_slice_copy(rows.order.as_slice())
+                    .map_err(|_| arena_full())?,
+                filled: rows.filled,
+                arranged: rows.arranged,
+            })
+            .map(|position| &*position)
+            .map_err(|_| arena_full())
+    }
+
+    pub(super) fn restore(self, rows: &mut OrderedRows<'_>) -> Result<(), SqlError> {
+        rows.order.clear();
+        self.rows.restore(&mut rows.store)?;
+        rows.order
+            .extend_from_slice(self.order)
+            .map_err(store_full)?;
+        rows.filled = self.filled;
+        rows.arranged = self.arranged;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -229,14 +313,29 @@ impl<'p> Capture<'_, '_, 'p> {
             }
             (
                 Record::Material {
-                    at, filled: true, ..
+                    at,
+                    store,
+                    filled: true,
+                    ..
                 },
                 PathKind::Material { .. },
-            ) if path.param == Relids::EMPTY => NodePosition::Material(*at),
-            (Record::Unique { rows, at, .. }, PathKind::Unique { input, .. })
-                if rows.arranged && self.model.plan.path(input).param == Relids::EMPTY =>
-            {
-                NodePosition::Unique(*at)
+            ) => {
+                let saved = if path.param != Relids::EMPTY {
+                    Some(
+                        &*arena
+                            .alloc(StorePosition::save(store, arena)?)
+                            .map_err(|_| arena_full())?,
+                    )
+                } else {
+                    None
+                };
+                NodePosition::Material(*at, saved)
+            }
+            (Record::Unique { rows, at, .. }, PathKind::Unique { input, .. }) if rows.arranged => {
+                let saved = (self.model.plan.path(input).param != Relids::EMPTY)
+                    .then(|| OrderedPosition::save(rows, arena))
+                    .transpose()?;
+                NodePosition::Unique(*at, saved)
             }
             (Record::Memoize(memo), PathKind::Memoize { input, .. }) => {
                 let width = relation_count(path.relids, self.model.rels.len());
@@ -259,48 +358,90 @@ impl<'p> Capture<'_, '_, 'p> {
             ) => {
                 if hash.phase == HashPhase::Done {
                     NodePosition::HashDone
-                } else {
-                    if !hash.frozen || self.model.plan.path(inner).param != Relids::EMPTY {
+                } else if hash
+                    .replay
+                    .as_ref()
+                    .is_some_and(hash::ReplayRows::can_bookmark)
+                {
+                    if hash.phase == HashPhase::Probe && !self.path(outer)? {
                         return Ok(false);
                     }
-                    let saved = match hash.phase {
-                        HashPhase::Probe => {
-                            if !self.path(outer)? {
-                                return Ok(false);
+                    let saved = hash::Position::save(hash, jointype, &mut self.rows)?;
+                    NodePosition::HashBatch(arena.alloc(saved).map_err(|_| arena_full())?)
+                } else {
+                    if !hash.frozen {
+                        return Ok(false);
+                    }
+                    if self.model.plan.path(inner).param != Relids::EMPTY {
+                        let position = match hash.phase {
+                            HashPhase::Probe => {
+                                if !self.path(outer)? {
+                                    return Ok(false);
+                                }
+                                let table = hash
+                                    .table
+                                    .as_ref()
+                                    .expect("a probed table")
+                                    .save_probe(&mut self.rows)?;
+                                ParameterizedProbe::Probe {
+                                    probe: hash.probe,
+                                    table,
+                                }
                             }
-                            let table = hash.table.as_ref().expect("a kept hash table");
-                            let matched = (jointype.fills_inner()
-                                || jointype == JoinType::RightSemi)
-                                .then(|| table.save_matches(arena))
-                                .transpose()?;
-                            HashPosition::Probe {
-                                probe: hash.probe,
-                                matched,
+                            HashPhase::Fill {
+                                then: AfterFill::Done,
+                            } => ParameterizedProbe::Fill(
+                                arena
+                                    .alloc_slice_copy(&hash.fill.as_slice()[hash.at..])
+                                    .map_err(|_| arena_full())?,
+                            ),
+                            _ => return Ok(false),
+                        };
+                        let saved = ParameterizedHash {
+                            rows: StorePosition::save(&hash.store, arena)?,
+                            position,
+                        };
+                        NodePosition::ParameterizedHash(
+                            arena.alloc(saved).map_err(|_| arena_full())?,
+                        )
+                    } else {
+                        let saved = match hash.phase {
+                            HashPhase::Probe => {
+                                if !self.path(outer)? {
+                                    return Ok(false);
+                                }
+                                let table = hash.table.as_ref().expect("a kept hash table");
+                                let matched = (jointype.fills_inner()
+                                    || jointype == JoinType::RightSemi)
+                                    .then(|| table.save_matches(arena))
+                                    .transpose()?;
+                                HashPosition::Probe {
+                                    probe: hash.probe,
+                                    matched,
+                                }
                             }
-                        }
-                        HashPhase::Fill {
-                            then: AfterFill::Done,
-                        } => HashPosition::Fill(
-                            arena
-                                .alloc_slice_copy(&hash.fill.as_slice()[hash.at..])
-                                .map_err(|_| arena_full())?,
-                        ),
-                        _ => return Ok(false),
-                    };
-                    NodePosition::Hash(arena.alloc(saved).map_err(|_| arena_full())?)
+                            HashPhase::Fill {
+                                then: AfterFill::Done,
+                            } => HashPosition::Fill(
+                                arena
+                                    .alloc_slice_copy(&hash.fill.as_slice()[hash.at..])
+                                    .map_err(|_| arena_full())?,
+                            ),
+                            _ => return Ok(false),
+                        };
+                        NodePosition::Hash(arena.alloc(saved).map_err(|_| arena_full())?)
+                    }
                 }
             }
             (Record::MergeJoin(merge), PathKind::MergeJoin { outer, inner, .. }) => {
-                if !merge.can_bookmark(
-                    self.model.plan.path(outer).param,
-                    self.model.plan.path(inner).param,
-                ) {
-                    return Ok(false);
-                }
                 if merge.reads_outer() && !self.path(outer)? {
                     return Ok(false);
                 }
-                let saved = merge.bookmark(&mut self.rows)?;
+                let saved = merge.bookmark(
+                    &mut self.rows,
+                    self.model.plan.path(outer).param,
+                    self.model.plan.path(inner).param,
+                )?;
                 NodePosition::Merge(arena.alloc(saved).map_err(|_| arena_full())?)
             }
             _ => return Ok(false),
@@ -416,8 +557,27 @@ impl<'a> ModeledPull<'a> {
                 (Record::NestLoop { phase, matched }, NodePosition::NestLoop(saved, met)) => {
                     (*phase, *matched) = (saved, met);
                 }
-                (Record::Material { at, mark, .. }, NodePosition::Material(saved))
-                | (Record::Unique { at, mark, .. }, NodePosition::Unique(saved)) => {
+                (
+                    Record::Material {
+                        at,
+                        mark,
+                        store,
+                        filled,
+                        ..
+                    },
+                    NodePosition::Material(saved, rows),
+                ) => {
+                    if let Some(rows) = rows {
+                        rows.restore(store)?;
+                    }
+                    *filled = true;
+                    *at = saved;
+                    *mark = Some(row_start);
+                }
+                (Record::Unique { at, mark, rows, .. }, NodePosition::Unique(saved, store)) => {
+                    if let Some(store) = store {
+                        store.restore(rows)?;
+                    }
                     *at = saved;
                     *mark = Some(row_start);
                 }
@@ -443,6 +603,32 @@ impl<'a> ModeledPull<'a> {
                     }
                 }
                 (Record::HashJoin(hash), NodePosition::HashDone) => hash.phase = HashPhase::Done,
+                (Record::HashJoin(hash), NodePosition::HashBatch(saved)) => {
+                    hash.resume = Some(saved.copy_into(checkpoints.restored)?);
+                    hash.outer_mark = Some(row_start);
+                    hash.inner_mark = Some(row_start);
+                }
+                (Record::HashJoin(hash), NodePosition::ParameterizedHash(saved)) => {
+                    saved.rows.restore(&mut hash.store)?;
+                    hash.inner_mark = Some(row_start);
+                    match saved.position {
+                        ParameterizedProbe::Probe { probe, table } => {
+                            hash.table = Some(table.restore(checkpoints.restored)?);
+                            hash.restored_table = true;
+                            hash.frozen = true;
+                            hash.phase = HashPhase::Probe;
+                            hash.probe = probe;
+                        }
+                        ParameterizedProbe::Fill(fill) => {
+                            hash.table = None;
+                            hash.frozen = false;
+                            hash.phase = HashPhase::Fill {
+                                then: AfterFill::Done,
+                            };
+                            hash.fill.extend_from_slice(fill).map_err(store_full)?;
+                        }
+                    }
+                }
                 (Record::MergeJoin(merge), NodePosition::Merge(saved)) => {
                     merge.restore_bookmark(*saved, checkpoints.restored, row_start)?;
                 }

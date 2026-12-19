@@ -590,6 +590,8 @@ pub(super) struct ExplainActual {
 pub(super) struct Plan<'a> {
     nodes: &'a mut [PlanNode],
     count: usize,
+    /// The access path a retained reader can use for a single plain relation.
+    lateral_index: Option<&'a LateralIndex>,
     /// Per node, what it did while `EXPLAIN ANALYZE` ran the statement.
     measured: Option<&'a [NodeCounters]>,
     planning_micros: u64,
@@ -644,6 +646,7 @@ impl<'a> Plan<'a> {
         Ok(Self {
             nodes,
             count: 0,
+            lateral_index: None,
             measured: None,
             planning_micros: 0,
             methods: crate::sql::guc::planner_methods(),
@@ -8208,6 +8211,7 @@ fn plan_pulled_select<'a>(
                     storage,
                     txid,
                     scope,
+                    outer,
                     statement.items,
                     statement.order_by,
                     (statement.limit, statement.offset),
@@ -8259,6 +8263,11 @@ fn plan_pulled_select<'a>(
         }
         _ => None,
     };
+    if chosen_tree.is_none()
+        && let Some(index) = chosen_path.and_then(LateralIndex::from_scan)
+    {
+        plan.lateral_index = Some(arena.alloc(index).map_err(|_| arena_full())?);
+    }
     // The grouping PostgreSQL's planner chooses over the scan of one table.
     let grouped = match (scope.as_ref(), statement.from.as_ref()) {
         (Some(scope), Some(from)) if chosen_path.is_none() => grouped_scan_path(
@@ -9735,6 +9744,7 @@ fn plan_pulled_select<'a>(
                 storage,
                 txid,
                 scope,
+                outer,
                 statement.items,
                 statement.order_by,
                 (None, None),
@@ -19520,7 +19530,8 @@ pub(super) fn lateral_subquery_plan<'a>(
     // sort keys print qualified.
     let pushed = push_outer_mask(storage, txid, scope, outer);
     let prior = SUBPLAN_RELATIONS.with(|planned| planned.replace(true));
-    let planned = plan_select(storage, txid, select, None, block, arena);
+    let columns = query::ScopeTypes(scope);
+    let planned = plan_select(storage, txid, select, Some(&columns), block, arena);
     SUBPLAN_RELATIONS.with(|planned| planned.set(prior));
     pop_outer_relations(pushed);
     let plan = planned?;
@@ -19536,10 +19547,70 @@ pub(crate) struct LateralPlan {
     pub(crate) total: f64,
     pub(crate) rows: f64,
     pub(crate) sequential: bool,
+    pub(crate) index: Option<LateralIndex>,
 }
 
-/// The top node of [`lateral_subquery_plan`] and whether it reads through
-/// a sequential scan with an optional limit.
+/// The physical ordering of the chosen index. The index's conditions are
+/// extracted from the retained query, in the scope of each outer row.
+#[derive(Clone, Copy)]
+pub(crate) struct LateralIndex {
+    path: query::index_paths::ScanPath<'static>,
+    keys: [query::index_paths::IndexKeyOrder; crate::storage::MAX_INDEX_COLS],
+    count: usize,
+}
+
+impl LateralIndex {
+    fn from_scan(path: query::index_paths::ScanPath<'_>) -> Option<Self> {
+        use query::index_paths::{IndexKeyOrder, ScanKind, ScanPath, SortKind};
+
+        if path.sort != SortKind::None
+            || !path.predicate.is_empty()
+            || path.keys.iter().any(|key| key.expression.is_some())
+            || !matches!(
+                path.kind,
+                ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap
+            )
+            || path.kind == ScanKind::Bitmap && path.bitmap.len() != 1
+        {
+            return None;
+        }
+        let empty_key = IndexKeyOrder {
+            column: 0,
+            descending: false,
+            nulls_first: false,
+            expression: None,
+        };
+        let mut keys = [empty_key; crate::storage::MAX_INDEX_COLS];
+        keys[..path.keys.len()].copy_from_slice(path.keys);
+        Some(Self {
+            path: ScanPath {
+                keys: &[],
+                conditions: &[],
+                predicate: &[],
+                bitmap: &[],
+                recheck: &[],
+                absorbed: &[],
+                stop_after: None,
+                ..path
+            },
+            keys,
+            count: path.keys.len(),
+        })
+    }
+
+    pub(crate) fn keep(self, arena: &Arena) -> Result<&query::index_paths::ScanPath<'_>, SqlError> {
+        let keys = arena
+            .alloc_slice_copy(&self.keys[..self.count])
+            .map_err(|_| arena_full())?;
+        arena
+            .alloc(query::index_paths::ScanPath { keys, ..self.path })
+            .map(|path| &*path)
+            .map_err(|_| arena_full())
+    }
+}
+
+/// The top node of [`lateral_subquery_plan`] and the access path a retained
+/// reader can execute. A sort or bitmap tree still needs its own reader.
 pub(crate) fn lateral_subquery_costs(
     storage: &Storage,
     txid: u32,
@@ -19548,26 +19619,34 @@ pub(crate) fn lateral_subquery_costs(
     outer: Relids,
     arena: &Arena,
 ) -> Result<Option<LateralPlan>, SqlError> {
-    Ok(
-        lateral_subquery_plan(storage, txid, scope, select, outer, BlockId::ROOT, arena)?.map(
-            |plan| {
-                let top = &plan.nodes[0];
-                let sequential = match &plan.nodes[..plan.count] {
-                    [scan] => scan.name.as_str() == "Seq Scan",
-                    [limit, scan] => {
-                        limit.name.as_str() == "Limit" && scan.name.as_str() == "Seq Scan"
-                    }
-                    _ => false,
-                };
-                LateralPlan {
-                    startup: top.startup_cost,
-                    total: top.total_cost,
-                    rows: top.rows,
-                    sequential,
-                }
-            },
-        ),
-    )
+    use query::index_paths::ScanKind;
+    let Some(plan) =
+        lateral_subquery_plan(storage, txid, scope, select, outer, BlockId::ROOT, arena)?
+    else {
+        return Ok(None);
+    };
+    let top = &plan.nodes[0];
+    let scans = &plan.nodes[usize::from(top.name.as_str() == "Limit")..plan.count];
+    let sequential = matches!(scans, [scan] if scan.name.as_str() == "Seq Scan");
+    let index = plan
+        .lateral_index
+        .copied()
+        .filter(|index| match (index.path.kind, scans) {
+            (ScanKind::Index, [scan]) => scan.name.as_str().starts_with("Index Scan "),
+            (ScanKind::IndexOnly, [scan]) => scan.name.as_str().starts_with("Index Only Scan "),
+            (ScanKind::Bitmap, [heap, index]) => {
+                heap.name.as_str() == "Bitmap Heap Scan"
+                    && index.name.as_str().starts_with("Bitmap Index Scan on ")
+            }
+            _ => false,
+        });
+    Ok(Some(LateralPlan {
+        startup: top.startup_cost,
+        total: top.total_cost,
+        rows: top.rows,
+        sequential,
+        index,
+    }))
 }
 
 pub(super) fn visit_plan_rows(

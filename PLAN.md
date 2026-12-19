@@ -1708,10 +1708,18 @@ worker instead of the server.
 3. [ ] Keep sorts, `HashAggregate` and `LATERAL` bodies as subtrees a
    retained reader can resume. Retained ordered joins keep their input across
    cold waits and use leased sort runs, bounded heaps and incremental batches.
-   Modeled sequential `LATERAL` scans retain their qualification and constant
-   bounds for each outer row. A bounded `LATERAL` scan over one materialized
-   `WITH` query keeps its position for the current outer row and shares the
-   producer's saved rows across outer rows, including `RETURNING` rows (1163).
+   Modeled `LATERAL` input scans retain their scalar projection, qualification
+   and constant bounds for each outer row. This covers sequential scans,
+   forward and backward index and index-only scans, and a bitmap of one index.
+   Cursor seeks restore each index candidate list with the binding that chose
+   it. A bounded scalar `LATERAL` body over `VALUES`, a single row without
+   `FROM`, or a materialized `WITH` query keeps its position for the current
+   outer row. `WITH` readers share the producer's saved rows, including
+   `RETURNING` rows (1163).
+   Eligible `LATERAL` bodies keep their own sort, grouping, and join
+   readers. A built-in function scan starts once for each outer binding.
+   Cold reads preserve the active child's progress. Cursor seeks reopen the
+   saved binding and advance to its saved child-row position.
    Grouped joins with a defined output order retain count, integer and
    Boolean transition states. Sorted grouping over a single unordered input
    keeps the sorted rows and folds as requested (1160). Sequential, index,
@@ -1801,10 +1809,12 @@ worker instead of the server.
   functions called from a restartable statement pauses: give them the step
   record of their enclosing write's attempt loop. A data-modifying `WITH`
   main statement's row selection pauses.
-- [ ] Extend the retained nested-loop `LATERAL` reader beyond a single
-  shared `WITH` input with scalar qualification, projection and bounds.
-  The shared store supports reading `RETURNING` rows both there (1163) and
-  on either side of a retained hash join (1162).
+- [x] Keep eligible independently sorted, grouped, joined and built-in
+  function `LATERAL` inputs in the reader per outer binding. Shared `WITH`
+  stores support `RETURNING` rows in scalar `LATERAL` reads (1163) and on
+  either side of a retained hash join (1162).
+- [ ] Keep `LATERAL` bodies with nested correlations, windows, grouping
+  sets, sublinks, routine calls, or independently retained `WITH` producers.
 - [ ] `INSTEAD OF` view rows, DDL, `COPY`, replication apply and deferred
   triggers pause on storage reads.
 - [ ] `INSERT ... SELECT` from a source calling user routines streams with

@@ -24,7 +24,7 @@
 //! leases ([`memo`]), evicting as PostgreSQL does.
 //!
 //! Every node of the join search's plans runs here. A retained reader
-//! holds a plan whose scans can resume, including sequential `LATERAL`
+//! holds a plan whose scans can resume, including `LATERAL`
 //! subqueries ([`pulls`]); the general
 //! executor reads every plan ([`ModeledPull::general`], from
 //! [`super::run_modeled`]): its consumers keep the joined rows they are
@@ -61,7 +61,7 @@ pub(crate) fn pulls(model: &ModeledJoin<'_>) -> bool {
             PathKind::Dummy => true,
             PathKind::Scan { rel, .. } => model.rels[usize::from(rel)]
                 .lateral
-                .is_none_or(|lateral| lateral.retained_sequential),
+                .is_none_or(|lateral| lateral.retained.is_some()),
             PathKind::Material { input }
             | PathKind::Unique { input, .. }
             | PathKind::Memoize { input, .. } => path_pulls(model, input),

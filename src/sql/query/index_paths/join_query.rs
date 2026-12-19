@@ -2749,7 +2749,21 @@ fn modeled_join_over<'p, 'a: 'p>(
         let Some(node) = node else {
             return Ok(None);
         };
+        let join = tree.nodes[usize::from(node)];
         for &conjunct in conjuncts_of(condition, arena)? {
+            // A true ON conjunct leaves these joins unrestricted. Keep the
+            // join itself so an outer join still null-extends unmatched rows.
+            if matches!(conjunct, Expr::Bool(true))
+                && matches!(
+                    join,
+                    TreeNode::Join {
+                        kind: TreeJoin::Inner | TreeJoin::Left | TreeJoin::Right,
+                        ..
+                    }
+                )
+            {
+                continue;
+            }
             let conjunct = flatten_merged(scope, conjunct, arena)?;
             let mut compared = None;
             let Some(qual) = analyze_qual(
@@ -2769,7 +2783,7 @@ fn modeled_join_over<'p, 'a: 'p>(
                     ..
                 },
                 Shape::Columns(one, two),
-            ) = (tree.nodes[usize::from(node)], qual.shape)
+            ) = (join, qual.shape)
             {
                 full_clauses[full_clause_count] = one;
                 full_clauses[full_clause_count + 1] = two;
@@ -6517,8 +6531,13 @@ pub(crate) struct LateralRel<'a> {
     /// Each output column's width (`set_subquery_size_estimates`).
     pub(crate) widths: &'a [f64],
     pub(crate) source_slot: usize,
-    /// An inner scan and bounds that the retained executor can run directly.
-    pub(crate) retained_sequential: bool,
+    pub(crate) retained: Option<LateralScanPath<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LateralScanPath<'a> {
+    Sequential,
+    Indexed(&'a ScanPath<'a>),
 }
 
 /// Whether `expression` reads a statement parameter, which a custom plan
@@ -6534,9 +6553,9 @@ fn reads_parameter(expression: &Expr<'_>) -> bool {
 /// The relation at FROM position `table` as a [`LateralRel`]: a `LATERAL`
 /// subquery of one plain table, without grouping, sublinks or windows,
 /// that reads the columns of earlier plain relations of the query (none of
-/// them another `LATERAL` subquery) in its `WHERE` only, reads no statement
+/// them another `LATERAL` subquery) in its `WHERE` and projection, reads no statement
 /// parameter, calls nothing volatile (its join runs it to its end) and is
-/// written after a comma or `CROSS JOIN`. `None` for any other relation.
+/// written on the right of an inner or left join. `None` for any other relation.
 #[expect(
     clippy::too_many_arguments,
     reason = "a lateral plan separates retained and scratch memory"
@@ -6559,7 +6578,7 @@ fn lateral_rel<'a>(
         || table == 0
         || !matches!(
             from.joins[table - 1].kind,
-            JoinKind::Comma | JoinKind::Cross
+            JoinKind::Comma | JoinKind::Cross | JoinKind::Inner | JoinKind::Left
         )
         || tref.col_alias.is_some()
         || tref.sample.is_some()
@@ -6608,12 +6627,20 @@ fn lateral_rel<'a>(
     if sub_scope.n != 1 || !plain_table(storage, txid, &sub_scope, 0, &sub_from.base) {
         return Ok(None);
     }
-    // The outer columns, read in `WHERE` only.
+    let outer = crate::sql::query::materialize::ScopeSchema(scope);
+    let columns = crate::sql::query::CatalogScopeCols {
+        scope: &sub_scope,
+        outer: Some(&outer),
+        storage,
+        txid,
+        arena,
+    };
+    // The outer keys that determine a rescan or a Memoize hit.
     let mut vars = [Member::plain(0, 0); super::joins::MAX_KEYS];
     let mut count = 0;
     let mut relids = Relids::EMPTY;
     let mut plannable = true;
-    let mut outer_reference = |qualifier: Option<&str>, name: &str, condition: bool| {
+    let mut outer_reference = |qualifier: Option<&str>, name: &str, correlated: bool| {
         if sub_scope.probe_column(qualifier, name).is_some() {
             return;
         }
@@ -6621,7 +6648,7 @@ fn lateral_rel<'a>(
             // A `Memoize` keys by it through its type's hash operator class
             // (`paraminfo_get_equal_hashops`).
             Some(ResolvedColumn::Table(outer, column))
-                if condition
+                if correlated
                     && outer < table
                     && laterals[outer].is_none()
                     && column < 64
@@ -6645,13 +6672,13 @@ fn lateral_rel<'a>(
             _ => plannable = false,
         }
     };
-    for expression in items.chain(order).chain(select.limit).chain(select.offset) {
+    for expression in order.chain(select.limit).chain(select.offset) {
         expression.for_each_column_reference(&mut |qualifier, name| {
             outer_reference(qualifier, name, false)
         });
     }
-    if let Some(condition) = select.where_clause {
-        condition.for_each_column_reference(&mut |qualifier, name| {
+    for expression in items.chain(select.where_clause) {
+        expression.for_each_column_reference(&mut |qualifier, name| {
             outer_reference(qualifier, name, true)
         });
     }
@@ -6685,13 +6712,9 @@ fn lateral_rel<'a>(
                 let width = match column {
                     Some(column) => f64::from(super::column_width(storage, txid, slot, column)),
                     None => {
-                        let Ok((type_oid, type_mod)) = crate::sql::exec::infer_type_catalog(
-                            expression,
-                            Some(definition),
-                            storage,
-                            txid,
-                            arena,
-                        ) else {
+                        let Ok((type_oid, type_mod)) =
+                            crate::sql::exec::infer_type_res(expression, &columns)
+                        else {
                             return Ok(None);
                         };
                         let Some((ctype, None)) =
@@ -6728,6 +6751,22 @@ fn lateral_rel<'a>(
     let Some(plan) = plan? else {
         return Ok(None);
     };
+    let retained = if super::super::retained::lateral_expressions_retained(select, &columns)?
+        && [select.limit, select.offset]
+            .into_iter()
+            .flatten()
+            .all(|bound| matches!(bound, Expr::Int(_) | Expr::Null))
+    {
+        if let Some(index) = plan.index {
+            Some(LateralScanPath::Indexed(index.keep(arena)?))
+        } else if plan.sequential && select.order_by.is_empty() {
+            Some(LateralScanPath::Sequential)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(Some(LateralRel {
         select,
         relids,
@@ -6739,20 +6778,7 @@ fn lateral_rel<'a>(
         rows: super::clamp_row_est(plan.rows),
         widths,
         source_slot: slot,
-        retained_sequential: plan.sequential
-            && select.order_by.is_empty()
-            && select
-                .where_clause
-                .is_none_or(|condition| !condition.calls_routine())
-            && select.items.iter().all(|item| match item {
-                SelectItem::Wildcard(_) => true,
-                SelectItem::Expr { expression, .. } => matches!(expression, Expr::Column { .. }),
-                _ => false,
-            })
-            && [select.limit, select.offset]
-                .into_iter()
-                .flatten()
-                .all(|bound| matches!(bound, Expr::Int(_) | Expr::Null)),
+        retained,
     }))
 }
 

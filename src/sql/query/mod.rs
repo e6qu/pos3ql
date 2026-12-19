@@ -16969,6 +16969,7 @@ fn ordered_scan_shape<'a>(
         storage,
         txid,
         scope,
+        None,
         statement.items,
         statement.order_by,
         (statement.limit, statement.offset),

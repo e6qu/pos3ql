@@ -2634,6 +2634,7 @@ fn select_index_access_plan<'a>(
     slot: usize,
     txid: u32,
     by_column: &[IndexConstraintSet<'a>; MAX_COLUMNS],
+    required_index: Option<&str>,
 ) -> Option<IndexAccessPlan<'a>> {
     let mut selected: Option<(usize, IndexAccessPlan<'a>)> = None;
     for binding in 0..storage.value_binding_count(slot) {
@@ -2642,6 +2643,9 @@ fn select_index_access_plan<'a>(
         else {
             continue;
         };
+        if required_index.is_some_and(|name| plan.index_name.as_str() != name) {
+            continue;
+        }
         // Full equality gets the O(1) resident path. Otherwise prefer the
         // binding with the longest usable btree prefix.
         let score = if plan.exact {
@@ -2767,6 +2771,7 @@ fn special_index_access_plan<'a, Resolve, Invariant>(
     operand_is_invariant: &Invariant,
     allow_unconstrained: bool,
     required_order: Option<RequiredIndexOrder<'a, '_>>,
+    required_index: Option<&str>,
     arena: &'a Arena,
 ) -> Result<Option<IndexAccessPlan<'a>>, SqlError>
 where
@@ -2775,7 +2780,9 @@ where
 {
     let mut selected: Option<((usize, bool), IndexAccessPlan<'a>)> = None;
     for index in storage.indexes_for(definition.schema.as_str(), definition.name.as_str(), txid) {
-        if !index.mutable_for(txid).kind.valid() {
+        if !index.mutable_for(txid).kind.valid()
+            || required_index.is_some_and(|name| index.name_for(txid).as_str() != name)
+        {
             continue;
         }
         let Some(binding) = storage.value_binding_for_index(slot, index.created_at) else {
@@ -3128,7 +3135,7 @@ pub(crate) fn index_access_plan<'a>(
     where_clause: Option<&'a Expr<'a>>,
     arena: &'a Arena,
 ) -> Result<Option<IndexAccessPlan<'a>>, SqlError> {
-    index_access_plan_reading(storage, scope, txid, where_clause, arena, false)
+    index_access_plan_reading(storage, scope, txid, where_clause, arena, false, None)
 }
 
 /// [`index_access_plan`], where an operand may also read columns outside
@@ -3140,6 +3147,7 @@ fn index_access_plan_reading<'a>(
     where_clause: Option<&'a Expr<'a>>,
     arena: &'a Arena,
     outer: bool,
+    required_index: Option<&str>,
 ) -> Result<Option<IndexAccessPlan<'a>>, SqlError> {
     if scope.n != 1
         || scope.derived[0].is_some()
@@ -3180,7 +3188,7 @@ fn index_access_plan_reading<'a>(
         &operand_is_invariant,
         &mut by_column,
     );
-    let plain = select_index_access_plan(storage, scope.slots[0], txid, &by_column);
+    let plain = select_index_access_plan(storage, scope.slots[0], txid, &by_column, required_index);
     let special = special_index_access_plan(
         storage,
         scope.slots[0],
@@ -3191,6 +3199,7 @@ fn index_access_plan_reading<'a>(
         &operand_is_invariant,
         false,
         None,
+        required_index,
         arena,
     )?;
     Ok(match (plain, special) {
@@ -3314,7 +3323,7 @@ pub(crate) fn parameterized_index_access_plan<'a>(
     if let Some(on) = join.and_then(|join| join.on.or(scope.join_on[depth - 1])) {
         collect_index_constraints(on, &mut resolve_column, &operand_is_bound, &mut by_column);
     }
-    let plain = select_index_access_plan(storage, scope.slots[table], txid, &by_column);
+    let plain = select_index_access_plan(storage, scope.slots[table], txid, &by_column, None);
     let on = join.and_then(|join| join.on.or(scope.join_on[depth - 1]));
     let special = special_index_access_plan(
         storage,
@@ -3328,6 +3337,7 @@ pub(crate) fn parameterized_index_access_plan<'a>(
         &mut resolve_column,
         &operand_is_bound,
         false,
+        None,
         None,
         arena,
     )?;
@@ -3605,6 +3615,7 @@ pub(crate) fn ordered_index_access_plan<'a>(
             keys: order,
             needed,
         }),
+        None,
         arena,
     )? {
         let created_at = storage
@@ -3933,7 +3944,7 @@ pub(crate) fn dml_index_access_plan<'a>(
         &dml_index_operand_is_invariant,
         &mut by_column,
     );
-    let plain = select_index_access_plan(storage, slot, txid, &by_column);
+    let plain = select_index_access_plan(storage, slot, txid, &by_column, None);
     let special = special_index_access_plan(
         storage,
         slot,
@@ -3943,6 +3954,7 @@ pub(crate) fn dml_index_access_plan<'a>(
         &mut resolve_column,
         &dml_index_operand_is_invariant,
         false,
+        None,
         None,
         arena,
     )?;
@@ -3968,44 +3980,43 @@ fn indexed_candidates<'a>(
     params: &[Datum<'a>],
     hooks: &EvalHooks<'_, 'a>,
     outer: Option<&dyn ColumnLookup<'a>>,
+    required_index: Option<&str>,
 ) -> Result<Option<IndexedCandidates<'a>>, SqlError> {
-    let Some(plan) =
-        index_access_plan_reading(storage, scope, txid, where_clause, arena, outer.is_some())?
+    let Some(plan) = index_access_plan_reading(
+        storage,
+        scope,
+        txid,
+        where_clause,
+        arena,
+        outer.is_some(),
+        required_index,
+    )?
     else {
         return Ok(None);
     };
     let slot = scope.slots[0];
     let definition = scope.defs.stored(0).expect("physical table has definition");
+    // The enclosing plan already chose this index. Its bitmap path can
+    // use a B-tree even when standalone index scans are disabled.
+    let chosen = if required_index.is_some() {
+        Some(IndexProbeChoice {
+            statistics: storage
+                .capture_index_statistics(txid, slot, plan.index_oid)?
+                .ticket(),
+            chosen: true,
+        })
+    } else {
+        None
+    };
+    let choice = core::cell::Cell::new(chosen);
     match outer {
         Some(outer) => indexed_candidates_for_plan(
-            storage,
-            0,
-            slot,
-            definition,
-            txid,
-            plan,
-            None,
-            None,
-            arena,
-            params,
-            &outer,
-            hooks,
-            &core::cell::Cell::new(None),
+            storage, 0, slot, definition, txid, plan, None, None, arena, params, &outer, hooks,
+            &choice,
         ),
         None => indexed_candidates_for_plan(
-            storage,
-            0,
-            slot,
-            definition,
-            txid,
-            plan,
-            None,
-            None,
-            arena,
-            params,
-            &NoColumns,
-            hooks,
-            &core::cell::Cell::new(None),
+            storage, 0, slot, definition, txid, plan, None, None, arena, params, &NoColumns, hooks,
+            &choice,
         ),
     }
 }
@@ -8583,6 +8594,7 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
                 self.params,
                 self.hooks,
                 self.outer,
+                None,
             )? {
                 if access.scan_executed {
                     storage.record_relation_scan(
@@ -12328,6 +12340,7 @@ fn scan_source_mode<'a>(
             arena,
             params,
             hooks,
+            None,
             None,
         )?
     } else {

@@ -1,15 +1,31 @@
-//! A LATERAL scan of a shared WITH query. Each outer tuple starts a new
-//! reader position, while the producer and its saved rows remain shared.
+//! Each outer tuple starts a LATERAL reader with its own inputs and bounds.
 
 use super::*;
+
+mod child;
 
 pub(in super::super) struct LateralPlan<'a> {
     select: &'a Select<'a>,
     scope: OwnedArenaSlice<'a, QueryScope<'a>>,
-    pub(super) input: SharedInput<'a>,
+    pub(super) input: Input<'a>,
+}
+
+pub(super) enum Input<'a> {
+    Singleton,
+    Literals(&'a [&'a [u8]]),
+    Shared(SharedInput<'a>),
+    Child(child::Child<'a>),
 }
 
 impl<'a> LateralPlan<'a> {
+    pub(super) fn tables(&self) -> impl Iterator<Item = usize> + '_ {
+        let scope = &self.scope[0];
+        scope.slots[..scope.n]
+            .iter()
+            .copied()
+            .filter(|&slot| slot != usize::MAX)
+    }
+
     pub(super) fn admit(
         tref: &'a TableRef<'a>,
         scope: &QueryScope<'a>,
@@ -18,11 +34,11 @@ impl<'a> LateralPlan<'a> {
         txid: u32,
         arena: &'a Arena,
     ) -> Result<Option<Self>, SqlError> {
-        let Some((select, from)) = retained_lateral_from(tref) else {
-            return Ok(None);
-        };
-        let Some(input) = shared_shape(&from.base) else {
-            return Ok(None);
+        let scalar = retained_lateral_select(tref);
+        let select = match (tref.subquery, tref.is_function_source()) {
+            (Some(select), _) if tref.lateral => select,
+            (None, true) => child::function(tref, arena)?,
+            _ => return Ok(None),
         };
         if select
             .items
@@ -43,34 +59,71 @@ impl<'a> LateralPlan<'a> {
             visible: table,
             arena,
         };
-        let inner = QueryScope::resolve_schema(storage, from, txid, arena, Some(&outer))?;
-        let catalog = storage_catalog(storage, arena, txid);
-        let columns = CatalogScopeCols {
-            scope: &inner,
-            outer: Some(&outer),
-            storage,
-            txid,
-            arena,
+        let (inner, input) = match (scalar, &select.from) {
+            (Some(_), None) => (
+                QueryScope::singleton(storage, txid, arena)?,
+                Some(Input::Singleton),
+            ),
+            (Some(_), Some(from)) => {
+                let input = if let Some(shared) = shared_shape(&from.base) {
+                    Some(Input::Shared(shared))
+                } else if let Some(query) = from.base.subquery
+                    && let Some(count) = literal_source(query)
+                {
+                    Some(Input::Literals(literal_rows(
+                        storage,
+                        txid,
+                        query,
+                        count,
+                        arena,
+                        &[],
+                    )?))
+                } else {
+                    None
+                };
+                (
+                    QueryScope::resolve_schema(storage, from, txid, arena, Some(&outer))?,
+                    input,
+                )
+            }
+            (None, Some(from)) if child::supported(select, storage, txid) => (
+                QueryScope::resolve_schema_with_join_conditions(
+                    storage,
+                    from,
+                    txid,
+                    arena,
+                    Some(&outer),
+                )?,
+                None,
+            ),
+            _ => return Ok(None),
         };
-        let expressions = select.items.iter().filter_map(|item| match item {
-            SelectItem::Expr { expression, .. } => Some(*expression),
-            _ => None,
-        });
-        for expression in expressions
-            .chain(select.where_clause)
-            .chain(select.limit)
-            .chain(select.offset)
-        {
-            if expression.contains_subquery()
-                || !grouping::before_input_end(expression, &columns, &catalog)?
-            {
+        let (select, input) = if let Some(input) = input {
+            let columns = CatalogScopeCols {
+                scope: &inner,
+                outer: Some(&outer),
+                storage,
+                txid,
+                arena,
+            };
+            if !lateral_expressions_retained(select, &columns)? {
                 return Ok(None);
             }
-        }
-        check_select_types(select, &inner, storage, txid, arena, Some(&outer))?;
-        let select = super::super::super::fold_select_constants_nested(
-            select, arena, storage, txid, &outer,
-        )?;
+            check_select_types(select, &inner, storage, txid, arena, Some(&outer))?;
+            let select = super::super::super::fold_select_constants_nested(
+                select, arena, storage, txid, &outer,
+            )?;
+            (select, input)
+        } else {
+            if !child::supported(select, storage, txid) {
+                return Ok(None);
+            }
+            let Some(reader) = child::Child::admit(select, &inner, &outer, storage, txid, arena)?
+            else {
+                return Ok(None);
+            };
+            (select, Input::Child(reader))
+        };
         let mut inner = Some(inner);
         let scope = arena
             .alloc_owned_slice_with(1, |_| inner.take().expect("one LATERAL scope"))
@@ -94,7 +147,27 @@ impl<'a> LateralScan<'a> {
     }
 
     pub(super) fn rescan(&mut self) {
+        if let Input::Child(child) = &mut self.plan.input {
+            child.rescan(0);
+        }
         self.bounds = None;
+    }
+
+    pub(super) fn tables(&self) -> impl Iterator<Item = usize> + '_ {
+        self.plan.tables()
+    }
+
+    pub(super) fn child_position(&self) -> usize {
+        match &self.plan.input {
+            Input::Child(child) => child.position(),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn restore_child(&mut self, position: usize) {
+        if let Input::Child(child) = &mut self.plan.input {
+            child.rescan(position);
+        }
     }
 
     pub(super) fn next(
@@ -103,6 +176,9 @@ impl<'a> LateralScan<'a> {
         pull: &mut Pull<'_, 'a>,
         outer: &scan::JoinRow<'_, '_, '_>,
     ) -> Result<Option<RetainedRow<'a>>, SqlError> {
+        if let Input::Child(child) = &mut self.plan.input {
+            return child.next(self.plan.select, &self.plan.scope[0], outer, pull);
+        }
         let work = pull.work;
         let select = self.plan.select;
         let (mut skip, mut remaining) = match self.bounds {
@@ -127,7 +203,7 @@ impl<'a> LateralScan<'a> {
         };
         while remaining != 0 {
             check_timeout()?;
-            let Some(RetainedRow::Literal(bytes)) = next_source_row(
+            let Some(row) = next_source_row(
                 source,
                 pull.storage,
                 pull.sequences,
@@ -138,6 +214,11 @@ impl<'a> LateralScan<'a> {
             else {
                 return Ok(None);
             };
+            let bytes = match row {
+                RetainedRow::Singleton => None,
+                RetainedRow::Literal(bytes) => Some(bytes),
+                _ => unreachable!("admitted LATERAL input"),
+            };
             let mark = work.mark();
             let output = self.project(bytes, pull, outer, skip == 0);
             // SAFETY: output bytes are in the retained row's arena.
@@ -147,9 +228,11 @@ impl<'a> LateralScan<'a> {
                 Err(error) => {
                     // Retry the same saved row if evaluation paused.
                     match source {
-                        RetainedSource::Deferred { next, .. }
+                        RetainedSource::Singleton { available } => *available = true,
+                        RetainedSource::Literals { next, .. }
+                        | RetainedSource::Deferred { next, .. }
                         | RetainedSource::Produced { next, .. } => *next -= 1,
-                        _ => unreachable!("a lateral WITH reader"),
+                        _ => unreachable!("admitted LATERAL input"),
                     }
                     return Err(error);
                 }
@@ -170,7 +253,7 @@ impl<'a> LateralScan<'a> {
 
     fn project(
         &self,
-        bytes: &[u8],
+        bytes: Option<&[u8]>,
         pull: &Pull<'_, 'a>,
         outer: &scan::JoinRow<'_, '_, '_>,
         emit: bool,
@@ -178,16 +261,19 @@ impl<'a> LateralScan<'a> {
         let scope = &self.plan.scope[0];
         let work = pull.work;
         let mut values = [Datum::Null; MAX_COLUMNS];
-        crate::sql::exec::decode_projected_row_into(bytes, work, &mut values)?;
+        if let Some(bytes) = bytes {
+            crate::sql::exec::decode_projected_row_into(bytes, work, &mut values)?;
+        }
+        let width = if scope.n == 0 { 0 } else { scope.row_width(0) };
         let row = scan::JoinRow {
             scope,
             values: scan::JoinRowValues::Flat {
-                values: &values[..scope.row_width(0)],
+                values: &values[..width],
                 offsets: &[0],
                 present: &[],
             },
             rowids: &[],
-            visible: 1,
+            visible: scope.n,
             arena: work,
         };
         let catalog = storage_catalog(pull.storage, work, pull.txid);

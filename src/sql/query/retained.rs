@@ -2695,6 +2695,19 @@ impl<'a> RetainedSelect<'a> {
             && self.branches().iter().flatten().all(Self::rewindable)
     }
 
+    pub(crate) fn rewinds_rebuilt_stores(&self) -> bool {
+        self.rewindable()
+            && (self
+                .plan
+                .modeled()
+                .is_some_and(|modeled| modeled.has_rebuilt_stores())
+                || self
+                    .branches()
+                    .iter()
+                    .flatten()
+                    .any(Self::rewinds_rebuilt_stores))
+    }
+
     /// Keeps the input readable after its last row, so a scrollable cursor
     /// can [`Self::rewind`] it.
     pub(crate) fn keep_finished_input(&mut self, positions: Option<&'a Arena>) {
@@ -2741,7 +2754,7 @@ impl<'a> RetainedSelect<'a> {
     pub(crate) fn save_checkpoint(
         &mut self,
         state: &Arena,
-        positions: &'a Arena,
+        positions: crate::sql::cursor::CheckpointStorage<'a>,
         index: usize,
     ) -> Result<bool, SqlError> {
         self.plan

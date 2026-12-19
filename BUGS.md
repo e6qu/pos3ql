@@ -1,5 +1,11 @@
 # Blocked defects
 
+The 2026-12-19 follow-up fixed cursor rereads through multi-batch hash joins
+that rebuild with new outer bindings. The cursor saves the current probe,
+match flags, and pending partitions. Restoring a position discards the
+workspace from stale bindings, and the running join can keep reading while
+the cursor recycles the saved slot.
+
 The 2026-12-18 follow-up fixed cursor rereads through multi-batch hash joins
 with fixed inputs and through stores rebuilt for new outer bindings. The
 hash reader restores a batch from its saved input handles. A checkpoint of

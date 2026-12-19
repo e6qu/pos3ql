@@ -671,8 +671,6 @@ struct HashRecord<'a> {
     inner_mark: Option<ArenaMark>,
     replay: Option<hash::ReplayRows<'a>>,
     resume: Option<hash::Position<'a>>,
-    /// The table points into the cursor's reusable restore block.
-    restored_table: bool,
 }
 
 impl<'a> HashRecord<'a> {
@@ -692,7 +690,6 @@ impl<'a> HashRecord<'a> {
             inner_mark: None,
             replay: None,
             resume: None,
-            restored_table: false,
         })
     }
 
@@ -710,13 +707,12 @@ impl<'a> HashRecord<'a> {
         if let Some(replay) = &mut self.replay {
             replay.restart();
         }
-        if self.restored_table {
+        if rebuild || !self.frozen {
             self.table = None;
-            self.restored_table = false;
             self.frozen = false;
-        }
-        if rebuild {
-            self.frozen = false;
+            if !self.replay.as_ref().is_some_and(hash::ReplayRows::ready) {
+                self.store.clear();
+            }
         }
     }
 }
@@ -827,6 +823,22 @@ pub(crate) struct ModeledPull<'a, M: Borrow<ModeledJoin<'a>> = ModeledJoin<'a>> 
 }
 
 impl<'a> ModeledPull<'a> {
+    pub(crate) fn has_rebuilt_stores(&self) -> bool {
+        self.records
+            .iter()
+            .zip(self.model.plan.paths)
+            .any(|(record, path)| {
+                path.param != Relids::EMPTY
+                    && matches!(
+                        record,
+                        Record::HashJoin(_)
+                            | Record::Material { .. }
+                            | Record::Unique { .. }
+                            | Record::MergeJoin(_)
+                    )
+            })
+    }
+
     /// Reserve part of the cursor's fixed checkpoint arena for ordered
     /// hash inputs whose rows stay the same across rescans.
     pub(crate) fn retain_hash_batches(&mut self, positions: &'a Arena) {
@@ -1187,9 +1199,17 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
                     *at = 0;
                     *mark = None;
                 }
-                Record::HashJoin(record) => record.restart(false),
+                Record::HashJoin(record) => {
+                    let PathKind::HashJoin { inner, .. } = model.plan.path(id as u32).kind else {
+                        unreachable!("a hash join's path");
+                    };
+                    record.restart(model.plan.path(inner).param != Relids::EMPTY);
+                }
                 Record::Unique { rows, at, mark } => {
-                    if !rows.filled {
+                    let PathKind::Unique { input, .. } = model.plan.path(id as u32).kind else {
+                        unreachable!("a unique's path");
+                    };
+                    if !rows.filled || model.plan.path(input).param != Relids::EMPTY {
                         rows.clear();
                     }
                     *at = 0;
@@ -1197,7 +1217,14 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
                 }
                 Record::Memoize(record) => record.rescan(),
                 Record::MergeJoin(record) => {
-                    record.restart(false, false);
+                    let PathKind::MergeJoin { outer, inner, .. } = model.plan.path(id as u32).kind
+                    else {
+                        unreachable!("a merge join's path");
+                    };
+                    record.restart(
+                        model.plan.path(outer).param != Relids::EMPTY,
+                        model.plan.path(inner).param != Relids::EMPTY,
+                    );
                 }
             }
         }
@@ -2174,7 +2201,7 @@ impl<'a> Step<'_, '_, 'a> {
                             size,
                         };
                         table.insert(hashed)?;
-                        table.total += 1;
+                        table.state.total += 1;
                         if let Some(replay) = &mut record.replay
                             && !replay.push_inner(hashed)
                         {
@@ -2184,17 +2211,17 @@ impl<'a> Step<'_, '_, 'a> {
                     let record = hash_record(self.records, id);
                     let table = record.table.as_mut().expect("a built table");
                     table.finish_build()?;
-                    record.frozen = table.batches == 1;
+                    record.frozen = table.state.batches == 1;
                     if record.frozen {
                         record.replay = None;
                     } else if let Some(replay) = &mut record.replay {
                         replay.finish_inner();
                     }
                     let nodes = &mut self.nodes[id as usize];
-                    nodes.sides[0].rows(table.total as u64);
+                    nodes.sides[0].rows(table.state.total as u64);
                     nodes.sides[0].hash_table(table.figures());
                     nodes.building = None;
-                    if table.total == 0 && !fill_outer {
+                    if table.state.total == 0 && !fill_outer {
                         // A rescan probes the empty table with every outer
                         // row.
                         record.phase = HashPhase::Done;
@@ -2249,12 +2276,12 @@ impl<'a> Step<'_, '_, 'a> {
                 HashPhase::NextBatch => {
                     let table = record.table.as_mut().expect("a table of several batches");
                     // A later batch's table, once its rows were probed.
-                    if table.current > 0 {
+                    if table.state.current > 0 {
                         self.nodes[id as usize].sides[0].hash_table(table.figures());
                     }
-                    table.skew_enabled = false;
+                    table.state.skew_enabled = false;
                     match table.next_batch(
-                        table.current,
+                        table.state.current,
                         record.outer_start,
                         fill_outer,
                         fill_inner,
@@ -2359,11 +2386,11 @@ impl<'a> Step<'_, '_, 'a> {
     fn end_first_batch(&mut self, id: u32, fill_inner: bool) -> Result<(), SqlError> {
         let record = hash_record(self.records, id);
         let table = record.table.as_mut().expect("a built table");
-        let then = if table.batches == 1 {
+        let then = if table.state.batches == 1 {
             record.frozen = true;
             AfterFill::Done
         } else {
-            record.outer_start = table.batches;
+            record.outer_start = table.state.batches;
             AfterFill::NextBatch
         };
         record.phase = if fill_inner {

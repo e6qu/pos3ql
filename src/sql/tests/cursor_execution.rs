@@ -3987,6 +3987,7 @@ fn scroll_cursor_uses_saved_hash_batches_across_seeks() {
 
 #[test]
 fn cursors_restore_join_stores_for_earlier_outer_bindings() {
+    use crate::sql::cursor::{CURSOR_CHECKPOINTS, CheckpointStorage};
     use crate::sql::eval::ColumnLookup;
     use crate::sql::query::QueryScope;
     use crate::sql::query::index_paths::join_query::modeled_join;
@@ -4151,8 +4152,15 @@ fn cursors_restore_join_stores_for_earlier_outer_bindings() {
                 pull.finish_row();
                 if pass == 0 && !rows.len().is_multiple_of(2) {
                     assert!(
-                        pull.save_checkpoint(&arena, positions, rows.len() / 2)
-                            .unwrap(),
+                        pull.save_checkpoint(
+                            &arena,
+                            CheckpointStorage {
+                                arena: positions,
+                                slots: CURSOR_CHECKPOINTS
+                            },
+                            rows.len() / 2,
+                        )
+                        .unwrap(),
                         "{lower:?}"
                     );
                 }
@@ -4160,6 +4168,231 @@ fn cursors_restore_join_stores_for_earlier_outer_bindings() {
             assert_eq!(rows, expected[start..], "{lower:?}, row {start}");
         }
     }
+}
+
+#[test]
+fn cursor_restores_rebuilt_hash_batches_after_other_bindings_and_slot_reuse() {
+    use crate::sql::cursor::{CURSOR_CHECKPOINTS, CURSOR_REBUILT_CHECKPOINTS, CheckpointStorage};
+    use crate::sql::eval::ColumnLookup;
+    use crate::sql::query::QueryScope;
+    use crate::sql::query::index_paths::join_query::modeled_join;
+    use crate::sql::query::index_paths::joins::{
+        Clause, ClauseForm, ClauseList, CloneKind, JoinType, Member, OtherShape, Path, PathKind,
+        Relids,
+    };
+    use crate::sql::query::join_exec::{ModeledPull, pulls};
+    use crate::storage::CursorScratch;
+
+    let config = test_config("cursor-rebuilt-hash-batches");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE binding(a int); INSERT INTO binding VALUES (1), (2); \
+         CREATE TABLE probes(k int); INSERT INTO probes SELECT g FROM generate_series(1,220) g; \
+         CREATE TABLE build_rows(a int, k int, payload text); \
+         INSERT INTO build_rows SELECT (g-1)/400+1, (g-1)%400/2+1+150*((g-1)/400), \
+         repeat(chr(97+(g-1)/400), 256) FROM generate_series(1,800) g; \
+         ANALYZE binding, probes, build_rows",
+        true,
+    );
+    let arena = Arena::new(&mut budget, "parameterized batch plan and rows", 2 << 20).unwrap();
+    let planning = Arena::new(&mut budget, "parameterized batch planning", 8 << 20).unwrap();
+    let work = Arena::new(&mut budget, "parameterized batch output", 1 << 20).unwrap();
+    let small = Arena::new(&mut budget, "scan checkpoints", 64 << 10).unwrap();
+    let large = Arena::new(&mut budget, "rebuilt checkpoints", 1 << 20).unwrap();
+    let positions = CheckpointStorage {
+        arena: &large,
+        slots: CURSOR_REBUILT_CHECKPOINTS,
+    };
+    let storage = &engine.storage;
+    let _snapshot = storage.nested_statement_snapshot(storage.lsn());
+    let select = crate::sql::parser::parse_query(
+        "SELECT a.a, b.k, c.k, c.payload FROM binding a CROSS JOIN probes b CROSS JOIN LATERAL \
+         (SELECT k, payload FROM build_rows r WHERE r.a = a.a LIMIT 400) c",
+        &arena,
+    )
+    .unwrap();
+    let scope = QueryScope::resolve_schema_with_join_conditions(
+        storage,
+        select.from.as_ref().unwrap(),
+        0,
+        &arena,
+        None,
+    )
+    .unwrap();
+    let mut model = modeled_join(storage, 0, select, &scope, &[], &arena, &planning)
+        .unwrap()
+        .expect("a cost-planned lateral query");
+    assert!(pulls(&model));
+    let scan = |wanted| {
+        *model
+            .plan
+            .paths
+            .iter()
+            .find(|path| matches!(path.kind, PathKind::Scan { rel, .. } if rel == wanted))
+            .unwrap()
+    };
+    let (a, b, mut c) = (scan(0), scan(1), scan(2));
+    assert_eq!(c.param, a.relids);
+    c.rows = 400.0;
+    c.width = 264.0;
+    let sides = b.relids | c.relids;
+    let mut key = ClauseList::EMPTY;
+    key.push_id(0).unwrap();
+    model.plan.clauses = arena
+        .alloc_slice_copy(&[Clause {
+            form: ClauseForm::Join {
+                left: Member::plain(1, 0),
+                right: Member::plain(2, 0),
+                left_class: 0,
+                right_class: 0,
+            },
+            relids: sides,
+            required: sides,
+            pushed_down: false,
+            clone: CloneKind::None,
+            incompatible: Relids::EMPTY,
+            outer_relids: Relids::EMPTY,
+            operands: None,
+            other: OtherShape::Plain,
+            constant: false,
+            cost: 0.0,
+            selectivity: None,
+            outer_selectivity: None,
+            source: None,
+        }])
+        .unwrap();
+    // Keep the two lower inputs at the same join for each ancestor binding.
+    // The full join exercises both saved probes and unmatched rows.
+    let top = model.plan.paths[model.plan.top as usize];
+    model.plan.paths = arena
+        .alloc_slice_copy(&[
+            a,
+            b,
+            c,
+            Path {
+                kind: PathKind::HashJoin {
+                    jointype: JoinType::Full,
+                    outer: 1,
+                    inner: 2,
+                    clauses: key,
+                    hash: key,
+                    batches: 4,
+                    inner_unique: false,
+                },
+                relids: sides,
+                ..c
+            },
+            Path {
+                kind: PathKind::NestLoop {
+                    jointype: JoinType::Inner,
+                    outer: 0,
+                    inner: 3,
+                    clauses: ClauseList::EMPTY,
+                    inner_unique: false,
+                },
+                param: Relids::EMPTY,
+                ..top
+            },
+        ])
+        .unwrap();
+    model.plan.top = 4;
+    model.plan.settings.hash_mem_bytes = 64.0 * 1024.0;
+    let mut pull = ModeledPull::new(storage, 0, model, &scope, &[], &arena).unwrap();
+    assert!(pull.has_rebuilt_stores());
+    fn next_row<'a>(
+        pull: &mut ModeledPull<'a>,
+        storage: &crate::storage::Storage,
+        scope: &QueryScope<'a>,
+        arena: &'a Arena,
+        work: &Arena,
+    ) -> Option<(i32, Option<i32>, Option<i32>)> {
+        if !pull
+            .prepare_row(storage, scope, arena, CursorScratch::Statement, work)
+            .unwrap()
+        {
+            return None;
+        }
+        let row = pull
+            .with_row(scope, work, |row| {
+                let int = |qualifier, name| match row.lookup(Some(qualifier), name)? {
+                    Datum::Int4(value) => Ok(Some(value)),
+                    Datum::Null => Ok(None),
+                    other => panic!("an integer: {other:?}"),
+                };
+                let binding = int("a", "a")?.unwrap();
+                let left = int("b", "k")?;
+                let right = int("c", "k")?;
+                match row.lookup(Some("c"), "payload")? {
+                    Datum::Text(payload) => {
+                        assert_eq!(payload.as_bytes(), [96 + binding as u8; 256])
+                    }
+                    Datum::Null => assert!(right.is_none()),
+                    other => panic!("a text payload: {other:?}"),
+                }
+                Ok((binding, left, right))
+            })
+            .unwrap();
+        pull.finish_row();
+        Some(row)
+    }
+    let mut all = Vec::new();
+    let mut saved = [0; 3];
+    while let Some(row @ (binding, left, right)) =
+        next_row(&mut pull, storage, &scope, &arena, &work)
+    {
+        all.push(row);
+        let batch = pull.current_hash_batch(3);
+        let index = match (binding, batch, left, right) {
+            (1, 0, Some(_), Some(_)) => 0,
+            (1, 1.., Some(_), Some(_)) => 1,
+            (2, 1.., None, Some(_)) => 2,
+            _ => continue,
+        };
+        if saved[index] != 0 {
+            continue;
+        }
+        if index == 0 {
+            assert!(
+                !pull
+                    .save_checkpoint(
+                        &arena,
+                        CheckpointStorage {
+                            arena: &small,
+                            slots: CURSOR_CHECKPOINTS,
+                        },
+                        index
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(pull.save_checkpoint(&arena, positions, index).unwrap());
+        saved[index] = all.len();
+    }
+    assert_eq!(all.iter().filter(|row| row.0 == 1).count(), 420);
+    assert_eq!(all.len(), 970);
+    assert!(saved.iter().all(|&row| row > 0));
+    for (pass, index) in [2, 0, 1, 0].into_iter().enumerate() {
+        let start = saved[index];
+        pull.restore_checkpoint(&arena, index).unwrap();
+        for (offset, row) in all[start..].iter().enumerate() {
+            assert_eq!(
+                next_row(&mut pull, storage, &scope, &arena, &work),
+                Some(*row)
+            );
+            if pass == 1 && offset == 6 {
+                assert!(pull.save_checkpoint(&arena, positions, index).unwrap());
+                saved[index] = start + offset + 1;
+            }
+        }
+        assert_eq!(next_row(&mut pull, storage, &scope, &arena, &work), None);
+    }
+    pull.rewind(&arena).unwrap();
+    assert!(all.into_iter().eq(std::iter::from_fn(|| {
+        next_row(&mut pull, storage, &scope, &arena, &work)
+    })));
 }
 
 #[test]

@@ -689,13 +689,17 @@ A `Memoize` hit saves its unread rows independently of the cache. A miss
 resumes the input for the saved binding.
 A store that rebuilds for a different outer binding keeps its contents in
 the saved position. This covers `Materialize`, `Unique`, merge inputs, and
-one-batch hash tables. A multi-batch hash join with fixed inputs uses up to a
-third of the position reserve to share an ordered journal of build rows and
-deferred outer rows. It reconstructs the saved batch from those row handles.
-When the journal fills during probing, earlier positions remain usable.
-A cursor gets a separate startup reserve of one eighth of
-`cursor_query_bytes`, capped at 64 KiB, for these positions. A branch whose
-positions exceed the reserve refills by rewinding its input.
+hash tables. A rebuilt multi-batch hash table keeps its pending partitions
+and the active batch's probe and unmatched rows. On a seek the join copies
+them into its own workspace so the cursor can recycle the position while
+the join continues. A multi-batch hash join with fixed inputs uses up to a
+third of the scan position reserve for a shared journal of build rows and
+deferred outer rows. When the journal fills, earlier positions remain usable.
+The scan position reserve is one eighth of `cursor_query_bytes`, capped at
+64 KiB. When `cursor_query_bytes` is at least 64 KiB, each cursor also reserves
+twice that setting, capped at 1 MiB, for plans with rebuilt stores. These
+plans keep up to four larger positions. A branch whose positions exceed
+the available space refills from an earlier position or the start.
 
 **Opening and capacity.** Eligibility and the reader share one admission
 function, decided from the query's shape before it runs, and promotion never

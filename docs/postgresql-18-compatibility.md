@@ -2049,7 +2049,10 @@ Each cursor reserves `cursor_bytes` for rows, `cursor_query_bytes` for its query
 parameters with their declared types, and retained input positions, a 1,024-byte
 description, and `floor(cursor_bytes / 6)` row positions. The cursor also
 reserves one eighth of `cursor_query_bytes`, capped at 64 KiB, for scan
-checkpoints used by scrollable reads. Each saved row costs
+checkpoints used by scrollable reads. With `cursor_query_bytes` of 64 KiB
+or more, it also reserves twice that setting, capped at 1 MiB, for up to
+four larger checkpoints in plans that rebuild join stores for changing
+outer rows. Each saved row costs
 its data plus six bytes. Long column names can fill the description even when
 rows fit; raising `cursor_bytes` does not help there.
 

@@ -341,6 +341,9 @@ Nested `LATERAL` readers preserve references to closer query levels and
 copy the values of outer columns when their binding becomes available.
 An eligible expression subquery whose inputs are fixed by that binding
 runs when its result is first needed and keeps that result for the binding.
+Eligible read-only `WITH` producers independent of the outer row have one
+store for the statement. A sorted or grouped `LATERAL` child can read it
+with its own position, including when a second child reads the same store.
 
 The general executor (any other statement, `EXPLAIN ANALYZE` among them)
 reads the same nodes. Its consumers keep the rows they are passed, so no

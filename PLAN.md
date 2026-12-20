@@ -1818,9 +1818,13 @@ worker instead of the server.
   Keep eligible expression subqueries that depend on the bound outer row
   and can run once within that binding. Cursor replays read both under the
   opening snapshot.
+- [x] Share eligible independent `WITH` producers across nested, sorted,
+  grouped and joined `LATERAL` readers. Cursor seeks reopen each reader
+  under its saved binding and keep the producer's store and read position.
+  Paged readers retain cold producers through storage waits.
 - [ ] Keep `LATERAL` bodies with windows, grouping sets, routine calls,
-  independently retained `WITH` producers, or expression subqueries that
-  need a statement-wide slot or the current child input row.
+  binding-dependent `WITH` producers, or expression subqueries that need
+  a statement-wide slot, the current child input row, or a shared producer.
 - [ ] `INSTEAD OF` view rows, DDL, `COPY`, replication apply and deferred
   triggers pause on storage reads.
 - [ ] `INSERT ... SELECT` from a source calling user routines streams with

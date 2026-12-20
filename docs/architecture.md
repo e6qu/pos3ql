@@ -684,6 +684,9 @@ to that position.
 Nested children use the same snapshot. The reader keeps their physical
 tables and the tables read by its bound expression subqueries in its read
 set even before those inputs open.
+An independent `WITH` producer belongs to the enclosing statement. Nested
+`LATERAL` readers carry that owner through their plans so a rescan can
+release the child's memory and leave the producer's stored rows in place.
 The cost planner's pull nodes also save positions in nested loops and
 parameterized scans, including index and bitmap scans inside scalar `LATERAL`
 bodies. They keep each saved candidate list with its outer binding.

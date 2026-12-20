@@ -593,6 +593,14 @@ fn item_tables<'s>(
 }
 
 impl JoinShape<'_> {
+    pub(super) fn reads_deferred(&self) -> bool {
+        self.items.iter().flatten().any(|item| match item {
+            ItemShape::Shared(SharedInput::Deferred(_)) => true,
+            ItemShape::Lateral(plan) => plan.reads_deferred(),
+            _ => false,
+        })
+    }
+
     pub(super) fn tables<'s>(
         &'s self,
         scope: &'s QueryScope<'_>,
@@ -1058,7 +1066,14 @@ pub(super) fn open_levels<'a>(
                         lateral::Input::Shared(shared) => shared_source(*shared),
                         lateral::Input::Child(_) => RetainedSource::Singleton { available: false },
                     };
-                    lateral = Some(lateral::LateralScan::new(plan));
+                    lateral = Some(lateral::LateralScan::new(
+                        plan,
+                        lateral::SharedReaders {
+                            owner: deferred,
+                            memory,
+                            params: cte_params,
+                        },
+                    ));
                     source
                 }
             };

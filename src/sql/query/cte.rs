@@ -6963,7 +6963,10 @@ fn tref_relations(t: &TableRef, visit: &mut dyn FnMut(&TableRef<'_>) -> usize) -
     argument_references + grouped_references + sample_references + visit(t)
 }
 
-fn set_tree_relations(tree: &SetTree, visit: &mut dyn FnMut(&TableRef<'_>) -> usize) -> usize {
+pub(super) fn set_tree_relations(
+    tree: &SetTree,
+    visit: &mut dyn FnMut(&TableRef<'_>) -> usize,
+) -> usize {
     match tree {
         SetTree::Select(s) => select_relations(s, visit),
         SetTree::Op { left, right, .. } => {

@@ -35,19 +35,20 @@ enum StatementUse {
     /// The query of an ordinary `WITH` query its readers pull row by row
     /// from expression evaluation, whatever its calls: it keeps no
     /// description and reads no data-modifying `WITH` query.
-    Pulled,
+    Pulled(super::ProducerMemory),
     /// A LATERAL subquery whose outer columns are already bound. A function
     /// scan evaluates those arguments when it starts.
-    Lateral,
+    Lateral(super::ProducerMemory),
 }
 impl StatementUse {
     fn pulled(self) -> bool {
-        matches!(self, Self::Pulled | Self::Lateral)
+        matches!(self, Self::Pulled(_) | Self::Lateral(_))
     }
 
     fn producer_memory(self) -> super::ProducerMemory {
         match self {
-            Self::Cursor => super::ProducerMemory::Cursor,
+            Self::Cursor => super::ProducerMemory::Retained,
+            Self::Pulled(memory) | Self::Lateral(memory) => memory,
             _ => super::ProducerMemory::Statement,
         }
     }
@@ -2343,7 +2344,12 @@ pub(crate) fn stream_query<'a>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<Option<&'a Select<'a>>, SqlError> {
-    let Some(select) = super::cte::expand_retained_ctes(select, storage, txid, arena, &[], false)?
+    let has_lateral = select
+        .from
+        .as_ref()
+        .is_some_and(|from| from.joins.iter().any(|join| join.table.lateral));
+    let Some(select) =
+        super::cte::expand_retained_ctes(select, storage, txid, arena, &[], has_lateral)?
     else {
         return Ok(None);
     };
@@ -3733,7 +3739,7 @@ impl<'a> RetainedSelect<'a> {
                 RetainedUse::Cursor => StatementUse::Cursor,
                 RetainedUse::Stream => StatementUse::Handoff,
             },
-            (reader_use == RetainedUse::Cursor).then_some(arena),
+            Some(arena),
         )
     }
 
@@ -3812,13 +3818,14 @@ impl<'a> RetainedSelect<'a> {
     /// contexts, as the general executor running its readers does. The
     /// other `WITH` queries it reads keep their stores in `statement`'s
     /// persistent tail, and it continues their runs as it reads them.
-    pub(crate) fn open_pulled_query(
+    pub(super) fn open_pulled_query(
         storage: &Storage,
         txid: u32,
         statement: &'a Select<'a>,
         params: &[Datum<'a>],
         arena: &'a Arena,
         planning: &'a Arena,
+        memory: super::ProducerMemory,
     ) -> Result<Option<Self>, SqlError> {
         let mut reader = RetainedSelect::open_mode(
             storage,
@@ -3830,7 +3837,7 @@ impl<'a> RetainedSelect<'a> {
             None,
             RetainedMode::Statement,
             RetainedUse::Stream,
-            StatementUse::Pulled,
+            StatementUse::Pulled(memory),
             Some(planning),
         )?;
         if let Some(reader) = reader.as_mut() {
@@ -4091,7 +4098,7 @@ impl<'a> RetainedSelect<'a> {
             .filter(|from| from.joins.is_empty() && from.base.is_function_source())
             .and_then(|from| {
                 retained_function_source(&from.base, storage, txid, arena, |argument| {
-                    if statement_use == StatementUse::Lateral {
+                    if matches!(statement_use, StatementUse::Lateral(_)) {
                         argument.is_constant(false)
                     } else {
                         constant_function_argument(argument)
@@ -4109,8 +4116,8 @@ impl<'a> RetainedSelect<'a> {
                         RetainedMode::Statement => !matches!(
                             statement_use,
                             StatementUse::WriteSource
-                                | StatementUse::Pulled
-                                | StatementUse::Lateral
+                                | StatementUse::Pulled(_)
+                                | StatementUse::Lateral(_)
                         ),
                         RetainedMode::Branch => statement_use == StatementUse::Driven,
                         RetainedMode::Cursor => false,
@@ -4879,6 +4886,11 @@ impl<'a> RetainedSelect<'a> {
         else {
             return Ok(None);
         };
+        if deferred_arena.is_none()
+            && matches!(&reader, JoinReader::Levels(shape) if shape.reads_deferred())
+        {
+            return Ok(None);
+        }
         let catalog = storage_catalog(storage, arena, txid);
         if (!statement_use.pulled() || self_sorts && !crate::sql::guc::planner_methods().material)
             && [statement.limit, statement.offset]
@@ -5125,7 +5137,11 @@ impl<'a> RetainedSelect<'a> {
                         arena,
                         params,
                         deferred_arena,
-                        statement_use.producer_memory(),
+                        if mode == RetainedMode::Cursor {
+                            super::ProducerMemory::Retained
+                        } else {
+                            statement_use.producer_memory()
+                        },
                     )?),
                     Some(&[][..]),
                     None,

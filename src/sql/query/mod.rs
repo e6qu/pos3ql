@@ -2165,11 +2165,11 @@ fn open_deferred_producer<'a>(
     open_query_producer(deferred.tree, arena, arena, read, memory)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ProducerMemory {
     Statement,
     PlanBuild,
-    Cursor,
+    Retained,
 }
 
 impl ProducerMemory {
@@ -2182,9 +2182,9 @@ impl ProducerMemory {
             .plan_build()
             .lease(bytes)
             .map_err(|error| match self {
-                Self::Cursor => sql_err!(
+                Self::Retained => sql_err!(
                     sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "retained cursor WITH input exceeds plan_build_bytes: {}",
+                    "retained WITH input exceeds plan_build_bytes: {}",
                     error
                 )
                 .plan_build_exhausted(),
@@ -2290,7 +2290,7 @@ fn open_pulled_queries<'a>(
                 };
                 block
             }
-            ProducerMemory::PlanBuild | ProducerMemory::Cursor => {
+            ProducerMemory::PlanBuild | ProducerMemory::Retained => {
                 let backing = memory.lease(storage, sizes[index])?;
                 owner
                     .keep_leased_block("quantified input reader", backing)
@@ -2298,8 +2298,15 @@ fn open_pulled_queries<'a>(
             }
         };
         let mark = arena.mark();
-        let opened =
-            RetainedSelect::open_pulled_query(storage, txid, query, read.params, block, arena);
+        let opened = RetainedSelect::open_pulled_query(
+            storage,
+            txid,
+            query,
+            read.params,
+            block,
+            arena,
+            memory,
+        );
         // SAFETY: planning keeps nothing the reader holds in `arena`.
         unsafe { arena.rewind_to(mark) };
         match opened? {
@@ -2317,7 +2324,7 @@ fn open_pulled_queries<'a>(
             };
             Some(block)
         }
-        ProducerMemory::PlanBuild | ProducerMemory::Cursor
+        ProducerMemory::PlanBuild | ProducerMemory::Retained
             if cold_scan
                 || matches!(memory, ProducerMemory::PlanBuild)
                     && queries.iter().any(|query| {

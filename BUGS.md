@@ -1,5 +1,10 @@
 # Blocked defects
 
+The 2026-12-20 follow-up shares independent `WITH` stores across
+sorted, grouped, joined and nested `LATERAL` readers. Cursor replays keep
+the producer's previous rows and paged reads keep its position on cold
+storage.
+
 The 2026-12-20 follow-up retained nested `LATERAL` readers and eligible
 expression subqueries under their saved outer binding. The binder preserves
 names from closer query levels and keeps nested tables in the cursor's

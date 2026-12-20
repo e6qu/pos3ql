@@ -3623,6 +3623,103 @@ fn scroll_cursor_restores_shared_join_probes_and_unmatched_rows() {
 }
 
 #[test]
+fn lateral_cursor_keeps_one_store_for_sorted_grouped_and_nested_with_reads() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-lateral-shared-producers");
+    config.cursor_bytes = 4 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE lateral_producer(id int, k int); \
+         INSERT INTO lateral_producer SELECT g, g%2 FROM generate_series(1,6) g; \
+         SET enable_hashagg=off",
+        true,
+    );
+    for (with, input, beginning) in [
+        (
+            "WITH src AS MATERIALIZED (SELECT id,k FROM lateral_producer)",
+            "CROSS JOIN LATERAL (SELECT id AS n FROM src WHERE k=a.id%2 \
+                                 ORDER BY id DESC LIMIT 2) s",
+            ["1|5", "1|3", "2|6", "2|4"],
+        ),
+        (
+            "",
+            "CROSS JOIN LATERAL ( \
+             WITH src AS MATERIALIZED (SELECT id,k FROM lateral_producer), \
+                  selected AS MATERIALIZED (SELECT id FROM src WHERE id>=2) \
+             SELECT sum(x.id) AS n FROM selected x JOIN src y ON x.id=y.id \
+             WHERE y.k=a.id%2 GROUP BY x.id ORDER BY x.id LIMIT 2) s",
+            ["1|3", "1|5", "2|2", "2|4"],
+        ),
+        (
+            "WITH src AS MATERIALIZED (SELECT id,k FROM lateral_producer)",
+            "CROSS JOIN LATERAL (SELECT p.n FROM src x CROSS JOIN LATERAL \
+             (SELECT count(*) AS n FROM src y WHERE y.k=a.id%2 AND y.id<=x.id OFFSET 0) p \
+             WHERE x.k=a.id%2 ORDER BY x.id LIMIT 2) s",
+            ["1|1", "1|2", "2|1", "2|2"],
+        ),
+    ] {
+        session.success(&mut engine, "BEGIN", true);
+        let scan_count = "SELECT seq_scan FROM pg_stat_xact_user_tables \
+                          WHERE relname='lateral_producer'";
+        let before = data_rows(&session.success(&mut engine, scan_count, true));
+        session.success(
+            &mut engine,
+            &format!(
+                "DECLARE c SCROLL CURSOR FOR {with} \
+                      SELECT a.id, s.n FROM generate_series(1,140) a(id) {input}"
+            ),
+            true,
+        );
+        let (slot, _) = session
+            .cursors
+            .read_request("c", FetchMotion::All, false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected retained reader for {input}"));
+        assert!(session.cursors.windowed(slot), "{input}");
+        assert_eq!(
+            data_rows(&session.success(&mut engine, scan_count, true)),
+            before
+        );
+        let mut all = Vec::new();
+        for _ in 0..5 {
+            all.extend(data_rows(&session.success(
+                &mut engine,
+                "FETCH FORWARD 64 FROM c",
+                true,
+            )));
+        }
+        assert_eq!(all.len(), 280, "{input}");
+        assert_eq!(all[..4], beginning, "{input}");
+        for at in [173, 79, 132, 2] {
+            assert_eq!(
+                session.cursors.checkpoint_before(slot, at),
+                (at > 64).then_some((at - 1) / 64 * 64),
+                "{input}"
+            );
+            assert_eq!(
+                data_rows(&session.success(
+                    &mut engine,
+                    &format!("FETCH ABSOLUTE {at} FROM c"),
+                    true
+                )),
+                all[at - 1..at],
+                "{input}",
+            );
+        }
+        assert_eq!(
+            data_rows(&session.success(&mut engine, scan_count, true)),
+            [(before[0].parse::<u64>().unwrap() + 1).to_string()],
+            "{input}"
+        );
+        session.success(&mut engine, "CLOSE c; COMMIT", true);
+    }
+}
+
+#[test]
 fn ordered_index_cursor_reuses_candidates_when_seeking_beyond_its_fetch_buffer() {
     use crate::sql::cursor::FetchMotion;
 

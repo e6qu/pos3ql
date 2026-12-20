@@ -1,5 +1,10 @@
 # Blocked defects
 
+The 2026-12-20 follow-up retained nested `LATERAL` readers and eligible
+expression subqueries under their saved outer binding. The binder preserves
+names from closer query levels and keeps nested tables in the cursor's
+read set before the first fetch.
+
 The 2026-12-19 follow-up made single-table `LATERAL` index and bitmap scans
 resume across cold reads and keep the candidates for each cursor position.
 The join planner drops true `ON` conjuncts from inner and left or right

@@ -337,6 +337,10 @@ scans with arguments from the outer row, such as
 `CROSS JOIN LATERAL generate_series(1, orders.quantity)`. Each binding
 keeps its reader through storage waits and releases its working memory when
 the loop advances to the next binding.
+Nested `LATERAL` readers preserve references to closer query levels and
+copy the values of outer columns when their binding becomes available.
+An eligible expression subquery whose inputs are fixed by that binding
+runs when its result is first needed and keeps that result for the binding.
 
 The general executor (any other statement, `EXPLAIN ANALYZE` among them)
 reads the same nodes. Its consumers keep the rows they are passed, so no

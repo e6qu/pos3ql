@@ -248,11 +248,12 @@ worker instead of the server.
   built-ins on demand. Fetches run calls once and retain the opening
   snapshot, cursor position and prior effects.
 - [ ] Extend pre-publication waits to cursor queries that materialize as a unit,
-  SQL run inside cursor expressions, mixed deferred queues and other deferred
-  constraint work. Carry the progress through PL/pgSQL transaction control,
-  prepared transactions and internal commit callers. Draft #821 uses the
-  resumable client commit for CopyDone, with tests for cancellation and
-  timeout before publication.
+  SQL run inside cursor expressions and effects within a deferred event.
+  Carry the progress through PL/pgSQL transaction control, prepared
+  transactions and internal commit callers. Draft #821 uses the resumable
+  client commit for CopyDone and retains completed events in mixed deferred
+  queues. Its tests cover cold foreign-key reads, event lock waits,
+  cancellation and timeout before publication.
 
 **Done when:**
 

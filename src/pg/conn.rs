@@ -2470,7 +2470,6 @@ impl Conn {
                                     },
                                     &self.arena,
                                     &mut responder,
-                                    crate::sql::CommitResumption::Request,
                                 )
                             })
                     } else {

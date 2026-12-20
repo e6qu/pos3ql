@@ -531,8 +531,8 @@ the sorted rows the same way.
 | Statements after the first effect inside a `CALL` or `DO` body | Blocks |
 | PL/pgSQL retained cursor reads, including grouped `FETCH` and cursor `FOR` loops in procedures | Yields with cursor positions and previous effects kept |
 | PL/pgSQL cursor opens that require materialization, locking cursor reads, and cursor reads inside triggers | Blocks |
-| Client `COMMIT` and implicit Query, Sync and CopyDone commits: reads while saving retained holdable cursor inputs and processing queues of deferred foreign-key checks | Yields before journal staging. Completed cursor rows and checks are kept |
-| Held cursor queries that materialize as a unit and SQL in their row expressions. Other deferred work, `SET CONSTRAINTS`, `PREPARE TRANSACTION`, `COMMIT PREPARED`/`ROLLBACK PREPARED` | Blocks on storage reads |
+| Client `COMMIT` and implicit Query, Sync and CopyDone commits: reads while saving retained holdable cursor inputs and checking deferred foreign keys | Yields before journal staging, including when the same queue includes trigger bodies. Completed cursor rows and events are kept |
+| Held cursor queries that materialize as a unit, SQL in their row expressions, reads within deferred trigger bodies or constraint actions, `SET CONSTRAINTS`, `PREPARE TRANSACTION`, `COMMIT PREPARED` and `ROLLBACK PREPARED` | Blocks on storage reads |
 | A `COPY TO` that cannot stream once its first byte reaches the client; logical-replication apply and initial copy | Blocks |
 | Large-object fast-path calls, login event triggers, manual `CHECKPOINT` | Blocks |
 

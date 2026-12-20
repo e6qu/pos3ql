@@ -528,6 +528,13 @@ pub(crate) fn ensure_statement_effects_replayable() -> Result<(), SqlError> {
     })
 }
 
+/// Effects of a finished commit event will be kept through later waits.
+pub(super) fn keep_commit_event_effects(session: &SeqSession) {
+    let mut replay = session.statement_replay.get();
+    replay.nonreplayable = false;
+    session.statement_replay.set(replay);
+}
+
 pub(crate) fn record_caught_cancellation(session: &SeqSession) {
     let mut replay = session.statement_replay.get();
     replay.nonreplayable = true;

@@ -97,10 +97,6 @@ impl ResultStream {
         result_stream_bytes.saturating_sub(STREAM_HEADER_BYTES)
     }
 
-    pub(crate) fn index(&self) -> usize {
-        self.index
-    }
-
     /// A statement is running in the stream.
     pub(crate) fn is_active(&self) -> bool {
         self.state.is_some_and(|state| !state.suspended)

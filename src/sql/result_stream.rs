@@ -251,16 +251,22 @@ impl Engine {
                         query::StreamSource::Join {
                             tables, plan_bytes, ..
                         }
-                        | query::StreamSource::Appended { tables, plan_bytes },
+                        | query::StreamSource::Appended {
+                            tables, plan_bytes, ..
+                        },
                     )) => tables.iter().try_fold(plan_bytes, |total, &table| {
                         table_position(table).and_then(|bytes| total.checked_add(bytes))
                     }),
                     _ => return Err(SpoolReason::Shape),
                 };
-                // Plus the copied text, its parse tree and the bound scope.
+                let plan_headroom = match source {
+                    Ok(Some(source)) => source.plan_headroom(STREAM_PLAN_HEADROOM),
+                    _ => STREAM_PLAN_HEADROOM,
+                };
+                // Plus the copied text and the plan's metadata and control state.
                 let estimate = positions
                     .and_then(|positions| positions.checked_add(source_len.saturating_mul(16)))
-                    .and_then(|bytes| bytes.checked_add(STREAM_PLAN_HEADROOM));
+                    .and_then(|bytes| bytes.checked_add(plan_headroom));
                 match estimate {
                     Some(bytes) if bytes <= ResultStream::query_bytes(self.result_stream_bytes) => {
                         Ok(if opens {

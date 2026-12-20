@@ -2109,16 +2109,19 @@ fn pulled_query_space<'a>(
             let cold_scan = matches!(source,
             Some(StreamSource::Table { table, .. })
             if storage.spill_generation_count(table) > 0);
+            let plan_headroom = source.map_or(DEFERRED_PRODUCER_HEADROOM, |source| {
+                source.plan_headroom(DEFERRED_PRODUCER_HEADROOM)
+            });
             let bytes = match source {
                 Some(StreamSource::Table {
                     table, scan_bytes, ..
                 }) => positions(table).and_then(|bytes| bytes.checked_add(scan_bytes)),
                 Some(StreamSource::Generated) | None => Some(0),
-                Some(StreamSource::Appended { tables, plan_bytes }) => {
-                    tables.iter().try_fold(plan_bytes, |total, &table| {
-                        positions(table).and_then(|bytes| total.checked_add(bytes))
-                    })
-                }
+                Some(StreamSource::Appended {
+                    tables, plan_bytes, ..
+                }) => tables.iter().try_fold(plan_bytes, |total, &table| {
+                    positions(table).and_then(|bytes| total.checked_add(bytes))
+                }),
                 Some(StreamSource::Join {
                     tables, plan_bytes, ..
                 }) => {
@@ -2134,9 +2137,7 @@ fn pulled_query_space<'a>(
                     })
                 }
             };
-            Ok(bytes.and_then(|bytes| {
-                Some((bytes.checked_add(DEFERRED_PRODUCER_HEADROOM)?, cold_scan))
-            }))
+            Ok(bytes.and_then(|bytes| Some((bytes.checked_add(plan_headroom)?, cold_scan))))
         })
         .map_err(|_| arena_full())?
 }

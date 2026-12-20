@@ -139,7 +139,20 @@ pub(crate) enum StreamSource<'a> {
     Appended {
         tables: &'a [usize],
         plan_bytes: usize,
+        branches: usize,
     },
+}
+
+impl StreamSource<'_> {
+    /// Append reader records use the plan's existing metadata allowance.
+    /// A wider append can need a larger allowance even with no physical scan.
+    pub(crate) fn plan_headroom(self, minimum: usize) -> usize {
+        match self {
+            Self::Appended { branches, .. } => minimum
+                .max(branches.saturating_mul(core::mem::size_of::<Option<RetainedSelect<'_>>>())),
+            _ => minimum,
+        }
+    }
 }
 
 /// One ORDER BY key of a sorted cursor: a value of its saved input rows,
@@ -3603,8 +3616,7 @@ impl<'a> RetainedSelect<'a> {
     }
 
     /// [`Self::stream_source`] of a `UNION ALL` read as one appended
-    /// stream: every query streams on its own and runs in place, and their
-    /// physical tables together fit one retained join's.
+    /// stream: every query streams on its own and runs in place.
     fn appended_source(
         storage: &Storage,
         txid: u32,
@@ -3622,9 +3634,7 @@ impl<'a> RetainedSelect<'a> {
             return Ok(None);
         }
         let mut tables = crate::mem::arena::ArenaList::new(arena);
-        let mut plan_bytes = leaves
-            .len()
-            .saturating_mul(core::mem::size_of::<Option<Self>>());
+        let mut plan_bytes = 0usize;
         for leaf in leaves {
             // An appended query runs no subqueries of its own.
             if !branch_admitted(storage, txid, leaf, arena)?
@@ -3685,6 +3695,7 @@ impl<'a> RetainedSelect<'a> {
         Ok(Some(StreamSource::Appended {
             tables: tables.as_slice(),
             plan_bytes,
+            branches: leaves.len(),
         }))
     }
 

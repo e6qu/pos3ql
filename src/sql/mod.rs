@@ -14610,11 +14610,9 @@ impl Engine {
     }
 
     /// Ends a successful COPY FROM: its buffered rows are written out and its
-    /// AFTER triggers fire; an implicit transaction then commits (this was
-    /// the statement's end), its deferred triggers firing with the others;
-    /// an explicit one stays open, exactly as INSERT inside BEGIN would. A
-    /// wait in a trigger rolls the triggers back to their start, so the
-    /// caller runs this again, a later `attempt`, from the same message.
+    /// AFTER triggers fire. The client commit starts after these statement
+    /// effects finish. A wait during commit preparation resumes through
+    /// that commit's progress, with the original CopyDone still pending.
     #[expect(
         clippy::too_many_arguments,
         reason = "COPY completion includes connection cursor lifecycle"
@@ -14631,38 +14629,37 @@ impl Engine {
         attempt: StreamedAttempt,
     ) -> Result<(), SqlError> {
         let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
-        let _atomic_reads = self.atomic_block_read_scope();
         let _active_cursors = cursor::enter_active(&*cursors.cursors as *const _);
-        if txn.staged_commit().is_some() || txn.commit_admission().is_some() {
-            self.finish_pending_transaction(txn, guc)?;
-            cursors.on_commit();
-            return Ok(());
+        let arena = cursors.arena;
+        if txn.commit_pending() {
+            return self.commit_client_transaction(
+                txn,
+                guc,
+                cursors,
+                arena,
+                responder,
+                CommitResumption::Request,
+            );
         }
         let transaction_boundary =
             txn.is_implicit() && matches!(finish, CopyFinishMode::ImplicitTransaction);
-        let boundary = if transaction_boundary {
-            exec::TriggerQueueBoundary::Transaction
-        } else {
-            exec::TriggerQueueBoundary::Statement
-        };
-        let arena = cursors.arena;
-        // A resumed end wrote its rows out before it waited.
-        let flushed = if attempt != StreamedAttempt::First {
-            Ok(())
-        } else {
-            exec::copy_flush(&self.shared.storage, txn, setup, arena, inserted).map_err(|error| {
-                if is_commit_wait(&error) {
-                    sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "COPY FROM's row flush attempted to wait"
-                    )
-                } else {
-                    error
-                }
-            })
-        };
         let result = (|| {
-            flushed?;
+            let _atomic_reads = self.atomic_block_read_scope();
+            // A resumed end wrote its rows out before its statement triggers waited.
+            if attempt == StreamedAttempt::First {
+                exec::copy_flush(&self.shared.storage, txn, setup, arena, inserted).map_err(
+                    |error| {
+                        if is_commit_wait(&error) {
+                            sql_err!(
+                                sqlstate::INTERNAL_ERROR,
+                                "COPY FROM's row flush attempted to wait"
+                            )
+                        } else {
+                            error
+                        }
+                    },
+                )?;
+            }
             // The statement end keeps its files with the COPY's.
             let _files = setup.enter_files(&self.shared.storage)?;
             let owner = cursors.plans.transient_owner(0)?;
@@ -14684,7 +14681,7 @@ impl Engine {
                         arena,
                         responder,
                         inserted,
-                        boundary,
+                        exec::TriggerQueueBoundary::Statement,
                     )
                 },
             )
@@ -14702,13 +14699,13 @@ impl Engine {
             Ok(()) => setup.release_snapshot(),
         }
         if transaction_boundary {
-            return self.commit_txn_with_triggers(
+            return self.commit_client_transaction(
                 txn,
                 guc,
-                crate::sql::txn::CommitTarget::Ordinary,
                 cursors,
                 arena,
                 responder,
+                CommitResumption::Request,
             );
         }
         Ok(())

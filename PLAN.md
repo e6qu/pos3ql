@@ -250,7 +250,9 @@ worker instead of the server.
 - [ ] Extend pre-publication waits to cursor queries that materialize as a unit,
   SQL run inside cursor expressions, mixed deferred queues and other deferred
   constraint work. Carry the progress through PL/pgSQL transaction control,
-  prepared transactions and internal commit callers, including COPY completion.
+  prepared transactions and internal commit callers. Draft #821 uses the
+  resumable client commit for CopyDone, with tests for cancellation and
+  timeout before publication.
 
 **Done when:**
 

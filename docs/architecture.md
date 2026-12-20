@@ -526,13 +526,14 @@ the sorted rows the same way.
 | `AFTER` work of a top-level rule-rewritten write's steps | Yields; finished steps and events are kept |
 | A data-modifying `WITH` main statement's row selection; `AFTER` work of writes inside routine bodies | Blocks until the next step's rows or that work ends |
 | Routine calls inside a write's rows (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, data-modifying `WITH`, rule actions, `INSTEAD OF` view triggers): row expressions, row triggers, `RETURNING`; `BEFORE` and `INSTEAD OF` trigger bodies that need the engine; the `AFTER` work of writes through views | Run on the engine between attempts; the write keeps its changed rows and finished steps. When an earlier trigger body in the row already changed data, that firing also reruns on the engine, so the call sees its changes. A storage or lock wait inside the call restarts the whole statement |
-| DDL and `COPY FROM` | Blocks for the whole statement |
+| DDL, `COPY FROM` setup, row writes, flush and statement triggers | Blocks |
 | Top-level `CALL` and `DO` bodies: queries and write scans before the statement's first effect | Yields; the body resumes at its waiting statement |
 | Statements after the first effect inside a `CALL` or `DO` body | Blocks |
-| PL/pgSQL `OPEN`, `FETCH` and cursor `FOR` loops reading cold rows (a lock wait parks) | Blocks |
-| Client `COMMIT` and implicit Query and Sync commits: reads while saving retained holdable cursor inputs and processing queues of deferred foreign-key checks | Yields before journal staging. Completed cursor rows and checks are kept |
+| PL/pgSQL retained cursor reads, including grouped `FETCH` and cursor `FOR` loops in procedures | Yields with cursor positions and previous effects kept |
+| PL/pgSQL cursor opens that require materialization, locking cursor reads, and cursor reads inside triggers | Blocks |
+| Client `COMMIT` and implicit Query, Sync and CopyDone commits: reads while saving retained holdable cursor inputs and processing queues of deferred foreign-key checks | Yields before journal staging. Completed cursor rows and checks are kept |
 | Held cursor queries that materialize as a unit and SQL in their row expressions. Other deferred work, `SET CONSTRAINTS`, `PREPARE TRANSACTION`, `COMMIT PREPARED`/`ROLLBACK PREPARED` | Blocks on storage reads |
-| `COPY FROM` rows and completion; a `COPY TO` that cannot stream once its first byte reaches the client; logical-replication apply and initial copy | Blocks |
+| A `COPY TO` that cannot stream once its first byte reaches the client; logical-replication apply and initial copy | Blocks |
 | Large-object fast-path calls, login event triggers, manual `CHECKPOINT` | Blocks |
 
 The [executor and worker bundle](../PLAN.md#release-roadmap) includes the

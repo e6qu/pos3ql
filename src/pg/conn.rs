@@ -3399,6 +3399,7 @@ impl Conn {
         if let Err(error) =
             engine.check_cancellable_commit_wait(&mut self.txn, &self.guc, lock_timeout_expired)
         {
+            self.cursors.on_rollback();
             self.copy.as_mut().expect("in copy-in mode").failed = Some(error);
         }
         // Binary rows are fully consumed as they complete in copy_binary_chunk;
@@ -3499,7 +3500,9 @@ impl Conn {
         let extended = copy.extended;
         let outcome = match copy.failed.take() {
             Some(e) => {
-                engine.copy_abort(&mut self.txn, &self.guc);
+                if self.txn.is_active() {
+                    engine.copy_abort(&mut self.txn, &self.guc);
+                }
                 Err(e)
             }
             None => {
@@ -3528,13 +3531,14 @@ impl Conn {
         };
         if let Err(error) = &outcome
             && is_engine_wait(error)
-            && (self.txn.staged_commit().is_some() || self.txn.commit_admission().is_some())
+            && self.txn.commit_pending()
         {
             let wait = if self.txn.staged_commit().is_some() {
                 crate::sql::StatementWait::ObjectIo
             } else {
                 crate::sql::StatementWait::of_internal(error.sqlstate)
             };
+            copy.waiting = true;
             self.copy = Some(copy);
             self.park(wait, engine.statement_wait_generation(wait, self.id));
             engine.park_backend_statement(self.id, self.parked_wait);
@@ -12335,7 +12339,15 @@ mod tests {
             rows
         }
 
-        for outcome in ["cancel", "timeout", "recover", "sync"] {
+        for outcome in [
+            "cancel",
+            "timeout",
+            "recover",
+            "sync",
+            "copy",
+            "copy-cancel",
+            "copy-timeout",
+        ] {
             let name = format!("commit-hold-protocol-{outcome}-{}", std::process::id());
             let directory = std::env::temp_dir().join(&name);
             let mut config = Config::default_dev();
@@ -12385,7 +12397,17 @@ mod tests {
             engine.enable_async_block_reads();
             engine.enable_async_durability();
 
-            if outcome == "sync" {
+            if outcome.starts_with("copy") {
+                success(&mut conn, &mut engine, "COPY commit_rows FROM STDIN");
+                assert!(has_backend_message(
+                    conn.send.readable(),
+                    wire::MSG_COPY_IN_RESPONSE
+                ));
+                conn.send.clear();
+                assert!(conn.recv.append(&frontend(wire::FMSG_COPY_DATA, b"19\n")));
+                assert!(matches!(step(&mut conn, &mut engine), Step::Continue));
+                assert!(conn.recv.append(&frontend(wire::FMSG_COPY_DONE, &[])));
+            } else if outcome == "sync" {
                 conn.send.clear();
                 assert!(conn.recv.append(&frontend(
                     wire::FMSG_PARSE,
@@ -12449,11 +12471,11 @@ mod tests {
                 });
                 std::thread::yield_now();
             }
-            if outcome == "cancel" {
+            if matches!(outcome, "cancel" | "copy-cancel") {
                 assert!(crate::mem::guard::forbid_alloc(
                     || conn.cancel_parked(&mut engine)
                 ));
-            } else if outcome == "timeout" {
+            } else if matches!(outcome, "timeout" | "copy-timeout") {
                 conn.txn.expire_suspended_statement_deadline();
                 assert!(crate::mem::guard::forbid_alloc(|| {
                     conn.retry_parked(&mut engine, &[0; 16], 0, true).is_some()
@@ -12461,7 +12483,7 @@ mod tests {
             }
             server.hold_response.store(false, Ordering::Release);
 
-            if matches!(outcome, "recover" | "sync") {
+            if matches!(outcome, "recover" | "sync" | "copy") {
                 let deadline = crate::test_wait::deadline();
                 while conn.txn.staged_commit().is_none() {
                     assert!(conn.parked && std::time::Instant::now() < deadline);
@@ -12495,6 +12517,13 @@ mod tests {
                 ));
                 if outcome == "sync" {
                     assert_eq!(count_rows(&conn), 1);
+                } else if outcome == "copy" {
+                    assert!(
+                        conn.send
+                            .readable()
+                            .windows(7)
+                            .any(|bytes| bytes == b"COPY 1\0")
+                    );
                 } else {
                     assert!(has_backend_message(
                         conn.send.readable(),
@@ -12533,7 +12562,7 @@ mod tests {
                 conn.enter_ready_for_tests(&engine);
             }
             success(&mut conn, &mut engine, "SELECT id FROM commit_rows");
-            let committed = matches!(outcome, "recover" | "sync");
+            let committed = matches!(outcome, "recover" | "sync" | "copy");
             assert_eq!(count_rows(&conn), usize::from(committed));
             if committed {
                 assert!(

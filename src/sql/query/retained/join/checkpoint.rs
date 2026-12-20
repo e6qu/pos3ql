@@ -31,6 +31,7 @@ struct JoinPosition {
 struct LevelPosition {
     matched: bool,
     lateral_bounds: Option<(u64, u64)>,
+    lateral_child: usize,
     hash: Option<(u64, u32)>,
     right: Option<RightPosition>,
     row: BoundPosition,
@@ -97,6 +98,7 @@ impl<'a> SavedPositions<'a> {
         let levels = arena.alloc_slice_with(slots * levels, |_| LevelPosition {
             matched: false,
             lateral_bounds: None,
+            lateral_child: 0,
             hash: None,
             right: None,
             row: BoundPosition::Empty,
@@ -243,6 +245,10 @@ impl<'a> JoinState<'a> {
             *position = LevelPosition {
                 matched: level.matched,
                 lateral_bounds: level.lateral.as_ref().and_then(|lateral| lateral.bounds),
+                lateral_child: level
+                    .lateral
+                    .as_ref()
+                    .map_or(0, |lateral| lateral.child_position()),
                 hash: level.hash.as_ref().map(|hash| (hash.probe, hash.next)),
                 right,
                 row,
@@ -285,6 +291,7 @@ impl<'a> JoinState<'a> {
             }
             if let Some(lateral) = &mut level.lateral {
                 lateral.bounds = position.lateral_bounds;
+                lateral.restore_child(position.lateral_child);
             }
             if let Some(right) = &mut level.right {
                 let saved = position.right.expect("saved right input position");

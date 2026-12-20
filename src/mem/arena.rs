@@ -43,6 +43,53 @@ pub struct Arena {
     finalizers: Cell<Option<core::ptr::NonNull<Finalizer>>>,
 }
 
+/// A resettable arena backed by an exclusive execution-memory lease.
+pub(crate) struct LeasedArena {
+    arena: ManuallyDrop<Arena>,
+    _backing: super::lease_pool::MutableSlice<u8>,
+}
+
+impl LeasedArena {
+    pub(crate) fn new(
+        what: &'static str,
+        mut backing: super::lease_pool::MutableSlice<u8>,
+    ) -> Self {
+        let (base, capacity) = backing.arena_backing();
+        Self {
+            arena: ManuallyDrop::new(Arena {
+                what,
+                base,
+                capacity,
+                offset: Cell::new(0),
+                tail_offset: Cell::new(capacity),
+                high_water: Cell::new(0),
+                region_active: Cell::new(false),
+                borrowed: None,
+                retained_front: Cell::new(0),
+                retention_identity: retention_identity(),
+                interned: Cell::new(None),
+                root: true,
+                finalizers: Cell::new(None),
+            }),
+            _backing: backing,
+        }
+    }
+
+    pub(crate) fn arena(&self) -> &Arena {
+        &self.arena
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.arena.reset();
+    }
+}
+
+impl Drop for LeasedArena {
+    fn drop(&mut self) {
+        self.arena.run_finalizers();
+    }
+}
+
 /// A value [`Arena::alloc_finalized`] keeps in a root arena's tail, and how
 /// to drop it in place.
 struct Finalizer {

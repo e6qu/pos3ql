@@ -3895,6 +3895,298 @@ fn scroll_cursor_seeks_inside_cost_planned_joins() {
 }
 
 #[test]
+fn scroll_cursor_retains_lateral_index_and_bitmap_positions() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-lateral-scan-positions");
+    config.cursor_bytes = 4 << 10;
+    config.cursor_query_bytes = 512 << 10;
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("cursor-lateral-scan-positions-{}", std::process::id());
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    // The simulator allocates when committing the fixture's WAL upload.
+    session.success(
+        &mut engine,
+        "CREATE TABLE lateral_outer(id int, k int); \
+         CREATE TABLE lateral_inner(k int, value int, payload text); \
+         INSERT INTO lateral_outer SELECT g, CASE WHEN g%9=0 THEN 100 ELSE g%23 END \
+           FROM generate_series(1,180) g; \
+         INSERT INTO lateral_inner SELECT (g-1)/8, (g-1)%8, 'data' FROM generate_series(1,184) g; \
+         CREATE INDEX lateral_values ON lateral_inner(k,value); \
+         ANALYZE lateral_outer,lateral_inner; SET enable_memoize=off; SET enable_seqscan=off; \
+         SET enable_bitmapscan=off",
+        false,
+    );
+    // An equality on the first column of (k, value) needs its ordered,
+    // published index generation. The resident probe needs the whole key.
+    assert!(engine.checkpoint().unwrap());
+    let index = "SELECT a.id, s.adjusted FROM lateral_outer a CROSS JOIN LATERAL \
+         (SELECT b.value+a.id AS adjusted FROM lateral_inner b WHERE b.k=a.k \
+          ORDER BY b.value DESC LIMIT 2 OFFSET 1) s OFFSET 1";
+    let left = "SELECT a.id, s.value FROM lateral_outer a LEFT JOIN LATERAL \
+         (SELECT b.value FROM lateral_inner b WHERE b.k=a.k \
+          ORDER BY b.value DESC LIMIT 2 OFFSET 1) s ON true OFFSET 1";
+    let bitmap = "SELECT a.id, s.value FROM lateral_outer a JOIN LATERAL \
+         (SELECT b.value FROM lateral_inner b WHERE b.k=a.k LIMIT 2 OFFSET 1) s ON true OFFSET 1";
+    for (settings, select, plan_node, rows, first) in [
+        (
+            "SET enable_indexonlyscan=on",
+            index,
+            "Index Only Scan Backward",
+            319,
+            "1|6",
+        ),
+        (
+            "SET enable_indexonlyscan=off",
+            left,
+            "Index Scan Backward",
+            339,
+            "1|5",
+        ),
+        (
+            "SET enable_indexscan=off; SET enable_bitmapscan=on",
+            bitmap,
+            "Bitmap Heap Scan",
+            319,
+            "1|2",
+        ),
+    ] {
+        let explain = data_rows(&session.success(
+            &mut engine,
+            &format!("{settings}; EXPLAIN (COSTS OFF) DECLARE c SCROLL CURSOR FOR {select}"),
+            true,
+        ));
+        assert!(
+            explain.iter().any(|line| line.contains(plan_node)),
+            "{explain:?}"
+        );
+        session.success(
+            &mut engine,
+            &format!("BEGIN; DECLARE c SCROLL CURSOR FOR {select}"),
+            true,
+        );
+        let (slot, _) = session
+            .cursors
+            .read_request("c", FetchMotion::All, false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected retained LATERAL cursor for {select}"));
+        assert!(session.cursors.windowed(slot), "{select}");
+        let mut all = Vec::new();
+        for _ in 0..6 {
+            all.extend(data_rows(&session.success(
+                &mut engine,
+                "FETCH FORWARD 64 FROM c",
+                true,
+            )));
+        }
+        assert_eq!(all.len(), rows, "{select}");
+        assert_eq!(all[0], first, "{select}");
+        if select == left {
+            assert_eq!(all.iter().filter(|row| row.ends_with("|NULL")).count(), 20);
+        }
+        for at in [209, 77, 272, 135, 2] {
+            assert_eq!(
+                session.cursors.checkpoint_before(slot, at),
+                (at > 64).then_some((at - 1) / 64 * 64),
+                "{select}, row {at}"
+            );
+            assert_eq!(
+                data_rows(&session.success(
+                    &mut engine,
+                    &format!("FETCH ABSOLUTE {at} FROM c"),
+                    true,
+                )),
+                all[at - 1..at]
+            );
+        }
+        assert_eq!(
+            data_rows(&session.success(
+                &mut engine,
+                "SELECT seq_scan, idx_scan > 0 FROM pg_stat_xact_user_tables \
+                 WHERE relname='lateral_inner'",
+                true,
+            )),
+            ["0|t"],
+            "{select}",
+        );
+        session.success(&mut engine, "CLOSE c; COMMIT", true);
+    }
+    let results = session.execute(
+        &mut engine,
+        "SET enable_indexscan=on; SET enable_bitmapscan=off; BEGIN; \
+         DECLARE bad CURSOR FOR SELECT s.quot FROM lateral_outer a CROSS JOIN LATERAL \
+         (SELECT 10/(b.value-7) AS quot FROM lateral_inner b WHERE b.k=a.k \
+          ORDER BY b.value DESC LIMIT 1 OFFSET 1) s; FETCH NEXT FROM bad",
+        true,
+    );
+    assert_eq!(error_sqlstates(&results), ["22012"]);
+    session.success(&mut engine, "ROLLBACK", true);
+    drop((session, engine));
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+#[test]
+fn scroll_cursor_keeps_literal_and_singleton_lateral_bindings() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-lateral-literal-and-singleton");
+    config.cursor_bytes = 4 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "BEGIN; DECLARE c SCROLL CURSOR FOR SELECT a.id, l.n, u.extra \
+         FROM generate_series(1,160) a(id) \
+         CROSS JOIN LATERAL (SELECT a.id+v.n AS n FROM (VALUES (1),(2),(3)) v(n) \
+                             WHERE v.n<=a.id+1 LIMIT 2 OFFSET 1) l \
+         LEFT JOIN LATERAL (SELECT l.n+1 AS extra WHERE a.id%2=0 OFFSET 0) u ON true",
+        true,
+    );
+    let (slot, _) = session
+        .cursors
+        .read_request("c", FetchMotion::All, false)
+        .unwrap()
+        .expect("retained literal LATERAL cursor");
+    assert!(session.cursors.windowed(slot));
+    let mut all = Vec::new();
+    for _ in 0..5 {
+        all.extend(data_rows(&session.success(
+            &mut engine,
+            "FETCH FORWARD 64 FROM c",
+            true,
+        )));
+    }
+    assert_eq!(all.len(), 319);
+    assert_eq!(
+        all[..5],
+        ["1|3|NULL", "2|4|5", "2|5|6", "3|5|NULL", "3|6|NULL"]
+    );
+    for at in [261, 79, 205, 132, 2] {
+        assert_eq!(
+            session.cursors.checkpoint_before(slot, at),
+            (at > 64).then_some((at - 1) / 64 * 64)
+        );
+        assert_eq!(
+            data_rows(&session.success(&mut engine, &format!("FETCH ABSOLUTE {at} FROM c"), true)),
+            all[at - 1..at]
+        );
+    }
+    session.success(&mut engine, "CLOSE c; COMMIT", true);
+}
+
+#[test]
+fn scroll_cursor_retains_sorted_grouped_joined_and_generated_lateral_inputs() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-lateral-child-plans");
+    config.cursor_bytes = 4 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE lateral_rows(id int, k int); CREATE TABLE lateral_keys(k int); \
+         INSERT INTO lateral_rows SELECT g, g%2 FROM generate_series(1,12) g; \
+         INSERT INTO lateral_keys VALUES (0),(1); ANALYZE lateral_rows, lateral_keys",
+        true,
+    );
+    for (input, beginning, total) in [
+        (
+            "CROSS JOIN LATERAL (SELECT b.id AS n FROM lateral_rows b \
+             WHERE b.k=a.id%2 ORDER BY -b.id LIMIT 2 OFFSET 1) s",
+            ["1|9", "1|7", "2|10", "2|8"],
+            280,
+        ),
+        (
+            "CROSS JOIN LATERAL (SELECT count(*)+b.k AS n FROM lateral_rows b \
+             WHERE b.id <= a.id GROUP BY b.k HAVING count(*)>0 ORDER BY b.k) s",
+            ["1|2", "2|1", "2|2", "3|1"],
+            279,
+        ),
+        (
+            "CROSS JOIN LATERAL (SELECT b.id AS n FROM lateral_rows b \
+             JOIN lateral_keys k ON b.k=k.k WHERE k.k=a.id%2 ORDER BY b.id LIMIT 2) s",
+            ["1|1", "1|3", "2|2", "2|4"],
+            280,
+        ),
+        (
+            "LEFT JOIN LATERAL generate_series(1, a.id%3) s(n) ON true",
+            ["1|1", "2|1", "2|2", "3|NULL"],
+            187,
+        ),
+    ] {
+        session.success(
+            &mut engine,
+            &format!(
+                "BEGIN; DECLARE c SCROLL CURSOR FOR \
+                      SELECT a.id, s.n FROM generate_series(1,140) a(id) {input}"
+            ),
+            true,
+        );
+        let (slot, _) = session
+            .cursors
+            .read_request("c", FetchMotion::All, false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected retained reader for {input}"));
+        assert!(session.cursors.windowed(slot), "{input}");
+        let mut all = Vec::new();
+        for _ in 0..5 {
+            all.extend(data_rows(&session.success(
+                &mut engine,
+                "FETCH FORWARD 64 FROM c",
+                true,
+            )));
+        }
+        assert_eq!(all.len(), total, "{input}");
+        assert_eq!(all[..4], beginning, "{input}");
+        for at in [173, 79, 132, 2] {
+            assert_eq!(
+                session.cursors.checkpoint_before(slot, at),
+                (at > 64).then_some((at - 1) / 64 * 64),
+                "{input}"
+            );
+            assert_eq!(
+                data_rows(&session.success(
+                    &mut engine,
+                    &format!("FETCH ABSOLUTE {at} FROM c"),
+                    true
+                )),
+                all[at - 1..at],
+                "{input}",
+            );
+        }
+        session.success(&mut engine, "CLOSE c; COMMIT", true);
+    }
+    session.success(
+        &mut engine,
+        "BEGIN; DECLARE c SCROLL CURSOR FOR \
+         SELECT a.id, s.n FROM generate_series(1,2) a(id) \
+         LEFT JOIN LATERAL (SELECT g.n FROM generate_series(1, 1/(a.id-a.id)) g(n) \
+                            LIMIT 0) s ON true",
+        true,
+    );
+    assert!(
+        session
+            .cursors
+            .read_request("c", FetchMotion::All, false)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        data_rows(&session.success(&mut engine, "FETCH ALL FROM c", true)),
+        ["1|NULL", "2|NULL"],
+    );
+    session.success(&mut engine, "CLOSE c; COMMIT", true);
+}
+
+#[test]
 fn scroll_cursor_uses_saved_hash_batches_across_seeks() {
     use crate::sql::cursor::FetchMotion;
 

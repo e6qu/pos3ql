@@ -678,13 +678,16 @@ row, including the branch, remaining `LIMIT` and the spill merge position
 where applicable. Retained join levels also save their bound outer rows,
 hash probe position, `LATERAL` bounds and outer join match flags. An ordered
 index cursor keeps its candidate list and seeks within that same order.
-The cost planner's pull nodes also save positions in nested loops,
-parameterized index scans and sequential `LATERAL` reads. They keep each
-saved candidate list with its outer binding. Completed `Materialize` and
-`Unique` stores keep their rows. A single-batch hash join saves probe and
-match state, and a merge join with reusable stores saves the active and
-marked positions. Live bindings are copied into a separate restore block
-so that recycling a checkpoint slot leaves the running join intact.
+An independent `LATERAL` child saves the number of rows it emitted. A seek
+restores the outer binding and advances the child under the cursor snapshot
+to that position.
+The cost planner's pull nodes also save positions in nested loops and
+parameterized scans, including index and bitmap scans inside scalar `LATERAL`
+bodies. They keep each saved candidate list with its outer binding.
+Completed `Materialize` and `Unique` stores keep their rows. A single-batch
+hash join saves probe and match state, and a merge join with reusable stores
+saves the active and marked positions. A separate restore block holds the
+live bindings, so recycling a checkpoint slot leaves the running join intact.
 A `Memoize` hit saves its unread rows independently of the cache. A miss
 resumes the input for the saved binding.
 A store that rebuilds for a different outer binding keeps its contents in

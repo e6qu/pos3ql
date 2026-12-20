@@ -228,6 +228,7 @@ pub(crate) fn local_minmax_subquery<'a>(
             storage,
             txid,
             &scope,
+            None,
             items,
             order_by,
             (Some(one), None),

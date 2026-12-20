@@ -1,5 +1,16 @@
 # Blocked defects
 
+The 2026-12-19 follow-up made single-table `LATERAL` index and bitmap scans
+resume across cold reads and keep the candidates for each cursor position.
+The join planner drops true `ON` conjuncts from inner and left or right
+joins while keeping the nullable side of an outer join.
+Scalar projections run on input rows discarded by `OFFSET`, including
+projections that raise an error. Bounded scalar `LATERAL` readers also keep
+their position over `VALUES` and queries without `FROM`.
+The same reader keeps eligible independently sorted, grouped and joined
+bodies and built-in function scans in progress across storage waits.
+Cursor checkpoints restore their outer binding and child-row position.
+
 The 2026-12-19 follow-up fixed cursor rereads through multi-batch hash joins
 that rebuild with new outer bindings. The cursor saves the current probe,
 match flags, and pending partitions. Restoring a position discards the

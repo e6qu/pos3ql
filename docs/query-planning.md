@@ -225,10 +225,10 @@ plan. Covered:
   its outer columns parameters of unknown value (`PARAM_EXEC`, `977`).
 - A `LATERAL` subquery of one table that PostgreSQL keeps as a subquery
   (aggregates without `GROUP BY`, `ORDER BY`, `LIMIT`), reading earlier tables'
-  columns in its `WHERE`, written after a comma or `CROSS JOIN` and read by the
-  select list as all of its columns in order: a base relation sized from its
-  own plan (`set_subquery_pathlist`), whose one path is parameterized by the
-  tables it reads, so it joins on the inside of nested loops
+  columns in its `WHERE` or projection, can run on the right of an inner or
+  left join. When the enclosing select list reads all its columns in order,
+  the planner sizes the subquery from its own plan (`set_subquery_pathlist`).
+  Its one path takes values from the tables it reads and runs inside nested loops
   (`join_is_legal`'s lateral rules), under a `Memoize` keyed by those columns
   in binary mode when the cache pays (`paraminfo_get_equal_hashops`), with
   `Hits`, `Misses`, `Evictions`, `Overflows` and `Memory Usage` as
@@ -320,14 +320,23 @@ A plan the search chooses runs as **pull nodes**: scans, nested loops
 (inner, left, semi and anti), hash joins and merge joins (every join type),
 `Materialize`, `Memoize`, `Unique` and the scan of a `LATERAL` item
 (`src/sql/query/join_exec/pull.rs`). A result stream or cursor reads the
-plan a row at a time, including sequential `LATERAL` scans with simple
-projections and constant `LIMIT` or `OFFSET`. After a storage wait it
-continues at the node and row that waited. Retained sorts store input in
+plan a row at a time, including sequential, index, index-only and single-index
+bitmap `LATERAL` scans with scalar projections and constant `LIMIT` or
+`OFFSET`. Prefix and range probes of a B-tree use its published index
+generation when the reader's snapshot can see it. After a storage wait the
+reader continues at the node and row that waited. Retained sorts store input in
 `plan_build_bytes` leases and use the tuplesort routines for in-memory sorts,
 run merges, top-N selection and incremental batches. Joined `count` groups
 with integer or Boolean keys can use the planned `HashAggregate` output
 order. The join's node records and saved input draw from the same pool.
 Exhaustion raises `54000` when no other execution path can serve the query.
+
+A retained nested loop can give a `LATERAL` body its own reader when the
+body sorts, groups or joins eligible inputs. It also retains built-in function
+scans with arguments from the outer row, such as
+`CROSS JOIN LATERAL generate_series(1, orders.quantity)`. Each binding
+keeps its reader through storage waits and releases its working memory when
+the loop advances to the next binding.
 
 The general executor (any other statement, `EXPLAIN ANALYZE` among them)
 reads the same nodes. Its consumers keep the rows they are passed, so no

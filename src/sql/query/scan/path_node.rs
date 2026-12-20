@@ -117,6 +117,8 @@ pub(crate) struct PathScan<'a> {
     sequential: Option<RowCursor>,
     candidates: Option<CandidateRows<'a>>,
     index_keys: Option<super::super::index_paths::KeyReader<'a>>,
+    /// A LATERAL subquery keeps the index chosen for its own query level.
+    lateral_index: bool,
     ordering: Option<IndexScanKeys>,
     /// The caller keeps this scan's open state across a storage wait.
     retain_open: bool,
@@ -142,27 +144,25 @@ pub(crate) struct PathScan<'a> {
 pub(crate) enum PathReadColumns<'a> {
     All,
     Selected(ColumnSet),
-    Lateral(&'a [SelectItem<'a>]),
+    Lateral(&'a Select<'a>),
 }
 
 impl<'a> PathScan<'a> {
-    /// Opens the sequential input of a planned LATERAL subquery. Its
-    /// enclosing node applies the subquery's bounds after the filter.
-    pub(crate) fn lateral_sequential(
+    /// Opens the input of a planned LATERAL subquery. The enclosing node
+    /// projects its qualified rows and applies its bounds.
+    pub(crate) fn lateral(
         storage: &Storage,
         txid: u32,
         select: &'a Select<'a>,
+        path: super::super::index_paths::join_query::LateralScanPath<'a>,
         arena: &'a Arena,
         hooks: &EvalHooks<'_, 'a>,
     ) -> Result<Self, SqlError> {
         use super::super::index_paths::{ScanKind, ScanPath, SortKind};
 
-        Self::new(
-            storage,
-            txid,
-            select.from.as_ref().expect("planned LATERAL source"),
-            select.where_clause,
-            ScanPath {
+        let path = match path {
+            super::super::index_paths::join_query::LateralScanPath::Indexed(path) => *path,
+            super::super::index_paths::join_query::LateralScanPath::Sequential => ScanPath {
                 kind: ScanKind::Seq,
                 index_oid: 0,
                 index_name: crate::util::StackStr::new(),
@@ -185,11 +185,21 @@ impl<'a> PathScan<'a> {
                 limit_cost: None,
                 grouped: None,
             },
+        };
+        let mut scan = Self::new(
+            storage,
+            txid,
+            select.from.as_ref().expect("planned LATERAL source"),
+            select.where_clause,
+            path,
             arena,
             &[],
             hooks,
-            PathReadColumns::Lateral(select.items),
-        )
+            PathReadColumns::Lateral(select),
+        )?;
+        scan.lateral_index = path.kind != ScanKind::Seq;
+        scan.retain_open_on_wait();
+        Ok(scan)
     }
 
     /// The rows the scan's `Filter` removed since the last call.
@@ -230,12 +240,12 @@ impl<'a> PathScan<'a> {
         let demand = match read_columns {
             PathReadColumns::All => PaxReadDemand::full_row(PaxFullRowReason::WildcardProjection),
             PathReadColumns::Selected(columns) => PaxReadDemand::for_path_columns(columns),
-            PathReadColumns::Lateral(items) => super::super::streaming_pax_columns_with_keys(
+            PathReadColumns::Lateral(select) => super::super::streaming_pax_columns_ordered(
                 &scope,
                 from,
-                items,
+                select.items,
                 condition,
-                core::iter::empty(),
+                select.order_by,
             ),
         };
         admit_sources(storage, &scope, txid, demand)?;
@@ -328,6 +338,7 @@ impl<'a> PathScan<'a> {
             sequential: None,
             candidates: None,
             index_keys,
+            lateral_index: false,
             ordering: None,
             retain_open: false,
             rows: Rows::None,
@@ -724,7 +735,7 @@ impl<'a> PathScan<'a> {
         // every row they reach among them.
         let access = if self.path.kind == ScanKind::Seq {
             None
-        } else if instrument::active() {
+        } else if instrument::active() && !self.lateral_index {
             match path_index_conditions(&self.path, arena)? {
                 Some(conditions) => indexed_candidates(
                     storage,
@@ -735,6 +746,7 @@ impl<'a> PathScan<'a> {
                     params,
                     hooks,
                     outer,
+                    None,
                 )?
                 .map(IndexedCandidates::unordered),
                 None => None,
@@ -749,6 +761,7 @@ impl<'a> PathScan<'a> {
                 params,
                 hooks,
                 outer,
+                self.lateral_index.then_some(self.path.index_name.as_str()),
             )?
             .map(IndexedCandidates::unordered)
         };

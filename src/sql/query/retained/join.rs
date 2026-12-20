@@ -512,7 +512,8 @@ pub(super) fn item_shape<'a>(
         return literal_source(query).map(ItemShape::Literals);
     }
     if tref.is_function_source() {
-        return retained_function_source(tref, storage, txid, arena).map(ItemShape::Generated);
+        return retained_function_source(tref, storage, txid, arena, constant_function_argument)
+            .map(ItemShape::Generated);
     }
     matches!(
         storage.resolve_relation(tref.schema, tref.table, txid),
@@ -577,6 +578,32 @@ pub(super) struct JoinShape<'a> {
     pub(super) hash: Option<HashShape>,
 }
 
+fn item_tables<'s>(
+    item: Option<&'s ItemShape<'_>>,
+    slot: usize,
+) -> impl Iterator<Item = usize> + 's {
+    let table = matches!(item, Some(ItemShape::Table)).then_some(slot);
+    let lateral = match item {
+        Some(ItemShape::Lateral(plan)) => Some(plan),
+        _ => None,
+    };
+    table
+        .into_iter()
+        .chain(lateral.into_iter().flat_map(|plan| plan.tables()))
+}
+
+impl JoinShape<'_> {
+    pub(super) fn tables<'s>(
+        &'s self,
+        scope: &'s QueryScope<'_>,
+    ) -> impl Iterator<Item = usize> + 's {
+        self.items
+            .iter()
+            .zip(scope.slots.iter().copied())
+            .flat_map(|(item, slot)| item_tables(item.as_ref(), slot))
+    }
+}
+
 /// Decides whether a joined FROM clause can be read by retained levels. The
 /// result decides both a stream's eligibility and the reader that opens it,
 /// so the two cannot disagree.
@@ -594,7 +621,12 @@ pub(super) fn join_shape<'a>(
     let mut items = core::array::from_fn(|_| None);
     for (table, item) in items.iter_mut().enumerate().take(scope.n) {
         let tref = source_ref(from, table);
-        let shape = if tref.lateral {
+        let ordinary = (!tref.lateral)
+            .then(|| item_shape(tref, storage, txid, arena))
+            .flatten();
+        let shape = if let Some(ordinary) = ordinary {
+            ordinary
+        } else if tref.lateral || tref.is_function_source() {
             if table == 0
                 || !matches!(
                     from.joins[table - 1].kind,
@@ -609,15 +641,21 @@ pub(super) fn join_shape<'a>(
             };
             ItemShape::Lateral(plan)
         } else {
-            let Some(shape) = item_shape(tref, storage, txid, arena) else {
-                return Ok(None);
-            };
-            shape
+            return Ok(None);
         };
         if matches!(shape, ItemShape::Table) && !retained_table(storage, scope, tref, table, txid) {
             return Ok(None);
         }
         *item = Some(shape);
+    }
+    if items
+        .iter()
+        .zip(scope.slots.iter().copied())
+        .flat_map(|(item, slot)| item_tables(item.as_ref(), slot))
+        .count()
+        > MAX_RETAINED_SOURCES
+    {
+        return Ok(None);
     }
     // A RIGHT or FULL join of two items reads as the general executor's
     // hash join, or as its nested loop with match flags when the inner item
@@ -967,17 +1005,26 @@ pub(super) fn open_levels<'a>(
     } else {
         &[]
     };
+    let shared_source = |shared| match shared {
+        SharedInput::Deferred(query) => RetainedSource::Deferred {
+            query: *query,
+            next: 0,
+            arena: deferred.expect("a retained CTE has a store owner"),
+            txid,
+            params: cte_params,
+            memory,
+        },
+        SharedInput::Produced(source) => RetainedSource::Produced {
+            source: *source,
+            next: 0,
+        },
+    };
     let mut failure = None;
     let levels = arena
         .alloc_owned_slice_with(scope.n, |depth| {
             let table = shape.order[depth];
-            let (item, lateral) = match shape.items[table].take().expect("admitted join item") {
-                ItemShape::Lateral(plan) => (
-                    ItemShape::Shared(plan.input),
-                    Some(lateral::LateralScan::new(plan)),
-                ),
-                item => (item, None),
-            };
+            let item = shape.items[table].take().expect("admitted join item");
+            let mut lateral = None;
             let source = match item {
                 ItemShape::Table => {
                     let mut cursor = RowCursor::closed();
@@ -999,19 +1046,21 @@ pub(super) fn open_levels<'a>(
                     kinds,
                     generator: None,
                 },
-                ItemShape::Shared(SharedInput::Deferred(query)) => RetainedSource::Deferred {
-                    query: *query,
-                    next: 0,
-                    arena: deferred.expect("a retained CTE has a store owner"),
-                    txid,
-                    params: cte_params,
-                    memory,
-                },
-                ItemShape::Shared(SharedInput::Produced(source)) => RetainedSource::Produced {
-                    source: *source,
-                    next: 0,
-                },
-                ItemShape::Lateral(_) => unreachable!("a lateral scan reads a shared store"),
+                ItemShape::Shared(shared) => shared_source(shared),
+                ItemShape::Lateral(plan) => {
+                    let source = match &plan.input {
+                        lateral::Input::Singleton => RetainedSource::Singleton { available: true },
+                        lateral::Input::Literals(rows) => RetainedSource::Literals {
+                            rows,
+                            next: 0,
+                            scrollable: true,
+                        },
+                        lateral::Input::Shared(shared) => shared_source(*shared),
+                        lateral::Input::Child(_) => RetainedSource::Singleton { available: false },
+                    };
+                    lateral = Some(lateral::LateralScan::new(plan));
+                    source
+                }
             };
             JoinLevel {
                 table,
@@ -1074,15 +1123,24 @@ impl<'a> JoinState<'a> {
                 .is_some_and(|level| level.scan.pending.is_some() && level.checked)
     }
 
-    pub(super) fn tables(&self) -> impl Iterator<Item = (usize, &RetainedSource<'a>)> {
-        self.levels
-            .iter()
-            .map(|level| (level.table, &level.scan.source))
+    pub(super) fn tables<'s>(
+        &'s self,
+        scope: &'s QueryScope<'a>,
+    ) -> impl Iterator<Item = usize> + 's {
+        self.levels.iter().flat_map(|level| {
+            matches!(level.scan.source, RetainedSource::Physical(_))
+                .then(|| scope.slots[level.table])
+                .into_iter()
+                .chain(level.lateral.iter().flat_map(lateral::LateralScan::tables))
+        })
     }
 
     pub(super) fn close(&mut self) {
         for level in self.levels.iter_mut() {
             level.scan.source.close();
+            if let Some(lateral) = &mut level.lateral {
+                lateral.rescan();
+            }
         }
         if let Some(analysis) = self.analysis.as_mut() {
             for level in analysis.iter_mut() {
@@ -1112,6 +1170,9 @@ impl<'a> JoinState<'a> {
         for level in self.levels.iter_mut() {
             if level.hash.is_none() {
                 level.scan.source.rewind(state_arena)?;
+            }
+            if let Some(lateral) = &mut level.lateral {
+                lateral.rescan();
             }
             level.matched = false;
             level.checked = false;

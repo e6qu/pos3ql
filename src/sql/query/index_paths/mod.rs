@@ -2449,6 +2449,7 @@ pub(crate) fn query_shape<'a>(
     storage: &Storage,
     txid: u32,
     scope: &QueryScope<'a>,
+    outer: Option<&dyn crate::sql::eval::ColumnLookup<'_>>,
     items: &'a [crate::sql::ast::SelectItem<'a>],
     order_by: &'a [crate::sql::ast::OrderBy<'a>],
     (limit, offset): (Option<&'a Expr<'a>>, Option<&'a Expr<'a>>),
@@ -2473,7 +2474,7 @@ pub(crate) fn query_shape<'a>(
             arena,
             storage,
             txid,
-            None,
+            outer,
         )?;
         // A constant key orders nothing (its pathkey is redundant).
         if target.is_constant(false) && !target.calls_routine() {
@@ -2532,7 +2533,14 @@ pub(crate) fn query_shape<'a>(
             },
         ))
     };
-    shape.projection = projection(storage, txid, scope, items, order_by, arena)?;
+    let columns = super::CatalogScopeCols {
+        scope,
+        outer,
+        storage,
+        txid,
+        arena,
+    };
+    shape.projection = projection(&columns, items, order_by, arena)?;
     let (Some(count), Some(skip)) = (constant(limit)?, constant(offset)?) else {
         shape.unmodeled = Some("a LIMIT or OFFSET that is not a constant");
         return Ok(shape);
@@ -2593,14 +2601,19 @@ pub(crate) fn constant_limit<'a>(
 /// for `items` ordered by `order_by`; `None` for a list the model does not
 /// read (a record expansion, or an expression of a catalog-defined type).
 fn projection<'a>(
-    storage: &Storage,
-    txid: u32,
-    scope: &QueryScope<'a>,
+    types: &super::CatalogScopeCols<'_, 'a, '_, '_>,
     items: &'a [crate::sql::ast::SelectItem<'a>],
     order_by: &'a [crate::sql::ast::OrderBy<'a>],
     arena: &'a Arena,
 ) -> Result<Option<Projection>, SqlError> {
     use crate::sql::ast::SelectItem;
+    let super::CatalogScopeCols {
+        scope,
+        outer,
+        storage,
+        txid,
+        ..
+    } = *types;
     if scope.n != 1 || scope.slots[0] == usize::MAX {
         return Ok(None);
     }
@@ -2623,17 +2636,7 @@ fn projection<'a>(
             None => *wide = true,
         }
     }
-    let entry = |expression: &'a Expr<'a>| {
-        target_entry(
-            storage,
-            txid,
-            scope,
-            definition,
-            &statistics,
-            expression,
-            arena,
-        )
-    };
+    let entry = |expression: &'a Expr<'a>| target_entry(types, definition, &statistics, expression);
     for item in items {
         match item {
             SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => {
@@ -2668,7 +2671,7 @@ fn projection<'a>(
             arena,
             storage,
             txid,
-            None,
+            outer,
         )?;
         let listed = items.iter().any(|item| match item {
             SelectItem::Expr { expression, .. } => **expression == *target,
@@ -2719,6 +2722,13 @@ pub(crate) fn grouping_projection<'a>(
     let Some(definition) = scope.defs.stored(0) else {
         return Ok(None);
     };
+    let columns = super::CatalogScopeCols {
+        scope,
+        outer: None,
+        storage,
+        txid,
+        arena,
+    };
     let statistics = storage.table_statistics(scope.slots[0], txid);
     let mut projection = Projection {
         width: 0,
@@ -2745,8 +2755,7 @@ pub(crate) fn grouping_projection<'a>(
         }
     };
     for &key in keys {
-        let Some((width, cost, column)) =
-            target_entry(storage, txid, scope, definition, &statistics, key, arena)
+        let Some((width, cost, column)) = target_entry(&columns, definition, &statistics, key)
         else {
             return Ok(None);
         };
@@ -2814,15 +2823,19 @@ pub(super) fn without_own_type_cast<'a>(
 /// column of the relation it is; `None` for an entry the model does not
 /// read (a subquery, or an expression of a catalog-defined type).
 fn target_entry<'a>(
-    storage: &Storage,
-    txid: u32,
-    scope: &QueryScope<'a>,
+    columns: &super::CatalogScopeCols<'_, 'a, '_, '_>,
     definition: &TableDef,
     statistics: &TableStatistics,
     expression: &'a Expr<'a>,
-    arena: &'a Arena,
 ) -> Option<(u32, f64, Option<usize>)> {
     let costs = Costs::current();
+    let super::CatalogScopeCols {
+        scope,
+        storage,
+        txid,
+        arena,
+        ..
+    } = *columns;
     let expression = without_own_type_cast(expression, scope);
     if let Expr::Column { qualifier, name } = expression
         && let Ok(ResolvedColumn::Table(0, column)) = scope.find_column(*qualifier, name)
@@ -2855,17 +2868,9 @@ fn target_entry<'a>(
     if expression.contains_subquery() && !subquery_parameter && subplan.is_none() {
         return None;
     }
-    let (type_oid, type_mod) =
-        crate::sql::exec::infer_type_catalog(expression, Some(definition), storage, txid, arena)
-            .ok()?;
+    let (type_oid, type_mod) = crate::sql::exec::infer_type_res(expression, columns).ok()?;
     let Some((ctype, None)) = crate::sql::exec::catalog_column_type(storage, txid, type_oid) else {
         return None;
-    };
-    let columns = crate::sql::exec::AliasedDefCols {
-        definition: crate::storage::RelationDefinition::from_definition(definition),
-        alias: None,
-        output_aliases: &[],
-        remote_ctid: false,
     };
     Some((
         type_average_width(ctype, i32::from(type_mod)) as u32,
@@ -2874,7 +2879,7 @@ fn target_entry<'a>(
         } else if subquery_parameter {
             0.0
         } else {
-            super::plan::qual_cost(expression, &columns, storage, txid, arena) / 2.0
+            super::plan::qual_cost(expression, columns, storage, txid, arena) / 2.0
                 * costs.cpu_operator
         },
         None,

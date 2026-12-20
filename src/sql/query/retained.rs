@@ -36,8 +36,15 @@ enum StatementUse {
     /// from expression evaluation, whatever its calls: it keeps no
     /// description and reads no data-modifying `WITH` query.
     Pulled,
+    /// A LATERAL subquery whose outer columns are already bound. A function
+    /// scan evaluates those arguments when it starts.
+    Lateral,
 }
 impl StatementUse {
+    fn pulled(self) -> bool {
+        matches!(self, Self::Pulled | Self::Lateral)
+    }
+
     fn producer_memory(self) -> super::ProducerMemory {
         match self {
             Self::Cursor => super::ProducerMemory::Cursor,
@@ -1373,6 +1380,7 @@ fn retained_function_source<'a>(
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
+    admit_argument: impl Fn(&Expr<'_>) -> bool,
 ) -> Option<&'a [(super::generator::GeneratorKind, i32)]> {
     if tref.lateral || super::srf::sql_table_constructor(tref) {
         return None;
@@ -1388,11 +1396,7 @@ fn retained_function_source<'a>(
         .ok()?;
     for (kind, call) in kinds.iter_mut().zip(calls) {
         let args = call.func_args?;
-        if call.rows_from.is_some()
-            || !args
-                .iter()
-                .all(|argument| constant_function_argument(argument))
-        {
+        if call.rows_from.is_some() || !args.iter().all(|argument| admit_argument(argument)) {
             return None;
         }
         let (selection, _) = super::srf::select_table_func_routine(
@@ -1436,15 +1440,48 @@ fn join_clauses_retained(statement: &Select<'_>, self_sorts: bool, groups_itself
 pub(crate) fn retained_lateral_from<'a>(
     table: &'a TableRef<'a>,
 ) -> Option<(&'a Select<'a>, &'a FromClause<'a>)> {
+    let select = retained_lateral_select(table)?;
+    Some((select, select.from.as_ref()?))
+}
+
+fn retained_lateral_select<'a>(table: &'a TableRef<'a>) -> Option<&'a Select<'a>> {
     let select = table
         .subquery
         .filter(|_| table.lateral && table.sample.is_none())?;
-    let from = select.from.as_ref()?;
-    (from.joins.is_empty()
-        && from.base.sample.is_none()
+    (select
+        .from
+        .as_ref()
+        .is_none_or(|from| from.joins.is_empty() && from.base.sample.is_none())
         && join_clauses_retained(select, false, false)
         && select.windows.is_empty())
-    .then_some((select, from))
+    .then_some(select)
+}
+
+/// A lateral scan evaluates its scalar qualification and projection inside
+/// the reader, without handing off to another SQL execution.
+pub(super) fn lateral_expressions_retained<'a>(
+    select: &Select<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+) -> Result<bool, SqlError> {
+    let catalog = storage_catalog(columns.storage, columns.arena, columns.txid);
+    for expression in select
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expression, .. } => Some(*expression),
+            _ => None,
+        })
+        .chain(select.where_clause)
+        .chain(select.limit)
+        .chain(select.offset)
+    {
+        if expression.contains_subquery()
+            || !grouping::before_input_end(expression, columns, &catalog)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The output and WHERE expressions a retained reader evaluates itself,
@@ -1639,7 +1676,7 @@ fn retained_join_scope<'a>(
         } else {
             &from.joins[table - 1].table
         };
-        if !(tref.lateral && tref.subquery.is_some())
+        if !(table > 0 && (tref.lateral && tref.subquery.is_some() || tref.is_function_source()))
             && join::item_shape(tref, storage, txid, arena).is_none()
         {
             return Ok(None);
@@ -1687,9 +1724,23 @@ fn retained_join_scope<'a>(
                 let Some((model, planned_scope)) = model else {
                     return Ok(None);
                 };
+                // A lateral body may need its own retained query level
+                // rather than the join search's simple scan node.
+                if !super::join_exec::pulls(&model) {
+                    return Ok(
+                        if from
+                            .joins
+                            .iter()
+                            .any(|join| join.table.lateral || join.table.is_function_source())
+                        {
+                            None
+                        } else {
+                            Some(false)
+                        },
+                    );
+                }
                 Ok(Some(
-                    super::join_exec::pulls(&model)
-                        && model.scope(&planned_scope).n <= MAX_RETAINED_SOURCES
+                    model.scope(&planned_scope).n <= MAX_RETAINED_SOURCES
                         && match aggregates {
                             Some(group) => {
                                 grouping::modeled_presorted(&model)
@@ -3163,9 +3214,8 @@ impl<'a> RetainedSelect<'a> {
         }
         match self.plan.join() {
             Some(joins) => {
-                for (target, (table, source)) in tables.iter_mut().zip(joins.tables()) {
-                    *target = matches!(source, RetainedSource::Physical(_))
-                        .then(|| self.scope.slots[table]);
+                for (target, table) in tables.iter_mut().zip(joins.tables(&self.scope)) {
+                    *target = Some(table);
                 }
             }
             None if !self.branches().is_empty() => {
@@ -3199,6 +3249,10 @@ impl<'a> RetainedSelect<'a> {
                     .plan
                     .modeled()
                     .is_some_and(|modeled| modeled.tables(&self.scope).any(|read| read == table))
+                || self
+                    .plan
+                    .join()
+                    .is_some_and(|join| join.tables(&self.scope).any(|read| read == table))
                 || self
                     .branches()
                     .iter()
@@ -3282,10 +3336,8 @@ impl<'a> RetainedSelect<'a> {
             };
             match reader {
                 JoinReader::Levels(shape) => {
-                    for (table, item) in shape.items.iter().enumerate().take(scope.n) {
-                        if matches!(item, Some(join::ItemShape::Table)) {
-                            tables[table] = Some(scope.slots[table]);
-                        }
+                    for (target, table) in tables.iter_mut().zip(shape.tables(&scope)) {
+                        *target = Some(table);
                     }
                     opens_before_read = may_open
                         && shape.items[..scope.n].iter().all(|item| {
@@ -3295,6 +3347,7 @@ impl<'a> RetainedSelect<'a> {
                                     join::ItemShape::Table
                                         | join::ItemShape::Literals(_)
                                         | join::ItemShape::Generated(_)
+                                        | join::ItemShape::Lateral(_)
                                 )
                             )
                         })
@@ -3387,7 +3440,14 @@ impl<'a> RetainedSelect<'a> {
         }
         let generated = from.joins.is_empty()
             && from.base.is_function_source()
-            && retained_function_source(&from.base, storage, txid, arena).is_some();
+            && retained_function_source(
+                &from.base,
+                storage,
+                txid,
+                arena,
+                constant_function_argument,
+            )
+            .is_some();
         if !from.joins.is_empty()
             || from.base.is_function_source() && !generated
             || from.base.subquery.is_some()
@@ -4024,15 +4084,20 @@ impl<'a> RetainedSelect<'a> {
         {
             return Ok(None);
         }
-        if from.is_none()
-            && mode == RetainedMode::Statement
-            && statement_use != StatementUse::Pulled
-        {
+        if from.is_none() && mode == RetainedMode::Statement && !statement_use.pulled() {
             return Ok(None);
         }
         let generated = from
             .filter(|from| from.joins.is_empty() && from.base.is_function_source())
-            .and_then(|from| retained_function_source(&from.base, storage, txid, arena));
+            .and_then(|from| {
+                retained_function_source(&from.base, storage, txid, arena, |argument| {
+                    if statement_use == StatementUse::Lateral {
+                        argument.is_constant(false)
+                    } else {
+                        constant_function_argument(argument)
+                    }
+                })
+            });
         // A data-modifying `WITH` query a statement, or a query a driven
         // write appends, reads as it runs: a row the query has not returned
         // yet stops the read with the query's next step pending.
@@ -4043,7 +4108,9 @@ impl<'a> RetainedSelect<'a> {
                     && match mode {
                         RetainedMode::Statement => !matches!(
                             statement_use,
-                            StatementUse::WriteSource | StatementUse::Pulled
+                            StatementUse::WriteSource
+                                | StatementUse::Pulled
+                                | StatementUse::Lateral
                         ),
                         RetainedMode::Branch => statement_use == StatementUse::Driven,
                         RetainedMode::Cursor => false,
@@ -4123,8 +4190,7 @@ impl<'a> RetainedSelect<'a> {
         {
             return Ok(None);
         }
-        if (statement_use != StatementUse::Pulled
-            || self_sorts && !crate::sql::guc::planner_methods().material)
+        if (!statement_use.pulled() || self_sorts && !crate::sql::guc::planner_methods().material)
             && [statement.limit, statement.offset]
                 .into_iter()
                 .flatten()
@@ -4166,8 +4232,8 @@ impl<'a> RetainedSelect<'a> {
             txid,
             arena,
         };
-        let can_hash_groups = statement_use == StatementUse::Pulled
-            || matches!(mode, RetainedMode::Cursor | RetainedMode::Branch);
+        let can_hash_groups =
+            statement_use.pulled() || matches!(mode, RetainedMode::Cursor | RetainedMode::Branch);
         let explicit_grouping = !statement.group_by.is_empty();
         let Some((statement, aggregates)) = reader_grouping(
             statement,
@@ -4261,12 +4327,7 @@ impl<'a> RetainedSelect<'a> {
         };
         if self_sorts
             && aggregates.is_none()
-            && !sort::sort_admitted(
-                statement,
-                &columns,
-                &catalog,
-                statement_use == StatementUse::Pulled,
-            )?
+            && !sort::sort_admitted(statement, &columns, &catalog, statement_use.pulled())?
         {
             return Ok(None);
         }
@@ -4508,7 +4569,7 @@ impl<'a> RetainedSelect<'a> {
                 .map(|bound| bind_expression(bound, arena, binding_columns, None))
                 .transpose()?,
         };
-        let bounds = if mode != RetainedMode::Cursor && statement_use != StatementUse::Pulled {
+        let bounds = if mode != RetainedMode::Cursor && !statement_use.pulled() {
             RowBounds::Active {
                 skip: super::super::exec::eval_offset_pub(
                     statement.offset,
@@ -4819,8 +4880,7 @@ impl<'a> RetainedSelect<'a> {
             return Ok(None);
         };
         let catalog = storage_catalog(storage, arena, txid);
-        if (statement_use != StatementUse::Pulled
-            || self_sorts && !crate::sql::guc::planner_methods().material)
+        if (!statement_use.pulled() || self_sorts && !crate::sql::guc::planner_methods().material)
             && [statement.limit, statement.offset]
                 .into_iter()
                 .flatten()
@@ -5013,7 +5073,7 @@ impl<'a> RetainedSelect<'a> {
                 .map(|bound| bind_expression(bound, arena, binding_columns, None))
                 .transpose()?,
         };
-        let bounds = if mode != RetainedMode::Cursor && statement_use != StatementUse::Pulled {
+        let bounds = if mode != RetainedMode::Cursor && !statement_use.pulled() {
             RowBounds::Active {
                 skip: super::super::exec::eval_offset_pub(
                     statement.offset,
@@ -5046,10 +5106,8 @@ impl<'a> RetainedSelect<'a> {
         };
         let (leaf, sort_prefix, hash_order, presorted_groups) = match reader {
             JoinReader::Levels(shape) => {
-                for (table, item) in shape.items.iter().enumerate().take(scope.n) {
-                    if matches!(item, Some(join::ItemShape::Table)) {
-                        lock(scope.slots[table])?;
-                    }
+                for table in shape.tables(&scope) {
+                    lock(table)?;
                 }
                 if !eliminated {
                     scan::validate_materialized_view_reads(storage, &scope, None, arena, txid)?;

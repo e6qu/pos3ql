@@ -152,7 +152,8 @@ enum ColdRequest {
     OrderedSemiJoin,
     PagedTopN,
     LateralQuery,
-    PagedLateral,
+    PagedLateral(bool),
+    PagedSortedLateral,
     GroupedJoinQuery,
     GroupedJoin,
     HashedJoin,
@@ -239,7 +240,16 @@ fn paged_orders_and_groups_resume_a_modeled_join_on_cold_reads() {
 
 #[test]
 fn paged_lateral_resumes_on_cold_reads() {
-    cold_result_stream("result-stream-cold-lateral", ColdRequest::PagedLateral);
+    for (name, indexed) in [
+        ("result-stream-cold-lateral", false),
+        ("result-stream-cold-indexed-lateral", true),
+    ] {
+        cold_result_stream(name, ColdRequest::PagedLateral(indexed));
+    }
+    cold_result_stream(
+        "result-stream-cold-sorted-lateral",
+        ColdRequest::PagedSortedLateral,
+    );
 }
 
 #[test]
@@ -1117,6 +1127,10 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::OrderedIndexOnlyPortal
     );
     let ordered_index_only = request == ColdRequest::OrderedIndexOnlyPortal;
+    let indexed_lateral = request == ColdRequest::PagedLateral(true);
+    const INDEXED_LATERAL: &str = "SELECT s.id, s.code FROM cold_orders a CROSS JOIN LATERAL \
+         (SELECT b.id, b.code FROM cold_orders b WHERE b.id >= a.id ORDER BY b.id LIMIT 320) s \
+         WHERE a.id = 1";
     let index_settings = ["SET enable_seqscan = off", "SET enable_bitmapscan = off"];
     let hash_query = match request {
         ColdRequest::HashedJoin => Some((HASHED_JOIN, None, &[][..])),
@@ -1140,6 +1154,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         _ => None,
     };
     let opens_before_read = ordered_index
+        || indexed_lateral
         || matches!(
             request,
             ColdRequest::HashedJoinQuery
@@ -1169,7 +1184,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::OrderedIndexOnlyPortal
             | ColdRequest::OrderedSemiJoin
             | ColdRequest::PagedTopN
-            | ColdRequest::PagedLateral
+            | ColdRequest::PagedLateral(_)
+            | ColdRequest::PagedSortedLateral
             | ColdRequest::GroupedJoin
             | ColdRequest::HashedJoin
             | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)
@@ -1236,7 +1252,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         insert.push_str("')");
     }
     session.success(&mut engine, &insert, false);
-    if ordered_index {
+    if ordered_index || indexed_lateral {
         let index = if ordered_index_only {
             "CREATE INDEX cold_orders_id ON cold_orders(id) INCLUDE (code)"
         } else {
@@ -1249,9 +1265,16 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         for setting in index_settings {
             session.success(&mut engine, setting, false);
         }
-        let sql = format!("EXPLAIN {ORDERED_INDEX}");
+        let select = if indexed_lateral {
+            INDEXED_LATERAL
+        } else {
+            ORDERED_INDEX
+        };
+        let sql = format!("EXPLAIN {select}");
         let explanation = session.success(&mut engine, &sql, true);
-        let expected = if ordered_index_only {
+        let expected = if indexed_lateral {
+            "Index Scan using cold_orders_id on cold_orders b"
+        } else if ordered_index_only {
             "Index Only Scan Backward"
         } else {
             "Index Scan Backward"
@@ -1292,7 +1315,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::HashedJoinQuery
             | ColdRequest::HashedTable(_)
             | ColdRequest::LateralQuery
-            | ColdRequest::PagedLateral
+            | ColdRequest::PagedLateral(_)
+            | ColdRequest::PagedSortedLateral
             | ColdRequest::PagedTopN
     ) {
         session.success(&mut engine, "ANALYZE cold_orders", false);
@@ -1418,12 +1442,27 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                 wire.extend(paged_request(ORDERED_INDEX, 50));
                 wire
             }
-            ColdRequest::LateralQuery | ColdRequest::PagedLateral => {
+            ColdRequest::PagedLateral(true) => {
+                let mut wire = Vec::new();
+                for setting in index_settings {
+                    wire.extend(parse_and_bind(setting));
+                    wire.extend_from_slice(&message(b'E', b"\0\0\0\0\0"));
+                }
+                wire.extend(paged_request(INDEXED_LATERAL, 50));
+                wire
+            }
+            ColdRequest::LateralQuery | ColdRequest::PagedLateral(false) => {
                 let sql = "SELECT s.id, s.code FROM cold_orders a CROSS JOIN LATERAL \
                  (SELECT b.id, b.code FROM cold_orders b WHERE b.id >= a.id LIMIT 320) s \
                  WHERE a.id = 1";
                 if paged { paged_request(sql, 50) } else { query(sql) }
             }
+            ColdRequest::PagedSortedLateral => paged_request(
+                "SELECT s.id, s.code FROM cold_orders a CROSS JOIN LATERAL \
+                 (SELECT b.id, b.code FROM cold_orders b WHERE b.id >= a.id \
+                  ORDER BY b.id + 0 LIMIT 320) s WHERE a.id = 1",
+                50,
+            ),
             ColdRequest::GroupedJoinQuery | ColdRequest::GroupedJoin => {
                 let sql = "SELECT a.id, a.code, count(*), sum(length(b.code)) \
                            FROM cold_orders a JOIN cold_orders b ON a.id = b.id \
@@ -1576,6 +1615,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                     | ColdRequest::GroupedQuery
                     | ColdRequest::OrderedSemiJoin
                     | ColdRequest::PagedTopN
+                    | ColdRequest::PagedSortedLateral
                     | ColdRequest::GroupedJoin
                     | ColdRequest::HashedJoin
                     | ColdRequest::HashedJoinQuery
@@ -1686,7 +1726,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::OrderedIndexPortal
         | ColdRequest::OrderedIndexOnlyPortal
         | ColdRequest::OrderedSemiJoin
-        | ColdRequest::PagedLateral
+        | ColdRequest::PagedLateral(_)
+        | ColdRequest::PagedSortedLateral
         | ColdRequest::GroupedJoin
         | ColdRequest::HashedJoin
         | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)
@@ -1856,7 +1897,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             "{after} blocks after {before}"
         );
     }
-    if ordered_index {
+    if ordered_index || indexed_lateral {
         let usage = other.success(
             &mut engine,
             "SELECT idx_scan > 0 FROM pg_stat_user_indexes WHERE indexrelname = 'cold_orders_id'",

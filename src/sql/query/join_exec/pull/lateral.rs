@@ -1,4 +1,4 @@
-//! A sequential LATERAL subquery. Each outer binding restarts its
+//! A LATERAL subquery over a planned table scan. Each outer binding restarts its
 //! qualification and bounds against the same inner snapshot.
 
 use super::*;
@@ -31,10 +31,11 @@ impl<'a> LateralScan<'a> {
         arena: &'a Arena,
         hooks: &EvalHooks<'_, 'a>,
     ) -> Result<Self, SqlError> {
-        let mut node = crate::sql::query::scan::PathScan::lateral_sequential(
+        let mut node = crate::sql::query::scan::PathScan::lateral(
             storage,
             txid,
             lateral.select,
+            lateral.retained.expect("an admitted LATERAL scan"),
             arena,
             hooks,
         )?;
@@ -79,7 +80,7 @@ impl<'a> LateralScan<'a> {
     ) -> Result<Position<'p>, SqlError> {
         debug_assert!(!self.projecting);
         Ok(Position {
-            scan: self.scan.node.bookmark(state, arena, false)?,
+            scan: self.scan.node.bookmark(state, arena, true)?,
             skip: self.skip,
             remaining: self.remaining,
         })
@@ -123,8 +124,8 @@ impl<'a> Step<'_, '_, 'a> {
             arena: cx.arena,
         };
         let _block = instrument::enter_block(self.block.child(scan_segment(table)));
-        if !record.projecting {
-            loop {
+        loop {
+            if !record.projecting {
                 if !node.has_input() {
                     Self::release(cx.arena, false, &mut record.mark);
                 }
@@ -138,39 +139,50 @@ impl<'a> Step<'_, '_, 'a> {
                 )? {
                     return Ok(false);
                 }
-                if record.skip == 0 {
-                    break;
-                }
-                record.skip -= 1;
+                record.projecting = true;
             }
-            record.projecting = true;
+            let projection = cx.arena.mark();
+            let mut values = [Datum::Null; crate::sql::query::MAX_PROJ];
+            let row = node.row(cx.arena);
+            let width = match crate::sql::query::project_row(
+                relation.select.items,
+                row.scope,
+                &row,
+                cx.arena,
+                &[],
+                cx.hooks,
+                &mut values,
+                Some(&outer_row),
+            ) {
+                Ok(width) => width,
+                Err(error) => {
+                    // SAFETY: the scan row predates the failed projection.
+                    unsafe { cx.arena.rewind_to(projection) };
+                    return Err(error);
+                }
+            };
+            // LIMIT consumes the subquery's projected rows, including those
+            // OFFSET discards. They can raise a projection error.
+            if record.skip > 0 {
+                record.skip -= 1;
+                record.projecting = false;
+                continue;
+            }
+            debug_assert_eq!(width, relation.widths.len());
+            let output = cx
+                .arena
+                .alloc_slice_with(width + cx.model.expressions.len(), |index| {
+                    values[..width].get(index).copied().unwrap_or(Datum::Null)
+                })
+                .map_err(|_| arena_full())?;
+            self.bound[table] = Some(BaseRow {
+                values: output,
+                rowid: None,
+                present: true,
+            });
+            record.projecting = false;
+            record.remaining -= 1;
+            return Ok(true);
         }
-        let mut values = [Datum::Null; crate::sql::query::MAX_PROJ];
-        let row = node.row(cx.arena);
-        let width = crate::sql::query::project_row(
-            relation.select.items,
-            row.scope,
-            &row,
-            cx.arena,
-            &[],
-            cx.hooks,
-            &mut values,
-            Some(&outer_row),
-        )?;
-        debug_assert_eq!(width, relation.widths.len());
-        let output = cx
-            .arena
-            .alloc_slice_with(width + cx.model.expressions.len(), |index| {
-                values[..width].get(index).copied().unwrap_or(Datum::Null)
-            })
-            .map_err(|_| arena_full())?;
-        self.bound[table] = Some(BaseRow {
-            values: output,
-            rowid: None,
-            present: true,
-        });
-        record.projecting = false;
-        record.remaining -= 1;
-        Ok(true)
     }
 }

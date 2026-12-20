@@ -1315,8 +1315,8 @@ fn bind_defaults<'a>(
     Ok((bound.as_slice(), explicit_variadic, true))
 }
 
-// VALUES is parsed as SELECT leaves joined by UNION ALL. Encoding primitive
-// literals cannot execute casts, constraints or user code while opening a cursor.
+// VALUES is parsed as SELECT leaves joined by UNION ALL. Primitive and already
+// folded literals cannot execute casts, constraints or user code during open.
 fn literal_source(select: &Select<'_>) -> Option<usize> {
     if select.from.is_some()
         || select.where_clause.is_some()
@@ -1343,7 +1343,10 @@ fn literal_source(select: &Select<'_>) -> Option<usize> {
         .all(|item| {
             matches!(item, SelectItem::Expr { expression, .. } if matches!(expression,
             Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_)
-                | Expr::NumericLit(_) | Expr::Str(_) | Expr::BitLit(_)))
+                | Expr::NumericLit(_) | Expr::Str(_) | Expr::BitLit(_)
+                | Expr::BoundLiteral {
+                    value: crate::sql::ast::BoundLiteralValue::Folded(_), ..
+                }))
         })
         .then_some(1)
 }

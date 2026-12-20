@@ -589,17 +589,48 @@ impl Arena {
     pub(crate) fn alloc_owned_slice_with<T>(
         &self,
         len: usize,
+        fill: impl FnMut(usize) -> T,
+    ) -> Result<OwnedArenaSlice<'_, T>, ArenaFull> {
+        self.init_owned_slice(len, fill, Self::alloc_raw_tail)
+    }
+
+    /// Retains one value until its owner is dropped, using fixed arena memory.
+    pub(crate) fn alloc_owned<T>(&self, value: T) -> Result<OwnedArenaValue<'_, T>, ArenaFull> {
+        let slot = self.alloc_raw_tail(Layout::new::<T>())?.cast::<T>();
+        // SAFETY: this disjoint tail allocation has room and alignment for T.
+        unsafe { slot.write(value) };
+        Ok(OwnedArenaValue(OwnedArenaSlice {
+            entries: slot,
+            len: 1,
+            arena: core::marker::PhantomData,
+        }))
+    }
+
+    /// Owns initialized values in front scratch. Drop the owner before
+    /// rewinding past its allocation.
+    pub(crate) fn alloc_owned_front_slice_with<T>(
+        &self,
+        len: usize,
+        fill: impl FnMut(usize) -> T,
+    ) -> Result<OwnedArenaSlice<'_, T>, ArenaFull> {
+        self.init_owned_slice(len, fill, Self::alloc_raw)
+    }
+
+    fn init_owned_slice<T>(
+        &self,
+        len: usize,
         mut fill: impl FnMut(usize) -> T,
+        allocate: fn(&Self, Layout) -> Result<*mut u8, ArenaFull>,
     ) -> Result<OwnedArenaSlice<'_, T>, ArenaFull> {
         let layout = Layout::array::<T>(len).map_err(|_| self.full(usize::MAX))?;
-        let entries = self.alloc_raw_tail(layout)?.cast::<T>();
+        let entries = allocate(self, layout)?.cast::<T>();
         let mut owned = OwnedArenaSlice {
             entries,
             len: 0,
             arena: core::marker::PhantomData,
         };
         for index in 0..len {
-            // SAFETY: this disjoint tail allocation has room and alignment for
+            // SAFETY: this disjoint allocation has room and alignment for
             // every entry. Publish initialization only after fill succeeds.
             unsafe { entries.add(index).write(fill(index)) };
             owned.len += 1;
@@ -1000,6 +1031,23 @@ impl<T> Drop for OwnedArenaSlice<'_, T> {
         unsafe {
             core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(self.entries, self.len));
         }
+    }
+}
+
+/// One initialized value with the same lifetime and drop rules as an owned slice.
+pub(crate) struct OwnedArenaValue<'arena, T>(OwnedArenaSlice<'arena, T>);
+
+impl<T> core::ops::Deref for OwnedArenaValue<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0[0]
+    }
+}
+
+impl<T> core::ops::DerefMut for OwnedArenaValue<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0[0]
     }
 }
 

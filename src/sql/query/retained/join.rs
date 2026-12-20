@@ -589,12 +589,6 @@ fn item_tables<'s>(
 }
 
 impl JoinShape<'_> {
-    pub(super) fn level_bytes(&self) -> usize {
-        self.items
-            .len()
-            .saturating_mul(core::mem::size_of::<JoinLevel<'_>>())
-    }
-
     pub(super) fn reads_deferred(&self) -> bool {
         self.items.iter().flatten().any(|item| match item {
             ItemShape::Shared(SharedInput::Deferred(_)) => true,
@@ -629,7 +623,7 @@ pub(super) fn join_shape<'a>(
         return Ok(None);
     }
     let mut items = arena
-        .alloc_owned_slice_with(scope.n, |_| None)
+        .alloc_owned_front_slice_with(scope.n, |_| None)
         .map_err(|_| arena_full())?;
     for (table, item) in items.iter_mut().enumerate() {
         let tref = source_ref(from, table);

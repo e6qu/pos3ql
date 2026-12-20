@@ -132,153 +132,152 @@ impl Engine {
         }
         let _settings = guc::enter_settings_scope(guc);
         let reader_bytes = ResultStream::query_bytes(self.result_stream_bytes);
-        self.work
-            .with_remaining_region(|work| {
-                // A UNION ALL statement, as opposed to a UNION ALL in FROM.
-                let mut set_query = false;
-                let (source, source_len) = match statement {
-                    Stmt::Select(select) => (
-                        query::expand_outer_query_stars(select, &self.shared.storage, txid, work)
-                            .and_then(|select| {
-                                query::stream_query(select, &self.shared.storage, txid, work)
-                            })
-                            .and_then(|stream| {
-                                set_query = select.set_body.is_some();
-                                stream.map_or(Ok(None), |select| {
-                                    query::RetainedSelect::stream_source(
-                                        &self.shared.storage,
-                                        txid,
-                                        select,
-                                        reader_bytes,
-                                        work,
-                                        false,
-                                    )
-                                })
-                            }),
-                        source_len,
-                    ),
-                    Stmt::SetQuery(set) => (
-                        query::set_query_select(set, work)
-                            .and_then(|select| {
-                                query::expand_outer_query_stars(
-                                    select,
+        let mark = self.work.mark();
+        let choice = (|| {
+            let work = &self.work;
+            // A UNION ALL statement, as opposed to a UNION ALL in FROM.
+            let mut set_query = false;
+            let (source, source_len) = match statement {
+                Stmt::Select(select) => (
+                    query::expand_outer_query_stars(select, &self.shared.storage, txid, work)
+                        .and_then(|select| {
+                            query::stream_query(select, &self.shared.storage, txid, work)
+                        })
+                        .and_then(|stream| {
+                            set_query = select.set_body.is_some();
+                            stream.map_or(Ok(None), |select| {
+                                query::RetainedSelect::stream_source(
                                     &self.shared.storage,
                                     txid,
+                                    select,
+                                    reader_bytes,
                                     work,
+                                    false,
                                 )
                             })
-                            .and_then(|select| {
-                                query::stream_query(select, &self.shared.storage, txid, work)
-                            })
-                            .and_then(|select| {
-                                set_query = true;
-                                select.map_or(Ok(None), |select| {
-                                    query::RetainedSelect::stream_source(
-                                        &self.shared.storage,
-                                        txid,
-                                        select,
-                                        reader_bytes,
-                                        work,
-                                        false,
-                                    )
-                                })
-                            }),
-                        source_len,
-                    ),
-                    // COPY TO STDOUT streams the query it reads.
-                    Stmt::Copy(copy) if copy.to => {
-                        match self.copy_query_text(copy, txid, work).and_then(|text| {
-                            let select = crate::sql::parser::parse_query(text, work)?;
-                            let select = query::expand_outer_query_stars(
+                        }),
+                    source_len,
+                ),
+                Stmt::SetQuery(set) => (
+                    query::set_query_select(set, work)
+                        .and_then(|select| {
+                            query::expand_outer_query_stars(
                                 select,
                                 &self.shared.storage,
                                 txid,
                                 work,
-                            )?;
-                            set_query = select.set_body.is_some();
-                            let Some(select) =
-                                query::stream_query(select, &self.shared.storage, txid, work)?
-                            else {
-                                return Ok((None, text.len()));
-                            };
-                            query::RetainedSelect::stream_source(
-                                &self.shared.storage,
-                                txid,
-                                select,
-                                reader_bytes,
-                                work,
-                                false,
                             )
-                            .map(|source| (source, text.len()))
-                        }) {
-                            Ok((source, len)) => (Ok(source), source_len.max(len)),
-                            Err(error) => (Err(error), source_len),
-                        }
-                    }
-                    _ => (Ok(None), source_len),
-                };
-                // A whole-statement UNION ALL and admitted builds or joins open
-                // before reading their inputs. Other results may promote while emitting.
-                let opens = matches!(
-                    source,
-                    Ok(Some(
-                        query::StreamSource::Table {
-                            opens_before_read: true,
-                            ..
-                        } | query::StreamSource::Join {
-                            opens_before_read: true,
-                            ..
-                        }
-                    ))
-                ) || matches!(source, Ok(Some(query::StreamSource::Appended { .. })))
-                    && set_query;
-                // Conservative: every resident entry and every saved generation.
-                let table_position = |table| {
-                    crate::storage::RowCursor::position_bytes(
-                        self.shared.storage.resident_row_entries(table),
-                        self.max_spill_generations_per_table,
-                    )
-                };
-                let positions = match source {
-                    Ok(Some(query::StreamSource::Table {
-                        table, scan_bytes, ..
-                    })) => table_position(table).and_then(|bytes| bytes.checked_add(scan_bytes)),
-                    // A generator retains only its next value.
-                    Ok(Some(query::StreamSource::Generated)) => Some(0),
-                    // Plus the records of a join plan's nodes, as the reader keeps
-                    // them.
-                    Ok(Some(
-                        query::StreamSource::Join {
-                            tables, plan_bytes, ..
-                        }
-                        | query::StreamSource::Appended {
-                            tables, plan_bytes, ..
-                        },
-                    )) => tables.iter().try_fold(plan_bytes, |total, &table| {
-                        table_position(table).and_then(|bytes| total.checked_add(bytes))
-                    }),
-                    _ => return Err(SpoolReason::Shape),
-                };
-                let plan_headroom = match source {
-                    Ok(Some(source)) => source.plan_headroom(STREAM_PLAN_HEADROOM),
-                    _ => STREAM_PLAN_HEADROOM,
-                };
-                // Plus the copied text and the plan's metadata and control state.
-                let estimate = positions
-                    .and_then(|positions| positions.checked_add(source_len.saturating_mul(16)))
-                    .and_then(|bytes| bytes.checked_add(plan_headroom));
-                match estimate {
-                    Some(bytes) if bytes <= ResultStream::query_bytes(self.result_stream_bytes) => {
-                        Ok(if opens {
-                            StreamChoice::Open
-                        } else {
-                            StreamChoice::Promote
                         })
+                        .and_then(|select| {
+                            query::stream_query(select, &self.shared.storage, txid, work)
+                        })
+                        .and_then(|select| {
+                            set_query = true;
+                            select.map_or(Ok(None), |select| {
+                                query::RetainedSelect::stream_source(
+                                    &self.shared.storage,
+                                    txid,
+                                    select,
+                                    reader_bytes,
+                                    work,
+                                    false,
+                                )
+                            })
+                        }),
+                    source_len,
+                ),
+                // COPY TO STDOUT streams the query it reads.
+                Stmt::Copy(copy) if copy.to => {
+                    match self.copy_query_text(copy, txid, work).and_then(|text| {
+                        let select = crate::sql::parser::parse_query(text, work)?;
+                        let select = query::expand_outer_query_stars(
+                            select,
+                            &self.shared.storage,
+                            txid,
+                            work,
+                        )?;
+                        set_query = select.set_body.is_some();
+                        let Some(select) =
+                            query::stream_query(select, &self.shared.storage, txid, work)?
+                        else {
+                            return Ok((None, text.len()));
+                        };
+                        query::RetainedSelect::stream_source(
+                            &self.shared.storage,
+                            txid,
+                            select,
+                            reader_bytes,
+                            work,
+                            false,
+                        )
+                        .map(|source| (source, text.len()))
+                    }) {
+                        Ok((source, len)) => (Ok(source), source_len.max(len)),
+                        Err(error) => (Err(error), source_len),
                     }
-                    _ => Err(SpoolReason::Capacity),
                 }
-            })
-            .map_err(|_| SpoolReason::Capacity)?
+                _ => (Ok(None), source_len),
+            };
+            // A whole-statement UNION ALL and admitted builds or joins open
+            // before reading their inputs. Other results may promote while emitting.
+            let opens = matches!(
+                source,
+                Ok(Some(
+                    query::StreamSource::Table {
+                        opens_before_read: true,
+                        ..
+                    } | query::StreamSource::Join {
+                        opens_before_read: true,
+                        ..
+                    }
+                ))
+            ) || matches!(source, Ok(Some(query::StreamSource::Appended { .. })))
+                && set_query;
+            // Conservative: every resident entry and every saved generation.
+            let table_position = |table| {
+                crate::storage::RowCursor::position_bytes(
+                    self.shared.storage.resident_row_entries(table),
+                    self.max_spill_generations_per_table,
+                )
+            };
+            let positions = match source {
+                Ok(Some(query::StreamSource::Table {
+                    table, scan_bytes, ..
+                })) => table_position(table).and_then(|bytes| bytes.checked_add(scan_bytes)),
+                // A generator retains only its next value.
+                Ok(Some(query::StreamSource::Generated)) => Some(0),
+                // Plus the records of a join plan's nodes, as the reader keeps
+                // them.
+                Ok(Some(
+                    query::StreamSource::Join {
+                        tables, plan_bytes, ..
+                    }
+                    | query::StreamSource::Appended {
+                        tables, plan_bytes, ..
+                    },
+                )) => tables.iter().try_fold(plan_bytes, |total, &table| {
+                    table_position(table).and_then(|bytes| total.checked_add(bytes))
+                }),
+                _ => return Err(SpoolReason::Shape),
+            };
+            // Plus the copied text and the plan's metadata and control state.
+            let estimate = positions
+                .and_then(|positions| positions.checked_add(source_len.saturating_mul(16)))
+                .and_then(|bytes| bytes.checked_add(STREAM_PLAN_HEADROOM));
+            match estimate {
+                Some(bytes) if bytes <= ResultStream::query_bytes(self.result_stream_bytes) => {
+                    Ok(if opens {
+                        StreamChoice::Open
+                    } else {
+                        StreamChoice::Promote
+                    })
+                }
+                _ => Err(SpoolReason::Capacity),
+            }
+        })();
+        // SAFETY: the decision keeps neither the probe plan nor its table list.
+        unsafe { self.work.rewind_to(mark) };
+        choice
     }
 
     /// Arms the statement about to run for promotion, requests its FETCH

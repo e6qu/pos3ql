@@ -197,8 +197,10 @@ worker instead of the server.
 
 - [ ] Use the shared pull nodes for all retained joins and retire the
   `JoinState` levels. Preserve wide joins and appends, spill, scroll seeking,
-  outer join matching, parameter binding and column grants. Wide join
-  and append capacity changes are implemented in draft #821 and await CI.
+  outer join matching, parameter binding and column grants. Draft #821
+  allocates retained state by node type and removes the fixed input count
+  for wide joins and appends. Verify cold paged joins and stalled append
+  streams at the default memory budget.
 - [ ] Finish retained sorts and groups, including aggregate and ordering
   expressions requiring routine handoff, collecting aggregates and custom
   transitions, grouping sets, and remaining presorted sources. Consumers

@@ -2,11 +2,10 @@
 //! keep their position between rows, so a wait anywhere returns to the
 //! driver with every node's state intact and the same call resumes.
 //!
-//! A plan is a chain of fixed node records held in the reader itself, inside
-//! the stream's or cursor's allocation: a leaf, then each node reading the
-//! one before it. A join node holds one scan per FROM item as its levels, in
-//! the reader's arena. Sorts and groupings keep their rows in
-//! `plan_build_bytes` leases.
+//! A plan is a chain of node records: a leaf, then each node reading the
+//! one before it. Each stateful node owns just its own state in the
+//! reader's arena. Sorts and groupings keep their rows in `plan_build_bytes`
+//! leases.
 //!
 //! Every node implements the same steps: [`PlanTree::advance`] moves to the
 //! next row (`Ok(false)` at the end), the current row is read through
@@ -18,6 +17,7 @@
 
 use super::super::instrument::{self, Role};
 use super::*;
+use crate::mem::arena::OwnedArenaValue;
 use crate::sql::cursor::CheckpointStorage;
 
 /// One table position, literal list, generator call or FROM-less row, and
@@ -249,17 +249,13 @@ impl<'a> IndexScan<'a> {
 }
 
 /// One node of a retained plan.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "nodes live once per reader in its arena; a scan keeps its row cursor inline"
-)]
 pub(super) enum PlanNode<'a> {
-    Scan(ScanNode<'a>),
-    IndexScan(IndexScan<'a>),
+    Scan(OwnedArenaValue<'a, ScanNode<'a>>),
+    IndexScan(OwnedArenaValue<'a, IndexScan<'a>>),
     /// Nested-loop and hash join levels, each over its own scan.
-    Join(join::JoinState<'a>),
+    Join(OwnedArenaValue<'a, join::JoinState<'a>>),
     /// The plan PostgreSQL's join search chose, run by its pull nodes.
-    Modeled(super::super::join_exec::ModeledPull<'a>),
+    Modeled(OwnedArenaValue<'a, super::super::join_exec::ModeledPull<'a>>),
     /// A WHERE condition: run by the driver on each returned row when
     /// `by_driver`, else as a sort or grouping reads its input.
     Filter {
@@ -268,10 +264,10 @@ pub(super) enum PlanNode<'a> {
     },
     /// Reads its whole input at its first row, then returns it sorted; also
     /// `DISTINCT ON`.
-    Sort(sort::SortState<'a>),
+    Sort(OwnedArenaValue<'a, sort::SortState<'a>>),
     /// `GROUP BY`, aggregates, `HAVING` and plain `DISTINCT`. Presorted
     /// input completes groups as the rows arrive.
-    Group(grouping::GroupState<'a>),
+    Group(OwnedArenaValue<'a, grouping::GroupState<'a>>),
     /// The output items, evaluated by the driver per returned row.
     Project(&'a [SelectItem<'a>]),
     /// `LIMIT` and `OFFSET`, counted by the driver; `initial` is restored
@@ -280,6 +276,22 @@ pub(super) enum PlanNode<'a> {
         bounds: RowBounds<'a>,
         initial: RowBounds<'a>,
     },
+}
+
+impl<'a> PlanNode<'a> {
+    pub(super) fn upper(
+        sort: Option<sort::SortState<'a>>,
+        group: Option<grouping::GroupState<'a>>,
+        arena: &'a Arena,
+    ) -> Result<Option<Self>, SqlError> {
+        debug_assert!(sort.is_none() || group.is_none());
+        match (sort, group) {
+            (Some(sort), _) => arena.alloc_owned(sort).map(Self::Sort).map(Some),
+            (_, Some(group)) => arena.alloc_owned(group).map(Self::Group).map(Some),
+            _ => Ok(None),
+        }
+        .map_err(|_| arena_full())
+    }
 }
 
 /// How far a plan's leaf input has been read.
@@ -432,14 +444,14 @@ impl<'a> PlanTree<'a> {
 
     pub(super) fn sort(&self) -> Option<&sort::SortState<'a>> {
         self.nodes().iter().find_map(|node| match node {
-            PlanNode::Sort(sort) => Some(sort),
+            PlanNode::Sort(sort) => Some(&**sort),
             _ => None,
         })
     }
 
     pub(super) fn sort_mut(&mut self) -> Option<&mut sort::SortState<'a>> {
         self.nodes_mut().iter_mut().find_map(|node| match node {
-            PlanNode::Sort(sort) => Some(sort),
+            PlanNode::Sort(sort) => Some(&mut **sort),
             _ => None,
         })
     }
@@ -452,14 +464,14 @@ impl<'a> PlanTree<'a> {
 
     pub(super) fn group(&self) -> Option<&grouping::GroupState<'a>> {
         self.nodes().iter().find_map(|node| match node {
-            PlanNode::Group(group) => Some(group),
+            PlanNode::Group(group) => Some(&**group),
             _ => None,
         })
     }
 
     pub(super) fn group_mut(&mut self) -> Option<&mut grouping::GroupState<'a>> {
         self.nodes_mut().iter_mut().find_map(|node| match node {
-            PlanNode::Group(group) => Some(group),
+            PlanNode::Group(group) => Some(&mut **group),
             _ => None,
         })
     }
@@ -581,6 +593,7 @@ impl<'a> PlanTree<'a> {
         };
         let saved = match self.leaf_mut() {
             PlanNode::Scan(scan) => {
+                let scan = &mut **scan;
                 debug_assert!(scan.pending.is_none());
                 scan.checkpoints
                     .save(&mut scan.source, state, positions, index)?
@@ -613,10 +626,12 @@ impl<'a> PlanTree<'a> {
     ) -> Result<(), SqlError> {
         match self.leaf_mut() {
             PlanNode::Scan(scan) => {
+                let scan = &mut **scan;
                 debug_assert!(scan.pending.is_none());
                 scan.checkpoints.restore(&mut scan.source, arena, index)?;
             }
             PlanNode::IndexScan(scan) => {
+                let scan = &mut **scan;
                 debug_assert!(!scan.current);
                 scan.scan[0].restore_cursor_position(
                     arena,
@@ -710,6 +725,7 @@ fn advance<'a>(
     let (node, below) = nodes.split_last_mut().expect("plan node");
     match node {
         PlanNode::Scan(scan) => {
+            let scan = &mut **scan;
             if !start_leaf(state, Some(scan), pull)? {
                 return Ok(false);
             }

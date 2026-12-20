@@ -139,20 +139,7 @@ pub(crate) enum StreamSource<'a> {
     Appended {
         tables: &'a [usize],
         plan_bytes: usize,
-        branches: usize,
     },
-}
-
-impl StreamSource<'_> {
-    /// Append reader records use the plan's existing metadata allowance.
-    /// A wider append can need a larger allowance even with no physical scan.
-    pub(crate) fn plan_headroom(self, minimum: usize) -> usize {
-        match self {
-            Self::Appended { branches, .. } => minimum
-                .max(branches.saturating_mul(core::mem::size_of::<Option<RetainedSelect<'_>>>())),
-            _ => minimum,
-        }
-    }
 }
 
 /// One ORDER BY key of a sorted cursor: a value of its saved input rows,
@@ -1791,6 +1778,7 @@ fn retained_join_scope<'a>(
                     query.expect("literal join item"),
                     *count,
                     arena,
+                    planning,
                     params,
                 )?);
             }
@@ -1923,17 +1911,19 @@ fn literal_rows<'a>(
     query: &'a Select<'a>,
     count: usize,
     arena: &'a Arena,
+    planning: &Arena,
     params: &[Datum<'a>],
 ) -> Result<&'a [&'a [u8]], SqlError> {
     let rows = arena
         .alloc_slice_with(count, |_| &[][..])
         .map_err(|_| arena_full())?;
     let mut next = 0;
-    select_into_rows(
+    let mark = planning.mark();
+    let result = select_into_rows(
         storage,
         txid,
         query,
-        arena,
+        planning,
         params,
         None,
         None,
@@ -1945,7 +1935,12 @@ fn literal_rows<'a>(
             next += 1;
             Ok(())
         },
-    )?;
+    );
+    if !core::ptr::eq(arena, planning) {
+        // SAFETY: only encoded rows in the reader arena leave the callback.
+        unsafe { planning.rewind_to(mark) };
+    }
+    result?;
     if next != count {
         return Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
@@ -3307,7 +3302,7 @@ impl<'a> RetainedSelect<'a> {
                 return Ok(None);
             };
             let mut tables = crate::mem::arena::ArenaList::new(arena);
-            let plan_bytes;
+            let mut plan_bytes = 0;
             let mut opens_before_read = false;
             let catalog = storage_catalog(storage, arena, txid);
             let hash_group = grouping.is_some_and(|group| group.needs_hash_order);
@@ -3335,7 +3330,6 @@ impl<'a> RetainedSelect<'a> {
             };
             match reader {
                 JoinReader::Levels(shape) => {
-                    plan_bytes = shape.level_bytes();
                     for table in shape.tables(&scope) {
                         tables.push(table).map_err(|_| arena_full())?;
                     }
@@ -3695,7 +3689,6 @@ impl<'a> RetainedSelect<'a> {
         Ok(Some(StreamSource::Appended {
             tables: tables.as_slice(),
             plan_bytes,
-            branches: leaves.len(),
         }))
     }
 
@@ -4197,6 +4190,7 @@ impl<'a> RetainedSelect<'a> {
                         from.base.subquery.expect("literal source"),
                         count,
                         arena,
+                        planning,
                         params,
                     )?);
                 }
@@ -4782,19 +4776,27 @@ impl<'a> RetainedSelect<'a> {
                 scan.retain_open_on_wait();
             }
             (
-                PlanNode::IndexScan(IndexScan::new(scan, params, arena)?),
+                PlanNode::IndexScan(
+                    arena
+                        .alloc_owned(IndexScan::new(scan, params, arena)?)
+                        .map_err(|_| arena_full())?,
+                ),
                 None,
             )
         } else {
             (
-                PlanNode::Scan(ScanNode::new(
-                    source.expect("retained input"),
-                    decoded_columns,
-                )),
+                PlanNode::Scan(
+                    arena
+                        .alloc_owned(ScanNode::new(
+                            source.expect("retained input"),
+                            decoded_columns,
+                        ))
+                        .map_err(|_| arena_full())?,
+                ),
                 predicate,
             )
         };
-        let above = sort.map(PlanNode::Sort).or(grouping.map(PlanNode::Group));
+        let above = PlanNode::upper(sort, grouping, arena)?;
         let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;
         Ok(Some(Self {
             scope,
@@ -5107,24 +5109,28 @@ impl<'a> RetainedSelect<'a> {
                     scan::validate_materialized_view_reads(storage, &scope, None, arena, txid)?;
                 }
                 (
-                    PlanNode::Join(join::open_levels(
-                        storage,
-                        txid,
-                        from,
-                        &scope,
-                        shape,
-                        demand,
-                        &columns,
-                        eliminated,
-                        arena,
-                        params,
-                        deferred_arena,
-                        if mode == RetainedMode::Cursor {
-                            super::ProducerMemory::Retained
-                        } else {
-                            statement_use.producer_memory()
-                        },
-                    )?),
+                    PlanNode::Join(
+                        arena
+                            .alloc_owned(join::open_levels(
+                                storage,
+                                txid,
+                                from,
+                                &scope,
+                                shape,
+                                demand,
+                                &columns,
+                                eliminated,
+                                arena,
+                                params,
+                                deferred_arena,
+                                if mode == RetainedMode::Cursor {
+                                    super::ProducerMemory::Retained
+                                } else {
+                                    statement_use.producer_memory()
+                                },
+                            )?)
+                            .map_err(|_| arena_full())?,
+                    ),
                     Some(&[][..]),
                     None,
                     false,
@@ -5165,7 +5171,7 @@ impl<'a> RetainedSelect<'a> {
                     lock(table)?;
                 }
                 (
-                    PlanNode::Modeled(modeled),
+                    PlanNode::Modeled(arena.alloc_owned(modeled).map_err(|_| arena_full())?),
                     sort_prefix,
                     hash_order,
                     presorted_groups,
@@ -5207,7 +5213,7 @@ impl<'a> RetainedSelect<'a> {
             txid,
         )?;
         let description = describe(&description[..width], mode, arena, responder)?;
-        let above = sort.map(PlanNode::Sort).or(grouping.map(PlanNode::Group));
+        let above = PlanNode::upper(sort, grouping, arena)?;
         let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;
         Ok(Some(Self {
             scope,

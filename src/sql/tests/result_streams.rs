@@ -1757,9 +1757,10 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     assert_eq!(
         &kinds[kinds.len() - 2..],
         b"CZ",
-        "{name}: {:?}; {:?}",
+        "{name}: {:?}; {:?}; last allocation failure: {:?}",
         String::from_utf8_lossy(response[kinds.len() - 2].1),
         engine.result_stream_metrics(),
+        crate::mem::arena::take_last_allocation_failure(),
     );
     match request {
         ColdRequest::Grouped | ColdRequest::Distinct => {

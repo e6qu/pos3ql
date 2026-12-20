@@ -174,6 +174,7 @@ impl<'a> LateralPlan<'a> {
                         query,
                         count,
                         arena,
+                        arena,
                         &[],
                     )?))
                 } else {

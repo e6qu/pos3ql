@@ -2088,58 +2088,58 @@ fn pulled_query_space<'a>(
             storage.spill_generation_capacity(table),
         )
     };
-    arena
-        .with_remaining_region(|work| {
-            let source = if let Some(table) = subquery::table_list_scan(select, storage, txid) {
-                Some(StreamSource::Table {
-                    table,
-                    scan_bytes: 0,
-                    opens_before_read: false,
+    let mark = arena.mark();
+    let space = (|| {
+        let source = if let Some(table) = subquery::table_list_scan(select, storage, txid) {
+            Some(StreamSource::Table {
+                table,
+                scan_bytes: 0,
+                opens_before_read: false,
+            })
+        } else {
+            RetainedSelect::stream_source(
+                storage,
+                txid,
+                select,
+                DEFERRED_JOIN_PLANNING_BYTES,
+                arena,
+                true,
+            )?
+        };
+        let cold_scan = matches!(source,
+        Some(StreamSource::Table { table, .. })
+        if storage.spill_generation_count(table) > 0);
+        let bytes = match source {
+            Some(StreamSource::Table {
+                table, scan_bytes, ..
+            }) => positions(table).and_then(|bytes| bytes.checked_add(scan_bytes)),
+            Some(StreamSource::Generated) | None => Some(0),
+            Some(StreamSource::Appended {
+                tables, plan_bytes, ..
+            }) => tables.iter().try_fold(plan_bytes, |total, &table| {
+                positions(table).and_then(|bytes| total.checked_add(bytes))
+            }),
+            Some(StreamSource::Join {
+                tables, plan_bytes, ..
+            }) => {
+                tables.iter().try_fold(plan_bytes, |total, &table| {
+                    // Every joined input may hold a decoded row while its
+                    // siblings advance. Cold scans can assemble an overflow chain.
+                    let row = if storage.spill_generation_count(table) > 0 {
+                        crate::store::MAX_ASSEMBLED
+                    } else {
+                        0
+                    };
+                    total.checked_add(positions(table)?)?.checked_add(row)
                 })
-            } else {
-                RetainedSelect::stream_source(
-                    storage,
-                    txid,
-                    select,
-                    DEFERRED_JOIN_PLANNING_BYTES,
-                    work,
-                    true,
-                )?
-            };
-            let cold_scan = matches!(source,
-            Some(StreamSource::Table { table, .. })
-            if storage.spill_generation_count(table) > 0);
-            let plan_headroom = source.map_or(DEFERRED_PRODUCER_HEADROOM, |source| {
-                source.plan_headroom(DEFERRED_PRODUCER_HEADROOM)
-            });
-            let bytes = match source {
-                Some(StreamSource::Table {
-                    table, scan_bytes, ..
-                }) => positions(table).and_then(|bytes| bytes.checked_add(scan_bytes)),
-                Some(StreamSource::Generated) | None => Some(0),
-                Some(StreamSource::Appended {
-                    tables, plan_bytes, ..
-                }) => tables.iter().try_fold(plan_bytes, |total, &table| {
-                    positions(table).and_then(|bytes| total.checked_add(bytes))
-                }),
-                Some(StreamSource::Join {
-                    tables, plan_bytes, ..
-                }) => {
-                    tables.iter().try_fold(plan_bytes, |total, &table| {
-                        // Every joined input may hold a decoded row while its
-                        // siblings advance. Cold scans can assemble an overflow chain.
-                        let row = if storage.spill_generation_count(table) > 0 {
-                            crate::store::MAX_ASSEMBLED
-                        } else {
-                            0
-                        };
-                        total.checked_add(positions(table)?)?.checked_add(row)
-                    })
-                }
-            };
-            Ok(bytes.and_then(|bytes| Some((bytes.checked_add(plan_headroom)?, cold_scan))))
-        })
-        .map_err(|_| arena_full())?
+            }
+        };
+        Ok(bytes
+            .and_then(|bytes| Some((bytes.checked_add(DEFERRED_PRODUCER_HEADROOM)?, cold_scan))))
+    })();
+    // SAFETY: only the byte estimate and cold-read flag leave the probe.
+    unsafe { arena.rewind_to(mark) };
+    space
 }
 
 /// Opens the producer of a deferred query whose every `UNION ALL` query a

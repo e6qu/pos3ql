@@ -131,11 +131,8 @@ impl ResultStream {
     }
 
     /// The tables a held stream reads; a FETCH stream's cursor holds its own.
-    pub(crate) fn source_tables(&self) -> StreamTables {
-        match (&self.state, self.query.retained.as_ref()) {
-            (Some(_), Some(query)) => query.source_tables(),
-            _ => NO_STREAM_TABLES,
-        }
+    pub(crate) fn hold_source_tables(&self, cursors: &mut CursorPool) {
+        cursors.hold_stream_tables(self.index, self.query.retained.as_ref());
     }
 
     /// Drops the query, its reader leases and position, and its table hold.
@@ -143,7 +140,7 @@ impl ResultStream {
         self.state = None;
         self.query.clear();
         self.header.clear();
-        cursors.hold_stream_tables(self.index, NO_STREAM_TABLES);
+        cursors.hold_stream_tables(self.index, None);
     }
 }
 

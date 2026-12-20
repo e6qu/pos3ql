@@ -2076,9 +2076,11 @@ fn fold_group<'t: 'w, 'w>(
     for (state, template) in states.iter_mut().zip(templates) {
         *state = template.fresh_copy(work)?;
     }
-    let mut offsets = [0usize; MAX_RETAINED_SOURCES];
+    let offsets = work
+        .alloc_slice_with(scope.n, |_| 0usize)
+        .map_err(|_| arena_full())?;
     let mut width = keys.len();
-    for (table, offset) in offsets.iter_mut().enumerate().take(scope.n) {
+    for (table, offset) in offsets.iter_mut().enumerate() {
         *offset = width + 1;
         width += 1 + scope.row_width(table);
     }
@@ -2088,6 +2090,12 @@ fn fold_group<'t: 'w, 'w>(
     let output = work
         .alloc_slice_with(keys.len() + aggregates.len(), |_| Datum::Null)
         .map_err(|_| arena_full())?;
+    let present = work
+        .alloc_slice_with(scope.n, |_| false)
+        .map_err(|_| arena_full())?;
+    let rowids = work
+        .alloc_slice_with(scope.n, |_| None)
+        .map_err(|_| arena_full())?;
     let mut first = true;
     for row in rows.by_ref() {
         check_timeout()?;
@@ -2096,18 +2104,17 @@ fn fold_group<'t: 'w, 'w>(
             output[..keys.len()].copy_from_slice(&input[..keys.len()]);
             first = false;
         }
-        let mut present = [false; MAX_RETAINED_SOURCES];
-        for (present, &offset) in present.iter_mut().zip(&offsets[..scope.n]) {
+        for (present, &offset) in present.iter_mut().zip(offsets.iter()) {
             *present = matches!(input[offset - 1], Datum::Bool(true));
         }
         let row = scan::JoinRow {
             scope,
             values: scan::JoinRowValues::Flat {
                 values: input,
-                offsets: &offsets[..scope.n],
-                present: &present[..scope.n],
+                offsets,
+                present,
             },
-            rowids: &[None; MAX_RETAINED_SOURCES][..scope.n],
+            rowids,
             visible: scope.n,
             arena: work,
         };

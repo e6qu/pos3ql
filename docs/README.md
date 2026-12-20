@@ -2,6 +2,8 @@
 
 Start with the [overview](../README.md). The guides describe current behavior;
 unfinished work lives only in the [roadmap](../PLAN.md).
+The [release bundles](../PLAN.md#release-roadmap) give the acceptance checks
+for an object-store deployment.
 
 | Your question | Guide |
 |---|---|

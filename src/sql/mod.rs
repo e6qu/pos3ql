@@ -22193,7 +22193,12 @@ impl Engine {
         txn: &mut TxnState,
         responder: &mut Responder,
     ) -> Result<
-        Option<[Option<query::RetainedSelect<'statement>>; query::MAX_RETAINED_SOURCES]>,
+        Option<
+            crate::mem::arena::OwnedArenaSlice<
+                'statement,
+                Option<query::RetainedSelect<'statement>>,
+            >,
+        >,
         SqlError,
     > {
         let mut queries = ArenaList::new(arena);
@@ -22213,9 +22218,6 @@ impl Engine {
             }
         }
         let queries = queries.as_slice();
-        if queries.len() > query::MAX_RETAINED_SOURCES {
-            return Ok(None);
-        }
         // A single query without calls or bounds reads every row whatever
         // the order, so reading the `WITH` queries whole is the same; the
         // general executor reads it in less memory.
@@ -22226,8 +22228,9 @@ impl Engine {
         {
             return Ok(None);
         }
-        let mut readers: [Option<query::RetainedSelect<'statement>>; query::MAX_RETAINED_SOURCES] =
-            Default::default();
+        let mut readers = arena
+            .alloc_owned_slice_with(queries.len(), |_| None)
+            .map_err(|_| query::arena_full_pub())?;
         let mut reads_writes = false;
         let mut description: Option<&[types::ColDesc<'_>]> = None;
         for (slot, query) in readers.iter_mut().zip(queries) {

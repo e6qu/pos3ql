@@ -3,7 +3,7 @@
 This guide covers the operational listener, scheduled work, monitoring, logs,
 credential rotation, and replacing the active writer. Cross-machine failover
 with real client routing is not yet qualified; see
-[Qualify production deployment](../PLAN.md#qualify-production-deployment).
+the [durability and failover release gate](../PLAN.md#release-roadmap).
 
 **User example:** a process can answer a local health check while it cannot
 save new commits. Route database work only to a process whose readiness check

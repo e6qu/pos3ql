@@ -11,7 +11,7 @@ pub(in super::super) struct LateralPlan<'a> {
     select: &'a Select<'a>,
     scope: OwnedArenaSlice<'a, QueryScope<'a>>,
     pub(super) input: Input<'a>,
-    sources: InputTables,
+    sources: InputTables<'a>,
 }
 
 pub(super) enum Input<'a> {
@@ -22,27 +22,16 @@ pub(super) enum Input<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct InputTables {
-    tables: [usize; MAX_RETAINED_SOURCES],
+struct InputTables<'a> {
+    tables: &'a [usize],
     deferred: bool,
 }
 
-impl InputTables {
+impl InputTables<'_> {
     const EMPTY: Self = Self {
-        tables: [usize::MAX; MAX_RETAINED_SOURCES],
+        tables: &[],
         deferred: false,
     };
-
-    fn add(&mut self, table: usize) -> bool {
-        if table == usize::MAX || self.tables.contains(&table) {
-            return true;
-        }
-        let Some(slot) = self.tables.iter_mut().find(|slot| **slot == usize::MAX) else {
-            return false;
-        };
-        *slot = table;
-        true
-    }
 }
 
 fn independent(query: DeferredCteQuery<'_>) -> bool {
@@ -52,23 +41,33 @@ fn independent(query: DeferredCteQuery<'_>) -> bool {
 /// Finds the physical inputs held by a child or by its shared producers.
 /// Several references to a producer have the same store and dependencies.
 struct InputProbe<'a> {
-    sources: Cell<InputTables>,
+    tables: RefCell<ArenaList<'a, usize>>,
+    deferred: Cell<bool>,
     visited: RefCell<ArenaList<'a, usize>>,
 }
 
 impl<'a> InputProbe<'a> {
     fn new(arena: &'a Arena) -> Self {
         Self {
-            sources: Cell::new(InputTables::EMPTY),
+            tables: RefCell::new(ArenaList::new(arena)),
+            deferred: Cell::new(false),
             visited: RefCell::new(ArenaList::new(arena)),
         }
     }
 
-    fn table(&self, table: usize) -> bool {
-        let mut sources = self.sources.get();
-        let fits = sources.add(table);
-        self.sources.set(sources);
-        fits
+    fn table(&self, table: usize) -> Result<(), SqlError> {
+        let mut tables = self.tables.borrow_mut();
+        if table != usize::MAX && !tables.as_slice().contains(&table) {
+            tables.push(table).map_err(|_| arena_full())?;
+        }
+        Ok(())
+    }
+
+    fn sources(&self) -> InputTables<'a> {
+        InputTables {
+            tables: self.tables.borrow().as_slice(),
+            deferred: self.deferred.get(),
+        }
     }
 
     fn producer(
@@ -89,9 +88,7 @@ impl<'a> InputProbe<'a> {
             .borrow_mut()
             .push(identity)
             .map_err(|_| arena_full())?;
-        let mut sources = self.sources.get();
-        sources.deferred = true;
-        self.sources.set(sources);
+        self.deferred.set(true);
         let mut admitted = Ok(true);
         crate::sql::query::cte::set_tree_relations(query.tree, &mut |table| {
             if matches!(admitted, Ok(true)) {
@@ -102,13 +99,14 @@ impl<'a> InputProbe<'a> {
                     (Some(MaterializedCteSource::Inline(_)), _) => Ok(true),
                     (Some(_), _) => Ok(false),
                     (None, _) if table.is_function_source() => Ok(true),
-                    (None, Some(slot)) => Ok(self.table(usize::from(slot))),
-                    (None, None) => Ok(
-                        match storage.resolve_relation(table.schema, table.table, txid) {
-                            Some(crate::storage::ResolvedRelation::Table(slot)) => self.table(slot),
-                            _ => false,
-                        },
-                    ),
+                    (None, Some(slot)) => self.table(usize::from(slot)).map(|()| true),
+                    (None, None) => match storage.resolve_relation(table.schema, table.table, txid)
+                    {
+                        Some(crate::storage::ResolvedRelation::Table(slot)) => {
+                            self.table(slot).map(|()| true)
+                        }
+                        _ => Ok(false),
+                    },
                 };
             }
             0
@@ -119,11 +117,7 @@ impl<'a> InputProbe<'a> {
 
 impl<'a> LateralPlan<'a> {
     pub(super) fn tables(&self) -> impl Iterator<Item = usize> + '_ {
-        self.sources
-            .tables
-            .iter()
-            .copied()
-            .filter(|&slot| slot != usize::MAX)
+        self.sources.tables.iter().copied()
     }
 
     pub(super) fn reads_deferred(&self) -> bool {
@@ -227,7 +221,7 @@ impl<'a> LateralPlan<'a> {
                 if !probe.producer(*query, storage, txid)? {
                     return Ok(None);
                 }
-                probe.sources.get()
+                probe.sources()
             } else {
                 InputTables::EMPTY
             };

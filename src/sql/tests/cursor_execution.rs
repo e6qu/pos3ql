@@ -3428,13 +3428,21 @@ fn union_all_cursor_refills_across_branches_with_a_small_fetch_buffer() {
 
     let mut config = test_config("cursor-union-all-branches");
     config.cursor_bytes = 128;
+    config.cursor_query_bytes = 256 << 10;
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
         "BEGIN; DECLARE c CURSOR FOR SELECT g FROM generate_series(1,400) g \
-         UNION ALL SELECT g::bigint FROM generate_series(401,800) g OFFSET 1 LIMIT 750",
+         UNION ALL SELECT g::bigint FROM generate_series(401,450) g \
+         UNION ALL SELECT g FROM generate_series(451,500) g \
+         UNION ALL SELECT g FROM generate_series(501,550) g \
+         UNION ALL SELECT g FROM generate_series(551,600) g \
+         UNION ALL SELECT g FROM generate_series(601,650) g \
+         UNION ALL SELECT g FROM generate_series(651,700) g \
+         UNION ALL SELECT g FROM generate_series(701,750) g \
+         UNION ALL SELECT g FROM generate_series(751,800) g OFFSET 1 LIMIT 750",
         true,
     );
     let (slot, _) = session
@@ -3576,6 +3584,43 @@ fn scroll_cursor_restores_bound_rows_and_inner_positions_for_retained_joins() {
         )),
         ["164|4", "17|2", "175|2", "193"]
     );
+    session.success(&mut engine, "CLOSE c; COMMIT", true);
+}
+
+#[test]
+fn scroll_cursor_retains_and_restores_a_wide_join() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-wide-join");
+    config.cursor_bytes = 256;
+    config.cursor_query_bytes = 256 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "BEGIN; DECLARE c SCROLL CURSOR FOR \
+         SELECT a.g, z.n FROM generate_series(1,160) a(g) \
+         CROSS JOIN (VALUES (1)) b(n) CROSS JOIN (VALUES (2)) d(n) \
+         CROSS JOIN (VALUES (3)) e(n) CROSS JOIN (VALUES (4)) f(n) \
+         CROSS JOIN (VALUES (5)) h(n) CROSS JOIN (VALUES (6)) i(n) \
+         CROSS JOIN (VALUES (7)) j(n) CROSS JOIN (VALUES (8)) k(n) \
+         LEFT JOIN LATERAL (SELECT a.g + k.n * v.n AS n FROM (VALUES (1),(2)) v(n)) z ON true; \
+         MOVE 285 FROM c",
+        true,
+    );
+    let (slot, _) = session
+        .cursors
+        .read_request("c", FetchMotion::All, false)
+        .unwrap()
+        .expect("retained wide join");
+    assert_eq!(session.cursors.checkpoint_before(slot, 251), Some(192));
+    for (at, expected) in [(251, "126|134"), (65, "33|41"), (281, "141|149")] {
+        assert_eq!(
+            data_rows(&session.success(&mut engine, &format!("FETCH ABSOLUTE {at} FROM c"), true)),
+            [expected]
+        );
+    }
     session.success(&mut engine, "CLOSE c; COMMIT", true);
 }
 

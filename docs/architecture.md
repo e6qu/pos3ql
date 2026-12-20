@@ -535,8 +535,8 @@ the sorted rows the same way.
 | `COPY FROM` rows and completion; a `COPY TO` that cannot stream once its first byte reaches the client; logical-replication apply and initial copy | Blocks |
 | Large-object fast-path calls, login event triggers, manual `CHECKPOINT` | Blocks |
 
-Converting the blocking paths is tracked in
-[PLAN.md](../PLAN.md#pause-and-resume-the-remaining-paths).
+The [executor and worker bundle](../PLAN.md#release-roadmap) includes the
+remaining blocking paths and their resume and worker-progress checks.
 
 **Example:** while one connection waits for a cold `orders` column, another
 connection's cached lookup and a third connection's commit can finish. Had
@@ -566,13 +566,14 @@ rejects a node or scope that would keep one. A reader keeps only its
 subqueries' cached values, and a data change's subqueries run through the
 storage of the catalog evaluating them.
 
-**Joins.** A plan PostgreSQL's join search chose runs as pull nodes, which
-the general executor reads too; a retained reader holds one unless it scans
-a `LATERAL` item.
-[Query planning](query-planning.md#pull-based-join-executor) describes them. Other
-joins of up to eight FROM items (tables, generator calls or `VALUES` lists)
-read through the retained reader's own levels, in the general executor's
-order (FROM order, or its cost order for a cross join):
+**Joins.** A plan PostgreSQL's join search chose runs as pull nodes, which the
+general executor reads too. Retained readers use those nodes for eligible
+modeled joins, including supported `LATERAL` scans.
+[Query planning](query-planning.md#pull-based-join-executor) describes them.
+Other eligible joins read through the retained reader's own levels, in
+FROM order or cost order for a cross join. Their per-source state and append
+branches draw from the reader's arena. A suspended stream keeps its table
+dependencies in a startup-reserved bitmap sized by `max_tables`.
 
 - A **nested loop** keeps per level its source position, its current row
   (nested in the allocation like a stack, so finishing a row releases exactly

@@ -156,6 +156,7 @@ enum ColdRequest {
     PagedSortedLateral,
     PagedNestedLateral,
     PagedLateralWith,
+    PagedWideLateral,
     GroupedJoinQuery,
     GroupedJoin,
     HashedJoin,
@@ -259,6 +260,10 @@ fn paged_lateral_resumes_on_cold_reads() {
     cold_result_stream(
         "result-stream-cold-lateral-with",
         ColdRequest::PagedLateralWith,
+    );
+    cold_result_stream(
+        "result-stream-cold-wide-lateral",
+        ColdRequest::PagedWideLateral,
     );
 }
 
@@ -1198,6 +1203,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::PagedSortedLateral
             | ColdRequest::PagedNestedLateral
             | ColdRequest::PagedLateralWith
+            | ColdRequest::PagedWideLateral
             | ColdRequest::GroupedJoin
             | ColdRequest::HashedJoin
             | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)
@@ -1336,6 +1342,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::PagedSortedLateral
             | ColdRequest::PagedNestedLateral
             | ColdRequest::PagedLateralWith
+            | ColdRequest::PagedWideLateral
             | ColdRequest::PagedTopN
     ) {
         session.success(&mut engine, "ANALYZE cold_orders", false);
@@ -1496,6 +1503,17 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                   ORDER BY b.id + 0 LIMIT 320) s",
                 50,
             ),
+            ColdRequest::PagedWideLateral => paged_request(
+                "SELECT s.id, s.code FROM cold_orders a \
+                 CROSS JOIN (VALUES (1)) b(n) CROSS JOIN (VALUES (1)) c(n) \
+                 CROSS JOIN (VALUES (1)) d(n) CROSS JOIN (VALUES (1)) e(n) \
+                 CROSS JOIN (VALUES (1)) f(n) CROSS JOIN (VALUES (1)) g(n) \
+                 CROSS JOIN (VALUES (1)) h(n) CROSS JOIN (VALUES (1)) i(n) \
+                 CROSS JOIN LATERAL \
+                 (SELECT b.id, b.code FROM cold_orders b WHERE b.id >= a.id + i.n - 1 \
+                  ORDER BY b.id + 0 LIMIT 320) s WHERE a.id = 1",
+                50,
+            ),
             ColdRequest::GroupedJoinQuery | ColdRequest::GroupedJoin => {
                 let sql = "SELECT a.id, a.code, count(*), sum(length(b.code)) \
                            FROM cold_orders a JOIN cold_orders b ON a.id = b.id \
@@ -1651,6 +1669,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                     | ColdRequest::PagedSortedLateral
                     | ColdRequest::PagedNestedLateral
                     | ColdRequest::PagedLateralWith
+                    | ColdRequest::PagedWideLateral
                     | ColdRequest::GroupedJoin
                     | ColdRequest::HashedJoin
                     | ColdRequest::HashedJoinQuery
@@ -1765,6 +1784,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::PagedSortedLateral
         | ColdRequest::PagedNestedLateral
         | ColdRequest::PagedLateralWith
+        | ColdRequest::PagedWideLateral
         | ColdRequest::GroupedJoin
         | ColdRequest::HashedJoin
         | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)

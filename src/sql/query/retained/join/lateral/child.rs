@@ -24,7 +24,7 @@ impl<'a> Child<'a> {
         storage: &Storage,
         txid: u32,
         arena: &'a Arena,
-    ) -> Result<Option<(Self, InputTables)>, SqlError> {
+    ) -> Result<Option<(Self, InputTables<'a>)>, SqlError> {
         let backing = storage
             .plan_build()
             .lease::<u8>(PLAN_BYTES)
@@ -68,7 +68,15 @@ impl<'a> Child<'a> {
             // A typed NULL describes a binding without reading an outer row.
             // If planning needs a real value, leave this shape with general execution.
             match probe {
-                Ok(true) => inputs.sources.get(),
+                Ok(true) => {
+                    let collected = inputs.sources();
+                    InputTables {
+                        tables: arena
+                            .alloc_slice_copy(collected.tables)
+                            .map_err(|_| arena_full())?,
+                        deferred: collected.deferred,
+                    }
+                }
                 Ok(false) => return Ok(None),
                 Err(error)
                     if matches!(
@@ -426,12 +434,10 @@ impl<'a> Binding<'_, 'a, '_> {
     }
 
     fn remember_tables(&self, scope: &QueryScope<'_>) -> Result<(), BindingError> {
-        if let Some(inputs) = self.inputs
-            && !scope.slots[..scope.n]
-                .iter()
-                .all(|&slot| inputs.table(slot))
-        {
-            return Err(BindingError::Unsupported);
+        if let Some(inputs) = self.inputs {
+            for &slot in &scope.slots[..scope.n] {
+                inputs.table(slot)?;
+            }
         }
         Ok(())
     }

@@ -5,6 +5,8 @@ provenance, raw JSON and report. They are exploratory measurements on the
 stated hosts, not current performance claims; new code needs a new run.
 [Performance](../docs/performance.md#what-the-retained-measurements-actually-show)
 explains how to run the suite and read these results.
+The [release evidence gate](../PLAN.md#release-roadmap) describes the
+separate-host measurements used to qualify a deployment.
 
 **User example:** before comparing an old result with a new run, match the
 commit, row count, clients, hardware and storage. A faster number from a

@@ -17,10 +17,6 @@ use crate::sql::query::instrument::{self, Loop, Node, Role};
 mod checkpoint;
 mod lateral;
 
-/// Most FROM items a retained join reads; a larger join runs in the general
-/// executor and its large output queues in the result spool.
-pub(crate) const MAX_RETAINED_SOURCES: usize = 8;
-
 /// What one FROM item of a retained join reads.
 pub(super) enum ItemShape<'a> {
     Table,
@@ -572,7 +568,7 @@ pub(super) fn retained_table(
 /// condition cannot be evaluated inside the reader.
 pub(super) struct JoinShape<'a> {
     pub(super) order: &'a [usize],
-    pub(super) items: [Option<ItemShape<'a>>; MAX_RETAINED_SOURCES],
+    pub(super) items: OwnedArenaSlice<'a, Option<ItemShape<'a>>>,
     pub(super) pushdown: &'a [&'a [&'a Expr<'a>]],
     /// The second level's hash build, when the general executor hashes.
     pub(super) hash: Option<HashShape>,
@@ -593,6 +589,12 @@ fn item_tables<'s>(
 }
 
 impl JoinShape<'_> {
+    pub(super) fn level_bytes(&self) -> usize {
+        self.items
+            .len()
+            .saturating_mul(core::mem::size_of::<JoinLevel<'_>>())
+    }
+
     pub(super) fn reads_deferred(&self) -> bool {
         self.items.iter().flatten().any(|item| match item {
             ItemShape::Shared(SharedInput::Deferred(_)) => true,
@@ -623,11 +625,13 @@ pub(super) fn join_shape<'a>(
     scope: &QueryScope<'a>,
     arena: &'a Arena,
 ) -> Result<Option<JoinShape<'a>>, SqlError> {
-    if from.joins.is_empty() || scope.n > MAX_RETAINED_SOURCES || scope.n != from.joins.len() + 1 {
+    if from.joins.is_empty() || scope.n != from.joins.len() + 1 {
         return Ok(None);
     }
-    let mut items = core::array::from_fn(|_| None);
-    for (table, item) in items.iter_mut().enumerate().take(scope.n) {
+    let mut items = arena
+        .alloc_owned_slice_with(scope.n, |_| None)
+        .map_err(|_| arena_full())?;
+    for (table, item) in items.iter_mut().enumerate() {
         let tref = source_ref(from, table);
         let ordinary = (!tref.lateral)
             .then(|| item_shape(tref, storage, txid, arena))
@@ -655,15 +659,6 @@ pub(super) fn join_shape<'a>(
             return Ok(None);
         }
         *item = Some(shape);
-    }
-    if items
-        .iter()
-        .zip(scope.slots.iter().copied())
-        .flat_map(|(item, slot)| item_tables(item.as_ref(), slot))
-        .count()
-        > MAX_RETAINED_SOURCES
-    {
-        return Ok(None);
     }
     // A RIGHT or FULL join of two items reads as the general executor's
     // hash join, or as its nested loop with match flags when the inner item
@@ -836,12 +831,9 @@ pub(super) fn join_shape<'a>(
     // As the general nested loop does for inner and cross joins: each
     // error-safe WHERE conjunct prunes at the depth where its tables are
     // bound. The complete WHERE still runs on every joined row.
-    let pushdown_buffers = arena
-        .alloc_slice_with(scope.n, |_| {
-            [&Expr::Null; crate::sql::query::plan::MAX_CONJUNCTS]
-        })
+    let pushdown = arena
+        .alloc_slice_with::<&[&Expr]>(scope.n, |_| &[])
         .map_err(|_| arena_full())?;
-    let mut counts = [0usize; MAX_RETAINED_SOURCES];
     let all_inner = from.joins.iter().all(|join| {
         matches!(
             join.kind,
@@ -857,7 +849,9 @@ pub(super) fn join_shape<'a>(
             } else {
                 core::slice::from_ref(&predicate)
             };
-        for &conjunct in conjuncts {
+        let mut scheduled = [(0usize, 0usize, &Expr::Null); crate::sql::query::plan::MAX_CONJUNCTS];
+        let mut scheduled_count = 0;
+        for (index, &conjunct) in conjuncts.iter().enumerate() {
             if !crate::sql::query::plan::is_error_safe(conjunct) {
                 continue;
             }
@@ -868,13 +862,21 @@ pub(super) fn join_shape<'a>(
                 .iter()
                 .rposition(|table| mask & (1 << table) != 0)
                 .unwrap_or(0);
-            pushdown_buffers[depth][counts[depth]] = conjunct;
-            counts[depth] += 1;
+            scheduled[scheduled_count] = (depth, index, conjunct);
+            scheduled_count += 1;
+        }
+        let scheduled = &mut scheduled[..scheduled_count];
+        scheduled.sort_unstable_by_key(|&(depth, index, _)| (depth, index));
+        let packed = arena
+            .alloc_slice_with(scheduled.len(), |index| scheduled[index].2)
+            .map_err(|_| arena_full())?;
+        let mut start = 0;
+        for (depth, buffer) in pushdown.iter_mut().enumerate() {
+            let end = start + scheduled[start..].partition_point(|entry| entry.0 == depth);
+            *buffer = &packed[start..end];
+            start = end;
         }
     }
-    let pushdown = arena
-        .alloc_slice_with(scope.n, |depth| &pushdown_buffers[depth][..counts[depth]])
-        .map_err(|_| arena_full())?;
     Ok(Some(JoinShape {
         order,
         items,
@@ -900,10 +902,15 @@ pub(super) fn open_levels<'a>(
     deferred: Option<&'a Arena>,
     memory: crate::sql::query::ProducerMemory,
 ) -> Result<JoinState<'a>, SqlError> {
-    let mut on = [None; MAX_RETAINED_SOURCES];
-    let mut pushdown: [&[&Expr]; MAX_RETAINED_SOURCES] = [&[]; MAX_RETAINED_SOURCES];
-    let mut masks: [Option<&'a [bool; MAX_COLUMNS]>; MAX_RETAINED_SOURCES] =
-        [None; MAX_RETAINED_SOURCES];
+    let on = arena
+        .alloc_slice_with(scope.n, |_| None)
+        .map_err(|_| arena_full())?;
+    let pushdown = arena
+        .alloc_slice_with(scope.n, |_| &[][..])
+        .map_err(|_| arena_full())?;
+    let masks = arena
+        .alloc_slice_with(scope.n, |_| None::<&[bool; MAX_COLUMNS]>)
+        .map_err(|_| arena_full())?;
     for (depth, &table) in shape.order.iter().enumerate() {
         // A USING or NATURAL condition runs as its separate equalities,
         // checked like the pushed-down conjuncts after them.
@@ -1730,7 +1737,9 @@ impl<'a> JoinState<'a> {
                 if !crate::sql::query::plan::conjunct_passes(conjunct, work, params, row, &hooks)? {
                     return Ok(
                         if self.analysis.is_none()
-                            || super::plan::expr_tables(conjunct, scope) == Some(1 << level.table)
+                            || super::plan::expr_tables(conjunct, scope).is_some_and(|mask| {
+                                1u64.checked_shl(level.table as u32) == Some(mask)
+                            })
                         {
                             Candidate::ScanFiltered
                         } else {

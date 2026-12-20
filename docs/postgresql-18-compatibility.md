@@ -5,6 +5,8 @@ assuming that a PostgreSQL application or tool works unchanged. Behavior is
 checked against actual PostgreSQL at the SQL, SQLSTATE (the five-character
 error code), result, catalog, and wire-protocol boundaries. Anything outside the
 tested surface must fail with an error rather than being accepted and ignored.
+The [compatibility release gate](../PLAN.md#release-roadmap) covers the
+remaining audited behavior and the PostgreSQL client suites.
 
 **User example:** `psql`, a driver, and `pg_restore` work on the tested paths.
 A PostgreSQL extension that contains a C library cannot be installed, even
@@ -2136,12 +2138,9 @@ PostgreSQL physical standby cannot replay pos3ql's journal.
 - Regression-schedule omissions are listed explicitly rather than hidden in an
   expected-failure budget.
 
-Unfinished work is tracked in PLAN.md:
-[matching PostgreSQL at the public interface](../PLAN.md#match-postgresql-at-the-public-interface),
-[running SQL on a reloadable pool of CPU workers](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)
-(reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY FROM`, `SET` and savepoints still run alone),
-[pausing the remaining paths](../PLAN.md#pause-and-resume-the-remaining-paths), and
-[implementing refused features](../PLAN.md#implement-refused-features).
+The [release roadmap](../PLAN.md#release-roadmap) tracks remaining support and
+worker progress. The [execution model](architecture.md#execution-model) lists
+which paths still serialize or block.
 
 ## Extensions
 

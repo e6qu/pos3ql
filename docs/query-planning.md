@@ -316,6 +316,10 @@ s(a) ON t.a = s.a WHEN MATCHED THEN DELETE` prints a `Nested Loop` with
 
 ### Pull-based join executor
 
+The [executor and worker bundle](../PLAN.md#release-roadmap) tracks the
+remaining join paths and the checks for retiring the separate retained join
+reader.
+
 A plan the search chooses runs as **pull nodes**: scans, nested loops
 (inner, left, semi and anti), hash joins and merge joins (every join type),
 `Materialize`, `Memoize`, `Unique` and the scan of a `LATERAL` item

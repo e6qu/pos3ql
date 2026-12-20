@@ -102,5 +102,6 @@ Allocation guards, fault simulation, recovery after deleting local data, and
 comparisons with real PostgreSQL and real drivers test these boundaries;
 [Contributing](../CONTRIBUTING.md#verification) lists the gates. They do not
 establish production performance, complete PostgreSQL compatibility or
-failover latency; see the [performance guide](performance.md). Earlier
+failover latency. See the [release acceptance checks](../PLAN.md#release-roadmap)
+and [performance guide](performance.md). Earlier
 implementation narratives are in the [history index](history/README.md).

@@ -12397,6 +12397,9 @@ mod tests {
             engine.enable_async_durability();
 
             if outcome.starts_with("copy") {
+                if outcome == "copy-timeout" {
+                    success(&mut conn, &mut engine, "SET statement_timeout = '30s'");
+                }
                 success(&mut conn, &mut engine, "COPY commit_rows FROM STDIN");
                 assert!(has_backend_message(
                     conn.send.readable(),
@@ -12448,6 +12451,14 @@ mod tests {
             assert_eq!(conn.parked_wait, crate::sql::StatementWait::ObjectIo);
             assert!(conn.txn.commit_preparing());
             assert!(conn.txn.staged_commit().is_none());
+            if matches!(outcome, "timeout" | "copy-timeout") {
+                assert!(
+                    conn.txn
+                        .suspended_statement_deadline()
+                        .is_some_and(|deadline| deadline > 0),
+                    "{outcome}: commit preparation did not retain the statement deadline"
+                );
+            }
             assert!(!has_backend_message(
                 conn.send.readable(),
                 wire::MSG_READY_FOR_QUERY

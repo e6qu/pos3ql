@@ -154,6 +154,7 @@ enum ColdRequest {
     LateralQuery,
     PagedLateral(bool),
     PagedSortedLateral,
+    PagedNestedLateral,
     GroupedJoinQuery,
     GroupedJoin,
     HashedJoin,
@@ -249,6 +250,10 @@ fn paged_lateral_resumes_on_cold_reads() {
     cold_result_stream(
         "result-stream-cold-sorted-lateral",
         ColdRequest::PagedSortedLateral,
+    );
+    cold_result_stream(
+        "result-stream-cold-nested-lateral",
+        ColdRequest::PagedNestedLateral,
     );
 }
 
@@ -1186,6 +1191,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::PagedTopN
             | ColdRequest::PagedLateral(_)
             | ColdRequest::PagedSortedLateral
+            | ColdRequest::PagedNestedLateral
             | ColdRequest::GroupedJoin
             | ColdRequest::HashedJoin
             | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)
@@ -1317,6 +1323,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::LateralQuery
             | ColdRequest::PagedLateral(_)
             | ColdRequest::PagedSortedLateral
+            | ColdRequest::PagedNestedLateral
             | ColdRequest::PagedTopN
     ) {
         session.success(&mut engine, "ANALYZE cold_orders", false);
@@ -1460,6 +1467,13 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             ColdRequest::PagedSortedLateral => paged_request(
                 "SELECT s.id, s.code FROM cold_orders a CROSS JOIN LATERAL \
                  (SELECT b.id, b.code FROM cold_orders b WHERE b.id >= a.id \
+                  ORDER BY b.id + 0 LIMIT 320) s WHERE a.id = 1",
+                50,
+            ),
+            ColdRequest::PagedNestedLateral => paged_request(
+                "SELECT s.id, s.code FROM cold_orders a CROSS JOIN LATERAL \
+                 (SELECT t.id, t.code FROM cold_orders b CROSS JOIN LATERAL \
+                  (SELECT b.id, b.code OFFSET 0) t WHERE b.id >= (SELECT a.id) \
                   ORDER BY b.id + 0 LIMIT 320) s WHERE a.id = 1",
                 50,
             ),
@@ -1616,6 +1630,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                     | ColdRequest::OrderedSemiJoin
                     | ColdRequest::PagedTopN
                     | ColdRequest::PagedSortedLateral
+                    | ColdRequest::PagedNestedLateral
                     | ColdRequest::GroupedJoin
                     | ColdRequest::HashedJoin
                     | ColdRequest::HashedJoinQuery
@@ -1728,6 +1743,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::OrderedSemiJoin
         | ColdRequest::PagedLateral(_)
         | ColdRequest::PagedSortedLateral
+        | ColdRequest::PagedNestedLateral
         | ColdRequest::GroupedJoin
         | ColdRequest::HashedJoin
         | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)

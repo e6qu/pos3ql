@@ -4187,6 +4187,86 @@ fn scroll_cursor_retains_sorted_grouped_joined_and_generated_lateral_inputs() {
 }
 
 #[test]
+fn scroll_cursor_retains_nested_lateral_bindings_and_their_sublinks() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-nested-lateral");
+    config.cursor_bytes = 4 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE lateral_values(id int); INSERT INTO lateral_values VALUES (1),(2)",
+        true,
+    );
+    for (input, beginning, total) in [
+        (
+            "CROSS JOIN LATERAL (SELECT t.n FROM lateral_values v \
+             CROSS JOIN LATERAL (SELECT a.id*10 + id AS n OFFSET 0) t \
+             ORDER BY v.id) s",
+            ["1|11", "1|12", "2|21", "2|22"],
+            280,
+        ),
+        (
+            "CROSS JOIN LATERAL (SELECT b.n+(SELECT a.id*10) AS n \
+             FROM (VALUES (1),(2)) b(n) WHERE b.n<=(SELECT a.id%2+1) ORDER BY b.n) s",
+            ["1|11", "1|12", "2|21", "3|31"],
+            210,
+        ),
+        (
+            "CROSS JOIN LATERAL (SELECT (SELECT a.id*2) AS n OFFSET 0) s",
+            ["1|2", "2|4", "3|6", "4|8"],
+            140,
+        ),
+    ] {
+        session.success(
+            &mut engine,
+            &format!(
+                "BEGIN; DECLARE c SCROLL CURSOR FOR \
+                      SELECT a.id, s.n FROM generate_series(1,140) a(id) {input}"
+            ),
+            true,
+        );
+        let (slot, _) = session
+            .cursors
+            .read_request("c", FetchMotion::All, false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected retained reader for {input}"));
+        assert!(session.cursors.windowed(slot), "{input}");
+        // The nested reader opens at the first FETCH under its DECLARE snapshot.
+        session.success(&mut engine, "UPDATE lateral_values SET id = id+100", true);
+        let mut all = Vec::new();
+        for _ in 0..5 {
+            all.extend(data_rows(&session.success(
+                &mut engine,
+                "FETCH FORWARD 64 FROM c",
+                true,
+            )));
+        }
+        assert_eq!(all.len(), total, "{input}");
+        assert_eq!(all[..4], beginning, "{input}");
+        for at in [132, 79, 2] {
+            assert_eq!(
+                session.cursors.checkpoint_before(slot, at),
+                (at > 64).then_some((at - 1) / 64 * 64),
+                "{input}"
+            );
+            assert_eq!(
+                data_rows(&session.success(
+                    &mut engine,
+                    &format!("FETCH ABSOLUTE {at} FROM c"),
+                    true
+                )),
+                all[at - 1..at],
+                "{input}",
+            );
+        }
+        session.success(&mut engine, "ROLLBACK", true);
+    }
+}
+
+#[test]
 fn scroll_cursor_uses_saved_hash_batches_across_seeks() {
     use crate::sql::cursor::FetchMotion;
 

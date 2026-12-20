@@ -3,6 +3,7 @@
 use super::*;
 use crate::mem::arena::LeasedArena;
 use crate::sql::ast::{BoundLiteralValue, Join, OrderBy, SourcePosition, WrittenQuery};
+use core::cell::Cell;
 
 // The child's planner and reader use one reusable lease. Sorts and groups
 // reserve their row storage separately from the same plan-build pool.
@@ -11,6 +12,7 @@ const PLAN_BYTES: usize = 512 << 10;
 pub(in super::super) struct Child<'a> {
     reader: Option<&'a mut RetainedSelect<'a>>,
     memory: OwnedArenaSlice<'a, LeasedArena>,
+    tables: [usize; MAX_RETAINED_SOURCES],
     returned: usize,
     replay: usize,
 }
@@ -36,17 +38,18 @@ impl<'a> Child<'a> {
                 .plan_build_exhausted()
             })?;
         let mut memory = LeasedArena::new("retained LATERAL child", backing);
-        let admitted = {
+        let tables = {
             let work = memory.arena();
             let binding = Binding {
-                scope,
                 outer,
                 storage,
                 txid,
                 arena: work,
                 describe: true,
+                tables: Cell::new([usize::MAX; MAX_RETAINED_SOURCES]),
+                outer_references: Cell::new(0),
             };
-            let probe = binding.select(select).and_then(|bound| match bound {
+            let probe = binding.bind(select, scope).and_then(|bound| match bound {
                 Some(bound) => RetainedSelect::open_mode(
                     storage,
                     txid,
@@ -66,7 +69,8 @@ impl<'a> Child<'a> {
             // A typed NULL describes a binding without reading an outer row.
             // If planning needs a real value, leave this shape with general execution.
             match probe {
-                Ok(admitted) => admitted,
+                Ok(true) => binding.tables.get(),
+                Ok(false) => return Ok(None),
                 Err(error)
                     if matches!(
                         error.sqlstate.as_str(),
@@ -75,12 +79,9 @@ impl<'a> Child<'a> {
                 {
                     return Err(error);
                 }
-                Err(_) => false,
+                Err(_) => return Ok(None),
             }
         };
-        if !admitted {
-            return Ok(None);
-        }
         memory.reset();
         let mut value = Some(memory);
         let memory = arena
@@ -89,9 +90,14 @@ impl<'a> Child<'a> {
         Ok(Some(Self {
             reader: None,
             memory,
+            tables,
             returned: 0,
             replay: 0,
         }))
+    }
+
+    pub(super) fn tables(&self) -> &[usize] {
+        &self.tables
     }
 
     pub(super) fn rescan(&mut self, replay: usize) {
@@ -119,15 +125,18 @@ impl<'a> Child<'a> {
         let arena: &'a Arena = unsafe { &*core::ptr::from_ref(self.memory[0].arena()) };
         if self.reader.is_none() {
             let binding = Binding {
-                scope,
                 outer,
                 arena,
                 storage: pull.storage,
                 txid: pull.txid,
                 describe: false,
+                tables: Cell::new([usize::MAX; MAX_RETAINED_SOURCES]),
+                outer_references: Cell::new(0),
             };
             let opened = (|| {
-                let bound = binding.select(select)?.ok_or_else(child_plan_changed)?;
+                let bound = binding
+                    .bind(select, scope)?
+                    .ok_or_else(child_plan_changed)?;
                 RetainedSelect::open_mode(
                     pull.storage,
                     pull.txid,
@@ -247,20 +256,17 @@ fn child_plan_changed() -> SqlError {
 pub(super) fn supported(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
     join_clauses_retained(select, true, true)
         && select.windows.is_empty()
-        && select.from.as_ref().is_some_and(|from| {
+        && select.from.as_ref().is_none_or(|from| {
             core::iter::once(&from.base)
                 .chain(from.joins.iter().map(|join| &join.table))
                 .all(|table| {
-                    !table.lateral
-                        && table.sample.is_none()
+                    table.sample.is_none()
                         && table.cte.is_none()
                         && table.join_members.is_none()
                         && if table.is_function_source() {
-                            table.func_args.is_some()
-                                && table.rows_from.is_none()
-                                && from.joins.is_empty()
+                            table.func_args.is_some() && table.rows_from.is_none()
                         } else if let Some(query) = table.subquery {
-                            literal_source(query).is_some()
+                            table.lateral || literal_source(query).is_some()
                         } else {
                             matches!(
                                 storage.resolve_relation(table.schema, table.table, txid),
@@ -312,229 +318,427 @@ pub(super) fn function<'a>(
         .map_err(|_| arena_full())?)
 }
 
-struct Binding<'r, 'a: 'r, 'definition, 'outer> {
-    scope: &'r QueryScope<'definition>,
+struct Binding<'r, 'a: 'r, 'outer> {
     outer: &'r scan::JoinRow<'r, 'r, 'outer>,
     storage: &'r Storage,
     txid: u32,
     arena: &'a Arena,
     describe: bool,
+    tables: Cell<[usize; MAX_RETAINED_SOURCES]>,
+    outer_references: Cell<usize>,
 }
 
-struct BindingError(SqlError);
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the rewrite carries SQL diagnostics without allocating heap storage"
+)]
+enum BindingError {
+    Unsupported,
+    Sql(SqlError),
+}
+
+impl From<SqlError> for BindingError {
+    fn from(error: SqlError) -> Self {
+        Self::Sql(error)
+    }
+}
 
 impl From<crate::mem::arena::ArenaFull> for BindingError {
     fn from(_: crate::mem::arena::ArenaFull) -> Self {
-        Self(arena_full())
+        Self::Sql(arena_full())
     }
 }
 
-impl<'a> Binding<'_, 'a, '_, '_> {
-    fn select(&self, select: &'a Select<'a>) -> Result<Option<&'a Select<'a>>, SqlError> {
-        let inputs = select.from.as_ref().expect("a child source");
-        let catalog = storage_catalog(self.storage, self.arena, self.txid);
-        let columns = CatalogScopeCols {
-            scope: self.scope,
-            outer: Some(self.outer),
-            storage: self.storage,
-            txid: self.txid,
-            arena: self.arena,
-        };
-        let expressions = select
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                SelectItem::Expr { expression, .. } => Some(*expression),
-                _ => None,
-            })
-            .chain(select.where_clause)
-            .chain(select.having)
-            .chain(select.limit)
-            .chain(select.offset)
-            .chain(inputs.joins.iter().filter_map(|join| join.on));
-        for expression in expressions {
-            if !safe(expression, &columns, &catalog)? {
-                return Ok(None);
+type ResolveLocal<'r> = dyn Fn(Option<&str>, &str) -> Result<bool, SqlError> + 'r;
+
+/// The earlier query levels still read their own rows. The last level in
+/// columns is the already available row whose values the rewrite copies.
+#[derive(Clone, Copy)]
+struct Enclosing<'r, 'v> {
+    columns: &'r dyn ColumnLookup<'v>,
+    local: Option<&'r ResolveLocal<'r>>,
+}
+
+#[derive(Clone, Copy)]
+struct Level<'r, 'd, 'v> {
+    scope: &'r QueryScope<'d>,
+    visible: usize,
+    enclosing: Enclosing<'r, 'v>,
+}
+
+impl<'r, 'd, 'v> Level<'r, 'd, 'v> {
+    fn current_column(self, qualifier: Option<&str>, name: &str) -> Result<bool, SqlError> {
+        match self.scope.find_column_prefix(self.visible, qualifier, name) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if error.sqlstate == sqlstate::UNDEFINED_TABLE
+                    || qualifier.is_none() && error.sqlstate == sqlstate::UNDEFINED_COLUMN =>
+            {
+                Ok(false)
             }
+            Err(error) => Err(error),
         }
+    }
+
+    fn local_column(self, qualifier: Option<&str>, name: &str) -> Result<bool, SqlError> {
+        if self.current_column(qualifier, name)? {
+            return Ok(true);
+        }
+        self.enclosing
+            .local
+            .map_or(Ok(false), |local| local(qualifier, name))
+    }
+
+    fn columns<'s>(
+        self,
+        storage: &'s Storage,
+        txid: u32,
+        arena: &'s Arena,
+    ) -> CatalogScopeCols<'r, 'd, 'v, 's> {
+        CatalogScopeCols {
+            scope: self.scope,
+            outer: Some(self.enclosing.columns),
+            storage,
+            txid,
+            arena,
+        }
+    }
+}
+
+impl<'a> Binding<'_, 'a, '_> {
+    fn bind(
+        &self,
+        select: &'a Select<'a>,
+        scope: &QueryScope<'_>,
+    ) -> Result<Option<&'a Select<'a>>, SqlError> {
+        match self.select(
+            select,
+            Level {
+                scope,
+                visible: scope.n,
+                enclosing: Enclosing {
+                    columns: self.outer,
+                    local: None,
+                },
+            },
+        ) {
+            Ok(bound) => Ok(Some(bound)),
+            Err(BindingError::Unsupported) => Ok(None),
+            Err(BindingError::Sql(error)) => Err(error),
+        }
+    }
+
+    fn remember_tables(&self, scope: &QueryScope<'_>) -> Result<(), BindingError> {
+        if self.describe {
+            let mut tables = self.tables.get();
+            for &slot in &scope.slots[..scope.n] {
+                if slot != usize::MAX && !tables.contains(&slot) {
+                    let free = tables
+                        .iter_mut()
+                        .find(|table| **table == usize::MAX)
+                        .ok_or(BindingError::Unsupported)?;
+                    *free = slot;
+                }
+            }
+            self.tables.set(tables);
+        }
+        Ok(())
+    }
+
+    fn select(
+        &self,
+        select: &'a Select<'a>,
+        level: Level<'_, '_, '_>,
+    ) -> Result<&'a Select<'a>, BindingError> {
+        crate::sql::stack_depth::check_stack_depth()?;
+        if !supported(select, self.storage, self.txid) {
+            return Err(BindingError::Unsupported);
+        }
+        self.remember_tables(level.scope)?;
         let mut items = crate::mem::arena::ArenaList::new(self.arena);
         for item in select.items {
             let rewritten = match *item {
-                SelectItem::Expr { expression, alias } => {
-                    let bound = self.expression(expression, self.scope)?;
-                    let alias = alias.or_else(|| match expression {
-                        Expr::Column { name, .. } if !core::ptr::eq(expression, bound) => {
-                            Some(*name)
-                        }
-                        _ => None,
-                    });
-                    SelectItem::Expr {
-                        expression: bound,
-                        alias,
-                    }
-                }
+                SelectItem::Expr { expression, alias } => SelectItem::Expr {
+                    expression: self.expression(expression, level)?,
+                    alias,
+                },
                 SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => *item,
-                SelectItem::RecordStar(_) => return Ok(None),
+                SelectItem::RecordStar(_) => return Err(BindingError::Unsupported),
             };
-            items.push(rewritten).map_err(|_| arena_full())?;
+            items.push(rewritten)?;
         }
-        let key = |expression: &'a Expr<'a>, output_first: bool| {
-            if let Expr::Column { qualifier: None, name } = expression
-                && (output_first || self.scope.probe_column(None, name).is_none())
-                && items.as_slice().iter().any(|item| matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias == name))
+        let key = |expression: &'a Expr<'a>, clause| {
+            if let Expr::Column {
+                qualifier: None,
+                name,
+            } = expression
+                && (clause != "GROUP BY" || !level.current_column(None, name)?)
+                && !core::ptr::eq(
+                    crate::sql::exec::resolve_output_name(expression, select.items, clause)?,
+                    expression,
+                )
             {
-                return Ok(Some(expression));
+                return Ok(expression);
             }
-            safe(expression, &columns, &catalog)?
-                .then(|| self.expression(expression, self.scope))
-                .transpose()
+            self.expression(expression, level)
         };
         let mut order = crate::mem::arena::ArenaList::new(self.arena);
         for item in select.order_by {
-            let Some(expression) = key(item.expression, true)? else {
-                return Ok(None);
-            };
-            order
-                .push(OrderBy {
-                    expression,
-                    ..*item
-                })
-                .map_err(|_| arena_full())?;
+            order.push(OrderBy {
+                expression: key(item.expression, "ORDER BY")?,
+                ..*item
+            })?;
         }
-        let keys = |expressions: &'a [&'a Expr<'a>], output_first| {
+        let keys = |expressions: &'a [&'a Expr<'a>], clause| {
             let mut keys = crate::mem::arena::ArenaList::new(self.arena);
             for expression in expressions {
-                let Some(bound) = key(expression, output_first)? else {
-                    return Ok(None);
-                };
-                keys.push(bound).map_err(|_| arena_full())?;
+                keys.push(key(expression, clause)?)?;
             }
-            Ok::<_, SqlError>(Some(keys.as_slice()))
+            Ok::<_, BindingError>(keys.as_slice())
         };
-        let Some(group_by) = keys(select.group_by, false)? else {
-            return Ok(None);
-        };
-        let Some(distinct_on) = keys(select.distinct_on, true)? else {
-            return Ok(None);
-        };
-        let mut joins = crate::mem::arena::ArenaList::new(self.arena);
-        for join in inputs.joins {
-            joins
-                .push(Join {
-                    on: self.optional(join.on)?,
-                    ..*join
+        let from = select
+            .from
+            .as_ref()
+            .map(|inputs| {
+                let mut joins = crate::mem::arena::ArenaList::new(self.arena);
+                for (index, join) in inputs.joins.iter().enumerate() {
+                    let left = Level {
+                        visible: index + 1,
+                        ..level
+                    };
+                    let joined = Level {
+                        visible: index + 2,
+                        ..level
+                    };
+                    if join.on.is_some_and(Expr::contains_subquery) {
+                        return Err(BindingError::Unsupported);
+                    }
+                    joins.push(Join {
+                        table: self.source(&join.table, left)?,
+                        on: self.optional(join.on, joined)?,
+                        ..*join
+                    })?;
+                }
+                Ok(FromClause {
+                    base: self.source(
+                        &inputs.base,
+                        Level {
+                            visible: 0,
+                            ..level
+                        },
+                    )?,
+                    joins: joins.as_slice(),
                 })
-                .map_err(|_| arena_full())?;
+            })
+            .transpose()?;
+        if [select.limit, select.offset]
+            .into_iter()
+            .flatten()
+            .any(Expr::contains_subquery)
+        {
+            return Err(BindingError::Unsupported);
         }
-        let Some(base) = self.source(&inputs.base)? else {
-            return Ok(None);
-        };
-        Ok(Some(
-            self.arena
-                .alloc(Select {
-                    items: items.as_slice(),
-                    from: Some(FromClause {
-                        base,
-                        joins: joins.as_slice(),
-                    }),
-                    where_clause: self.optional(select.where_clause)?,
-                    group_by,
-                    distinct_on,
-                    having: self.optional(select.having)?,
-                    order_by: order.as_slice(),
-                    limit: self.optional(select.limit)?,
-                    offset: self.optional(select.offset)?,
-                    ..*select
-                })
-                .map_err(|_| arena_full())?,
-        ))
+        Ok(self.arena.alloc(Select {
+            items: items.as_slice(),
+            from,
+            where_clause: self.optional(select.where_clause, level)?,
+            group_by: keys(select.group_by, "GROUP BY")?,
+            distinct_on: keys(select.distinct_on, "DISTINCT ON")?,
+            having: self.optional(select.having, level)?,
+            order_by: order.as_slice(),
+            limit: self.optional(select.limit, level)?,
+            offset: self.optional(select.offset, level)?,
+            ..*select
+        })?)
     }
 
-    fn optional(&self, expression: Option<&'a Expr<'a>>) -> Result<Option<&'a Expr<'a>>, SqlError> {
+    fn optional(
+        &self,
+        expression: Option<&'a Expr<'a>>,
+        level: Level<'_, '_, '_>,
+    ) -> Result<Option<&'a Expr<'a>>, BindingError> {
         expression
-            .map(|expression| self.expression(expression, self.scope))
+            .map(|expression| self.expression(expression, level))
             .transpose()
     }
 
     fn expression(
         &self,
         expression: &'a Expr<'a>,
-        scope: &QueryScope<'_>,
-    ) -> Result<&'a Expr<'a>, SqlError> {
-        crate::sql::ast::rewrite_expression(expression, self.arena, &mut |node| {
-            let Expr::Column { qualifier, name } = node else {
-                return Ok(None);
+        level: Level<'_, '_, '_>,
+    ) -> Result<&'a Expr<'a>, BindingError> {
+        let catalog = storage_catalog(self.storage, self.arena, self.txid);
+        let columns = level.columns(self.storage, self.txid, self.arena);
+        let bound = crate::sql::ast::rewrite_expression(expression, self.arena, &mut |node| {
+            let sublink = |select| {
+                let before = self.outer_references.get();
+                let bound = self.nested(select, level)?;
+                // Subqueries independent of this binding may use one slot
+                // for the whole statement. Do not start a copy for each row.
+                if self.outer_references.get() == before {
+                    return Err(BindingError::Unsupported);
+                }
+                Ok(bound)
             };
-            if scope.probe_column(*qualifier, name).is_some() {
-                return Ok(None);
-            }
-            let value = if self.describe {
-                Datum::Null
-            } else {
-                self.outer.lookup(*qualifier, name).map_err(BindingError)?
+            let replaced = match *node {
+                Expr::Column { qualifier, name } => {
+                    if level.local_column(qualifier, name)? {
+                        return Ok(None);
+                    }
+                    return self.literal(node, qualifier, name).map(Some);
+                }
+                Expr::Subquery(select) => Expr::Subquery(sublink(select)?),
+                Expr::Exists(select) => Expr::Exists(sublink(select)?),
+                Expr::ArraySubquery(select) => Expr::ArraySubquery(sublink(select)?),
+                Expr::RowSubquery { select, arity } => Expr::RowSubquery {
+                    select: sublink(select)?,
+                    arity,
+                },
+                Expr::InSubquery {
+                    operand,
+                    select,
+                    negated,
+                } => Expr::InSubquery {
+                    operand: self.expression(operand, level)?,
+                    select: sublink(select)?,
+                    negated,
+                },
+                Expr::QuantifiedSubquery {
+                    operand,
+                    operator,
+                    select,
+                    all,
+                } => Expr::QuantifiedSubquery {
+                    operand: self.expression(operand, level)?,
+                    operator,
+                    select: sublink(select)?,
+                    all,
+                },
+                _ => return Ok(None),
             };
-            self.literal(node, value).map(Some).map_err(BindingError)
-        })
-        .map_err(|error: BindingError| error.0)
+            Ok(Some(self.arena.alloc(replaced)?))
+        })?;
+        if !safe(bound, &columns, &catalog)? {
+            return Err(BindingError::Unsupported);
+        }
+        Ok(bound)
     }
 
-    fn source(&self, input: &TableRef<'a>) -> Result<Option<TableRef<'a>>, SqlError> {
-        let Some(arguments) = input.func_args else {
-            return Ok(Some(*input));
-        };
-        let empty = QueryScope::singleton(self.storage, self.txid, self.arena)?;
-        let columns = CatalogScopeCols {
-            scope: &empty,
-            outer: Some(self.outer),
-            storage: self.storage,
-            txid: self.txid,
+    fn with_enclosing<T>(
+        &self,
+        level: Level<'_, '_, '_>,
+        bind: impl FnOnce(Enclosing<'_, '_>) -> Result<T, BindingError>,
+    ) -> Result<T, BindingError> {
+        let row = scan::JoinRow {
+            scope: level.scope,
+            values: scan::JoinRowValues::Flat {
+                values: &[],
+                offsets: &[],
+                present: &[],
+            },
+            rowids: &[],
+            visible: level.visible,
             arena: self.arena,
         };
-        let catalog = storage_catalog(self.storage, self.arena, self.txid);
-        let mut bound = crate::mem::arena::ArenaList::new(self.arena);
-        for argument in arguments {
-            if !safe(argument, &columns, &catalog)?
-                || !grouping::before_input_end(argument, &columns, &catalog)?
-            {
-                return Ok(None);
-            }
-            bound
-                .push(self.expression(argument, &empty)?)
-                .map_err(|_| arena_full())?;
+        let outer = crate::sql::query::scope::OuterColumnTypes(level.enclosing.columns);
+        let columns = scan::Chained {
+            inner: &row,
+            outer: Some(&outer),
+        };
+        let local = |qualifier: Option<&str>, name: &str| level.local_column(qualifier, name);
+        bind(Enclosing {
+            columns: &columns,
+            local: Some(&local),
+        })
+    }
+
+    fn nested(
+        &self,
+        select: &'a Select<'a>,
+        level: Level<'_, '_, '_>,
+    ) -> Result<&'a Select<'a>, BindingError> {
+        self.with_enclosing(level, |enclosing| {
+            let scope = match &select.from {
+                Some(from) => QueryScope::resolve_schema_with_join_conditions(
+                    self.storage,
+                    from,
+                    self.txid,
+                    self.arena,
+                    Some(enclosing.columns),
+                )?,
+                None => QueryScope::singleton(self.storage, self.txid, self.arena)?,
+            };
+            self.select(
+                select,
+                Level {
+                    scope: &scope,
+                    visible: scope.n,
+                    enclosing,
+                },
+            )
+        })
+    }
+
+    fn source(
+        &self,
+        input: &'a TableRef<'a>,
+        level: Level<'_, '_, '_>,
+    ) -> Result<TableRef<'a>, BindingError> {
+        if let Some(select) = input.subquery.filter(|_| input.lateral) {
+            return Ok(TableRef {
+                subquery: Some(self.nested(select, level)?),
+                ..*input
+            });
         }
-        Ok(Some(TableRef {
-            func_args: Some(bound.as_slice()),
-            ..*input
-        }))
+        let Some(arguments) = input.func_args else {
+            return Ok(*input);
+        };
+        self.with_enclosing(level, |enclosing| {
+            let empty = QueryScope::singleton(self.storage, self.txid, self.arena)?;
+            let empty = Level {
+                scope: &empty,
+                visible: 0,
+                enclosing,
+            };
+            let columns = empty.columns(self.storage, self.txid, self.arena);
+            let catalog = storage_catalog(self.storage, self.arena, self.txid);
+            let mut bound = crate::mem::arena::ArenaList::new(self.arena);
+            for argument in arguments {
+                if argument.contains_subquery()
+                    || !grouping::before_input_end(argument, &columns, &catalog)?
+                {
+                    return Err(BindingError::Unsupported);
+                }
+                bound.push(self.expression(argument, empty)?)?;
+            }
+            Ok(TableRef {
+                func_args: Some(bound.as_slice()),
+                ..*input
+            })
+        })
     }
 
     fn literal(
         &self,
         expression: &'a Expr<'a>,
-        value: Datum<'_>,
-    ) -> Result<&'a Expr<'a>, SqlError> {
-        let catalog = storage_catalog(self.storage, self.arena, self.txid);
-        let columns = crate::sql::eval::RuntimeColumnTypes {
-            row: self.outer,
-            catalog: Some(&catalog),
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<&'a Expr<'a>, BindingError> {
+        let value = if self.describe {
+            Datum::Null
+        } else {
+            self.outer.lookup(qualifier, name)?
         };
-        let (type_oid, type_mod) = crate::sql::exec::infer_type_res(expression, &columns)?;
-        let (collation, _) = crate::sql::eval::described_expression_collation(
-            expression,
-            self.outer,
-            Some(&catalog),
-        )?;
+        let type_oid = self.outer.resolve_column_type(qualifier, name)?.oid();
         let value = crate::sql::exec::encode_projected_pub(&[value], self.arena)?;
-        Ok(self
-            .arena
-            .alloc(Expr::BoundLiteral {
-                value: BoundLiteralValue::Folded(value),
-                type_oid,
-                type_mod: i32::from(type_mod),
-                collation: Some(collation),
-                source: expression,
-            })
-            .map_err(|_| arena_full())?)
+        self.outer_references.set(self.outer_references.get() + 1);
+        Ok(self.arena.alloc(Expr::BoundLiteral {
+            value: BoundLiteralValue::Folded(value),
+            type_oid,
+            type_mod: self.outer.column_type_mod(qualifier, name),
+            collation: Some(self.outer.collation(qualifier, name)),
+            source: expression,
+        })?)
     }
 }
 
@@ -554,9 +758,12 @@ fn safe(
         );
     })?;
     Ok(supported
-        && !expression.contains_subquery()
         && !crate::sql::query::expr_has_window(expression)
-        && !crate::sql::eval::routine_input_handoff(expression, Some(catalog))
+        && !crate::sql::eval::routine_input_handoff_kept_subqueries(
+            expression,
+            Some(catalog),
+            &|_| false,
+        )
         && !crate::sql::query::predicate_safety::expression_properties(
             expression,
             columns,

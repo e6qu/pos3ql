@@ -1813,8 +1813,14 @@ worker instead of the server.
   function `LATERAL` inputs in the reader per outer binding. Shared `WITH`
   stores support `RETURNING` rows in scalar `LATERAL` reads (1163) and on
   either side of a retained hash join (1162).
-- [ ] Keep `LATERAL` bodies with nested correlations, windows, grouping
-  sets, sublinks, routine calls, or independently retained `WITH` producers.
+- [x] Keep nested `LATERAL` readers that read both their local input and
+  earlier query levels. Resolve closer names before copying outer values.
+  Keep eligible expression subqueries that depend on the bound outer row
+  and can run once within that binding. Cursor replays read both under the
+  opening snapshot.
+- [ ] Keep `LATERAL` bodies with windows, grouping sets, routine calls,
+  independently retained `WITH` producers, or expression subqueries that
+  need a statement-wide slot or the current child input row.
 - [ ] `INSTEAD OF` view rows, DDL, `COPY`, replication apply and deferred
   triggers pause on storage reads.
 - [ ] `INSERT ... SELECT` from a source calling user routines streams with

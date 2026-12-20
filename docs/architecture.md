@@ -681,6 +681,9 @@ index cursor keeps its candidate list and seeks within that same order.
 An independent `LATERAL` child saves the number of rows it emitted. A seek
 restores the outer binding and advances the child under the cursor snapshot
 to that position.
+Nested children use the same snapshot. The reader keeps their physical
+tables and the tables read by its bound expression subqueries in its read
+set even before those inputs open.
 The cost planner's pull nodes also save positions in nested loops and
 parameterized scans, including index and bitmap scans inside scalar `LATERAL`
 bodies. They keep each saved candidate list with its outer binding.

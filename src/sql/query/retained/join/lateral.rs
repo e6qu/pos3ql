@@ -20,10 +20,11 @@ pub(super) enum Input<'a> {
 impl<'a> LateralPlan<'a> {
     pub(super) fn tables(&self) -> impl Iterator<Item = usize> + '_ {
         let scope = &self.scope[0];
-        scope.slots[..scope.n]
-            .iter()
-            .copied()
-            .filter(|&slot| slot != usize::MAX)
+        let tables = match &self.input {
+            Input::Child(child) => child.tables(),
+            _ => &scope.slots[..scope.n],
+        };
+        tables.iter().copied().filter(|&slot| slot != usize::MAX)
     }
 
     pub(super) fn admit(
@@ -59,7 +60,7 @@ impl<'a> LateralPlan<'a> {
             visible: table,
             arena,
         };
-        let (inner, input) = match (scalar, &select.from) {
+        let (inner, mut input) = match (scalar, &select.from) {
             (Some(_), None) => (
                 QueryScope::singleton(storage, txid, arena)?,
                 Some(Input::Singleton),
@@ -96,19 +97,22 @@ impl<'a> LateralPlan<'a> {
                 )?,
                 None,
             ),
+            (None, None) if child::supported(select, storage, txid) => {
+                (QueryScope::singleton(storage, txid, arena)?, None)
+            }
             _ => return Ok(None),
         };
+        let columns = CatalogScopeCols {
+            scope: &inner,
+            outer: Some(&outer),
+            storage,
+            txid,
+            arena,
+        };
+        if input.is_some() && !lateral_expressions_retained(select, &columns)? {
+            input = None;
+        }
         let (select, input) = if let Some(input) = input {
-            let columns = CatalogScopeCols {
-                scope: &inner,
-                outer: Some(&outer),
-                storage,
-                txid,
-                arena,
-            };
-            if !lateral_expressions_retained(select, &columns)? {
-                return Ok(None);
-            }
             check_select_types(select, &inner, storage, txid, arena, Some(&outer))?;
             let select = super::super::super::fold_select_constants_nested(
                 select, arena, storage, txid, &outer,

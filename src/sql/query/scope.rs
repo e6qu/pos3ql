@@ -4842,7 +4842,7 @@ impl<'d> QueryScope<'d> {
         self.find_column_prefix(self.n, qualifier, name)
     }
 
-    fn find_column_prefix(
+    pub(crate) fn find_column_prefix(
         &self,
         visible: usize,
         qualifier: Option<&str>,

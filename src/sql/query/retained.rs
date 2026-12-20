@@ -8,7 +8,7 @@ mod grouping;
 mod join;
 mod sort;
 mod tree;
-use tree::{IndexScan, PlanNode, PlanTree, Pull, ReaderState, ScanNode};
+use tree::{IndexScan, LeafNode, PlanTree, Pull, ReaderState, ScanNode, UpperNode};
 
 /// What a cursor-mode reader serves: a result stream returns its rows once,
 /// in order. A declared cursor also supports row locks and cursor movement.
@@ -2775,14 +2775,14 @@ impl<'a> RetainedSelect<'a> {
         self.plan.keep_finished = true;
         let positions = positions.filter(|_| self.rewindable());
         match self.plan.leaf_mut() {
-            PlanNode::Scan(scan) => {
+            LeafNode::Scan(scan) => {
                 if let RetainedSource::Append { branches, .. } = &mut scan.source {
                     for branch in branches.iter_mut().flatten() {
                         branch.keep_finished_input(positions);
                     }
                 }
             }
-            PlanNode::Modeled(modeled) => {
+            LeafNode::Modeled(modeled) => {
                 if let Some(positions) = positions {
                     modeled.retain_hash_batches(positions);
                 }
@@ -3192,7 +3192,7 @@ impl<'a> RetainedSelect<'a> {
         if self.plan.sort().is_some() {
             return self.locking.is_empty() && !matches!(self.plan.state, ReaderState::Eliminated);
         }
-        if matches!(self.plan.leaf(), PlanNode::IndexScan(_)) && self.plan.group().is_none() {
+        if matches!(self.plan.leaf(), LeafNode::IndexScan(_)) && self.plan.group().is_none() {
             return self.locking.is_empty() && !self.eliminated();
         }
         self.locking.is_empty()
@@ -3227,7 +3227,7 @@ impl<'a> RetainedSelect<'a> {
                 }
             }
             None => {
-                let physical = matches!(self.plan.leaf(), PlanNode::IndexScan(_))
+                let physical = matches!(self.plan.leaf(), LeafNode::IndexScan(_))
                     || matches!(
                         self.plan.scan().map(|scan| &scan.source),
                         Some(RetainedSource::Physical(_))
@@ -4779,28 +4779,20 @@ impl<'a> RetainedSelect<'a> {
                 scan.retain_open_on_wait();
             }
             (
-                PlanNode::IndexScan(
-                    arena
-                        .alloc_owned(IndexScan::new(scan, params, arena)?)
-                        .map_err(|_| arena_full())?,
-                ),
+                LeafNode::IndexScan(IndexScan::new(scan, params, arena)?),
                 None,
             )
         } else {
             (
-                PlanNode::Scan(
-                    arena
-                        .alloc_owned(ScanNode::new(
-                            source.expect("retained input"),
-                            decoded_columns,
-                        ))
-                        .map_err(|_| arena_full())?,
-                ),
+                LeafNode::Scan(ScanNode::new(
+                    source.expect("retained input"),
+                    decoded_columns,
+                )),
                 predicate,
             )
         };
-        let above = PlanNode::upper(sort, grouping, arena)?;
-        let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;
+        let upper = sort.map(UpperNode::Sort).or(grouping.map(UpperNode::Group));
+        let plan = PlanTree::new(leaf, predicate, upper, items, bounds, eliminated);
         Ok(Some(Self {
             scope,
             plan,
@@ -5112,28 +5104,24 @@ impl<'a> RetainedSelect<'a> {
                     scan::validate_materialized_view_reads(storage, &scope, None, arena, txid)?;
                 }
                 (
-                    PlanNode::Join(
-                        arena
-                            .alloc_owned(join::open_levels(
-                                storage,
-                                txid,
-                                from,
-                                &scope,
-                                shape,
-                                demand,
-                                &columns,
-                                eliminated,
-                                arena,
-                                params,
-                                deferred_arena,
-                                if mode == RetainedMode::Cursor {
-                                    super::ProducerMemory::Retained
-                                } else {
-                                    statement_use.producer_memory()
-                                },
-                            )?)
-                            .map_err(|_| arena_full())?,
-                    ),
+                    LeafNode::Join(join::open_levels(
+                        storage,
+                        txid,
+                        from,
+                        &scope,
+                        shape,
+                        demand,
+                        &columns,
+                        eliminated,
+                        arena,
+                        params,
+                        deferred_arena,
+                        if mode == RetainedMode::Cursor {
+                            super::ProducerMemory::Retained
+                        } else {
+                            statement_use.producer_memory()
+                        },
+                    )?),
                     Some(&[][..]),
                     None,
                     false,
@@ -5174,7 +5162,7 @@ impl<'a> RetainedSelect<'a> {
                     lock(table)?;
                 }
                 (
-                    PlanNode::Modeled(arena.alloc_owned(modeled).map_err(|_| arena_full())?),
+                    LeafNode::Modeled(modeled),
                     sort_prefix,
                     hash_order,
                     presorted_groups,
@@ -5216,8 +5204,8 @@ impl<'a> RetainedSelect<'a> {
             txid,
         )?;
         let description = describe(&description[..width], mode, arena, responder)?;
-        let above = PlanNode::upper(sort, grouping, arena)?;
-        let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;
+        let upper = sort.map(UpperNode::Sort).or(grouping.map(UpperNode::Group));
+        let plan = PlanTree::new(leaf, predicate, upper, items, bounds, eliminated);
         Ok(Some(Self {
             scope,
             plan,

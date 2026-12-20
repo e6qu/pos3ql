@@ -550,10 +550,11 @@ A result stream, a retained cursor and a top-level `SELECT` run in place read
 their rows through a **plan tree** of nodes that each produce one row at a
 time and keep their position between rows: a leaf (a table scan, literal
 list, generator calls, a FROM-less row, or a join), an optional filter, sort or
-grouping, the projection and the limit. Stateful nodes reserve space for
-their own state in the stream's `result_stream_bytes` allocation or the
-cursor's slot. Sorts, groupings and hash joins keep their rows in
-`plan_build_bytes` leases. Every node can advance, expose its current row,
+grouping, the projection and the limit. The reader holds the leaf and the
+optional sort or grouping in fixed records. The query arena stores the bound
+query and variable-size state, such as captured row positions. Sorts,
+groupings and hash joins keep their rows in `plan_build_bytes` leases.
+Every node can advance, expose its current row,
 release it, and rewind for a scrollable cursor. A wait inside any node returns
 to the driver with every node's state kept, and the same step resumes. The top
 filter, projection and limit run in the statement driver, so a routine call

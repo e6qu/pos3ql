@@ -11586,6 +11586,9 @@ impl Engine {
         guc: &GucState,
         cursors: Option<&mut cursor::CursorPool>,
     ) -> Result<(), SqlError> {
+        if !txn.changed_only_rows() {
+            step_gate::require_exclusive()?;
+        }
         let sp = txn.savepoint_at(index);
         for i in (sp.touched_mark..txn.touched().len()).rev() {
             let (table, rowid, prior) = txn.touched()[i];
@@ -25800,11 +25803,20 @@ impl Engine {
         reset_workspace: bool,
         capture: Option<&'capture mut ReturningCapture<'capture>>,
     ) -> Result<Result<(), SqlError>, WireFull> {
-        // Only reads, transaction control and writing statements run in a
-        // shared step; anything else stops here, before it starts, for an
-        // exclusive step, and so does a commit that must run alone.
+        // Settings and savepoints change state owned by this connection or
+        // transaction. Remote savepoint commands and catalog undo have their
+        // own exclusive boundaries.
         let writer = shared_writer_statement(statement);
         let shared = writer
+            || matches!(
+                statement,
+                Stmt::Set { .. }
+                    | Stmt::Reset(_)
+                    | Stmt::SetTransaction { .. }
+                    | Stmt::Savepoint(_)
+                    | Stmt::ReleaseSavepoint(_)
+                    | Stmt::RollbackToSavepoint(_)
+            )
             || shared_read_statement(statement)
                 && !(matches!(statement, Stmt::Commit) && !txn.commits_shared());
         if !shared && let Err(error) = step_gate::require_exclusive() {

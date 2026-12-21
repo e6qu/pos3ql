@@ -819,6 +819,9 @@ fn end_subtransactions(
     name: &str,
     commit: bool,
 ) -> Result<(), SqlError> {
+    if crate::sql::step_gate::in_shared_step() && storage.has_foreign_session(txid) {
+        crate::sql::step_gate::require_exclusive()?;
+    }
     let Some(target) = savepoint_level(storage, txid, name) else {
         return Ok(());
     };

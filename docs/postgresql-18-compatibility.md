@@ -29,7 +29,7 @@ holds the details.
 | Relational SQL | DDL/DML, MERGE, MVCC transactions, savepoints, two-phase transactions, locks, CTEs, joins, grouping, windows, set operations, views/materialized views, inheritance/partitioning, triggers/rules, cursors, maintenance commands |
 | Types | Scalar/array, range/multirange, enum/domain/composite, JSON/JSONB/jsonpath ([SQL/JSON](sql-json.md)), XML ([SQL/XML](sql-xml.md)), temporal, network/geometric, full-text, catalog-reference, ACL, transaction, bit/binary string, UUID |
 | Programming | SQL and PL/pgSQL functions, procedures and triggers, `DO` blocks, set-returning/table functions, dynamic SQL, transition/event triggers, privileges, security definer, configuration scopes |
-| Catalogs and tools | PostgreSQL-shaped catalogs and monitoring views for tested psql, pg_dump/pg_restore, psycopg2, psycopg 3, SQLAlchemy, Alembic, pgJDBC, Npgsql, node-postgres, and pgx paths |
+| Catalogs and tools | PostgreSQL-shaped catalogs and monitoring views for tested psql, pg_dump/pg_restore, psycopg2, psycopg 3, SQLAlchemy, Alembic, pgJDBC, node-postgres, and pgx paths |
 | Replication | Publication/subscription and pgoutput within the [logical replication boundary](logical-replication.md) |
 | Persistence | Object-native commits, checkpoints, recovery, backups, and [versioned durable formats](durable-format.md) |
 

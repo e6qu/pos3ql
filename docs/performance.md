@@ -87,8 +87,7 @@ an optimistic 200 committed transactions/s; one per batch gives 25. The server
 promises neither these rates nor any batch occupancy.
 
 **CPU.** Reads and `INSERT`, `UPDATE`, `DELETE` and `MERGE` steps run side
-by side on the `sql_workers` worker threads; DDL, `COPY FROM`, `SET` and
-savepoints run alone
+by side on the `sql_workers` worker threads. DDL and `COPY FROM` run alone
 ([plan](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). If
 processing costs an assumed 2 ms per operation, each worker completes at most
 500 operations/s before maintenance, scheduling and commit-lock waits. Network and CPU ceilings

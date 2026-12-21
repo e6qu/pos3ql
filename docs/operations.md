@@ -61,12 +61,12 @@ whichever active worker is free.
 run side by side: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and
 `SELECT ... FOR UPDATE`, in autocommit or in a `BEGIN` ... `COMMIT` block.
 Their foreign-key checks and triggers run beside other work too, and so do
-their commits, which take turns only under a short commit lock. Volatile
-function calls other than `nextval`/`setval`, every DDL statement, `COPY`,
-`SET`, savepoint, two-phase commit and replication step, and the commit of a
-serializable transaction that changed rows still run alone, one at a time,
-and so does the rest of a transaction block after its first such
-statement ([shared and exclusive steps](architecture.md#execution-model);
+their commits, which take turns only under a short commit lock. Configuration
+changes such as `SET LOCAL work_mem` and local savepoint commands can share
+the workers too. Volatile calls other than `nextval`/`setval`, DDL, `COPY`,
+two-phase commit, replication, and a serializable commit that changed rows run
+alone. The rest of a block runs alone after its first exclusive step
+([shared and exclusive steps](architecture.md#execution-model);
 [PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). Results
 are the same as running alone: a read that reaches `random()` reruns alone
 before the call, and a write whose trigger calls one resumes alone where it

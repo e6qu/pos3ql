@@ -6537,6 +6537,79 @@ mod tests {
         drop(server);
     }
 
+    #[test]
+    fn settings_and_savepoints_keep_transactions_on_shared_workers() {
+        use crate::config::{Config, TransactionMode};
+
+        type Configure = fn(&mut Config);
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        let modes: [(&str, Configure); 2] = [
+            ("shared-savepoints-mvcc", |_| {}),
+            ("shared-savepoints-locking", |config| {
+                config.transaction_mode = TransactionMode::Locking;
+            }),
+        ];
+        for (name, configure) in modes {
+            let (server, address, operations) = start_four_worker_server(name, configure);
+            let mut session = TestClient::connect(address);
+            let mut peer = TestClient::connect(address);
+            peer.query("CREATE TABLE changes (id int PRIMARY KEY)")
+                .unwrap();
+            let default_work_mem = peer.value("SHOW work_mem");
+            let exclusive_steps = || {
+                let metrics = fetch_metrics(operations);
+                (0..4)
+                    .map(|worker| {
+                        metric(
+                            &metrics,
+                            &format!("pos3ql_sql_worker_steps_total{{worker=\"{worker}\"}}"),
+                        ) - metric(
+                            &metrics,
+                            &format!("pos3ql_sql_worker_shared_steps_total{{worker=\"{worker}\"}}"),
+                        )
+                    })
+                    .sum::<f64>()
+            };
+            let before = exclusive_steps();
+            let protocols: [Run; 2] = [TestClient::query, TestClient::extended];
+            for (id, execute) in protocols.into_iter().enumerate() {
+                let insert = format!("INSERT INTO changes VALUES ({id})");
+                for sql in [
+                    "BEGIN",
+                    "SET TRANSACTION READ WRITE",
+                    "SET work_mem = '8MB'",
+                    "SAVEPOINT outer_point",
+                    &insert,
+                    "SET LOCAL work_mem = '16MB'",
+                    "SAVEPOINT inner_point",
+                    "RELEASE SAVEPOINT inner_point",
+                ] {
+                    execute(&mut session, sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+                }
+                assert_eq!(session.value("SHOW work_mem"), "16MB");
+                assert_eq!(peer.value("SHOW work_mem"), default_work_mem);
+                assert_eq!(execute(&mut session, &insert).unwrap_err().0, "23505");
+                execute(&mut session, "ROLLBACK TO SAVEPOINT outer_point").unwrap();
+                assert_eq!(session.value("SHOW work_mem"), "8MB");
+                peer.query(&insert).unwrap();
+                execute(&mut session, "RELEASE SAVEPOINT outer_point").unwrap();
+                execute(&mut session, "RESET work_mem").unwrap();
+                execute(
+                    &mut session,
+                    &format!("INSERT INTO changes VALUES ({})", id + 2),
+                )
+                .unwrap();
+                execute(&mut session, "COMMIT").unwrap();
+                assert_eq!(session.value("SHOW work_mem"), default_work_mem);
+            }
+            assert_eq!(peer.value("SELECT count(*) FROM changes"), "4");
+            assert_eq!(exclusive_steps(), before, "{name}");
+            drop(session);
+            drop(peer);
+            drop(server);
+        }
+    }
+
     /// Commits wait for a free `commit_queue_slots` slot instead of
     /// failing: more sessions than slots commit at once on four workers
     /// while publication goes to object storage, and every commit succeeds

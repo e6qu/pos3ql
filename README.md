@@ -17,8 +17,8 @@ overlap. DDL, `COPY FROM` and some transaction steps still run exclusively.
 Object-store requests overlap, and transactions can share one durable upload.
 See the [execution model](docs/architecture.md#execution-model).
 
-The [release roadmap](PLAN.md#release-roadmap) tracks the five PR bundles
-needed to qualify pos3ql for deployment. The
+The [release roadmap](PLAN.md#release-roadmap) tracks the five requirements
+for deployment qualification. The
 [separate-host baseline](PLAN.md#measure-a-first-deployment-baseline)
 will measure latency, throughput and object-store cost in that setup.
 

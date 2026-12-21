@@ -69,14 +69,16 @@ side by side. A **shared** step runs beside other shared steps; an
 **exclusive** step runs alone. Shared steps run reads (`SELECT`, `VALUES`,
 set operations, `SHOW`, `EXPLAIN` of a read), writes
 (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, a data-modifying `WITH`, `SELECT
-... FOR UPDATE`/`FOR SHARE`), and `BEGIN`, `COMMIT` and `ROLLBACK`, sent as
-a simple query or through the extended protocol. Everything else is
-exclusive: DDL, `COPY`, `CALL`, `DO`, `SET`, savepoints, `LOCK TABLE`,
-two-phase commit, cursors, the rest of a transaction block once one of its
-steps ran exclusively (and so its commit), the commit of a serializable
-transaction that changed rows, replication, and any step of a connection
-that is not between messages. With one active worker every step is
-exclusive.
+... FOR UPDATE`/`FOR SHARE`), `BEGIN`, `COMMIT` and `ROLLBACK`, configuration
+changes (`SET`, `RESET`, `SET TRANSACTION`) and local savepoints through both
+query protocols. Rolling back to a local savepoint restores that transaction's
+settings, pending rows, journal records and locks. Savepoint operations that
+run a remote command or undo catalog changes need an exclusive step.
+
+DDL, `COPY`, `CALL`, `DO`, `LOCK TABLE`, two-phase commit, cursors, replication,
+role and session authorization changes, and snapshot import run exclusively.
+So do serializable commits that changed rows and the rest of a block after
+its first exclusive step. With one active worker every step is exclusive.
 
 **Example:** with `sql_workers = 4`, four clients each running `INSERT INTO
 orders ...` write their rows, check their foreign keys, fire their triggers
@@ -86,11 +88,9 @@ steps finish and then runs alone.
 
 A shared step that reaches something only an exclusive step may do (a
 volatile function other than a sequence function, a routine the statement
-calls, a utility command in a trigger body, a foreign table's first remote
-command, a statement other than those above, or a protocol message other
-than a query message or Terminate) stops before it. A read reruns exclusively, as it would after a storage wait: it
-has had no effect, writes nothing to the client until it ends, and every
-effect asserts it runs exclusively or in a writing statement. A writing
+calls, an exclusive utility command in a trigger body, a foreign table's
+first remote command, or a large-object fast-path call) stops before the
+action. A read reruns exclusively with its output still buffered. A writing
 statement instead parks where it stopped, as after a row-lock wait, and
 resumes exclusively: its rows, row locks and sequence values belong to its
 own uncommitted transaction. A step takes the gate before it starts and

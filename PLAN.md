@@ -98,14 +98,14 @@ The remaining deployment claims require the separate-host qualification below.
 
 ## Release roadmap
 
-Each row is one PR bundle. The code, removal of superseded paths, regression
-tests and documentation for a category ship together. A bundle closes when
-its acceptance checks pass on the merged revision. The checklists below track
-implementation within those bundles.
+Each row groups the work for one release requirement. Ship each behavior
+change with its regression tests, documentation and removal of superseded
+paths. A bundle closes when its acceptance checks pass on `main`. The
+checklists below track the work within each bundle.
 
 | Bundle | Acceptance check |
 |---|---|
-| 1. Executor and worker progress ([#821](https://github.com/e6qu/pos3ql/pull/821)) | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. See [workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [pause and resume](#pause-and-resume-the-remaining-paths). |
+| 1. Executor and worker progress | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. [#821](https://github.com/e6qu/pos3ql/pull/821) landed wide retained joins and commit resume improvements. See the remaining [worker](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [resume](#pause-and-resume-the-remaining-paths) checks. |
 | 2. Capacity and overload | Transactions and concurrent workloads stay within the startup budget. Overload releases state, reports named errors and leaves capacity for commit, rollback, required reads and cleanup. See [fixed capacity](#share-fixed-capacity-by-demand). |
 | 3. PostgreSQL application compatibility | PostgreSQL results, errors and effects match on the audited surface. Unsupported features return documented errors. The client, migration, dump and restore, differential and regression suites pass on every native target. See [public behavior](#match-postgresql-at-the-public-interface) and [feature gaps](#implement-refused-features). |
 | 4. Durability, recovery and failover | After the active server and its disk are discarded, a replacement recovers acknowledged commits in both transaction modes. Real clients reconnect to the replacement, and an isolated former publisher cannot continue writing. See [production qualification](#qualify-production-deployment). |
@@ -145,16 +145,19 @@ recoverable.
 See [worker configuration](docs/operations.md#sql-workers) and the
 [execution model](docs/architecture.md#execution-model).
 
-- [ ] Run `COPY FROM`, `SET`, savepoints, serializable writing commits and
-  two-phase commit beside other steps. They run exclusively today (and a
-  transaction block runs exclusively after its first such statement):
+`SET` and `RESET` of configuration parameters, `SET TRANSACTION` and local
+savepoint commands can share a worker batch. A rollback to a savepoint
+restores settings, rows, journal records and locks owned by that transaction.
+
+- [ ] Run `COPY FROM`, role and session authorization changes, snapshot
+  import, remote savepoint operations, catalog undo, serializable writing
+  commits and two-phase commit beside other steps. A transaction block
+  runs exclusively after its first exclusive step:
   - `COPY FROM STDIN` rows park on a lock wait and run again from the same
     CopyData message, but each row reads inside an atomic read scope that
     never yields, so a row cannot park on an object read and resume on
     another worker; a writing step that reached an exclusive-only action
     would have nowhere to resume.
-  - `SET` and savepoints change session and transaction state that their
-    rollback and the commit path read; they taint the rest of the block.
   - A serializable writing commit validates against the conflicts other
     steps record while they run; validation and publication are not atomic
     against that recording.
@@ -169,16 +172,16 @@ See [worker configuration](docs/operations.md#sql-workers) and the
 - [ ] Database and account identity, fair queues, cancellation, timeouts,
   storage waits and commit order are preserved across workers.
 - [ ] Overload returns explicit errors.
-- [ ] Tests: every correctness gate (differential corpora, drivers,
-  regression schedule, MVCC comparison, empty-cache recovery) runs with
-  several workers (done for `run.sh` and `differential.sh` servers; the
-  stand-alone harnesses that write their own configurations still start
-  one). A stress test changes `sql_workers` repeatedly (1 to N to
-  1) under mixed reads, writes, cursors, prepared transactions and delayed
-  object-store GETs. It checks that sequence values, audit writes and
-  delivered rows happen exactly once, and that a crash during a change
-  recovers every confirmed commit. Done: ThreadSanitizer runs the library
-  tests (server, carried state, storage, memory and runtime shards) in CI.
+- [ ] Run every correctness gate (differential corpora, drivers,
+  regression schedule, MVCC comparison, empty-cache recovery) with
+  several workers. `run.sh`, `differential.sh` and `ci_drivers.sh` start
+  multiple workers. Other stand-alone harnesses still start one.
+- [ ] Extend the worker stress check to both transaction modes. Crash while
+  a reload is in progress and verify exact audit writes as well as delivered
+  rows and sequence values. CI already reloads `sql_workers` repeatedly under
+  mixed `mvcc` traffic with a delayed object store and checks acknowledged
+  writes after a crash. ThreadSanitizer runs the server, carried state, storage,
+  memory and runtime shards.
 
 **Done when:** read, write and mixed workloads scale with workers, every
 correctness gate passes with several workers and while their number changes,
@@ -197,8 +200,8 @@ worker instead of the server.
 
 - [ ] Use the shared pull nodes for all retained joins and retire the
   `JoinState` levels. Preserve wide joins and appends, spill, scroll seeking,
-  outer join matching, parameter binding and column grants. Draft #821
-  removes the fixed input count for wide joins and appends. Each reader
+  outer join matching, parameter binding and column grants. #821 removed
+  the fixed input count for wide joins and appends. Each reader
   keeps one inline leaf and an optional sort or grouping, leaving the query
   budget available for captured inputs. Retained literal inputs accept the
   typed NULLs that replace unused columns during planning. The predicate
@@ -233,9 +236,9 @@ worker instead of the server.
   functions called from a restartable statement pauses: give them the step
   record of their enclosing write's attempt loop. A data-modifying `WITH`
   main statement's row selection pauses.
-- [ ] Verify shared independent `WITH` producers in nested, sorted, grouped
-  and joined `LATERAL` readers. Draft #821 keeps one producer's state across
-  cursor seeks, outer bindings and cold paged reads.
+- [ ] Extend qualification of shared independent `WITH` producers in nested,
+  sorted, grouped and joined `LATERAL` readers. #821 added producer state
+  that survives cursor seeks, outer bindings and cold paged reads.
 - [ ] Keep `LATERAL` bodies with windows, grouping sets, routine calls,
   binding-dependent `WITH` producers, or expression subqueries that need
   a statement-wide slot, the current child input row, or a shared producer.
@@ -258,8 +261,8 @@ worker instead of the server.
 - [ ] Extend pre-publication waits to cursor queries that materialize as a unit,
   SQL run inside cursor expressions and effects within a deferred event.
   Carry the progress through PL/pgSQL transaction control, prepared
-  transactions and internal commit callers. Draft #821 uses the resumable
-  client commit for CopyDone and retains completed events in mixed deferred
+  transactions and internal commit callers. #821 uses the resumable client
+  commit for CopyDone and retains completed events in mixed deferred
   queues. Its tests cover cold foreign-key reads, event lock waits,
   cancellation and timeout before publication.
 
@@ -423,6 +426,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   function's literal notices repeat on its second call in a session, where
   PostgreSQL's cached plan raises none.
 
+**Client coverage**
+
+- [ ] Add executable Npgsql client coverage to the driver suite.
+
 **Done when:** the checks compare only the public interface; no statement is
 refused for an internal figure; the items above are closed; and the client
 suites, differential corpora and regression schedule pass on every native
@@ -432,10 +439,11 @@ target.
 
 **Goal:** applications that use supported PostgreSQL 18 features work
 unchanged; anything else fails with an explicit error. These statements fail
-with `0A000` (or the code shown) today. A newly found gap goes here or into
-[milestone 2](#match-postgresql-at-the-public-interface), or is fixed in the
-PR that finds it. The [compatibility guide](docs/postgresql-18-compatibility.md)
-describes current behavior.
+with `0A000` (or the code shown) today. Fix a newly found defect in the PR that
+finds it. Track open release work here or in the
+[public-interface checklist](#match-postgresql-at-the-public-interface). The
+[compatibility guide](docs/postgresql-18-compatibility.md) describes current
+behavior.
 
 **Built-in audit**
 

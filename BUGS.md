@@ -1,8 +1,8 @@
 # Blocked defects
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
-Open release work, including worker scheduling and qualification, belongs in
-[PLAN.md](PLAN.md). Add a row here only with a reproducer, the observed
+Open release work, including work on worker scaling and deployment,
+belongs in [PLAN.md](PLAN.md). Add a row here only with a reproducer, the observed
 behavior and the exact external blocker or reason it cannot be repaired.
 [CONTRIBUTING.md](CONTRIBUTING.md) covers verification and failure diagnosis.
 

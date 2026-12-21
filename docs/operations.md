@@ -91,6 +91,12 @@ change applies between statement steps: a worker leaving the active range has
 already finished its step, and no connection, transaction, cursor, prepared
 statement or running statement is interrupted or repeated.
 
+The worker reload checks exercise both transaction modes with delayed object
+storage. They compare cursor batches and trigger audit rows, then interrupt a
+configuration read with `SIGKILL` and verify acknowledged writes after recovery
+from an empty data directory. See [production qualification](../PLAN.md#qualify-production-deployment)
+for the separate-host recovery work.
+
 A reload rereads only `sql_workers` (and the object-store credential file);
 other settings apply at the next start. A value outside 1 to
 `max_sql_workers`, a duplicate or malformed `sql_workers` line, or an

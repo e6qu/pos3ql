@@ -200,7 +200,7 @@ they add no callable functions.
 | CI | `ci.yml` | Formatting and type checks; architecture, bug, docs, vendor, fixture-number, timeout and duplicate guards; tool tests; Linux amd64 build and Clippy; 12 library shards (`tools/test-lib-shard.sh N-of-12`); native build, two library test suite builds with their partition guard, test (call contracts and boundaries in separate jobs) and lint on Linux arm64 and macOS arm64; macOS mutex ThreadSanitizer gate; Miri ownership (`memory-sql`, `sql-exec`, `storage`, `storage-definitions`); object-store qualification; storage VOPR; release install; performance smoke; embedded capacity |
 | Differential | `differential.yml` | One release binary, then sharded PostgreSQL comparisons, vendored SQLLogicTest and regression slices, generated queries and external execution paths (`tests/external/ci_diff.sh`) |
 | Drivers | `drivers.yml` | pgJDBC, pgx, node-postgres, psycopg2, and SQLAlchemy/Alembic with both psycopg2 and psycopg 3, against PostgreSQL and pos3ql (`tests/external/ci_drivers.sh`) |
-| coverage | `coverage.yml` | Instrumented library and external shards (`tools/coverage.sh`), crash torture, merged 70% line floor (`tools/coverage-merge.py 70`) |
+| coverage | `coverage.yml` | Instrumented library and external shards (`tools/coverage.sh`), crash torture, worker reload and cold recovery in both transaction modes, merged 70% line floor (`tools/coverage-merge.py 70`) |
 
 Each workflow first calls `formatting.yml`: `cargo fmt --check` plus
 `rustfmt --check --edition 2024 src/storage/native_tests.rs` (Cargo does not
@@ -390,6 +390,7 @@ capacity, rollback, failure cleanup, WAL/checkpoint and empty-cache recovery.
   |---|---|
   | `differential-failure-<shard>-<revision>` | Complete failed comparisons and server logs (7 days) |
   | `crash-failure-a`, `crash-failure-b` | Object-store fixture, server and SQL logs, `object-audit.jsonl` of writes, deletions and recovery roots (no credentials); job b repeats its seed at 0, 1 and 5 ms storage delay, one `latency-N` fixture each |
+  | `worker-reload-mvcc-failure`, `worker-reload-locking-failure` | Worker reload transcript, server logs and object-store evidence for the 5 ms delay and recovery into an empty directory |
   | `ingest-failure` | Ingestion fixture, server logs and mutation audit |
   | `miri-ownership-<group>-<revision>` | Log and selected manifest |
   | `macos-mutex-<revision>` | ThreadSanitizer log |

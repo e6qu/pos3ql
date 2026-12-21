@@ -4926,7 +4926,8 @@ mod tests {
         } = point_fixture("owned-scan-capacity");
         let mut budget = Budget::new(4);
         let arena = crate::mem::arena::Arena::new(&mut budget, "small scan", 4).unwrap();
-        let mut scans = Vec::with_capacity(super::super::MAX_ROW_WALK_NESTING);
+        let scan_slots = storage.query_roots.scan_slots;
+        let mut scans = Vec::with_capacity(scan_slots);
         let mut retained = Vec::with_capacity(3);
         crate::mem::guard::forbid_alloc(|| {
             let error = storage.immutable_row_scan_in(table, &arena).err().unwrap();
@@ -4936,7 +4937,7 @@ mod tests {
                 .copy_roots(false, &mut retained)
                 .unwrap();
             assert!(retained.is_empty());
-            for _ in 0..super::super::MAX_ROW_WALK_NESTING {
+            for _ in 0..scan_slots {
                 scans.push(storage.immutable_row_scan(table).unwrap().unwrap());
             }
             assert_eq!(

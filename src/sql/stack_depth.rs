@@ -28,7 +28,13 @@ fn stack_low() -> usize {
     low
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(miri)]
+fn thread_stack_low() -> usize {
+    // The interpreter has no native thread stack address to inspect.
+    0
+}
+
+#[cfg(all(not(miri), target_os = "macos"))]
 fn thread_stack_low() -> usize {
     // SAFETY: both calls only read the calling thread's attributes.
     unsafe {
@@ -38,7 +44,7 @@ fn thread_stack_low() -> usize {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(miri), not(target_os = "macos")))]
 fn thread_stack_low() -> usize {
     // SAFETY: the attribute object is initialized by `pthread_getattr_np`
     // and destroyed before returning; the calls read the calling thread's
@@ -81,7 +87,7 @@ pub(crate) fn check_stack_depth() -> Result<(), SqlError> {
     Ok(())
 }
 
-#[cfg(all(test, not(feature = "sql-fixture-suite")))]
+#[cfg(all(test, not(miri), not(feature = "sql-fixture-suite")))]
 mod tests {
     use super::*;
 

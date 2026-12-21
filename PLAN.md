@@ -203,8 +203,10 @@ worker instead of the server.
   budget available for captured inputs. Retained literal inputs accept the
   typed NULLs that replace unused columns during planning. The predicate
   walk reuses catalog lookup scratch across nested conditions, including
-  the 130-relation join. Verify cold paged joins, wide joins with forced
-  spill, stalled append streams and small cursor budgets.
+  the 130-relation join. Saved-file scan reservations account for the
+  configured join width within each query workspace. Verify cold paged
+  joins, wide joins with forced spill, stalled append streams and small
+  cursor budgets.
 - [ ] Finish retained sorts and groups, including aggregate and ordering
   expressions requiring routine handoff, collecting aggregates and custom
   transitions, grouping sets, and remaining presorted sources. Consumers

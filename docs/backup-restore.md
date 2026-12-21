@@ -13,6 +13,9 @@ survive losing the whole source prefix.
 Backups preserve saved bytes; they do not convert an incompatible pos3ql
 format. For scheduling and migrations, see
 [operations](operations.md#scheduled-work-and-schema-migrations).
+For replacement with client routing, see
+[controlled replacement](operations.md#controlled-replacement) and its
+[release qualification](../PLAN.md#release-roadmap).
 
 ## Commands
 

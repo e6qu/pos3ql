@@ -399,12 +399,13 @@ pub(super) struct CommitConstraintSnapshot {
     pub(super) validation: crate::storage::ValidationRead,
 }
 
-/// The deferred foreign key check in progress retains its snapshots and
-/// file owners. Completed events keep their queue receipts.
+/// A pending check keeps its snapshots. A pending trigger keeps its replay
+/// position. Completed events keep their queue receipts.
 #[derive(Default)]
 pub(super) struct CommitConstraintProgress {
     pub(super) next: u64,
     pub(super) snapshot: Option<CommitConstraintSnapshot>,
+    pub(super) replay: Option<super::sequence::StatementReplayStart>,
 }
 
 struct CommitPreparation {
@@ -1917,10 +1918,11 @@ impl TxnState {
         preparation.constraints = constraints;
     }
 
-    pub(super) fn has_commit_constraint_progress(&self) -> bool {
+    pub(super) fn replays_commit_event(&self) -> bool {
         self.commit_preparation
             .as_ref()
-            .is_some_and(|preparation| preparation.constraints.is_some())
+            .and_then(|preparation| preparation.constraints.as_ref())
+            .is_some_and(|progress| progress.replay.is_some())
     }
 
     pub(super) fn take_commit_constraint_progress(&mut self) -> Option<CommitConstraintProgress> {
@@ -3397,7 +3399,7 @@ impl TxnState {
     /// can make one live again. Fired events otherwise form the undo state
     /// for `ROLLBACK TO SAVEPOINT`.
     pub(crate) fn compact_trigger_events(&mut self) {
-        if !self.savepoints.is_empty() {
+        if self.commit_preparing() || !self.savepoints.is_empty() {
             return;
         }
         if self.pending_row_events.entries.is_empty()

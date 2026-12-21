@@ -1350,18 +1350,6 @@ impl StreamedAttempt {
     }
 }
 
-/// How a client transaction's commit continues after one of its deferred
-/// triggers waits.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CommitResumption {
-    /// `COMMIT` runs again as its statement does, which replays the sequence
-    /// values and advisory locks it took.
-    Statement,
-    /// The commit ending a request or extended-protocol batch resumes on its
-    /// own, its trigger bodies run again from their start.
-    Request,
-}
-
 pub struct CopyRowContext<'a, 'response> {
     txn: &'a mut TxnState,
     guc: &'a GucState,
@@ -10574,7 +10562,7 @@ impl Engine {
         let shared = std::sync::Arc::clone(&self.shared);
         let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
         let _atomic_reads = self.atomic_block_read_scope();
-        self.commit_with_cursor_reads(txn, guc, target, cursors, arena, responder, None)
+        self.commit_with_cursor_reads(txn, guc, target, cursors, arena, responder, false)
     }
 
     /// The client retains the commit message and its output across a wait.
@@ -10585,7 +10573,6 @@ impl Engine {
         cursors: CursorCommitContext<'_>,
         arena: &Arena,
         responder: &mut Responder,
-        resumption: CommitResumption,
     ) -> Result<(), SqlError> {
         self.commit_with_cursor_reads(
             txn,
@@ -10594,7 +10581,7 @@ impl Engine {
             cursors,
             arena,
             responder,
-            Some(resumption),
+            true,
         )
     }
 
@@ -10630,7 +10617,9 @@ impl Engine {
         match self.commit_constraint_checks(txn, guc, cursors, sqlprep, arena, responder) {
             Ok(()) => scope.finish(guc.seq_session()),
             Err(error) if is_commit_wait(&error) => {
-                if outermost {
+                if txn.commit_preparing() && !txn.replays_commit_event() {
+                    scope.discard(guc.seq_session());
+                } else if outermost {
                     if let Err(error) = sequence::ensure_statement_effects_replayable() {
                         scope.discard(guc.seq_session());
                         return Err(error);
@@ -10658,9 +10647,8 @@ impl Engine {
         mut cursors: CursorCommitContext<'_>,
         arena: &Arena,
         responder: &mut Responder,
-        resumption: Option<CommitResumption>,
+        resumable: bool,
     ) -> Result<(), SqlError> {
-        let resumable = resumption.is_some();
         let _active_cursors = cursor::enter_active(&*cursors.cursors as *const _);
         if let Some(pending) = txn
             .staged_commit()
@@ -10684,16 +10672,10 @@ impl Engine {
         let mut resume_checks = restarting;
         let result = (|| {
             if !restarting {
-                let can_park = resumable && txn.is_active();
-                let checks_resume = can_park
-                    && exec::commit_checks_can_resume(txn).map_err(|error| (false, error))?;
-                if checks_resume {
+                if resumable && txn.is_active() {
+                    txn.queue_all_pending_row_events()
+                        .map_err(|error| (false, error))?;
                     txn.begin_commit_preparation(Deferred, self.read_owner);
-                } else if can_park && resumption == Some(CommitResumption::Request) {
-                    // Trigger bodies run again from their start after a wait,
-                    // which rolls them back.
-                    txn.begin_commit_preparation(Deferred, self.read_owner);
-                    txn.set_commit_preparation_step(Deferred, None);
                 } else {
                     self.fire_constraint_trigger_boundary(
                         txn,
@@ -10705,10 +10687,6 @@ impl Engine {
                         exec::TriggerQueueBoundary::Transaction,
                     )
                     .map_err(|error| (is_commit_wait(&error), error))?;
-                    if can_park {
-                        txn.begin_commit_preparation(HoldCursors, self.read_owner);
-                        query::reopen_reads_after_kept_work();
-                    }
                 }
             }
             if txn.commit_preparing()
@@ -10723,7 +10701,6 @@ impl Engine {
             }
 
             if txn.commit_preparation_step() == Some(Deferred) {
-                let triggers = !txn.has_commit_constraint_progress();
                 self.commit_constraint_attempt(
                     txn,
                     guc,
@@ -10735,9 +10712,6 @@ impl Engine {
                 )
                 .map_err(|error| (is_commit_wait(&error), error))?;
                 txn.set_commit_preparation_step(HoldCursors, None);
-                if triggers {
-                    query::reopen_reads_after_kept_work();
-                }
             }
             if txn.commit_preparation_step() != Some(DeferredAfterCursors) {
                 self.save_hold_cursors(
@@ -10760,10 +10734,12 @@ impl Engine {
                     )
                 })?;
                 if txn.commit_preparing() {
-                    let constraints = exec::commit_checks_can_resume(txn)
-                        .map_err(|error| (false, error))?
-                        .then(txn::CommitConstraintProgress::default);
-                    txn.set_commit_preparation_step(DeferredAfterCursors, constraints);
+                    txn.queue_all_pending_row_events()
+                        .map_err(|error| (false, error))?;
+                    txn.set_commit_preparation_step(
+                        DeferredAfterCursors,
+                        Some(txn::CommitConstraintProgress::default()),
+                    );
                 }
             }
             // Saving held rows can run functions that queue more constraints.
@@ -10776,20 +10752,7 @@ impl Engine {
                 responder,
                 resume_checks,
             )
-            .map_err(|error| {
-                let retry = is_commit_wait(&error)
-                    && (!txn.commit_preparing()
-                        || txn.has_commit_constraint_progress()
-                        || resumption == Some(CommitResumption::Request));
-                (
-                    retry,
-                    if retry {
-                        error
-                    } else {
-                        blocked_commit_work(error)
-                    },
-                )
-            })
+            .map_err(|error| (is_commit_wait(&error), error))
         })();
         if let Err((retry, error)) = result {
             if !retry {
@@ -11401,18 +11364,40 @@ impl Engine {
         let step = txn
             .commit_preparation_step()
             .expect("commit constraint phase");
-        let result = loop {
-            match exec::fire_next_commit_foreign_key_check(
-                &self.shared.storage,
-                txn,
-                arena,
-                &mut progress,
-            ) {
-                Ok(true) => self.statement_progressed(),
-                Ok(false) => break Ok(()),
-                Err(error) => break Err(error),
+        let result = (|| {
+            if let Some(replay) = progress.replay.take() {
+                sequence::rewind_replay_cursor(Some(replay))?;
             }
-        };
+            loop {
+                match exec::next_commit_event(&self.shared.storage, txn, arena, &mut progress)? {
+                    exec::CommitEvent::Done => return Ok(()),
+                    exec::CommitEvent::CheckedKey => {}
+                    exec::CommitEvent::Fire { index, following } => {
+                        let replay = sequence::begin_replay_cursor()?;
+                        let fired = self.fire_constraint_trigger_boundary(
+                            txn,
+                            guc,
+                            cursors,
+                            sqlprep,
+                            arena,
+                            responder,
+                            exec::TriggerQueueBoundary::CommitEvent(index),
+                        );
+                        if let Err(error) = fired {
+                            if is_commit_wait(&error) {
+                                sequence::ensure_statement_effects_replayable()?;
+                                progress.replay = replay;
+                            }
+                            return Err(error);
+                        }
+                        progress.next = following;
+                        sequence::keep_commit_event_effects(guc.seq_session());
+                        query::reopen_reads_after_kept_work();
+                    }
+                }
+                self.statement_progressed();
+            }
+        })();
         txn.set_commit_preparation_step(step, Some(progress));
         result
     }
@@ -14610,11 +14595,9 @@ impl Engine {
     }
 
     /// Ends a successful COPY FROM: its buffered rows are written out and its
-    /// AFTER triggers fire; an implicit transaction then commits (this was
-    /// the statement's end), its deferred triggers firing with the others;
-    /// an explicit one stays open, exactly as INSERT inside BEGIN would. A
-    /// wait in a trigger rolls the triggers back to their start, so the
-    /// caller runs this again, a later `attempt`, from the same message.
+    /// AFTER triggers fire. The client commit starts after these statement
+    /// effects finish. A wait during commit preparation resumes through
+    /// that commit's progress, with the original CopyDone still pending.
     #[expect(
         clippy::too_many_arguments,
         reason = "COPY completion includes connection cursor lifecycle"
@@ -14631,38 +14614,30 @@ impl Engine {
         attempt: StreamedAttempt,
     ) -> Result<(), SqlError> {
         let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
-        let _atomic_reads = self.atomic_block_read_scope();
         let _active_cursors = cursor::enter_active(&*cursors.cursors as *const _);
-        if txn.staged_commit().is_some() || txn.commit_admission().is_some() {
-            self.finish_pending_transaction(txn, guc)?;
-            cursors.on_commit();
-            return Ok(());
+        let arena = cursors.arena;
+        if txn.commit_pending() {
+            return self.commit_client_transaction(txn, guc, cursors, arena, responder);
         }
         let transaction_boundary =
             txn.is_implicit() && matches!(finish, CopyFinishMode::ImplicitTransaction);
-        let boundary = if transaction_boundary {
-            exec::TriggerQueueBoundary::Transaction
-        } else {
-            exec::TriggerQueueBoundary::Statement
-        };
-        let arena = cursors.arena;
-        // A resumed end wrote its rows out before it waited.
-        let flushed = if attempt != StreamedAttempt::First {
-            Ok(())
-        } else {
-            exec::copy_flush(&self.shared.storage, txn, setup, arena, inserted).map_err(|error| {
-                if is_commit_wait(&error) {
-                    sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "COPY FROM's row flush attempted to wait"
-                    )
-                } else {
-                    error
-                }
-            })
-        };
         let result = (|| {
-            flushed?;
+            let _atomic_reads = self.atomic_block_read_scope();
+            // A resumed end wrote its rows out before its statement triggers waited.
+            if attempt == StreamedAttempt::First {
+                exec::copy_flush(&self.shared.storage, txn, setup, arena, inserted).map_err(
+                    |error| {
+                        if is_commit_wait(&error) {
+                            sql_err!(
+                                sqlstate::INTERNAL_ERROR,
+                                "COPY FROM's row flush attempted to wait"
+                            )
+                        } else {
+                            error
+                        }
+                    },
+                )?;
+            }
             // The statement end keeps its files with the COPY's.
             let _files = setup.enter_files(&self.shared.storage)?;
             let owner = cursors.plans.transient_owner(0)?;
@@ -14684,7 +14659,7 @@ impl Engine {
                         arena,
                         responder,
                         inserted,
-                        boundary,
+                        exec::TriggerQueueBoundary::Statement,
                     )
                 },
             )
@@ -14702,14 +14677,7 @@ impl Engine {
             Ok(()) => setup.release_snapshot(),
         }
         if transaction_boundary {
-            return self.commit_txn_with_triggers(
-                txn,
-                guc,
-                crate::sql::txn::CommitTarget::Ordinary,
-                cursors,
-                arena,
-                responder,
-            );
+            return self.commit_client_transaction(txn, guc, cursors, arena, responder);
         }
         Ok(())
     }
@@ -15285,7 +15253,7 @@ impl Engine {
                 let sequence_scope = sequence::enter_statement(
                     arena,
                     guc.seq_session(),
-                    txn.suspended_statement_context().is_some(),
+                    txn.suspended_statement_context().is_some() || txn.replays_commit_event(),
                     Some(self.shared.storage.advisory_journal()),
                 );
                 let output_mark = responder.mark();
@@ -15473,7 +15441,7 @@ impl Engine {
                             });
                         }
                         if txn.commit_pending() {
-                            if txn.concurrent_index.is_some() {
+                            if txn.concurrent_index.is_some() || txn.replays_commit_event() {
                                 self.shared.storage.preserve_advisory_statement();
                             } else {
                                 sequence_scope.discard(guc.seq_session());
@@ -15648,7 +15616,6 @@ impl Engine {
                     },
                     arena,
                     responder,
-                    CommitResumption::Request,
                 )
             {
                 if (e.sqlstate == sqlstate::INTERNAL_IO_WAIT
@@ -15995,7 +15962,8 @@ impl Engine {
                         let sequence_scope = sequence::enter_statement(
                             arena,
                             guc.seq_session(),
-                            txn.suspended_statement_context().is_some(),
+                            txn.suspended_statement_context().is_some()
+                                || txn.replays_commit_event(),
                             Some(self.shared.storage.advisory_journal()),
                         );
                         let statement_mark = txn.statement_mark(
@@ -16270,7 +16238,9 @@ impl Engine {
                                         });
                                     }
                                     if txn.commit_pending() {
-                                        if txn.concurrent_index.is_some() {
+                                        if txn.concurrent_index.is_some()
+                                            || txn.replays_commit_event()
+                                        {
                                             self.shared.storage.preserve_advisory_statement();
                                         } else {
                                             sequence_scope.discard(guc.seq_session());
@@ -22193,7 +22163,12 @@ impl Engine {
         txn: &mut TxnState,
         responder: &mut Responder,
     ) -> Result<
-        Option<[Option<query::RetainedSelect<'statement>>; query::MAX_RETAINED_SOURCES]>,
+        Option<
+            crate::mem::arena::OwnedArenaSlice<
+                'statement,
+                Option<query::RetainedSelect<'statement>>,
+            >,
+        >,
         SqlError,
     > {
         let mut queries = ArenaList::new(arena);
@@ -22213,9 +22188,6 @@ impl Engine {
             }
         }
         let queries = queries.as_slice();
-        if queries.len() > query::MAX_RETAINED_SOURCES {
-            return Ok(None);
-        }
         // A single query without calls or bounds reads every row whatever
         // the order, so reading the `WITH` queries whole is the same; the
         // general executor reads it in less memory.
@@ -22226,8 +22198,9 @@ impl Engine {
         {
             return Ok(None);
         }
-        let mut readers: [Option<query::RetainedSelect<'statement>>; query::MAX_RETAINED_SOURCES] =
-            Default::default();
+        let mut readers = arena
+            .alloc_owned_slice_with(queries.len(), |_| None)
+            .map_err(|_| query::arena_full_pub())?;
         let mut reads_writes = false;
         let mut description: Option<&[types::ColDesc<'_>]> = None;
         for (slot, query) in readers.iter_mut().zip(queries) {
@@ -26149,7 +26122,6 @@ impl Engine {
             },
             arena,
             responder,
-            CommitResumption::Statement,
         ) {
             return Ok(Err(error));
         }

@@ -526,17 +526,18 @@ the sorted rows the same way.
 | `AFTER` work of a top-level rule-rewritten write's steps | Yields; finished steps and events are kept |
 | A data-modifying `WITH` main statement's row selection; `AFTER` work of writes inside routine bodies | Blocks until the next step's rows or that work ends |
 | Routine calls inside a write's rows (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, data-modifying `WITH`, rule actions, `INSTEAD OF` view triggers): row expressions, row triggers, `RETURNING`; `BEFORE` and `INSTEAD OF` trigger bodies that need the engine; the `AFTER` work of writes through views | Run on the engine between attempts; the write keeps its changed rows and finished steps. When an earlier trigger body in the row already changed data, that firing also reruns on the engine, so the call sees its changes. A storage or lock wait inside the call restarts the whole statement |
-| DDL and `COPY FROM` | Blocks for the whole statement |
+| DDL, `COPY FROM` setup, row writes, flush and statement triggers | Blocks |
 | Top-level `CALL` and `DO` bodies: queries and write scans before the statement's first effect | Yields; the body resumes at its waiting statement |
 | Statements after the first effect inside a `CALL` or `DO` body | Blocks |
-| PL/pgSQL `OPEN`, `FETCH` and cursor `FOR` loops reading cold rows (a lock wait parks) | Blocks |
-| Client `COMMIT` and implicit Query and Sync commits: reads while saving retained holdable cursor inputs and processing queues of deferred foreign-key checks | Yields before journal staging. Completed cursor rows and checks are kept |
-| Held cursor queries that materialize as a unit and SQL in their row expressions. Other deferred work, `SET CONSTRAINTS`, `PREPARE TRANSACTION`, `COMMIT PREPARED`/`ROLLBACK PREPARED` | Blocks on storage reads |
-| `COPY FROM` rows and completion; a `COPY TO` that cannot stream once its first byte reaches the client; logical-replication apply and initial copy | Blocks |
+| PL/pgSQL retained cursor reads, including grouped `FETCH` and cursor `FOR` loops in procedures | Yields with cursor positions and previous effects kept |
+| PL/pgSQL cursor opens that require materialization, locking cursor reads, and cursor reads inside triggers | Blocks |
+| Client `COMMIT` and implicit Query, Sync and CopyDone commits: reads while saving retained holdable cursor inputs and checking deferred foreign keys | Yields before journal staging, including when the same queue includes trigger bodies. Completed cursor rows and events are kept |
+| Held cursor queries that materialize as a unit, SQL in their row expressions, reads within deferred trigger bodies or constraint actions, `SET CONSTRAINTS`, `PREPARE TRANSACTION`, `COMMIT PREPARED` and `ROLLBACK PREPARED` | Blocks on storage reads |
+| A `COPY TO` that cannot stream once its first byte reaches the client; logical-replication apply and initial copy | Blocks |
 | Large-object fast-path calls, login event triggers, manual `CHECKPOINT` | Blocks |
 
-Converting the blocking paths is tracked in
-[PLAN.md](../PLAN.md#pause-and-resume-the-remaining-paths).
+The [executor and worker bundle](../PLAN.md#release-roadmap) includes the
+remaining blocking paths and their resume and worker-progress checks.
 
 **Example:** while one connection waits for a cold `orders` column, another
 connection's cached lookup and a third connection's commit can finish. Had
@@ -549,10 +550,11 @@ A result stream, a retained cursor and a top-level `SELECT` run in place read
 their rows through a **plan tree** of nodes that each produce one row at a
 time and keep their position between rows: a leaf (a table scan, literal
 list, generator calls, a FROM-less row, or a join), an optional filter, sort or
-grouping, the projection and the limit. Each node is a fixed record inside the
-reader, which lives in the stream's `result_stream_bytes` allocation or the
-cursor's slot; sorts, groupings and hash joins keep their rows in
-`plan_build_bytes` leases. Every node can advance, expose its current row,
+grouping, the projection and the limit. The reader holds the leaf and the
+optional sort or grouping in fixed records. The query arena stores the bound
+query and variable-size state, such as captured row positions. Sorts,
+groupings and hash joins keep their rows in `plan_build_bytes` leases.
+Every node can advance, expose its current row,
 release it, and rewind for a scrollable cursor. A wait inside any node returns
 to the driver with every node's state kept, and the same step resumes. The top
 filter, projection and limit run in the statement driver, so a routine call
@@ -566,13 +568,14 @@ rejects a node or scope that would keep one. A reader keeps only its
 subqueries' cached values, and a data change's subqueries run through the
 storage of the catalog evaluating them.
 
-**Joins.** A plan PostgreSQL's join search chose runs as pull nodes, which
-the general executor reads too; a retained reader holds one unless it scans
-a `LATERAL` item.
-[Query planning](query-planning.md#pull-based-join-executor) describes them. Other
-joins of up to eight FROM items (tables, generator calls or `VALUES` lists)
-read through the retained reader's own levels, in the general executor's
-order (FROM order, or its cost order for a cross join):
+**Joins.** A plan PostgreSQL's join search chose runs as pull nodes, which the
+general executor reads too. Retained readers use those nodes for eligible
+modeled joins, including supported `LATERAL` scans.
+[Query planning](query-planning.md#pull-based-join-executor) describes them.
+Other eligible joins read through the retained reader's own levels, in
+FROM order or cost order for a cross join. Their per-source state and append
+branches draw from the reader's arena. A suspended stream keeps its table
+dependencies in a startup-reserved bitmap sized by `max_tables`.
 
 - A **nested loop** keeps per level its source position, its current row
   (nested in the allocation like a stack, so finishing a row releases exactly
@@ -684,6 +687,9 @@ to that position.
 Nested children use the same snapshot. The reader keeps their physical
 tables and the tables read by its bound expression subqueries in its read
 set even before those inputs open.
+An independent `WITH` producer belongs to the enclosing statement. Nested
+`LATERAL` readers carry that owner through their plans so a rescan can
+release the child's memory and leave the producer's stored rows in place.
 The cost planner's pull nodes also save positions in nested loops and
 parameterized scans, including index and bitmap scans inside scalar `LATERAL`
 bodies. They keep each saved candidate list with its outer binding.

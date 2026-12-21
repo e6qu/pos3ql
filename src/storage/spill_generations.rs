@@ -1652,7 +1652,7 @@ struct QueryRootSlot {
 
 pub(super) struct QueryRootPool {
     slots: FixedVec<QueryRootSlot>,
-    slots_per_use: usize,
+    scan_slots: usize,
 }
 
 pub(super) struct QueryRootLease {
@@ -1661,24 +1661,26 @@ pub(super) struct QueryRootLease {
 }
 
 impl QueryRootPool {
-    fn slot_count(config: &Config) -> usize {
-        config
-            .query_workspace_slots
-            .saturating_mul(super::MAX_ROW_WALK_NESTING)
+    fn slot_counts(config: &Config) -> (usize, usize) {
+        // A wide plan holds a scan snapshot for each saved input. Point
+        // reads keep their separate reservation even while those scans wait.
+        let scan_width = config.max_join_relations.max(super::MAX_ROW_WALK_NESTING);
+        let workspaces = config.query_workspace_slots;
+        (
+            workspaces.saturating_mul(scan_width),
+            workspaces.saturating_mul(super::MAX_ROW_WALK_NESTING),
+        )
     }
 
     pub(super) fn budget_bytes(config: &Config) -> usize {
+        let (scans, points) = Self::slot_counts(config);
         size_of::<Self>()
             .saturating_add(2usize.saturating_mul(size_of::<std::sync::atomic::AtomicUsize>()))
-            .saturating_add(
-                2usize
-                    .saturating_mul(Self::slot_count(config))
-                    .saturating_mul(size_of::<QueryRootSlot>().saturating_add(
-                        SpillGenerationSnapshot::budget_bytes(
-                            config.max_spill_generations_per_table,
-                        ),
-                    )),
-            )
+            .saturating_add(scans.saturating_add(points).saturating_mul(
+                size_of::<QueryRootSlot>().saturating_add(SpillGenerationSnapshot::budget_bytes(
+                    config.max_spill_generations_per_table,
+                )),
+            ))
     }
 
     pub(super) fn new(config: &Config, budget: &mut Budget) -> Result<Arc<Self>, BudgetError> {
@@ -1686,9 +1688,10 @@ impl QueryRootPool {
             size_of::<Self>() + 2 * size_of::<std::sync::atomic::AtomicUsize>(),
             "query SST root owner",
         )?;
-        let count = Self::slot_count(config);
-        let mut slots = FixedVec::new(budget, "query SST root slots", 2 * count)?;
-        for _ in 0..2 * count {
+        let (scan_slots, point_slots) = Self::slot_counts(config);
+        let count = scan_slots.saturating_add(point_slots);
+        let mut slots = FixedVec::new(budget, "query SST root slots", count)?;
+        for _ in 0..count {
             budget.draw(
                 SpillGenerationSnapshot::budget_bytes(config.max_spill_generations_per_table),
                 "query SST root members",
@@ -1703,10 +1706,7 @@ impl QueryRootPool {
                 })
                 .expect("sized query root slots");
         }
-        Ok(Arc::new(Self {
-            slots,
-            slots_per_use: count,
-        }))
+        Ok(Arc::new(Self { slots, scan_slots }))
     }
 
     #[cfg(test)]
@@ -1716,7 +1716,7 @@ impl QueryRootPool {
         table: usize,
         lsn: u64,
     ) -> Result<QueryRootLease, SqlError> {
-        self.retain_in(storage, table, lsn, 0)
+        self.retain_in(storage, table, lsn, 0..self.scan_slots)
     }
 
     pub(super) fn retain_point(
@@ -1725,7 +1725,7 @@ impl QueryRootPool {
         table: usize,
         lsn: u64,
     ) -> Result<QueryRootLease, SqlError> {
-        self.retain_in(storage, table, lsn, self.slots_per_use)
+        self.retain_in(storage, table, lsn, self.scan_slots..self.slots.len())
     }
 
     fn retain_in(
@@ -1733,9 +1733,9 @@ impl QueryRootPool {
         storage: &Storage,
         table: usize,
         lsn: u64,
-        start: usize,
+        slots: core::ops::Range<usize>,
     ) -> Result<QueryRootLease, SqlError> {
-        self.reserve_in(start, |snapshot| {
+        self.reserve_in(slots, |snapshot| {
             snapshot.capture(storage, table)?;
             snapshot.commit_lsn = lsn;
             Ok(())
@@ -1748,7 +1748,7 @@ impl QueryRootPool {
         image: SpillGenerationImage,
         generations: &SpillGenerationList,
     ) -> Result<QueryRootLease, SqlError> {
-        self.reserve_in(0, |snapshot| {
+        self.reserve_in(0..self.scan_slots, |snapshot| {
             snapshot.capture_image(storage, image, generations)
         })
     }
@@ -1759,7 +1759,7 @@ impl QueryRootPool {
         image: SpillGenerationImage,
         generations: &SpillGenerationList,
     ) -> Result<QueryRootLease, SqlError> {
-        self.reserve_in(self.slots_per_use, |snapshot| {
+        self.reserve_in(self.scan_slots..self.slots.len(), |snapshot| {
             snapshot.capture_image(storage, image, generations)
         })
     }
@@ -1768,15 +1768,18 @@ impl QueryRootPool {
         self: &Arc<Self>,
         source: &SpillSourceView<'_>,
     ) -> Result<QueryRootLease, SqlError> {
-        self.reserve_in(self.slots_per_use, |snapshot| snapshot.copy_source(source))
+        self.reserve_in(self.scan_slots..self.slots.len(), |snapshot| {
+            snapshot.copy_source(source)
+        })
     }
 
     fn reserve_in(
         self: &Arc<Self>,
-        start: usize,
+        slots: core::ops::Range<usize>,
         capture: impl FnOnce(&mut SpillGenerationSnapshot) -> Result<(), SqlError>,
     ) -> Result<QueryRootLease, SqlError> {
-        for slot in start..start + self.slots_per_use {
+        let capacity = slots.len();
+        for slot in slots {
             let candidate = &self.slots[slot];
             if candidate
                 .retained
@@ -1802,7 +1805,7 @@ impl QueryRootPool {
         Err(sql_err!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
             "query SST root slots exhausted ({})",
-            self.slots_per_use
+            capacity
         ))
     }
 }
@@ -4923,7 +4926,8 @@ mod tests {
         } = point_fixture("owned-scan-capacity");
         let mut budget = Budget::new(4);
         let arena = crate::mem::arena::Arena::new(&mut budget, "small scan", 4).unwrap();
-        let mut scans = Vec::with_capacity(super::super::MAX_ROW_WALK_NESTING);
+        let scan_slots = storage.query_roots.scan_slots;
+        let mut scans = Vec::with_capacity(scan_slots);
         let mut retained = Vec::with_capacity(3);
         crate::mem::guard::forbid_alloc(|| {
             let error = storage.immutable_row_scan_in(table, &arena).err().unwrap();
@@ -4933,7 +4937,7 @@ mod tests {
                 .copy_roots(false, &mut retained)
                 .unwrap();
             assert!(retained.is_empty());
-            for _ in 0..super::super::MAX_ROW_WALK_NESTING {
+            for _ in 0..scan_slots {
                 scans.push(storage.immutable_row_scan(table).unwrap().unwrap());
             }
             assert_eq!(
@@ -5567,7 +5571,7 @@ mod tests {
         } = point_fixture("scan-capacity");
         let count = super::super::MAX_ROW_WALK_NESTING + 1;
         let mut scans = Vec::with_capacity(count);
-        let source_capacity = storage.query_roots.slots_per_use;
+        let source_capacity = storage.query_roots.scan_slots;
         let mut leases = Vec::with_capacity(source_capacity);
         let mut small_budget = Budget::new(size_of::<ColType>());
         let small = crate::mem::arena::Arena::new(
@@ -5864,6 +5868,7 @@ mod tests {
     fn query_sst_roots_charge_exact_startup_capacity_and_reuse_released_slots() {
         let mut config = test_config();
         config.query_workspace_slots = 1;
+        config.max_join_relations = 130;
         config.max_spill_generations_per_table = 1;
         let mut budget = test_budget(&config);
         let storage = Storage::new(&config, &mut budget, 0).unwrap();
@@ -5875,9 +5880,14 @@ mod tests {
         let mut pool_budget = Budget::new(expected);
         let pool = QueryRootPool::new(&config, &mut pool_budget).unwrap();
         assert_eq!(pool_budget.used(), expected);
+        assert_eq!(pool.scan_slots, config.max_join_relations);
+        assert_eq!(
+            pool.slots.len() - pool.scan_slots,
+            super::super::MAX_ROW_WALK_NESTING
+        );
         let mut leases = Vec::with_capacity(pool.slots.len());
         crate::mem::guard::forbid_alloc(|| {
-            for _ in 0..pool.slots_per_use {
+            for _ in 0..config.max_join_relations {
                 leases.push(pool.retain(&storage, table, 7).unwrap());
             }
             assert_eq!(
@@ -5918,12 +5928,15 @@ mod tests {
             .unwrap();
         storage.set_spill_list(table, &[handle(1)]);
         let pool = Arc::clone(&storage.query_roots);
-        let mut scans = Vec::with_capacity(pool.slots_per_use);
-        let mut points = Vec::with_capacity(pool.slots_per_use);
+        let mut scans = Vec::with_capacity(pool.scan_slots);
+        let point_slots = pool.slots.len() - pool.scan_slots;
+        let mut points = Vec::with_capacity(point_slots);
         let mut retained = Vec::with_capacity(1);
         crate::mem::guard::forbid_alloc(|| {
-            for _ in 0..pool.slots_per_use {
+            for _ in 0..pool.scan_slots {
                 scans.push(pool.retain(&storage, table, 7).unwrap());
+            }
+            for _ in 0..point_slots {
                 points.push(pool.retain_point(&storage, table, 7).unwrap());
             }
             assert_eq!(

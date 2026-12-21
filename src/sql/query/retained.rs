@@ -8,8 +8,7 @@ mod grouping;
 mod join;
 mod sort;
 mod tree;
-pub(crate) use join::MAX_RETAINED_SOURCES;
-use tree::{IndexScan, PlanNode, PlanTree, Pull, ReaderState, ScanNode};
+use tree::{IndexScan, LeafNode, PlanTree, Pull, ReaderState, ScanNode, UpperNode};
 
 /// What a cursor-mode reader serves: a result stream returns its rows once,
 /// in order. A declared cursor also supports row locks and cursor movement.
@@ -35,19 +34,20 @@ enum StatementUse {
     /// The query of an ordinary `WITH` query its readers pull row by row
     /// from expression evaluation, whatever its calls: it keeps no
     /// description and reads no data-modifying `WITH` query.
-    Pulled,
+    Pulled(super::ProducerMemory),
     /// A LATERAL subquery whose outer columns are already bound. A function
     /// scan evaluates those arguments when it starts.
-    Lateral,
+    Lateral(super::ProducerMemory),
 }
 impl StatementUse {
     fn pulled(self) -> bool {
-        matches!(self, Self::Pulled | Self::Lateral)
+        matches!(self, Self::Pulled(_) | Self::Lateral(_))
     }
 
     fn producer_memory(self) -> super::ProducerMemory {
         match self {
-            Self::Cursor => super::ProducerMemory::Cursor,
+            Self::Cursor => super::ProducerMemory::Retained,
+            Self::Pulled(memory) | Self::Lateral(memory) => memory,
             _ => super::ProducerMemory::Statement,
         }
     }
@@ -115,7 +115,7 @@ pub(crate) enum LockedRow {
 
 /// What a result stream reads, as decided before its statement runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamSource {
+pub(crate) enum StreamSource<'a> {
     /// One table's read position and any retained index scan over it.
     Table {
         table: usize,
@@ -130,14 +130,14 @@ pub(crate) enum StreamSource {
     /// PostgreSQL's join search chose also keeps its nodes' records:
     /// `plan_bytes` of the reader's memory.
     Join {
-        tables: [Option<usize>; MAX_RETAINED_SOURCES],
+        tables: &'a [usize],
         plan_bytes: usize,
         opens_before_read: bool,
     },
     /// A `UNION ALL` read as one appended stream: the read positions of
     /// every query's physical tables, and its joins' records.
     Appended {
-        tables: [Option<usize>; MAX_RETAINED_SOURCES],
+        tables: &'a [usize],
         plan_bytes: usize,
     },
 }
@@ -1315,8 +1315,8 @@ fn bind_defaults<'a>(
     Ok((bound.as_slice(), explicit_variadic, true))
 }
 
-// VALUES is parsed as SELECT leaves joined by UNION ALL. Encoding primitive
-// literals cannot execute casts, constraints or user code while opening a cursor.
+// VALUES is parsed as SELECT leaves joined by UNION ALL. Primitive and already
+// folded literals cannot execute casts, constraints or user code during open.
 fn literal_source(select: &Select<'_>) -> Option<usize> {
     if select.from.is_some()
         || select.where_clause.is_some()
@@ -1343,7 +1343,10 @@ fn literal_source(select: &Select<'_>) -> Option<usize> {
         .all(|item| {
             matches!(item, SelectItem::Expr { expression, .. } if matches!(expression,
             Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_)
-                | Expr::NumericLit(_) | Expr::Str(_) | Expr::BitLit(_)))
+                | Expr::NumericLit(_) | Expr::Str(_) | Expr::BitLit(_)
+                | Expr::BoundLiteral {
+                    value: crate::sql::ast::BoundLiteralValue::Folded(_), ..
+                }))
         })
         .then_some(1)
 }
@@ -1664,8 +1667,7 @@ fn retained_join_scope<'a>(
     } else {
         Leaves::Scalar
     };
-    if from.joins.len() >= MAX_RETAINED_SOURCES
-        || !join_clauses_retained(statement, self_sorts, groups_itself)
+    if !join_clauses_retained(statement, self_sorts, groups_itself)
         || !expressions_retained(statement, &catalog, storage, txid, leaves)
     {
         return Ok(None);
@@ -1718,10 +1720,9 @@ fn retained_join_scope<'a>(
                     planning,
                     planning,
                 )
-                .map(|model| model.map(|model| (model, planned_scope)))
             })
             .and_then(|model| {
-                let Some((model, planned_scope)) = model else {
+                let Some(model) = model else {
                     return Ok(None);
                 };
                 // A lateral body may need its own retained query level
@@ -1740,21 +1741,17 @@ fn retained_join_scope<'a>(
                     );
                 }
                 Ok(Some(
-                    model.scope(&planned_scope).n <= MAX_RETAINED_SOURCES
-                        && match aggregates {
-                            Some(group) => {
-                                grouping::modeled_presorted(&model)
-                                    || grouping::admits_modeled_hash(
-                                        statement, group, &model, &columns, arena,
-                                    )?
-                                    || !group.needs_hash_order
-                                        && grouping::independent_of_input_order(
-                                            group, &columns, arena,
-                                        )
-                            }
-                            None => modeled_sort_admitted(&model),
+                    match aggregates {
+                        Some(group) => {
+                            grouping::modeled_presorted(&model)
+                                || grouping::admits_modeled_hash(
+                                    statement, group, &model, &columns, arena,
+                                )?
+                                || !group.needs_hash_order
+                                    && grouping::independent_of_input_order(group, &columns, arena)
                         }
-                        && pulled_join_admitted(statement, storage, txid, planning)?,
+                        None => modeled_sort_admitted(&model),
+                    } && pulled_join_admitted(statement, storage, txid, planning)?,
                 ))
             });
     // SAFETY: the answer holds no planning data, and nothing allocated
@@ -1784,6 +1781,7 @@ fn retained_join_scope<'a>(
                     query.expect("literal join item"),
                     *count,
                     arena,
+                    planning,
                     params,
                 )?);
             }
@@ -1916,17 +1914,19 @@ fn literal_rows<'a>(
     query: &'a Select<'a>,
     count: usize,
     arena: &'a Arena,
+    planning: &Arena,
     params: &[Datum<'a>],
 ) -> Result<&'a [&'a [u8]], SqlError> {
     let rows = arena
         .alloc_slice_with(count, |_| &[][..])
         .map_err(|_| arena_full())?;
     let mut next = 0;
-    select_into_rows(
+    let mark = planning.mark();
+    let result = select_into_rows(
         storage,
         txid,
         query,
-        arena,
+        planning,
         params,
         None,
         None,
@@ -1938,7 +1938,12 @@ fn literal_rows<'a>(
             next += 1;
             Ok(())
         },
-    )?;
+    );
+    if !core::ptr::eq(arena, planning) {
+        // SAFETY: only encoded rows in the reader arena leave the callback.
+        unsafe { planning.rewind_to(mark) };
+    }
+    result?;
     if next != count {
         return Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
@@ -2343,7 +2348,12 @@ pub(crate) fn stream_query<'a>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<Option<&'a Select<'a>>, SqlError> {
-    let Some(select) = super::cte::expand_retained_ctes(select, storage, txid, arena, &[], false)?
+    let has_lateral = select
+        .from
+        .as_ref()
+        .is_some_and(|from| from.joins.iter().any(|join| join.table.lateral));
+    let Some(select) =
+        super::cte::expand_retained_ctes(select, storage, txid, arena, &[], has_lateral)?
     else {
         return Ok(None);
     };
@@ -2765,14 +2775,14 @@ impl<'a> RetainedSelect<'a> {
         self.plan.keep_finished = true;
         let positions = positions.filter(|_| self.rewindable());
         match self.plan.leaf_mut() {
-            PlanNode::Scan(scan) => {
+            LeafNode::Scan(scan) => {
                 if let RetainedSource::Append { branches, .. } = &mut scan.source {
                     for branch in branches.iter_mut().flatten() {
                         branch.keep_finished_input(positions);
                     }
                 }
             }
-            PlanNode::Modeled(modeled) => {
+            LeafNode::Modeled(modeled) => {
                 if let Some(positions) = positions {
                     modeled.retain_hash_batches(positions);
                 }
@@ -3182,7 +3192,7 @@ impl<'a> RetainedSelect<'a> {
         if self.plan.sort().is_some() {
             return self.locking.is_empty() && !matches!(self.plan.state, ReaderState::Eliminated);
         }
-        if matches!(self.plan.leaf(), PlanNode::IndexScan(_)) && self.plan.group().is_none() {
+        if matches!(self.plan.leaf(), LeafNode::IndexScan(_)) && self.plan.group().is_none() {
             return self.locking.is_empty() && !self.eliminated();
         }
         self.locking.is_empty()
@@ -3200,46 +3210,33 @@ impl<'a> RetainedSelect<'a> {
             && !matches!(self.plan.state, ReaderState::Eliminated)
     }
 
-    /// The physical tables this reader scans.
-    pub(crate) fn source_tables(&self) -> [Option<usize>; MAX_RETAINED_SOURCES] {
-        let mut tables = [None; MAX_RETAINED_SOURCES];
+    /// Visits every physical table this reader scans.
+    pub(crate) fn visit_source_tables(&self, visit: &mut impl FnMut(usize)) {
         if matches!(self.plan.state, ReaderState::Eliminated) {
-            return tables;
+            return;
         }
         if let Some(modeled) = self.plan.modeled() {
-            for (target, table) in tables.iter_mut().zip(modeled.tables(&self.scope)) {
-                *target = Some(table);
-            }
-            return tables;
+            modeled.tables(&self.scope).for_each(visit);
+            return;
         }
         match self.plan.join() {
-            Some(joins) => {
-                for (target, table) in tables.iter_mut().zip(joins.tables(&self.scope)) {
-                    *target = Some(table);
-                }
-            }
+            Some(joins) => joins.tables(&self.scope).for_each(visit),
             None if !self.branches().is_empty() => {
-                let mut held = self
-                    .branches()
-                    .iter()
-                    .flatten()
-                    .flat_map(|branch| branch.source_tables())
-                    .flatten();
-                for target in &mut tables {
-                    *target = held.next();
+                for branch in self.branches().iter().flatten() {
+                    branch.visit_source_tables(visit);
                 }
-                debug_assert!(held.next().is_none(), "admission bounds appended tables");
             }
             None => {
-                let physical = matches!(self.plan.leaf(), PlanNode::IndexScan(_))
+                let physical = matches!(self.plan.leaf(), LeafNode::IndexScan(_))
                     || matches!(
                         self.plan.scan().map(|scan| &scan.source),
                         Some(RetainedSource::Physical(_))
                     );
-                tables[0] = physical.then(|| self.scope.slots[0]);
+                if physical {
+                    visit(self.scope.slots[0]);
+                }
             }
         }
-        tables
     }
 
     pub(crate) fn uses_table(&self, table: usize) -> bool {
@@ -3284,7 +3281,7 @@ impl<'a> RetainedSelect<'a> {
         reader_bytes: usize,
         arena: &'a Arena,
         has_cte_store: bool,
-    ) -> Result<Option<StreamSource>, SqlError> {
+    ) -> Result<Option<StreamSource<'a>>, SqlError> {
         let Some(from) = statement.from.as_ref() else {
             return Ok(None);
         };
@@ -3307,7 +3304,7 @@ impl<'a> RetainedSelect<'a> {
             else {
                 return Ok(None);
             };
-            let mut tables = [None; MAX_RETAINED_SOURCES];
+            let mut tables = crate::mem::arena::ArenaList::new(arena);
             let mut plan_bytes = 0;
             let mut opens_before_read = false;
             let catalog = storage_catalog(storage, arena, txid);
@@ -3336,8 +3333,8 @@ impl<'a> RetainedSelect<'a> {
             };
             match reader {
                 JoinReader::Levels(shape) => {
-                    for (target, table) in tables.iter_mut().zip(shape.tables(&scope)) {
-                        *target = Some(table);
+                    for table in shape.tables(&scope) {
+                        tables.push(table).map_err(|_| arena_full())?;
                     }
                     opens_before_read = may_open
                         && shape.items[..scope.n].iter().all(|item| {
@@ -3414,23 +3411,23 @@ impl<'a> RetainedSelect<'a> {
                         Ok(None) => return Ok(None),
                         Err(error) if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED => {
                             return Ok(Some(StreamSource::Join {
-                                tables,
+                                tables: &[],
                                 plan_bytes: usize::MAX,
                                 opens_before_read,
                             }));
                         }
                         Err(error) => return Err(error),
                     };
-                    for (target, table) in tables.iter_mut().zip(modeled.tables(&scope)) {
-                        *target = Some(table);
+                    for table in modeled.tables(&scope) {
+                        tables.push(table).map_err(|_| arena_full())?;
                     }
                     plan_bytes = resident.used();
                 }
             }
+            let tables = tables.as_slice();
             opens_before_read &= hash_group
                 || tables
                     .iter()
-                    .flatten()
                     .any(|&table| storage.spill_generation_count(table) > 0);
             return Ok(Some(StreamSource::Join {
                 tables,
@@ -3616,8 +3613,7 @@ impl<'a> RetainedSelect<'a> {
     }
 
     /// [`Self::stream_source`] of a `UNION ALL` read as one appended
-    /// stream: every query streams on its own and runs in place, and their
-    /// physical tables together fit one retained join's.
+    /// stream: every query streams on its own and runs in place.
     fn appended_source(
         storage: &Storage,
         txid: u32,
@@ -3625,10 +3621,7 @@ impl<'a> RetainedSelect<'a> {
         leaves: &'a [&'a Select<'a>],
         reader_bytes: usize,
         arena: &'a Arena,
-    ) -> Result<Option<StreamSource>, SqlError> {
-        if leaves.len() > MAX_RETAINED_SOURCES {
-            return Ok(None);
-        }
+    ) -> Result<Option<StreamSource<'a>>, SqlError> {
         let catalog = storage_catalog(storage, arena, txid);
         if [statement.limit, statement.offset]
             .into_iter()
@@ -3637,8 +3630,7 @@ impl<'a> RetainedSelect<'a> {
         {
             return Ok(None);
         }
-        let mut tables = [None; MAX_RETAINED_SOURCES];
-        let mut count = 0;
+        let mut tables = crate::mem::arena::ArenaList::new(arena);
         let mut plan_bytes = 0usize;
         for leaf in leaves {
             // An appended query runs no subqueries of its own.
@@ -3648,31 +3640,25 @@ impl<'a> RetainedSelect<'a> {
             {
                 return Ok(None);
             }
-            let leaf_tables =
-                match Self::stream_source(storage, txid, leaf, reader_bytes, arena, false)? {
-                    Some(StreamSource::Table {
-                        table, scan_bytes, ..
-                    }) => {
-                        plan_bytes = plan_bytes.saturating_add(scan_bytes);
-                        [Some(table), None, None, None, None, None, None, None]
+            match Self::stream_source(storage, txid, leaf, reader_bytes, arena, false)? {
+                Some(StreamSource::Table {
+                    table, scan_bytes, ..
+                }) => {
+                    plan_bytes = plan_bytes.saturating_add(scan_bytes);
+                    tables.push(table).map_err(|_| arena_full())?;
+                }
+                Some(StreamSource::Generated) => {}
+                Some(StreamSource::Join {
+                    tables: leaf_tables,
+                    plan_bytes: bytes,
+                    ..
+                }) => {
+                    plan_bytes = plan_bytes.saturating_add(bytes);
+                    for &table in leaf_tables {
+                        tables.push(table).map_err(|_| arena_full())?;
                     }
-                    Some(StreamSource::Generated) => [None; MAX_RETAINED_SOURCES],
-                    Some(StreamSource::Join {
-                        tables,
-                        plan_bytes: bytes,
-                        ..
-                    }) => {
-                        plan_bytes = plan_bytes.saturating_add(bytes);
-                        tables
-                    }
-                    Some(StreamSource::Appended { .. }) | None => return Ok(None),
-                };
-            for table in leaf_tables.into_iter().flatten() {
-                let Some(target) = tables.get_mut(count) else {
-                    return Ok(None);
-                };
-                *target = Some(table);
-                count += 1;
+                }
+                Some(StreamSource::Appended { .. }) | None => return Ok(None),
             }
         }
         // The combined description and bounds resolve as the reader's will.
@@ -3703,7 +3689,10 @@ impl<'a> RetainedSelect<'a> {
                 return Ok(None);
             }
         }
-        Ok(Some(StreamSource::Appended { tables, plan_bytes }))
+        Ok(Some(StreamSource::Appended {
+            tables: tables.as_slice(),
+            plan_bytes,
+        }))
     }
 
     /// Opens the reader of `statement` in `arena`, planning a join in
@@ -3733,7 +3722,7 @@ impl<'a> RetainedSelect<'a> {
                 RetainedUse::Cursor => StatementUse::Cursor,
                 RetainedUse::Stream => StatementUse::Handoff,
             },
-            (reader_use == RetainedUse::Cursor).then_some(arena),
+            Some(arena),
         )
     }
 
@@ -3812,13 +3801,14 @@ impl<'a> RetainedSelect<'a> {
     /// contexts, as the general executor running its readers does. The
     /// other `WITH` queries it reads keep their stores in `statement`'s
     /// persistent tail, and it continues their runs as it reads them.
-    pub(crate) fn open_pulled_query(
+    pub(super) fn open_pulled_query(
         storage: &Storage,
         txid: u32,
         statement: &'a Select<'a>,
         params: &[Datum<'a>],
         arena: &'a Arena,
         planning: &'a Arena,
+        memory: super::ProducerMemory,
     ) -> Result<Option<Self>, SqlError> {
         let mut reader = RetainedSelect::open_mode(
             storage,
@@ -3830,7 +3820,7 @@ impl<'a> RetainedSelect<'a> {
             None,
             RetainedMode::Statement,
             RetainedUse::Stream,
-            StatementUse::Pulled,
+            StatementUse::Pulled(memory),
             Some(planning),
         )?;
         if let Some(reader) = reader.as_mut() {
@@ -4079,11 +4069,6 @@ impl<'a> RetainedSelect<'a> {
             }
             appended => appended,
         };
-        if statement_use != StatementUse::Driven
-            && appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES)
-        {
-            return Ok(None);
-        }
         if from.is_none() && mode == RetainedMode::Statement && !statement_use.pulled() {
             return Ok(None);
         }
@@ -4091,7 +4076,7 @@ impl<'a> RetainedSelect<'a> {
             .filter(|from| from.joins.is_empty() && from.base.is_function_source())
             .and_then(|from| {
                 retained_function_source(&from.base, storage, txid, arena, |argument| {
-                    if statement_use == StatementUse::Lateral {
+                    if matches!(statement_use, StatementUse::Lateral(_)) {
                         argument.is_constant(false)
                     } else {
                         constant_function_argument(argument)
@@ -4109,8 +4094,8 @@ impl<'a> RetainedSelect<'a> {
                         RetainedMode::Statement => !matches!(
                             statement_use,
                             StatementUse::WriteSource
-                                | StatementUse::Pulled
-                                | StatementUse::Lateral
+                                | StatementUse::Pulled(_)
+                                | StatementUse::Lateral(_)
                         ),
                         RetainedMode::Branch => statement_use == StatementUse::Driven,
                         RetainedMode::Cursor => false,
@@ -4208,6 +4193,7 @@ impl<'a> RetainedSelect<'a> {
                         from.base.subquery.expect("literal source"),
                         count,
                         arena,
+                        planning,
                         params,
                     )?);
                 }
@@ -4793,20 +4779,20 @@ impl<'a> RetainedSelect<'a> {
                 scan.retain_open_on_wait();
             }
             (
-                PlanNode::IndexScan(IndexScan::new(scan, params, arena)?),
+                LeafNode::IndexScan(IndexScan::new(scan, params, arena)?),
                 None,
             )
         } else {
             (
-                PlanNode::Scan(ScanNode::new(
+                LeafNode::Scan(ScanNode::new(
                     source.expect("retained input"),
                     decoded_columns,
                 )),
                 predicate,
             )
         };
-        let above = sort.map(PlanNode::Sort).or(grouping.map(PlanNode::Group));
-        let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;
+        let upper = sort.map(UpperNode::Sort).or(grouping.map(UpperNode::Group));
+        let plan = PlanTree::new(leaf, predicate, upper, items, bounds, eliminated);
         Ok(Some(Self {
             scope,
             plan,
@@ -4879,6 +4865,11 @@ impl<'a> RetainedSelect<'a> {
         else {
             return Ok(None);
         };
+        if deferred_arena.is_none()
+            && matches!(&reader, JoinReader::Levels(shape) if shape.reads_deferred())
+        {
+            return Ok(None);
+        }
         let catalog = storage_catalog(storage, arena, txid);
         if (!statement_use.pulled() || self_sorts && !crate::sql::guc::planner_methods().material)
             && [statement.limit, statement.offset]
@@ -5113,7 +5104,7 @@ impl<'a> RetainedSelect<'a> {
                     scan::validate_materialized_view_reads(storage, &scope, None, arena, txid)?;
                 }
                 (
-                    PlanNode::Join(join::open_levels(
+                    LeafNode::Join(join::open_levels(
                         storage,
                         txid,
                         from,
@@ -5125,7 +5116,11 @@ impl<'a> RetainedSelect<'a> {
                         arena,
                         params,
                         deferred_arena,
-                        statement_use.producer_memory(),
+                        if mode == RetainedMode::Cursor {
+                            super::ProducerMemory::Retained
+                        } else {
+                            statement_use.producer_memory()
+                        },
                     )?),
                     Some(&[][..]),
                     None,
@@ -5167,7 +5162,7 @@ impl<'a> RetainedSelect<'a> {
                     lock(table)?;
                 }
                 (
-                    PlanNode::Modeled(modeled),
+                    LeafNode::Modeled(modeled),
                     sort_prefix,
                     hash_order,
                     presorted_groups,
@@ -5209,8 +5204,8 @@ impl<'a> RetainedSelect<'a> {
             txid,
         )?;
         let description = describe(&description[..width], mode, arena, responder)?;
-        let above = sort.map(PlanNode::Sort).or(grouping.map(PlanNode::Group));
-        let plan = PlanTree::new(leaf, predicate, above, items, bounds, eliminated)?;
+        let upper = sort.map(UpperNode::Sort).or(grouping.map(UpperNode::Group));
+        let plan = PlanTree::new(leaf, predicate, upper, items, bounds, eliminated);
         Ok(Some(Self {
             scope,
             plan,

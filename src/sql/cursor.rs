@@ -79,12 +79,9 @@ pub struct CursorPool {
     /// suspended portal keeps them open between statements, and a running
     /// stream's routine calls run nested statements, so DDL on them must see
     /// them.
-    stream_tables: Box<[StreamTables]>,
+    stream_tables: Box<[u64]>,
+    stream_table_words: usize,
 }
-
-/// The physical tables one result stream reads.
-pub(crate) type StreamTables = [Option<usize>; crate::sql::query::MAX_RETAINED_SOURCES];
-pub(crate) const NO_STREAM_TABLES: StreamTables = [None; crate::sql::query::MAX_RETAINED_SOURCES];
 
 pub(crate) const DESCRIPTION_BYTES: usize = 1024;
 
@@ -135,8 +132,12 @@ pub(crate) fn require_table_idle(table: usize, name: &str, command: &str) -> Res
                             .is_some_and(|word| word & (1 << (table % 64)) != 0))
             }) || pool
                 .stream_tables
-                .iter()
-                .any(|tables| tables.contains(&Some(table)))
+                .chunks_exact(pool.stream_table_words)
+                .any(|tables| {
+                    tables
+                        .get(table / 64)
+                        .is_some_and(|word| word & (1 << (table % 64)) != 0)
+                })
         })
     });
     if busy {
@@ -571,6 +572,14 @@ const fn table_words(config: &Config) -> usize {
     config.max_tables.div_ceil(64)
 }
 
+const fn stream_table_words(config: &Config) -> usize {
+    if config.max_tables == 0 {
+        1
+    } else {
+        table_words(config)
+    }
+}
+
 const fn cursor_row_capacity(config: &Config) -> usize {
     config.cursor_bytes / MIN_CURSOR_ROW_BYTES
 }
@@ -753,7 +762,8 @@ impl CursorPool {
             .saturating_add(
                 config
                     .result_stream_slots
-                    .saturating_mul(core::mem::size_of::<StreamTables>()),
+                    .saturating_mul(stream_table_words(config))
+                    .saturating_mul(core::mem::size_of::<u64>()),
             )
     }
 
@@ -803,9 +813,13 @@ impl CursorPool {
             });
         }
         budget.draw_array(row_capacity, core::mem::size_of::<u32>(), "cursor_emit")?;
+        let stream_table_words = stream_table_words(config);
+        let stream_words = config
+            .result_stream_slots
+            .saturating_mul(stream_table_words);
         budget.draw_array(
-            config.result_stream_slots,
-            core::mem::size_of::<StreamTables>(),
+            stream_words,
+            core::mem::size_of::<u64>(),
             "result_stream_tables",
         )?;
         Ok(Self {
@@ -813,7 +827,8 @@ impl CursorPool {
             emit: Vec::with_capacity(row_capacity),
             next_unnamed: 1,
             next_plan_generation: 1,
-            stream_tables: vec![NO_STREAM_TABLES; config.result_stream_slots].into_boxed_slice(),
+            stream_tables: vec![0; stream_words].into_boxed_slice(),
+            stream_table_words,
         })
     }
 
@@ -839,13 +854,22 @@ impl CursorPool {
         }
         self.emit.clear();
         self.next_unnamed = 1;
-        self.stream_tables.fill(NO_STREAM_TABLES);
+        self.stream_tables.fill(0);
     }
 
     /// Records the tables a newly held result stream reads, or none once the
     /// stream is released.
-    pub(crate) fn hold_stream_tables(&mut self, stream: usize, tables: StreamTables) {
-        self.stream_tables[stream] = tables;
+    pub(crate) fn hold_stream_tables(
+        &mut self,
+        stream: usize,
+        query: Option<&crate::sql::query::RetainedSelect<'_>>,
+    ) {
+        let words = self.stream_table_words;
+        let tables = &mut self.stream_tables[stream * words..(stream + 1) * words];
+        tables.fill(0);
+        if let Some(query) = query {
+            query.visit_source_tables(&mut |table| tables[table / 64] |= 1 << (table % 64));
+        }
     }
 
     fn find(&self, name: &str) -> Option<usize> {

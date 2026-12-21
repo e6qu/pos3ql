@@ -1480,6 +1480,159 @@ fn commit_saves_held_cursors_without_repeating_effects() {
 }
 
 #[test]
+fn mixed_deferred_commit_keeps_completed_trigger_effects_across_cold_checks() {
+    for mode in [
+        crate::config::TransactionMode::Mvcc,
+        crate::config::TransactionMode::Locking,
+    ] {
+        for extended in [false, true] {
+            let mut cold = cold_table(
+                &format!("mixed-deferred-commit-{extended}"),
+                mode,
+                "CREATE SEQUENCE mixed_calls;
+                 CREATE TABLE mixed_child(parent_id integer
+                   REFERENCES cold_items(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TABLE mixed_note(stage text);
+                 CREATE TABLE mixed_audit(stage text, n bigint);
+                 CREATE TABLE hot_log(code text);
+                 CREATE FUNCTION mixed_trigger() RETURNS trigger LANGUAGE plpgsql AS
+                 $$BEGIN
+                   INSERT INTO mixed_audit VALUES (NEW.stage, nextval('mixed_calls'));
+                   RETURN NEW;
+                 END$$;
+                 CREATE CONSTRAINT TRIGGER mixed_deferred AFTER INSERT ON mixed_note
+                   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION mixed_trigger()",
+            );
+            let writes = "INSERT INTO mixed_note VALUES ('before');
+                          INSERT INTO mixed_child VALUES (19), (23);
+                          INSERT INTO mixed_note VALUES ('after')";
+            let sql = if extended {
+                cold.writer
+                    .success(&mut cold.engine, &format!("BEGIN; {writes}"), true);
+                "COMMIT"
+            } else {
+                writes
+            };
+            let waits = cold.run(sql, extended, |engine, other| {
+                assert_eq!(
+                    data_rows(&other.success(engine, "SELECT last_value FROM mixed_calls", true)),
+                    ["1"]
+                );
+                other_client_progresses(engine, other);
+            });
+            assert!(waits > 0, "{mode:?} extended={extended}");
+            assert_eq!(cold.commit_waits, waits);
+            assert!(
+                error_sqlstates(cold.writer.send.readable()).is_empty(),
+                "{mode:?} extended={extended}: {}",
+                String::from_utf8_lossy(cold.writer.send.readable())
+            );
+            if extended {
+                cold.sync();
+            }
+            assert_eq!(
+                cold.rows("SELECT stage, n FROM mixed_audit ORDER BY n"),
+                ["before|1", "after|2"]
+            );
+            assert_eq!(
+                cold.rows("SELECT parent_id FROM mixed_child ORDER BY parent_id"),
+                ["19", "23"]
+            );
+            assert_eq!(cold.rows("SELECT last_value FROM mixed_calls"), ["2"]);
+            assert_eq!(cold.rows("SELECT code FROM hot_log"), ["other"]);
+            cold.finish();
+        }
+    }
+}
+
+#[test]
+fn commit_replays_only_the_deferred_event_that_waited_for_a_lock() {
+    let config = test_config("commit-deferred-event-lock");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
+    let mut holder = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
+    writer.success(
+        &mut engine,
+        "CREATE SEQUENCE deferred_event_calls;
+         CREATE TABLE deferred_event_source(stage text);
+         CREATE TABLE deferred_event_log(stage text, n bigint);
+         CREATE FUNCTION log_deferred_event() RETURNS trigger LANGUAGE plpgsql AS
+         $$DECLARE assigned bigint;
+         BEGIN
+           assigned := nextval('deferred_event_calls');
+           IF NEW.stage = 'waiting' THEN PERFORM pg_advisory_xact_lock(711); END IF;
+           INSERT INTO deferred_event_log VALUES (NEW.stage, assigned);
+           RETURN NEW;
+         END$$;
+         CREATE CONSTRAINT TRIGGER deferred_event AFTER INSERT ON deferred_event_source
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION log_deferred_event()",
+        true,
+    );
+    holder.success(&mut engine, "SELECT pg_advisory_lock(711)", true);
+    writer.success(
+        &mut engine,
+        "BEGIN; INSERT INTO deferred_event_source VALUES ('finished'), ('waiting')",
+        true,
+    );
+    let status = writer.execute_status(&mut engine, "COMMIT", true);
+    let ExecutionStatus::Blocked {
+        completed_statements,
+        output_mark,
+        wait: StatementWait::Lock,
+    } = status
+    else {
+        panic!("deferred event did not park: {status:?}");
+    };
+    assert!(writer.transaction.commit_preparing());
+    assert_eq!(
+        data_rows(&holder.success(
+            &mut engine,
+            "SELECT last_value FROM deferred_event_calls",
+            true
+        )),
+        ["2"]
+    );
+    holder.success(&mut engine, "SELECT pg_advisory_unlock(711)", true);
+    output_mark.truncate_unsent(&mut writer.send);
+    writer.arena.recycle_front();
+    let status = crate::mem::guard::forbid_alloc(|| {
+        engine.execute_simple_from_steps(
+            "COMMIT",
+            completed_statements,
+            &mut writer.arena,
+            &mut writer.transaction,
+            &mut writer.pool,
+            &mut writer.cursors,
+            &writer.guc,
+            &mut Responder::new(&mut writer.send),
+            writer.connection_id,
+            false,
+        )
+    })
+    .unwrap();
+    assert_eq!(status, ExecutionStatus::Complete);
+    assert!(error_sqlstates(writer.send.readable()).is_empty());
+    assert_eq!(command_tags(writer.send.readable()), ["COMMIT"]);
+    assert_eq!(
+        data_rows(&writer.success(
+            &mut engine,
+            "SELECT stage, n FROM deferred_event_log ORDER BY n",
+            true
+        )),
+        ["finished|1", "waiting|2"]
+    );
+    assert_eq!(
+        data_rows(&writer.success(
+            &mut engine,
+            "SELECT last_value FROM deferred_event_calls",
+            true
+        )),
+        ["2"]
+    );
+}
+
+#[test]
 fn commit_retries_a_cold_deferred_foreign_key_check() {
     for mode in [
         crate::config::TransactionMode::Mvcc,

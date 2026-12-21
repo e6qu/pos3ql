@@ -9,7 +9,7 @@ completed work and resource use in versioned JSON files;
 an instrumented fixture or MinIO/SeaweedFS on the same host: they show tested
 behavior, not production speed, a maximum database size or a provider ranking.
 See [measure a first deployment baseline](../PLAN.md#measure-a-first-deployment-baseline)
-and [qualify production deployment](../PLAN.md#qualify-production-deployment).
+and the [performance and qualification release gate](../PLAN.md#release-roadmap).
 
 ## What the numbers can tell you
 

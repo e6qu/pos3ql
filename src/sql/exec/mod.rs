@@ -47466,6 +47466,7 @@ fn fire_row_triggers<
 pub(crate) enum TriggerQueueBoundary {
     Statement,
     Transaction,
+    CommitEvent(u64),
     Constraints(Option<crate::sql::txn::ConstraintIdentity>),
 }
 
@@ -47647,39 +47648,19 @@ pub(crate) fn fire_statement_after_events(
     Ok(())
 }
 
-/// Only deferred foreign key checks can redo an unfinished read without
-/// re-executing a trigger body, unique/exclusion predicate or action.
-pub(super) fn commit_checks_can_resume(txn: &mut TxnState) -> Result<bool, SqlError> {
-    use crate::sql::txn::{DeferredTriggerKind, KeyCheck};
-
-    txn.queue_all_pending_row_events()?;
-    let mut next = 0;
-    while next < txn.trigger_events_end() {
-        let (event, following, fired) = txn.trigger_event(next)?;
-        next = following;
-        if !fired
-            && !matches!(
-                event.kind,
-                DeferredTriggerKind::KeyCheck {
-                    check: KeyCheck::Referencing | KeyCheck::Referenced { .. },
-                    ..
-                } | DeferredTriggerKind::Transition { .. }
-            )
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+pub(super) enum CommitEvent {
+    Done,
+    CheckedKey,
+    Fire { index: u64, following: u64 },
 }
 
-/// Fires one eligible foreign-key check. The caller advances its read
-/// progress only after this check finishes and cannot run again.
-pub(super) fn fire_next_commit_foreign_key_check(
+/// Fires one eligible foreign-key check or hands off the next event.
+pub(super) fn next_commit_event(
     storage: &Storage,
     txn: &mut TxnState,
     arena: &Arena,
     progress: &mut super::txn::CommitConstraintProgress,
-) -> Result<bool, SqlError> {
+) -> Result<CommitEvent, SqlError> {
     use crate::sql::txn::{DeferredTriggerKind, KeyCheck};
 
     while progress.next < txn.trigger_events_end() {
@@ -47701,21 +47682,16 @@ pub(super) fn fire_next_commit_foreign_key_check(
                         progress.snapshot = None;
                     }
                     progress.next = following;
-                    return Ok(true);
+                    return Ok(CommitEvent::CheckedKey);
                 }
                 DeferredTriggerKind::Transition { .. } => {}
-                _ => {
-                    return Err(sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "an ineligible deferred event entered a resumable commit"
-                    ));
-                }
+                _ => return Ok(CommitEvent::Fire { index, following }),
             }
         }
         progress.next = following;
         progress.snapshot = None;
     }
-    Ok(false)
+    Ok(CommitEvent::Done)
 }
 
 /// Fires deferred constraint triggers at their typed boundary on the
@@ -47738,9 +47714,15 @@ pub(crate) fn fire_constraint_triggers(
 ) -> Result<(), SqlError> {
     txn.queue_all_pending_row_events()?;
     let context = &mut engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder);
-    let mut next = 0u64;
+    let mut next = match boundary {
+        TriggerQueueBoundary::CommitEvent(index) => index,
+        _ => 0,
+    };
     while next < context.txn.trigger_events_end() {
         let index = next;
+        if matches!(boundary, TriggerQueueBoundary::CommitEvent(selected) if selected != index) {
+            break;
+        }
         let (event, following, fired) = context.txn.trigger_event(index)?;
         next = following;
         if fired {
@@ -47777,7 +47759,7 @@ pub(crate) fn fire_constraint_triggers(
                     )?;
                     continue;
                 }
-                TriggerQueueBoundary::Transaction => {
+                TriggerQueueBoundary::Transaction | TriggerQueueBoundary::CommitEvent(_) => {
                     return Err(sql_err!(
                         sqlstate::INTERNAL_ERROR,
                         "AFTER trigger event escaped its statement boundary"
@@ -47800,7 +47782,9 @@ pub(crate) fn fire_constraint_triggers(
                     TriggerQueueBoundary::Statement => {
                         mode == crate::sql::ast::ConstraintMode::Immediate
                     }
-                    TriggerQueueBoundary::Transaction => true,
+                    TriggerQueueBoundary::Transaction | TriggerQueueBoundary::CommitEvent(_) => {
+                        true
+                    }
                     TriggerQueueBoundary::Constraints(selected) => {
                         selected.is_none_or(|selected| {
                             selected == identity
@@ -47833,7 +47817,9 @@ pub(crate) fn fire_constraint_triggers(
                         context.txn.constraint_mode(identity, timing)
                             == crate::sql::ast::ConstraintMode::Immediate
                     }
-                    TriggerQueueBoundary::Transaction => true,
+                    TriggerQueueBoundary::Transaction | TriggerQueueBoundary::CommitEvent(_) => {
+                        true
+                    }
                     TriggerQueueBoundary::Constraints(selected) => {
                         selected.is_none_or(|selected| selected == identity)
                     }

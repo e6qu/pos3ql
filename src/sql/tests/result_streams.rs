@@ -155,6 +155,8 @@ enum ColdRequest {
     PagedLateral(bool),
     PagedSortedLateral,
     PagedNestedLateral,
+    PagedLateralWith,
+    PagedWideLateral,
     GroupedJoinQuery,
     GroupedJoin,
     HashedJoin,
@@ -254,6 +256,14 @@ fn paged_lateral_resumes_on_cold_reads() {
     cold_result_stream(
         "result-stream-cold-nested-lateral",
         ColdRequest::PagedNestedLateral,
+    );
+    cold_result_stream(
+        "result-stream-cold-lateral-with",
+        ColdRequest::PagedLateralWith,
+    );
+    cold_result_stream(
+        "result-stream-cold-wide-lateral",
+        ColdRequest::PagedWideLateral,
     );
 }
 
@@ -1192,6 +1202,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::PagedLateral(_)
             | ColdRequest::PagedSortedLateral
             | ColdRequest::PagedNestedLateral
+            | ColdRequest::PagedLateralWith
+            | ColdRequest::PagedWideLateral
             | ColdRequest::GroupedJoin
             | ColdRequest::HashedJoin
             | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)
@@ -1220,7 +1232,12 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     config.disk_cache_bytes = 0;
     config.max_spill_generations_per_table = 2;
     config.memtable_bytes = 8 << 20;
-    config.result_stream_bytes = 256 << 10;
+    config.result_stream_bytes = if request == ColdRequest::PagedLateralWith {
+        // The producer keeps 320 encoded rows with 1024-byte payloads.
+        1 << 20
+    } else {
+        256 << 10
+    };
     if spilled_sort {
         config.plan_build_bytes = SPILLED_SORT_PLAN_BUILD;
     }
@@ -1324,6 +1341,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::PagedLateral(_)
             | ColdRequest::PagedSortedLateral
             | ColdRequest::PagedNestedLateral
+            | ColdRequest::PagedLateralWith
+            | ColdRequest::PagedWideLateral
             | ColdRequest::PagedTopN
     ) {
         session.success(&mut engine, "ANALYZE cold_orders", false);
@@ -1474,6 +1493,24 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                 "SELECT s.id, s.code FROM cold_orders a CROSS JOIN LATERAL \
                  (SELECT t.id, t.code FROM cold_orders b CROSS JOIN LATERAL \
                   (SELECT b.id, b.code OFFSET 0) t WHERE b.id >= (SELECT a.id) \
+                  ORDER BY b.id + 0 LIMIT 320) s WHERE a.id = 1",
+                50,
+            ),
+            ColdRequest::PagedLateralWith => paged_request(
+                "WITH src AS MATERIALIZED (SELECT id, code FROM cold_orders) \
+                 SELECT s.id, s.code FROM generate_series(1,1) a(id) CROSS JOIN LATERAL \
+                 (SELECT b.id, b.code FROM src b WHERE b.id >= a.id \
+                  ORDER BY b.id + 0 LIMIT 320) s",
+                50,
+            ),
+            ColdRequest::PagedWideLateral => paged_request(
+                "SELECT s.id, s.code FROM cold_orders a \
+                 CROSS JOIN (VALUES (1)) b(n) CROSS JOIN (VALUES (1)) c(n) \
+                 CROSS JOIN (VALUES (1)) d(n) CROSS JOIN (VALUES (1)) e(n) \
+                 CROSS JOIN (VALUES (1)) f(n) CROSS JOIN (VALUES (1)) g(n) \
+                 CROSS JOIN (VALUES (1)) h(n) CROSS JOIN (VALUES (1)) i(n) \
+                 CROSS JOIN LATERAL \
+                 (SELECT b.id, b.code FROM cold_orders b WHERE b.id >= a.id + i.n - 1 \
                   ORDER BY b.id + 0 LIMIT 320) s WHERE a.id = 1",
                 50,
             ),
@@ -1631,6 +1668,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                     | ColdRequest::PagedTopN
                     | ColdRequest::PagedSortedLateral
                     | ColdRequest::PagedNestedLateral
+                    | ColdRequest::PagedLateralWith
+                    | ColdRequest::PagedWideLateral
                     | ColdRequest::GroupedJoin
                     | ColdRequest::HashedJoin
                     | ColdRequest::HashedJoinQuery
@@ -1718,9 +1757,10 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     assert_eq!(
         &kinds[kinds.len() - 2..],
         b"CZ",
-        "{name}: {:?}; {:?}",
+        "{name}: {:?}; {:?}; last allocation failure: {:?}",
         String::from_utf8_lossy(response[kinds.len() - 2].1),
         engine.result_stream_metrics(),
+        crate::mem::arena::take_last_allocation_failure(),
     );
     match request {
         ColdRequest::Grouped | ColdRequest::Distinct => {
@@ -1744,6 +1784,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::PagedLateral(_)
         | ColdRequest::PagedSortedLateral
         | ColdRequest::PagedNestedLateral
+        | ColdRequest::PagedLateralWith
+        | ColdRequest::PagedWideLateral
         | ColdRequest::GroupedJoin
         | ColdRequest::HashedJoin
         | ColdRequest::HashedTable(ScanKind::Index | ScanKind::IndexOnly | ScanKind::Bitmap)

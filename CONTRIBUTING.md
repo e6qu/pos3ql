@@ -9,11 +9,12 @@ guide does not repeat them. License terms are in [LICENSE](LICENSE).
 
 ## Choose and scope a change
 
-Pick work from the [milestones](PLAN.md#milestones). Reproduce a bug or identify
-the missing behavior before implementing it. Keep current behavior in its
-owning [document](docs/README.md), unfinished work in PLAN.md, and only blocked
+Use the [release roadmap](PLAN.md#release-roadmap) to group code, removal of
+superseded paths, regression tests and documentation in the same PR.
+Reproduce the missing behavior before implementing it. Keep current behavior
+in its owning [guide](docs/README.md), unfinished work in PLAN.md, and blocked
 defects in BUGS.md. Completed investigations live in PRs and the
-[history index](docs/history/README.md); do not append progress journals.
+[history index](docs/history/README.md).
 
 When changing concurrency, preserve which versions transactions see, lock order,
 durable success responses, safe retries, reader lifetimes and bounded queues.

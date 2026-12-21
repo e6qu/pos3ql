@@ -5,6 +5,8 @@ assuming that a PostgreSQL application or tool works unchanged. Behavior is
 checked against actual PostgreSQL at the SQL, SQLSTATE (the five-character
 error code), result, catalog, and wire-protocol boundaries. Anything outside the
 tested surface must fail with an error rather than being accepted and ignored.
+The [compatibility release gate](../PLAN.md#release-roadmap) covers the
+remaining audited behavior and the PostgreSQL client suites.
 
 **User example:** `psql`, a driver, and `pg_restore` work on the tested paths.
 A PostgreSQL extension that contains a C library cannot be installed, even
@@ -1990,7 +1992,7 @@ Exhaustion returns `54000` naming the pool, before any partial effect.
 | `execution_control_bytes`, `execution_control_leases` | PL/pgSQL source images, locals, loop frames, saved outputs, caught errors, and the step records of a running multi-step write |
 | `write_step_levels` (optional, default 4, at most 64) | Levels of multi-step statements (rule actions on tables with rules, rules on `WITH` targets) nested in one another's steps whose progress a write keeps; a routine call after rows changed one level deeper fails with `54000` naming the setting |
 | `routine_input_slots` | Per-backend routine plan instances |
-| `max_join_relations` (optional, default 128, 2 to 255) | Relations one query's join search plans; a query of more fails with `54000` naming the setting. Reserves the genetic join search's pool, about 2 KB per relation, shared by all connections; see [query planning](query-planning.md#joins) |
+| `max_join_relations` (optional, default 128, 2 to 255) | Relations one query's join search plans; a query of more fails with `54000` naming the setting. Reserves the shared genetic search pool (about 2 KB per relation) and saved-file scan slots per query workspace. See [query planning](query-planning.md#joins) |
 | `max_prepared`, `prepared_bytes` | Named prepared statements per session, from SQL `PREPARE` and protocol Parse together, and bytes per statement, shared with bound portals |
 | `cursor_bytes`, `cursor_query_bytes` | See [cursors](#cursor-capacity) |
 | `conn_send_buffer_bytes`, `result_spool_bytes`, `result_spool_leases` | Result output: the send buffer, then rows queued in the shared spool for a slow client (a private reserve of the send-buffer size holds closing messages). Only a client lagging by more than the spool gets `54000`; the largest single message must fit the send buffer. A paged portal (`Execute` with a row limit) that cannot stream (another shape, or suspended portals hold every `result_stream_slots` stream) buffers its result in `portal_result_bytes` and fails with `54000` naming it when full |
@@ -2136,12 +2138,9 @@ PostgreSQL physical standby cannot replay pos3ql's journal.
 - Regression-schedule omissions are listed explicitly rather than hidden in an
   expected-failure budget.
 
-Unfinished work is tracked in PLAN.md:
-[matching PostgreSQL at the public interface](../PLAN.md#match-postgresql-at-the-public-interface),
-[running SQL on a reloadable pool of CPU workers](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)
-(reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY FROM`, `SET` and savepoints still run alone),
-[pausing the remaining paths](../PLAN.md#pause-and-resume-the-remaining-paths), and
-[implementing refused features](../PLAN.md#implement-refused-features).
+The [release roadmap](../PLAN.md#release-roadmap) tracks remaining support and
+worker progress. The [execution model](architecture.md#execution-model) lists
+which paths still serialize or block.
 
 ## Extensions
 

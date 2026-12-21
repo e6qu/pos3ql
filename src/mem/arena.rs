@@ -589,17 +589,36 @@ impl Arena {
     pub(crate) fn alloc_owned_slice_with<T>(
         &self,
         len: usize,
+        fill: impl FnMut(usize) -> T,
+    ) -> Result<OwnedArenaSlice<'_, T>, ArenaFull> {
+        self.init_owned_slice(len, fill, Self::alloc_raw_tail)
+    }
+
+    /// Owns initialized values in front scratch. Drop the owner before
+    /// rewinding past its allocation.
+    pub(crate) fn alloc_owned_front_slice_with<T>(
+        &self,
+        len: usize,
+        fill: impl FnMut(usize) -> T,
+    ) -> Result<OwnedArenaSlice<'_, T>, ArenaFull> {
+        self.init_owned_slice(len, fill, Self::alloc_raw)
+    }
+
+    fn init_owned_slice<T>(
+        &self,
+        len: usize,
         mut fill: impl FnMut(usize) -> T,
+        allocate: fn(&Self, Layout) -> Result<*mut u8, ArenaFull>,
     ) -> Result<OwnedArenaSlice<'_, T>, ArenaFull> {
         let layout = Layout::array::<T>(len).map_err(|_| self.full(usize::MAX))?;
-        let entries = self.alloc_raw_tail(layout)?.cast::<T>();
+        let entries = allocate(self, layout)?.cast::<T>();
         let mut owned = OwnedArenaSlice {
             entries,
             len: 0,
             arena: core::marker::PhantomData,
         };
         for index in 0..len {
-            // SAFETY: this disjoint tail allocation has room and alignment for
+            // SAFETY: this disjoint allocation has room and alignment for
             // every entry. Publish initialization only after fill succeeds.
             unsafe { entries.add(index).write(fill(index)) };
             owned.len += 1;

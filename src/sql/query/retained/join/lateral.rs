@@ -1,6 +1,9 @@
 //! Each outer tuple starts a LATERAL reader with its own inputs and bounds.
 
 use super::*;
+use crate::mem::arena::ArenaList;
+use crate::sql::ast::{DeferredCteQuery, MaterializedCteSource};
+use core::cell::{Cell, RefCell};
 
 mod child;
 
@@ -8,6 +11,7 @@ pub(in super::super) struct LateralPlan<'a> {
     select: &'a Select<'a>,
     scope: OwnedArenaSlice<'a, QueryScope<'a>>,
     pub(super) input: Input<'a>,
+    sources: InputTables<'a>,
 }
 
 pub(super) enum Input<'a> {
@@ -17,14 +21,107 @@ pub(super) enum Input<'a> {
     Child(child::Child<'a>),
 }
 
+#[derive(Clone, Copy)]
+struct InputTables<'a> {
+    tables: &'a [usize],
+    deferred: bool,
+}
+
+impl InputTables<'_> {
+    const EMPTY: Self = Self {
+        tables: &[],
+        deferred: false,
+    };
+}
+
+fn independent(query: DeferredCteQuery<'_>) -> bool {
+    !query.correlated && !query.enclosed && !query.volatile && !query.calls_routines
+}
+
+/// Finds the physical inputs held by a child or by its shared producers.
+/// Several references to a producer have the same store and dependencies.
+struct InputProbe<'a> {
+    tables: RefCell<ArenaList<'a, usize>>,
+    deferred: Cell<bool>,
+    visited: RefCell<ArenaList<'a, usize>>,
+}
+
+impl<'a> InputProbe<'a> {
+    fn new(arena: &'a Arena) -> Self {
+        Self {
+            tables: RefCell::new(ArenaList::new(arena)),
+            deferred: Cell::new(false),
+            visited: RefCell::new(ArenaList::new(arena)),
+        }
+    }
+
+    fn table(&self, table: usize) -> Result<(), SqlError> {
+        let mut tables = self.tables.borrow_mut();
+        if table != usize::MAX && !tables.as_slice().contains(&table) {
+            tables.push(table).map_err(|_| arena_full())?;
+        }
+        Ok(())
+    }
+
+    fn sources(&self) -> InputTables<'a> {
+        InputTables {
+            tables: self.tables.borrow().as_slice(),
+            deferred: self.deferred.get(),
+        }
+    }
+
+    fn producer(
+        &self,
+        query: DeferredCteQuery<'_>,
+        storage: &Storage,
+        txid: u32,
+    ) -> Result<bool, SqlError> {
+        crate::sql::stack_depth::check_stack_depth()?;
+        if !independent(query) {
+            return Ok(false);
+        }
+        let identity = core::ptr::from_ref(query.rows) as usize;
+        if self.visited.borrow().as_slice().contains(&identity) {
+            return Ok(true);
+        }
+        self.visited
+            .borrow_mut()
+            .push(identity)
+            .map_err(|_| arena_full())?;
+        self.deferred.set(true);
+        let mut admitted = Ok(true);
+        crate::sql::query::cte::set_tree_relations(query.tree, &mut |table| {
+            if matches!(admitted, Ok(true)) {
+                admitted = match (table.cte.map(|cte| cte.source), table.bound_table) {
+                    (Some(MaterializedCteSource::Deferred(child)), _) => {
+                        self.producer(child, storage, txid)
+                    }
+                    (Some(MaterializedCteSource::Inline(_)), _) => Ok(true),
+                    (Some(_), _) => Ok(false),
+                    (None, _) if table.is_function_source() => Ok(true),
+                    (None, Some(slot)) => self.table(usize::from(slot)).map(|()| true),
+                    (None, None) => match storage.resolve_relation(table.schema, table.table, txid)
+                    {
+                        Some(crate::storage::ResolvedRelation::Table(slot)) => {
+                            self.table(slot).map(|()| true)
+                        }
+                        _ => Ok(false),
+                    },
+                };
+            }
+            0
+        });
+        admitted
+    }
+}
+
 impl<'a> LateralPlan<'a> {
     pub(super) fn tables(&self) -> impl Iterator<Item = usize> + '_ {
-        let scope = &self.scope[0];
-        let tables = match &self.input {
-            Input::Child(child) => child.tables(),
-            _ => &scope.slots[..scope.n],
-        };
-        tables.iter().copied().filter(|&slot| slot != usize::MAX)
+        self.sources.tables.iter().copied()
+    }
+
+    pub(super) fn reads_deferred(&self) -> bool {
+        self.sources.deferred || matches!(self.input, Input::Shared(SharedInput::Deferred(_)))
     }
 
     pub(super) fn admit(
@@ -77,6 +174,7 @@ impl<'a> LateralPlan<'a> {
                         query,
                         count,
                         arena,
+                        arena,
                         &[],
                     )?))
                 } else {
@@ -112,21 +210,33 @@ impl<'a> LateralPlan<'a> {
         if input.is_some() && !lateral_expressions_retained(select, &columns)? {
             input = None;
         }
-        let (select, input) = if let Some(input) = input {
+        let (select, input, sources) = if let Some(input) = input {
             check_select_types(select, &inner, storage, txid, arena, Some(&outer))?;
             let select = super::super::super::fold_select_constants_nested(
                 select, arena, storage, txid, &outer,
             )?;
-            (select, input)
+            let sources = if let Input::Shared(SharedInput::Deferred(query)) = input
+                && independent(*query)
+            {
+                let probe = InputProbe::new(arena);
+                if !probe.producer(*query, storage, txid)? {
+                    return Ok(None);
+                }
+                probe.sources()
+            } else {
+                InputTables::EMPTY
+            };
+            (select, input, sources)
         } else {
             if !child::supported(select, storage, txid) {
                 return Ok(None);
             }
-            let Some(reader) = child::Child::admit(select, &inner, &outer, storage, txid, arena)?
+            let Some((reader, sources)) =
+                child::Child::admit(select, &inner, &outer, storage, txid, arena)?
             else {
                 return Ok(None);
             };
-            (select, Input::Child(reader))
+            (select, Input::Child(reader), sources)
         };
         let mut inner = Some(inner);
         let scope = arena
@@ -136,6 +246,7 @@ impl<'a> LateralPlan<'a> {
             select,
             scope,
             input,
+            sources,
         }))
     }
 }
@@ -143,11 +254,23 @@ impl<'a> LateralPlan<'a> {
 pub(super) struct LateralScan<'a> {
     plan: LateralPlan<'a>,
     pub(super) bounds: Option<(u64, u64)>,
+    shared: SharedReaders<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SharedReaders<'a> {
+    pub(super) owner: Option<&'a Arena>,
+    pub(super) memory: crate::sql::query::ProducerMemory,
+    pub(super) params: &'a [Datum<'a>],
 }
 
 impl<'a> LateralScan<'a> {
-    pub(super) fn new(plan: LateralPlan<'a>) -> Self {
-        Self { plan, bounds: None }
+    pub(super) fn new(plan: LateralPlan<'a>, shared: SharedReaders<'a>) -> Self {
+        Self {
+            plan,
+            bounds: None,
+            shared,
+        }
     }
 
     pub(super) fn rescan(&mut self) {
@@ -181,7 +304,13 @@ impl<'a> LateralScan<'a> {
         outer: &scan::JoinRow<'_, '_, '_>,
     ) -> Result<Option<RetainedRow<'a>>, SqlError> {
         if let Input::Child(child) = &mut self.plan.input {
-            return child.next(self.plan.select, &self.plan.scope[0], outer, pull);
+            return child.next(
+                self.plan.select,
+                &self.plan.scope[0],
+                outer,
+                self.shared,
+                pull,
+            );
         }
         let work = pull.work;
         let select = self.plan.select;

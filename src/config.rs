@@ -85,8 +85,8 @@ pub struct Config {
     /// reads under its catalog snapshot.
     pub catalog_image_bytes: usize,
     /// Base relations one query's join search plans (2 to 255). Sizes the
-    /// genetic join search's pool, reserved at startup; a query of more
-    /// relations fails with 54000.
+    /// genetic join search's pool and saved-file scan capacity, reserved at
+    /// startup. A query of more relations fails with 54000.
     pub max_join_relations: usize,
     /// Prepared-statement slots in each connection's wire and SQL pools.
     pub max_prepared: usize,

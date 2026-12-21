@@ -2,11 +2,9 @@
 //! keep their position between rows, so a wait anywhere returns to the
 //! driver with every node's state intact and the same call resumes.
 //!
-//! A plan is a chain of fixed node records held in the reader itself, inside
-//! the stream's or cursor's allocation: a leaf, then each node reading the
-//! one before it. A join node holds one scan per FROM item as its levels, in
-//! the reader's arena. Sorts and groupings keep their rows in
-//! `plan_build_bytes` leases.
+//! A plan holds one leaf and up to one sort or grouping. The fixed control
+//! state lives in the reader, and variable-size input positions live in its
+//! arena. Sorts and groupings keep their rows in `plan_build_bytes` leases.
 //!
 //! Every node implements the same steps: [`PlanTree::advance`] moves to the
 //! next row (`Ok(false)` at the end), the current row is read through
@@ -248,38 +246,28 @@ impl<'a> IndexScan<'a> {
     }
 }
 
-/// One node of a retained plan.
+/// The source of a retained plan. Each reader holds one leaf inline.
 #[expect(
     clippy::large_enum_variant,
-    reason = "nodes live once per reader in its arena; a scan keeps its row cursor inline"
+    reason = "one inline leaf preserves the query arena budget"
 )]
-pub(super) enum PlanNode<'a> {
+pub(super) enum LeafNode<'a> {
     Scan(ScanNode<'a>),
     IndexScan(IndexScan<'a>),
     /// Nested-loop and hash join levels, each over its own scan.
     Join(join::JoinState<'a>),
     /// The plan PostgreSQL's join search chose, run by its pull nodes.
     Modeled(super::super::join_exec::ModeledPull<'a>),
-    /// A WHERE condition: run by the driver on each returned row when
-    /// `by_driver`, else as a sort or grouping reads its input.
-    Filter {
-        predicate: &'a Expr<'a>,
-        by_driver: bool,
-    },
-    /// Reads its whole input at its first row, then returns it sorted; also
-    /// `DISTINCT ON`.
+}
+
+/// The optional operator that consumes filtered rows from the leaf.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one inline operator keeps its control state outside the query arena"
+)]
+pub(super) enum UpperNode<'a> {
     Sort(sort::SortState<'a>),
-    /// `GROUP BY`, aggregates, `HAVING` and plain `DISTINCT`. Presorted
-    /// input completes groups as the rows arrive.
     Group(grouping::GroupState<'a>),
-    /// The output items, evaluated by the driver per returned row.
-    Project(&'a [SelectItem<'a>]),
-    /// `LIMIT` and `OFFSET`, counted by the driver; `initial` is restored
-    /// when a scrollable cursor rewinds.
-    Limit {
-        bounds: RowBounds<'a>,
-        initial: RowBounds<'a>,
-    },
 }
 
 /// How far a plan's leaf input has been read.
@@ -311,66 +299,37 @@ pub(super) struct Pull<'c, 'a> {
     pub(super) sequences: Option<&'c dyn crate::sql::eval::SequenceAccess>,
 }
 
-/// A retained plan: its nodes, leaf first and root last.
+/// A retained query's input and the operators reading it in order.
 pub(super) struct PlanTree<'a> {
-    /// The first `count` entries are the chain.
-    slots: [PlanNode<'a>; MAX_PLAN_NODES],
-    count: usize,
+    leaf: LeafNode<'a>,
+    filter: Option<&'a Expr<'a>>,
+    upper: Option<UpperNode<'a>>,
+    items: &'a [SelectItem<'a>],
+    bounds: RowBounds<'a>,
+    initial: RowBounds<'a>,
     pub(super) state: ReaderState,
     checkpoint_bounds: Option<&'a mut [(u64, u64)]>,
     /// A scrollable cursor keeps its finished input open to read it again.
     pub(super) keep_finished: bool,
 }
 
-/// Most nodes in one plan: a leaf, a filter, a sort or grouping, the
-/// projection and the limit.
-const MAX_PLAN_NODES: usize = 5;
-
 impl<'a> PlanTree<'a> {
-    /// Chains `leaf`, the optional `filter`, the optional sort or grouping
-    /// `above` it, the projection and the limit.
+    /// Binds the leaf, filter, optional sort or grouping, projection and limit.
     pub(super) fn new(
-        leaf: PlanNode<'a>,
+        leaf: LeafNode<'a>,
         filter: Option<&'a Expr<'a>>,
-        above: Option<PlanNode<'a>>,
+        upper: Option<UpperNode<'a>>,
         items: &'a [SelectItem<'a>],
         bounds: RowBounds<'a>,
         eliminated: bool,
-    ) -> Result<Self, SqlError> {
-        debug_assert!(matches!(
-            leaf,
-            PlanNode::Scan(_) | PlanNode::IndexScan(_) | PlanNode::Join(_) | PlanNode::Modeled(_)
-        ));
-        debug_assert!(matches!(
-            above,
-            None | Some(PlanNode::Sort(_) | PlanNode::Group(_))
-        ));
-        let by_driver = above.is_none();
-        let mut slots: [PlanNode<'a>; MAX_PLAN_NODES] =
-            core::array::from_fn(|_| PlanNode::Project(&[]));
-        let mut count = 0;
-        for node in [
-            Some(leaf),
-            filter.map(|predicate| PlanNode::Filter {
-                predicate,
-                by_driver,
-            }),
-            above,
-            Some(PlanNode::Project(items)),
-            Some(PlanNode::Limit {
-                bounds,
-                initial: bounds,
-            }),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            slots[count] = node;
-            count += 1;
-        }
+    ) -> Self {
         let mut plan = Self {
-            slots,
-            count,
+            leaf,
+            filter,
+            upper,
+            items,
+            bounds,
+            initial: bounds,
             state: if eliminated {
                 ReaderState::Eliminated
             } else {
@@ -382,66 +341,58 @@ impl<'a> PlanTree<'a> {
         if let RowBounds::Active { skip, remaining } = bounds {
             plan.set_sort_bound(skip, remaining);
         }
-        Ok(plan)
+        plan
     }
 
-    fn nodes(&self) -> &[PlanNode<'a>] {
-        &self.slots[..self.count]
+    pub(super) fn leaf(&self) -> &LeafNode<'a> {
+        &self.leaf
     }
 
-    fn nodes_mut(&mut self) -> &mut [PlanNode<'a>] {
-        &mut self.slots[..self.count]
-    }
-
-    pub(super) fn leaf(&self) -> &PlanNode<'a> {
-        &self.slots[0]
-    }
-
-    pub(super) fn leaf_mut(&mut self) -> &mut PlanNode<'a> {
-        &mut self.slots[0]
+    pub(super) fn leaf_mut(&mut self) -> &mut LeafNode<'a> {
+        &mut self.leaf
     }
 
     /// The single-source scan, when the leaf is not a join.
     pub(super) fn scan(&self) -> Option<&ScanNode<'a>> {
         match self.leaf() {
-            PlanNode::Scan(scan) => Some(scan),
+            LeafNode::Scan(scan) => Some(scan),
             _ => None,
         }
     }
 
     pub(super) fn scan_mut(&mut self) -> Option<&mut ScanNode<'a>> {
         match self.leaf_mut() {
-            PlanNode::Scan(scan) => Some(scan),
+            LeafNode::Scan(scan) => Some(scan),
             _ => None,
         }
     }
 
     pub(super) fn join(&self) -> Option<&join::JoinState<'a>> {
         match self.leaf() {
-            PlanNode::Join(join) => Some(join),
+            LeafNode::Join(join) => Some(join),
             _ => None,
         }
     }
 
     pub(super) fn modeled(&self) -> Option<&super::super::join_exec::ModeledPull<'a>> {
         match self.leaf() {
-            PlanNode::Modeled(modeled) => Some(modeled),
+            LeafNode::Modeled(modeled) => Some(modeled),
             _ => None,
         }
     }
 
     pub(super) fn sort(&self) -> Option<&sort::SortState<'a>> {
-        self.nodes().iter().find_map(|node| match node {
-            PlanNode::Sort(sort) => Some(sort),
+        match &self.upper {
+            Some(UpperNode::Sort(sort)) => Some(sort),
             _ => None,
-        })
+        }
     }
 
     pub(super) fn sort_mut(&mut self) -> Option<&mut sort::SortState<'a>> {
-        self.nodes_mut().iter_mut().find_map(|node| match node {
-            PlanNode::Sort(sort) => Some(sort),
+        match &mut self.upper {
+            Some(UpperNode::Sort(sort)) => Some(sort),
             _ => None,
-        })
+        }
     }
 
     pub(super) fn set_sort_bound(&mut self, skip: u64, remaining: u64) {
@@ -451,66 +402,44 @@ impl<'a> PlanTree<'a> {
     }
 
     pub(super) fn group(&self) -> Option<&grouping::GroupState<'a>> {
-        self.nodes().iter().find_map(|node| match node {
-            PlanNode::Group(group) => Some(group),
+        match &self.upper {
+            Some(UpperNode::Group(group)) => Some(group),
             _ => None,
-        })
+        }
     }
 
     pub(super) fn group_mut(&mut self) -> Option<&mut grouping::GroupState<'a>> {
-        self.nodes_mut().iter_mut().find_map(|node| match node {
-            PlanNode::Group(group) => Some(group),
+        match &mut self.upper {
+            Some(UpperNode::Group(group)) => Some(group),
             _ => None,
-        })
+        }
     }
 
     pub(super) fn items(&self) -> &'a [SelectItem<'a>] {
-        self.nodes()
-            .iter()
-            .find_map(|node| match node {
-                PlanNode::Project(items) => Some(*items),
-                _ => None,
-            })
-            .expect("plan projects its output")
+        self.items
     }
 
-    /// The filter the driver runs on each row: one not read by a sort or
-    /// grouping.
+    /// The filter the driver runs on each row: one not read by a sort or grouping.
     pub(super) fn driver_filter(&self) -> Option<&'a Expr<'a>> {
-        self.nodes().iter().find_map(|node| match node {
-            PlanNode::Filter {
-                predicate,
-                by_driver: true,
-            } => Some(*predicate),
-            _ => None,
-        })
+        self.filter.filter(|_| self.upper.is_none())
     }
 
     pub(super) fn bounds(&self) -> RowBounds<'a> {
-        match self.nodes().last() {
-            Some(PlanNode::Limit { bounds, .. }) => *bounds,
-            _ => unreachable!("plan root is its limit"),
-        }
+        self.bounds
     }
 
     pub(super) fn bounds_mut(&mut self) -> &mut RowBounds<'a> {
-        match self.nodes_mut().last_mut() {
-            Some(PlanNode::Limit { bounds, .. }) => bounds,
-            _ => unreachable!("plan root is its limit"),
-        }
+        &mut self.bounds
     }
 
-    /// Whether any node holds a current row.
+    /// Whether any operator holds a current row.
     pub(super) fn has_current(&self) -> bool {
-        self.nodes().iter().any(|node| match node {
-            PlanNode::Scan(scan) => scan.pending.is_some(),
-            PlanNode::IndexScan(scan) => scan.current,
-            PlanNode::Join(join) => join.has_pending(),
-            PlanNode::Modeled(modeled) => modeled.has_pending(),
-            PlanNode::Sort(sort) => sort.has_current(),
-            PlanNode::Group(group) => group.has_current(),
-            PlanNode::Filter { .. } | PlanNode::Project(_) | PlanNode::Limit { .. } => false,
-        })
+        self.leaf.has_current()
+            || match &self.upper {
+                Some(UpperNode::Sort(sort)) => sort.has_current(),
+                Some(UpperNode::Group(group)) => group.has_current(),
+                None => false,
+            }
     }
 
     /// Closes the leaf's source after its last row, unless a scrollable
@@ -520,53 +449,174 @@ impl<'a> PlanTree<'a> {
             self.state = ReaderState::Complete;
         }
         if !self.keep_finished {
-            close_leaf(&mut self.slots[0]);
+            self.leaf.close();
         }
     }
 
-    /// Moves the root to its next row. `Ok(false)` is the end. A wait keeps
-    /// every node's position; the same call resumes.
+    /// Moves to the next row. `Ok(false)` is the end. A wait keeps
+    /// every operator's position; the same call resumes.
     pub(super) fn advance(&mut self, pull: &mut Pull<'_, 'a>) -> Result<bool, SqlError> {
         if let RowBounds::Active { remaining: 0, .. } = self.bounds() {
             self.finish_input();
             return Ok(false);
         }
-        let PlanTree {
-            slots,
-            count,
+        let Self {
+            leaf,
+            filter,
+            upper,
             state,
             keep_finished,
             ..
         } = self;
-        advance(&mut slots[..*count], state, *keep_finished, pull)
+        let filter = *filter;
+        match upper {
+            None => leaf.advance(state, *keep_finished, pull),
+            // A row a wait interrupted before it was released is evaluated
+            // again rather than skipped.
+            Some(UpperNode::Sort(sort)) if sort.has_current() => Ok(true),
+            Some(UpperNode::Group(group)) if group.has_current() => Ok(true),
+            Some(UpperNode::Sort(sort)) => {
+                let unique = instrument::node(Role::Unique);
+                let _unique = unique.step();
+                let sorted = instrument::node(Role::Sort);
+                let _sort = sorted.step();
+                loop {
+                    while !sort.filled() {
+                        if sort.batch_ended()
+                            || !advance_filtered(leaf, filter, state, *keep_finished, pull)?
+                        {
+                            sort.finish_fill(pull.storage, pull.txid)?;
+                            break;
+                        }
+                        let work = pull.work;
+                        let mark = work.mark();
+                        let pushed = leaf
+                            .with_row(pull.scope, work, |row| {
+                                sort.encode_input(
+                                    pull.scope,
+                                    pull.storage,
+                                    pull.txid,
+                                    row,
+                                    work,
+                                    pull.params,
+                                    pull.subqueries,
+                                    pull.sequences,
+                                )
+                            })
+                            .and_then(|row| sort.push_encoded(pull.storage, pull.txid, row));
+                        // SAFETY: the encoded row was copied into the sort's lease.
+                        unsafe { work.rewind_to(mark) };
+                        pushed?;
+                        leaf.release(pull.state_arena);
+                    }
+                    if sort.advance(pull.storage, pull.txid, sorted)? {
+                        unique.row();
+                        return Ok(true);
+                    }
+                    if !sort.next_batch()? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Some(UpperNode::Group(group)) => {
+                while group.filling() {
+                    if !advance_filtered(leaf, filter, state, *keep_finished, pull)? {
+                        group.finish_input(pull.storage, pull.txid, pull.work)?;
+                        break;
+                    }
+                    let work = pull.work;
+                    let mark = work.mark();
+                    let accepted = leaf.with_row(pull.scope, work, |row| {
+                        let catalog = StorageCatalog {
+                            storage: pull.storage,
+                            routine_workspace: work,
+                            txid: pull.txid,
+                            invocations: None,
+                            statement_arena: None,
+                        };
+                        let hooks = EvalHooks {
+                            catalog: Some(&catalog),
+                            subs: pull.subqueries,
+                            ..crate::sql::eval::NO_HOOKS
+                        };
+                        group.accept(
+                            pull.scope,
+                            pull.storage,
+                            pull.txid,
+                            row,
+                            work,
+                            pull.params,
+                            &hooks,
+                        )
+                    });
+                    // SAFETY: the row's keys, states or saved columns were
+                    // copied into the grouping's leases.
+                    unsafe { work.rewind_to(mark) };
+                    if !accepted? {
+                        group.finish_group_input(pull.storage, pull.txid, pull.work)?;
+                        break;
+                    }
+                    leaf.release(pull.state_arena);
+                }
+                group.fold(
+                    pull.scope,
+                    pull.storage,
+                    pull.txid,
+                    pull.work,
+                    pull.params,
+                    pull.subqueries,
+                )?;
+                Ok(group.advance())
+            }
+        }
     }
 
-    /// The root's current row as a joined row over the scope: a sort's
-    /// saved input columns, or the leaf's row.
+    /// The current row as a joined row over the scope: a sort's saved input
+    /// columns, or the leaf's row.
     pub(super) fn with_row<'work, R>(
         &'work self,
         scope: &'work QueryScope<'a>,
         work: &'work Arena,
         each: impl FnOnce(&scan::JoinRow<'_, 'work, '_>) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
-        with_row(self.nodes(), scope, work, each)
+        match &self.upper {
+            Some(UpperNode::Sort(sort)) if sort.has_current() => {
+                sort.with_input_row(scope, work, each)
+            }
+            Some(UpperNode::Group(_)) => Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a grouped row has no input row"
+            )),
+            _ => self.leaf.with_row(scope, work, each),
+        }
     }
 
-    /// Drops the root's current row.
+    /// Drops the current row.
     pub(super) fn release(&mut self, state_arena: &Arena) {
-        release(self.nodes_mut(), state_arena);
+        match &mut self.upper {
+            Some(UpperNode::Sort(sort)) => sort.finish_row(),
+            Some(UpperNode::Group(group)) => group.finish_row(),
+            None => self.leaf.release(state_arena),
+        }
     }
 
-    /// Returns to the first row under the same snapshot; nothing is
-    /// allocated. A sort keeps its rows and rereads them.
+    /// Returns to the first row under the same snapshot. A sort can reread its rows.
     pub(super) fn rewind(&mut self, state_arena: &Arena) -> Result<(), SqlError> {
-        let PlanTree {
-            slots,
-            count,
-            state,
-            ..
-        } = self;
-        rewind(&mut slots[..*count], state, state_arena)
+        match &mut self.upper {
+            Some(UpperNode::Sort(sort)) => sort.rewind(),
+            Some(UpperNode::Group(_)) => {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a retained group reads backward from saved output"
+                ));
+            }
+            None => {
+                self.leaf.rewind(state_arena)?;
+                self.state = ReaderState::Reading;
+            }
+        }
+        self.bounds = self.initial;
+        Ok(())
     }
 
     pub(super) fn save_checkpoint(
@@ -580,15 +630,14 @@ impl<'a> PlanTree<'a> {
             return Ok(false);
         };
         let saved = match self.leaf_mut() {
-            PlanNode::Scan(scan) => {
+            LeafNode::Scan(scan) => {
                 debug_assert!(scan.pending.is_none());
                 scan.checkpoints
                     .save(&mut scan.source, state, positions, index)?
             }
-            PlanNode::IndexScan(scan) => scan.save_checkpoint(state, positions, index)?,
-            PlanNode::Join(join) => join.save_checkpoint(scope, state, positions, index)?,
-            PlanNode::Modeled(join) => join.save_checkpoint(state, positions, index)?,
-            _ => false,
+            LeafNode::IndexScan(scan) => scan.save_checkpoint(state, positions, index)?,
+            LeafNode::Join(join) => join.save_checkpoint(scope, state, positions, index)?,
+            LeafNode::Modeled(join) => join.save_checkpoint(state, positions, index)?,
         };
         if !saved {
             return Ok(false);
@@ -612,11 +661,11 @@ impl<'a> PlanTree<'a> {
         index: usize,
     ) -> Result<(), SqlError> {
         match self.leaf_mut() {
-            PlanNode::Scan(scan) => {
+            LeafNode::Scan(scan) => {
                 debug_assert!(scan.pending.is_none());
                 scan.checkpoints.restore(&mut scan.source, arena, index)?;
             }
-            PlanNode::IndexScan(scan) => {
+            LeafNode::IndexScan(scan) => {
                 debug_assert!(!scan.current);
                 scan.scan[0].restore_cursor_position(
                     arena,
@@ -624,9 +673,8 @@ impl<'a> PlanTree<'a> {
                     index,
                 )?;
             }
-            PlanNode::Join(join) => join.restore_checkpoint(arena, index)?,
-            PlanNode::Modeled(join) => join.restore_checkpoint(arena, index)?,
-            _ => unreachable!("a plan with a published checkpoint"),
+            LeafNode::Join(join) => join.restore_checkpoint(arena, index)?,
+            LeafNode::Modeled(join) => join.restore_checkpoint(arena, index)?,
         }
         let (skip, remaining) = self.checkpoint_bounds.as_ref().expect("saved bounds")[index];
         *self.bounds_mut() = RowBounds::Active { skip, remaining };
@@ -644,12 +692,11 @@ impl<'a> PlanTree<'a> {
         params: &[Datum<'a>],
     ) -> Result<(), SqlError> {
         match self.leaf_mut() {
-            PlanNode::Scan(scan) => {
+            LeafNode::Scan(scan) => {
                 start_generator_source(&mut scan.source, storage, txid, state_arena, params)
             }
-            PlanNode::Join(join) => join.start_generators(storage, txid, state_arena, params),
-            PlanNode::Modeled(_) | PlanNode::IndexScan(_) => Ok(()),
-            _ => unreachable!("plan leaf is a scan or join"),
+            LeafNode::Join(join) => join.start_generators(storage, txid, state_arena, params),
+            LeafNode::Modeled(_) | LeafNode::IndexScan(_) => Ok(()),
         }
     }
 
@@ -659,19 +706,202 @@ impl<'a> PlanTree<'a> {
             return Ok(());
         }
         match self.leaf_mut() {
-            PlanNode::Join(join) => join.build_hashes(pull),
+            LeafNode::Join(join) => join.build_hashes(pull),
             _ => Ok(()),
         }
     }
 }
 
-fn close_leaf(node: &mut PlanNode<'_>) {
-    match node {
-        PlanNode::Scan(scan) => scan.source.close(),
-        PlanNode::IndexScan(scan) => scan.scan[0].stop(),
-        PlanNode::Join(join) => join.close(),
-        PlanNode::Modeled(modeled) => modeled.close(),
-        _ => unreachable!("plan leaf is a scan or join"),
+impl<'a> LeafNode<'a> {
+    fn has_current(&self) -> bool {
+        match self {
+            Self::Scan(scan) => scan.pending.is_some(),
+            Self::IndexScan(scan) => scan.current,
+            Self::Join(join) => join.has_pending(),
+            Self::Modeled(modeled) => modeled.has_pending(),
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Self::Scan(scan) => scan.source.close(),
+            Self::IndexScan(scan) => scan.scan[0].stop(),
+            Self::Join(join) => join.close(),
+            Self::Modeled(modeled) => modeled.close(),
+        }
+    }
+
+    fn advance(
+        &mut self,
+        state: &mut ReaderState,
+        keep_finished: bool,
+        pull: &mut Pull<'_, 'a>,
+    ) -> Result<bool, SqlError> {
+        let scan = match &*self {
+            Self::Scan(scan) => Some(scan),
+            _ => None,
+        };
+        if !start_leaf(state, scan, pull)? {
+            return Ok(false);
+        }
+        match self {
+            Self::Scan(scan) => {
+                let source = instrument::node(match &scan.source {
+                    RetainedSource::Singleton { .. } => Role::Result,
+                    _ => Role::Scan(0),
+                });
+                let _scan = source.step();
+                check_timeout()?;
+                if scan
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.saved.is_some())
+                {
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "cursor read its source while a saved input was pending"
+                    ));
+                }
+                if let RetainedSource::Append {
+                    branches,
+                    next,
+                    targets,
+                    params,
+                } = &mut scan.source
+                {
+                    if scan.pending.is_some() {
+                        return Ok(true);
+                    }
+                    let work = pull.work;
+                    let mark = work.mark();
+                    let read = next_appended_row(branches, next, targets, params, pull, work)
+                        .and_then(|row| {
+                            // The query released its own row: this one starts
+                            // where that one began.
+                            let start = pull.state_arena.mark();
+                            row.map(|bytes| {
+                                pull.state_arena
+                                    .alloc_slice_copy(bytes)
+                                    .map(|bytes| (start, &*bytes))
+                                    .map_err(|_| arena_full())
+                            })
+                            .transpose()
+                        });
+                    // SAFETY: the encoded row was copied into the state arena.
+                    unsafe { work.rewind_to(mark) };
+                    let Some((start, bytes)) = read? else {
+                        *state = ReaderState::Complete;
+                        return Ok(false);
+                    };
+                    scan.pending = Some(PendingRow {
+                        row: RetainedRow::Literal(bytes),
+                        mark: start,
+                        counted: true,
+                        saved: None,
+                    });
+                    source.row();
+                    return Ok(true);
+                }
+                if !scan.read(
+                    pull.storage,
+                    pull.sequences,
+                    pull.state_arena,
+                    pull.scratch.reborrow(),
+                )? {
+                    *state = ReaderState::Complete;
+                    if !keep_finished {
+                        scan.source.close();
+                    }
+                    return Ok(false);
+                }
+                let pending = scan.pending.as_mut().expect("captured statement row");
+                if !pending.counted {
+                    if matches!(&pending.row, RetainedRow::Physical(_))
+                        && let RetainedSource::Physical(cursor) = &scan.source
+                    {
+                        cursor
+                            .selected_relation()
+                            .record_tuple(pull.storage, pull.txid)?;
+                    }
+                    pending.counted = true;
+                    source.row();
+                }
+                Ok(true)
+            }
+            Self::IndexScan(scan) => {
+                let ready = scan.advance(pull)?;
+                if !ready {
+                    *state = ReaderState::Complete;
+                }
+                Ok(ready)
+            }
+            Self::Join(join) => {
+                let node = instrument::node(Role::Join((pull.scope.n - 1) as u16));
+                let _join = node.step();
+                let ready = join.prepare_row(pull)?;
+                if !ready {
+                    *state = ReaderState::Complete;
+                    if !keep_finished {
+                        join.close();
+                    }
+                } else {
+                    node.row();
+                }
+                Ok(ready)
+            }
+            Self::Modeled(modeled) => {
+                let ready = modeled.prepare_row(
+                    pull.storage,
+                    pull.scope,
+                    pull.state_arena,
+                    pull.scratch.reborrow(),
+                    pull.work,
+                )?;
+                if !ready {
+                    *state = ReaderState::Complete;
+                    if !keep_finished {
+                        modeled.close();
+                    }
+                }
+                Ok(ready)
+            }
+        }
+    }
+
+    fn with_row<'work, R>(
+        &'work self,
+        scope: &'work QueryScope<'a>,
+        work: &'work Arena,
+        each: impl FnOnce(&scan::JoinRow<'_, 'work, '_>) -> Result<R, SqlError>,
+    ) -> Result<R, SqlError> {
+        match self {
+            Self::Scan(scan) => scan.with_row(scope, work, each),
+            Self::IndexScan(scan) => scan.with_row(scope, work, each),
+            Self::Join(join) => join.with_row(scope, work, scope.n, each),
+            Self::Modeled(modeled) => modeled.with_row(scope, work, each),
+        }
+    }
+
+    fn release(&mut self, state_arena: &Arena) {
+        match self {
+            Self::Scan(scan) => scan.release(state_arena),
+            Self::IndexScan(scan) => scan.release(state_arena),
+            Self::Join(join) => join.finish_row(state_arena),
+            Self::Modeled(modeled) => modeled.finish_row(),
+        }
+    }
+
+    fn rewind(&mut self, state_arena: &Arena) -> Result<(), SqlError> {
+        match self {
+            Self::IndexScan(scan) => {
+                debug_assert!(!scan.current);
+                scan.scan[0].rewind_cursor(state_arena)
+            }
+            // PostgreSQL counts the scan once. The repeated rows are counted as read.
+            Self::Scan(scan) => scan.source.rewind(state_arena),
+            Self::Join(join) => join.rewind(state_arena),
+            Self::Modeled(modeled) => modeled.rewind(state_arena),
+        }
     }
 }
 
@@ -701,361 +931,42 @@ fn start_leaf(
     }
 }
 
-fn advance<'a>(
-    nodes: &mut [PlanNode<'a>],
+fn advance_filtered<'a>(
+    leaf: &mut LeafNode<'a>,
+    predicate: Option<&Expr<'a>>,
     state: &mut ReaderState,
     keep_finished: bool,
     pull: &mut Pull<'_, 'a>,
 ) -> Result<bool, SqlError> {
-    let (node, below) = nodes.split_last_mut().expect("plan node");
-    match node {
-        PlanNode::Scan(scan) => {
-            if !start_leaf(state, Some(scan), pull)? {
-                return Ok(false);
-            }
-            let source = instrument::node(match &scan.source {
-                RetainedSource::Singleton { .. } => Role::Result,
-                _ => Role::Scan(0),
-            });
-            let _scan = source.step();
-            check_timeout()?;
-            if scan
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.saved.is_some())
-            {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "cursor read its source while a saved input was pending"
-                ));
-            }
-            if let RetainedSource::Append {
-                branches,
-                next,
-                targets,
-                params,
-            } = &mut scan.source
-            {
-                if scan.pending.is_some() {
-                    return Ok(true);
-                }
-                let work = pull.work;
-                let mark = work.mark();
-                let read = next_appended_row(branches, next, targets, params, pull, work).and_then(
-                    |row| {
-                        // The query released its own row: this one starts
-                        // where that one began.
-                        let start = pull.state_arena.mark();
-                        row.map(|bytes| {
-                            pull.state_arena
-                                .alloc_slice_copy(bytes)
-                                .map(|bytes| (start, &*bytes))
-                                .map_err(|_| arena_full())
-                        })
-                        .transpose()
-                    },
-                );
-                // SAFETY: the encoded row was copied into the state arena.
-                unsafe { work.rewind_to(mark) };
-                let Some((start, bytes)) = read? else {
-                    *state = ReaderState::Complete;
-                    return Ok(false);
-                };
-                scan.pending = Some(PendingRow {
-                    row: RetainedRow::Literal(bytes),
-                    mark: start,
-                    counted: true,
-                    saved: None,
-                });
-                source.row();
-                return Ok(true);
-            }
-            if !scan.read(
-                pull.storage,
-                pull.sequences,
-                pull.state_arena,
-                pull.scratch.reborrow(),
-            )? {
-                *state = ReaderState::Complete;
-                if !keep_finished {
-                    scan.source.close();
-                }
-                return Ok(false);
-            }
-            let pending = scan.pending.as_mut().expect("captured statement row");
-            if !pending.counted {
-                if matches!(&pending.row, RetainedRow::Physical(_))
-                    && let RetainedSource::Physical(cursor) = &scan.source
-                {
-                    cursor
-                        .selected_relation()
-                        .record_tuple(pull.storage, pull.txid)?;
-                }
-                pending.counted = true;
-                source.row();
-            }
-            Ok(true)
+    let Some(predicate) = predicate else {
+        return leaf.advance(state, keep_finished, pull);
+    };
+    while leaf.advance(state, keep_finished, pull)? {
+        let work = pull.work;
+        let mark = work.mark();
+        let passes = leaf.with_row(pull.scope, work, |row| {
+            let catalog = StorageCatalog {
+                storage: pull.storage,
+                routine_workspace: work,
+                txid: pull.txid,
+                invocations: None,
+                statement_arena: None,
+            };
+            let hooks = EvalHooks {
+                catalog: Some(&catalog),
+                subs: pull.subqueries,
+                sequences: pull.sequences,
+                ..crate::sql::eval::NO_HOOKS
+            };
+            where_passes(predicate, work, pull.params, row, &hooks)
+        });
+        // SAFETY: the evaluation values were dropped with the row.
+        unsafe { work.rewind_to(mark) };
+        if passes? {
+            return Ok(true);
         }
-        PlanNode::IndexScan(scan) => {
-            if !start_leaf(state, None, pull)? {
-                return Ok(false);
-            }
-            let ready = scan.advance(pull)?;
-            if !ready {
-                *state = ReaderState::Complete;
-            }
-            Ok(ready)
-        }
-        PlanNode::Join(join) => {
-            if !start_leaf(state, None, pull)? {
-                return Ok(false);
-            }
-            let node = instrument::node(Role::Join((pull.scope.n - 1) as u16));
-            let _join = node.step();
-            let ready = join.prepare_row(pull)?;
-            if !ready {
-                *state = ReaderState::Complete;
-                if !keep_finished {
-                    join.close();
-                }
-            } else {
-                node.row();
-            }
-            Ok(ready)
-        }
-        PlanNode::Modeled(modeled) => {
-            if !start_leaf(state, None, pull)? {
-                return Ok(false);
-            }
-            let ready = modeled.prepare_row(
-                pull.storage,
-                pull.scope,
-                pull.state_arena,
-                pull.scratch.reborrow(),
-                pull.work,
-            )?;
-            if !ready {
-                *state = ReaderState::Complete;
-                if !keep_finished {
-                    modeled.close();
-                }
-            }
-            Ok(ready)
-        }
-        PlanNode::Filter {
-            by_driver: true, ..
-        } => advance(below, state, keep_finished, pull),
-        PlanNode::Filter { predicate, .. } => loop {
-            if !advance(below, state, keep_finished, pull)? {
-                return Ok(false);
-            }
-            let work = pull.work;
-            let mark = work.mark();
-            let passes = with_row(below, pull.scope, work, |row| {
-                let catalog = StorageCatalog {
-                    storage: pull.storage,
-                    routine_workspace: work,
-                    txid: pull.txid,
-                    invocations: None,
-                    statement_arena: None,
-                };
-                let hooks = EvalHooks {
-                    catalog: Some(&catalog),
-                    subs: pull.subqueries,
-                    sequences: pull.sequences,
-                    ..crate::sql::eval::NO_HOOKS
-                };
-                where_passes(predicate, work, pull.params, row, &hooks)
-            });
-            // SAFETY: the evaluation values were dropped with the row.
-            unsafe { work.rewind_to(mark) };
-            if passes? {
-                return Ok(true);
-            }
-            instrument::ScanOutput::current(pull.scope.n).refiltered();
-            release(below, pull.state_arena);
-        },
-        // A row a wait interrupted before it was released is evaluated
-        // again rather than skipped.
-        PlanNode::Sort(sort) if sort.has_current() => Ok(true),
-        PlanNode::Group(group) if group.has_current() => Ok(true),
-        PlanNode::Sort(sort) => {
-            let unique = instrument::node(Role::Unique);
-            let _unique = unique.step();
-            let sorted = instrument::node(Role::Sort);
-            let _sort = sorted.step();
-            loop {
-                while !sort.filled() {
-                    if sort.batch_ended() || !advance(below, state, keep_finished, pull)? {
-                        sort.finish_fill(pull.storage, pull.txid)?;
-                        break;
-                    }
-                    let work = pull.work;
-                    let mark = work.mark();
-                    let pushed = with_row(below, pull.scope, work, |row| {
-                        sort.encode_input(
-                            pull.scope,
-                            pull.storage,
-                            pull.txid,
-                            row,
-                            work,
-                            pull.params,
-                            pull.subqueries,
-                            pull.sequences,
-                        )
-                    })
-                    .and_then(|row| sort.push_encoded(pull.storage, pull.txid, row));
-                    // SAFETY: the encoded row was copied into the sort's lease.
-                    unsafe { work.rewind_to(mark) };
-                    pushed?;
-                    release(below, pull.state_arena);
-                }
-                if sort.advance(pull.storage, pull.txid, sorted)? {
-                    unique.row();
-                    return Ok(true);
-                }
-                if !sort.next_batch()? {
-                    return Ok(false);
-                }
-            }
-        }
-        PlanNode::Group(group) => {
-            while group.filling() {
-                if !advance(below, state, keep_finished, pull)? {
-                    group.finish_input(pull.storage, pull.txid, pull.work)?;
-                    break;
-                }
-                let work = pull.work;
-                let mark = work.mark();
-                let accepted = with_row(below, pull.scope, work, |row| {
-                    let catalog = StorageCatalog {
-                        storage: pull.storage,
-                        routine_workspace: work,
-                        txid: pull.txid,
-                        invocations: None,
-                        statement_arena: None,
-                    };
-                    let hooks = EvalHooks {
-                        catalog: Some(&catalog),
-                        subs: pull.subqueries,
-                        ..crate::sql::eval::NO_HOOKS
-                    };
-                    group.accept(
-                        pull.scope,
-                        pull.storage,
-                        pull.txid,
-                        row,
-                        work,
-                        pull.params,
-                        &hooks,
-                    )
-                });
-                // SAFETY: the row's keys, states or saved columns were
-                // copied into the grouping's leases.
-                unsafe { work.rewind_to(mark) };
-                if !accepted? {
-                    group.finish_group_input(pull.storage, pull.txid, pull.work)?;
-                    break;
-                }
-                release(below, pull.state_arena);
-            }
-            group.fold(
-                pull.scope,
-                pull.storage,
-                pull.txid,
-                pull.work,
-                pull.params,
-                pull.subqueries,
-            )?;
-            Ok(group.advance())
-        }
-        PlanNode::Project(_) | PlanNode::Limit { .. } => advance(below, state, keep_finished, pull),
+        instrument::ScanOutput::current(pull.scope.n).refiltered();
+        leaf.release(pull.state_arena);
     }
-}
-
-fn with_row<'work, 'a, R>(
-    nodes: &'work [PlanNode<'a>],
-    scope: &'work QueryScope<'a>,
-    work: &'work Arena,
-    each: impl FnOnce(&scan::JoinRow<'_, 'work, '_>) -> Result<R, SqlError>,
-) -> Result<R, SqlError> {
-    let (node, below) = nodes.split_last().expect("plan node");
-    match node {
-        PlanNode::Scan(scan) => scan.with_row(scope, work, each),
-        PlanNode::IndexScan(scan) => scan.with_row(scope, work, each),
-        PlanNode::Join(join) => join.with_row(scope, work, scope.n, each),
-        PlanNode::Modeled(modeled) => modeled.with_row(scope, work, each),
-        PlanNode::Sort(sort) if sort.has_current() => sort.with_input_row(scope, work, each),
-        PlanNode::Group(_) => Err(sql_err!(
-            sqlstate::INTERNAL_ERROR,
-            "a grouped row has no input row"
-        )),
-        PlanNode::Sort(_)
-        | PlanNode::Filter { .. }
-        | PlanNode::Project(_)
-        | PlanNode::Limit { .. } => with_row(below, scope, work, each),
-    }
-}
-
-fn release(nodes: &mut [PlanNode<'_>], state_arena: &Arena) {
-    let (node, below) = nodes.split_last_mut().expect("plan node");
-    match node {
-        PlanNode::Scan(scan) => scan.release(state_arena),
-        PlanNode::IndexScan(scan) => scan.release(state_arena),
-        PlanNode::Join(join) => join.finish_row(state_arena),
-        PlanNode::Modeled(modeled) => modeled.finish_row(),
-        PlanNode::Sort(sort) => sort.finish_row(),
-        PlanNode::Group(group) => group.finish_row(),
-        PlanNode::Filter { .. } | PlanNode::Project(_) | PlanNode::Limit { .. } => {
-            release(below, state_arena)
-        }
-    }
-}
-
-fn rewind(
-    nodes: &mut [PlanNode<'_>],
-    state: &mut ReaderState,
-    state_arena: &Arena,
-) -> Result<(), SqlError> {
-    let (node, below) = nodes.split_last_mut().expect("plan node");
-    match node {
-        PlanNode::Limit { bounds, initial } => {
-            rewind(below, state, state_arena)?;
-            *bounds = *initial;
-            Ok(())
-        }
-        PlanNode::Filter { .. } | PlanNode::Project(_) => rewind(below, state, state_arena),
-        // The sorted rows stay; only the output position returns.
-        PlanNode::Sort(sort) => {
-            sort.rewind();
-            Ok(())
-        }
-        PlanNode::Group(_) => Err(sql_err!(
-            sqlstate::INTERNAL_ERROR,
-            "a retained group reads backward from saved output"
-        )),
-        PlanNode::IndexScan(scan) => {
-            debug_assert!(!scan.current);
-            scan.scan[0].rewind_cursor(state_arena)?;
-            *state = ReaderState::Reading;
-            Ok(())
-        }
-        PlanNode::Scan(scan) => {
-            scan.source.rewind(state_arena)?;
-            // PostgreSQL counts a scrollable scan once, however it moves;
-            // the rows read again are counted as read.
-            *state = ReaderState::Reading;
-            Ok(())
-        }
-        PlanNode::Join(join) => {
-            join.rewind(state_arena)?;
-            *state = ReaderState::Reading;
-            Ok(())
-        }
-        PlanNode::Modeled(modeled) => {
-            modeled.rewind(state_arena)?;
-            *state = ReaderState::Reading;
-            Ok(())
-        }
-    }
+    Ok(false)
 }

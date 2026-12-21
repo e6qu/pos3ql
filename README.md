@@ -12,38 +12,15 @@ results, errors and client behavior with PostgreSQL 18. Unsupported features
 return explicit errors; the [compatibility guide](docs/postgresql-18-compatibility.md)
 lists the limits.
 
-SQL runs on a pool of CPU worker threads (`max_sql_workers`, with
-`sql_workers` of them active and changeable by configuration reload). Reads
-and `INSERT`, `UPDATE`, `DELETE` and `MERGE`, with their foreign-key checks,
-triggers and commits, run side by side; DDL, `COPY`, `SET` and savepoints
-still take turns, one at a time
-([plan](PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). Object-store requests overlap, and transactions can share one
-durable upload. For example, a cached invoice can be read while another
-connection waits for storage. Speed and cost on separate machines have not
-been measured yet; that
-[baseline](PLAN.md#measure-a-first-deployment-baseline) is deferred.
+SQL runs on a reloadable pool of CPU workers. Reads, writes and many commits
+overlap. DDL, `COPY FROM` and some transaction steps still run exclusively.
+Object-store requests overlap, and transactions can share one durable upload.
+See the [execution model](docs/architecture.md#execution-model).
 
-See [what works today](docs/implemented-baseline.md) and the
-[roadmap](PLAN.md), whose [finish line](PLAN.md#the-finish-line) defines when
-the project is done.
-
-## Where we want to get
-
-A database where you can:
-
-- Use familiar PostgreSQL SQL and client tools, with clear errors for anything
-  unsupported. Results, errors and the protocol match PostgreSQL 18; query
-  plans and storage are pos3ql's own, chosen for object storage (see
-  [the public interface](PLAN.md#the-public-interface)).
-- Trust a successful commit even if the server loses its local disk.
-- Run reports and updates together without wrong results, with no slow storage
-  request stopping unrelated work, using several CPU cores. Change the number
-  of cores in use by reloading the configuration, without a restart.
-- Fix memory and disk limits before startup, share that capacity according to
-  traffic, and get a named error when it runs out.
-- Replace a failed server from object storage and reroute clients with a tested
-  procedure.
-- Judge speed and cost from repeatable measurements against PostgreSQL.
+The [release roadmap](PLAN.md#release-roadmap) tracks the five PR bundles
+needed to qualify pos3ql for deployment. The
+[separate-host baseline](PLAN.md#measure-a-first-deployment-baseline)
+will measure latency, throughput and object-store cost in that setup.
 
 ## Key choices
 

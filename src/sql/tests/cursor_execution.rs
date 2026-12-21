@@ -3428,13 +3428,21 @@ fn union_all_cursor_refills_across_branches_with_a_small_fetch_buffer() {
 
     let mut config = test_config("cursor-union-all-branches");
     config.cursor_bytes = 128;
+    config.cursor_query_bytes = 256 << 10;
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
         "BEGIN; DECLARE c CURSOR FOR SELECT g FROM generate_series(1,400) g \
-         UNION ALL SELECT g::bigint FROM generate_series(401,800) g OFFSET 1 LIMIT 750",
+         UNION ALL SELECT g::bigint FROM generate_series(401,450) g \
+         UNION ALL SELECT g FROM generate_series(451,500) g \
+         UNION ALL SELECT g FROM generate_series(501,550) g \
+         UNION ALL SELECT g FROM generate_series(551,600) g \
+         UNION ALL SELECT g FROM generate_series(601,650) g \
+         UNION ALL SELECT g FROM generate_series(651,700) g \
+         UNION ALL SELECT g FROM generate_series(701,750) g \
+         UNION ALL SELECT g FROM generate_series(751,800) g OFFSET 1 LIMIT 750",
         true,
     );
     let (slot, _) = session
@@ -3580,6 +3588,43 @@ fn scroll_cursor_restores_bound_rows_and_inner_positions_for_retained_joins() {
 }
 
 #[test]
+fn scroll_cursor_retains_and_restores_a_wide_join() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-wide-join");
+    config.cursor_bytes = 256;
+    config.cursor_query_bytes = 256 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "BEGIN; DECLARE c SCROLL CURSOR FOR \
+         SELECT a.g, z.n FROM generate_series(1,160) a(g) \
+         CROSS JOIN (VALUES (1)) b(n) CROSS JOIN (VALUES (2)) d(n) \
+         CROSS JOIN (VALUES (3)) e(n) CROSS JOIN (VALUES (4)) f(n) \
+         CROSS JOIN (VALUES (5)) h(n) CROSS JOIN (VALUES (6)) i(n) \
+         CROSS JOIN (VALUES (7)) j(n) CROSS JOIN (VALUES (8)) k(n) \
+         LEFT JOIN LATERAL (SELECT a.g + k.n * v.n AS n FROM (VALUES (1),(2)) v(n)) z ON true; \
+         MOVE 285 FROM c",
+        true,
+    );
+    let (slot, _) = session
+        .cursors
+        .read_request("c", FetchMotion::All, false)
+        .unwrap()
+        .expect("retained wide join");
+    assert_eq!(session.cursors.checkpoint_before(slot, 251), Some(192));
+    for (at, expected) in [(251, "126|134"), (65, "33|41"), (281, "141|149")] {
+        assert_eq!(
+            data_rows(&session.success(&mut engine, &format!("FETCH ABSOLUTE {at} FROM c"), true)),
+            [expected]
+        );
+    }
+    session.success(&mut engine, "CLOSE c; COMMIT", true);
+}
+
+#[test]
 fn scroll_cursor_restores_shared_join_probes_and_unmatched_rows() {
     use crate::sql::cursor::FetchMotion;
 
@@ -3617,6 +3662,103 @@ fn scroll_cursor_restores_shared_join_probes_and_unmatched_rows() {
         assert_eq!(
             data_rows(&session.success(&mut engine, "FETCH BACKWARD 3 FROM c", true)),
             [all[68].clone(), all[67].clone(), all[66].clone()]
+        );
+        session.success(&mut engine, "CLOSE c; COMMIT", true);
+    }
+}
+
+#[test]
+fn lateral_cursor_keeps_one_store_for_sorted_grouped_and_nested_with_reads() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-lateral-shared-producers");
+    config.cursor_bytes = 4 << 10;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE lateral_producer(id int, k int); \
+         INSERT INTO lateral_producer SELECT g, g%2 FROM generate_series(1,6) g; \
+         SET enable_hashagg=off",
+        true,
+    );
+    for (with, input, beginning) in [
+        (
+            "WITH src AS MATERIALIZED (SELECT id,k FROM lateral_producer)",
+            "CROSS JOIN LATERAL (SELECT id AS n FROM src WHERE k=a.id%2 \
+                                 ORDER BY id DESC LIMIT 2) s",
+            ["1|5", "1|3", "2|6", "2|4"],
+        ),
+        (
+            "",
+            "CROSS JOIN LATERAL ( \
+             WITH src AS MATERIALIZED (SELECT id,k FROM lateral_producer), \
+                  selected AS MATERIALIZED (SELECT id FROM src WHERE id>=2) \
+             SELECT sum(x.id) AS n FROM selected x JOIN src y ON x.id=y.id \
+             WHERE y.k=a.id%2 GROUP BY x.id ORDER BY x.id LIMIT 2) s",
+            ["1|3", "1|5", "2|2", "2|4"],
+        ),
+        (
+            "WITH src AS MATERIALIZED (SELECT id,k FROM lateral_producer)",
+            "CROSS JOIN LATERAL (SELECT p.n FROM src x CROSS JOIN LATERAL \
+             (SELECT count(*) AS n FROM src y WHERE y.k=a.id%2 AND y.id<=x.id OFFSET 0) p \
+             WHERE x.k=a.id%2 ORDER BY x.id LIMIT 2) s",
+            ["1|1", "1|2", "2|1", "2|2"],
+        ),
+    ] {
+        session.success(&mut engine, "BEGIN", true);
+        let scan_count = "SELECT seq_scan FROM pg_stat_xact_user_tables \
+                          WHERE relname='lateral_producer'";
+        let before = data_rows(&session.success(&mut engine, scan_count, true));
+        session.success(
+            &mut engine,
+            &format!(
+                "DECLARE c SCROLL CURSOR FOR {with} \
+                      SELECT a.id, s.n FROM generate_series(1,140) a(id) {input}"
+            ),
+            true,
+        );
+        let (slot, _) = session
+            .cursors
+            .read_request("c", FetchMotion::All, false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected retained reader for {input}"));
+        assert!(session.cursors.windowed(slot), "{input}");
+        assert_eq!(
+            data_rows(&session.success(&mut engine, scan_count, true)),
+            before
+        );
+        let mut all = Vec::new();
+        for _ in 0..5 {
+            all.extend(data_rows(&session.success(
+                &mut engine,
+                "FETCH FORWARD 64 FROM c",
+                true,
+            )));
+        }
+        assert_eq!(all.len(), 280, "{input}");
+        assert_eq!(all[..4], beginning, "{input}");
+        for at in [173, 79, 132, 2] {
+            assert_eq!(
+                session.cursors.checkpoint_before(slot, at),
+                (at > 64).then_some((at - 1) / 64 * 64),
+                "{input}"
+            );
+            assert_eq!(
+                data_rows(&session.success(
+                    &mut engine,
+                    &format!("FETCH ABSOLUTE {at} FROM c"),
+                    true
+                )),
+                all[at - 1..at],
+                "{input}",
+            );
+        }
+        assert_eq!(
+            data_rows(&session.success(&mut engine, scan_count, true)),
+            [(before[0].parse::<u64>().unwrap() + 1).to_string()],
+            "{input}"
         );
         session.success(&mut engine, "CLOSE c; COMMIT", true);
     }

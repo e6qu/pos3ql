@@ -316,6 +316,10 @@ s(a) ON t.a = s.a WHEN MATCHED THEN DELETE` prints a `Nested Loop` with
 
 ### Pull-based join executor
 
+The [executor and worker bundle](../PLAN.md#release-roadmap) tracks the
+remaining join paths and the checks for retiring the separate retained join
+reader.
+
 A plan the search chooses runs as **pull nodes**: scans, nested loops
 (inner, left, semi and anti), hash joins and merge joins (every join type),
 `Materialize`, `Memoize`, `Unique` and the scan of a `LATERAL` item
@@ -331,6 +335,17 @@ with integer or Boolean keys can use the planned `HashAggregate` output
 order. The join's node records and saved input draw from the same pool.
 Exhaustion raises `54000` when no other execution path can serve the query.
 
+Wide predicates are walked before classifying each expression's operator,
+cast or routine. The catalog lookup scratch is used only after the child
+walk returns. Previously each recursive level reserved that scratch, so
+the 129 `WHERE` conditions in fixture `978_joins_past_128_relations.sql`
+overflowed the worker stack during `SELECT` even though `EXPLAIN` completed.
+The saved-file scan slots also stopped at 64 with one query workspace.
+Startup now reserves scan slots per workspace from `max_join_relations`,
+with a floor of 64 for other scans. Point reads reserve their own slots.
+The differential and forced-spill runs compare the fixture's rows with
+PostgreSQL.
+
 A retained nested loop can give a `LATERAL` body its own reader when the
 body sorts, groups or joins eligible inputs. It also retains built-in function
 scans with arguments from the outer row, such as
@@ -341,6 +356,9 @@ Nested `LATERAL` readers preserve references to closer query levels and
 copy the values of outer columns when their binding becomes available.
 An eligible expression subquery whose inputs are fixed by that binding
 runs when its result is first needed and keeps that result for the binding.
+Eligible read-only `WITH` producers independent of the outer row have one
+store for the statement. A sorted or grouped `LATERAL` child can read it
+with its own position, including when a second child reads the same store.
 
 The general executor (any other statement, `EXPLAIN ANALYZE` among them)
 reads the same nodes. Its consumers keep the rows they are passed, so no

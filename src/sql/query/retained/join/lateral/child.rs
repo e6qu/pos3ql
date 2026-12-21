@@ -12,7 +12,6 @@ const PLAN_BYTES: usize = 512 << 10;
 pub(in super::super) struct Child<'a> {
     reader: Option<&'a mut RetainedSelect<'a>>,
     memory: OwnedArenaSlice<'a, LeasedArena>,
-    tables: [usize; MAX_RETAINED_SOURCES],
     returned: usize,
     replay: usize,
 }
@@ -25,7 +24,7 @@ impl<'a> Child<'a> {
         storage: &Storage,
         txid: u32,
         arena: &'a Arena,
-    ) -> Result<Option<Self>, SqlError> {
+    ) -> Result<Option<(Self, InputTables<'a>)>, SqlError> {
         let backing = storage
             .plan_build()
             .lease::<u8>(PLAN_BYTES)
@@ -38,15 +37,15 @@ impl<'a> Child<'a> {
                 .plan_build_exhausted()
             })?;
         let mut memory = LeasedArena::new("retained LATERAL child", backing);
-        let tables = {
+        let sources = {
             let work = memory.arena();
+            let inputs = InputProbe::new(work);
             let binding = Binding {
                 outer,
                 storage,
                 txid,
                 arena: work,
-                describe: true,
-                tables: Cell::new([usize::MAX; MAX_RETAINED_SOURCES]),
+                inputs: Some(&inputs),
                 outer_references: Cell::new(0),
             };
             let probe = binding.bind(select, scope).and_then(|bound| match bound {
@@ -60,8 +59,8 @@ impl<'a> Child<'a> {
                     None,
                     RetainedMode::Statement,
                     RetainedUse::Stream,
-                    StatementUse::Lateral,
-                    None,
+                    StatementUse::Lateral(crate::sql::query::ProducerMemory::Retained),
+                    Some(work),
                 )
                 .map(|reader| reader.is_some()),
                 None => Ok(false),
@@ -69,7 +68,15 @@ impl<'a> Child<'a> {
             // A typed NULL describes a binding without reading an outer row.
             // If planning needs a real value, leave this shape with general execution.
             match probe {
-                Ok(true) => binding.tables.get(),
+                Ok(true) => {
+                    let collected = inputs.sources();
+                    InputTables {
+                        tables: arena
+                            .alloc_slice_copy(collected.tables)
+                            .map_err(|_| arena_full())?,
+                        deferred: collected.deferred,
+                    }
+                }
                 Ok(false) => return Ok(None),
                 Err(error)
                     if matches!(
@@ -87,17 +94,15 @@ impl<'a> Child<'a> {
         let memory = arena
             .alloc_owned_slice_with(1, |_| value.take().expect("one child arena"))
             .map_err(|_| arena_full())?;
-        Ok(Some(Self {
-            reader: None,
-            memory,
-            tables,
-            returned: 0,
-            replay: 0,
-        }))
-    }
-
-    pub(super) fn tables(&self) -> &[usize] {
-        &self.tables
+        Ok(Some((
+            Self {
+                reader: None,
+                memory,
+                returned: 0,
+                replay: 0,
+            },
+            sources,
+        )))
     }
 
     pub(super) fn rescan(&mut self, replay: usize) {
@@ -116,6 +121,7 @@ impl<'a> Child<'a> {
         select: &'a Select<'a>,
         scope: &QueryScope<'a>,
         outer: &scan::JoinRow<'_, '_, '_>,
+        shared: SharedReaders<'a>,
         pull: &mut Pull<'_, 'a>,
     ) -> Result<Option<RetainedRow<'a>>, SqlError> {
         // SAFETY: the unique child arena header is in the parent arena and
@@ -129,8 +135,7 @@ impl<'a> Child<'a> {
                 arena,
                 storage: pull.storage,
                 txid: pull.txid,
-                describe: false,
-                tables: Cell::new([usize::MAX; MAX_RETAINED_SOURCES]),
+                inputs: None,
                 outer_references: Cell::new(0),
             };
             let opened = (|| {
@@ -141,14 +146,14 @@ impl<'a> Child<'a> {
                     pull.storage,
                     pull.txid,
                     bound,
-                    &[],
+                    shared.params,
                     arena,
                     arena,
                     None,
                     RetainedMode::Statement,
                     RetainedUse::Stream,
-                    StatementUse::Lateral,
-                    None,
+                    StatementUse::Lateral(shared.memory),
+                    shared.owner,
                 )?
                 .ok_or_else(child_plan_changed)
             })();
@@ -166,7 +171,7 @@ impl<'a> Child<'a> {
         let reader = self.reader.as_deref_mut().expect("opened child");
         loop {
             check_timeout()?;
-            let params = &[];
+            let params = shared.params;
             if let Some((skip, remaining)) = reader.statement_bounds(
                 pull.storage,
                 pull.txid,
@@ -261,9 +266,10 @@ pub(super) fn supported(select: &Select<'_>, storage: &Storage, txid: u32) -> bo
                 .chain(from.joins.iter().map(|join| &join.table))
                 .all(|table| {
                     table.sample.is_none()
-                        && table.cte.is_none()
                         && table.join_members.is_none()
-                        && if table.is_function_source() {
+                        && if let Some(cte) = table.cte {
+                            matches!(cte.source, MaterializedCteSource::Deferred(query) if independent(query))
+                        } else if table.is_function_source() {
                             table.func_args.is_some() && table.rows_from.is_none()
                         } else if let Some(query) = table.subquery {
                             table.lateral || literal_source(query).is_some()
@@ -323,8 +329,7 @@ struct Binding<'r, 'a: 'r, 'outer> {
     storage: &'r Storage,
     txid: u32,
     arena: &'a Arena,
-    describe: bool,
-    tables: Cell<[usize; MAX_RETAINED_SOURCES]>,
+    inputs: Option<&'r InputProbe<'a>>,
     outer_references: Cell<usize>,
 }
 
@@ -429,18 +434,10 @@ impl<'a> Binding<'_, 'a, '_> {
     }
 
     fn remember_tables(&self, scope: &QueryScope<'_>) -> Result<(), BindingError> {
-        if self.describe {
-            let mut tables = self.tables.get();
+        if let Some(inputs) = self.inputs {
             for &slot in &scope.slots[..scope.n] {
-                if slot != usize::MAX && !tables.contains(&slot) {
-                    let free = tables
-                        .iter_mut()
-                        .find(|table| **table == usize::MAX)
-                        .ok_or(BindingError::Unsupported)?;
-                    *free = slot;
-                }
+                inputs.table(slot)?;
             }
-            self.tables.set(tables);
         }
         Ok(())
     }
@@ -571,6 +568,13 @@ impl<'a> Binding<'_, 'a, '_> {
         let columns = level.columns(self.storage, self.txid, self.arena);
         let bound = crate::sql::ast::rewrite_expression(expression, self.arena, &mut |node| {
             let sublink = |select| {
+                // First-read expression subqueries own their stores separately.
+                if crate::sql::query::cte::select_relations(select, &mut |table| {
+                    usize::from(table.cte.is_some())
+                }) != 0
+                {
+                    return Err(BindingError::Unsupported);
+                }
                 let before = self.outer_references.get();
                 let bound = self.nested(select, level)?;
                 // Subqueries independent of this binding may use one slot
@@ -684,6 +688,13 @@ impl<'a> Binding<'_, 'a, '_> {
         input: &'a TableRef<'a>,
         level: Level<'_, '_, '_>,
     ) -> Result<TableRef<'a>, BindingError> {
+        if let Some(inputs) = self.inputs
+            && let Some(cte) = input.cte
+            && let MaterializedCteSource::Deferred(query) = cte.source
+            && !inputs.producer(query, self.storage, self.txid)?
+        {
+            return Err(BindingError::Unsupported);
+        }
         if let Some(select) = input.subquery.filter(|_| input.lateral) {
             return Ok(TableRef {
                 subquery: Some(self.nested(select, level)?),
@@ -724,7 +735,7 @@ impl<'a> Binding<'_, 'a, '_> {
         qualifier: Option<&str>,
         name: &str,
     ) -> Result<&'a Expr<'a>, BindingError> {
-        let value = if self.describe {
+        let value = if self.inputs.is_some() {
             Datum::Null
         } else {
             self.outer.lookup(qualifier, name)?

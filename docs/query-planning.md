@@ -335,6 +335,14 @@ with integer or Boolean keys can use the planned `HashAggregate` output
 order. The join's node records and saved input draw from the same pool.
 Exhaustion raises `54000` when no other execution path can serve the query.
 
+Wide predicates are walked before classifying each expression's operator,
+cast or routine. The catalog lookup scratch is used only after the child
+walk returns. Previously each recursive level reserved that scratch, so
+the 129 `WHERE` conditions in the [130-relation fixture](../tests/external/differential_exact/978_joins_past_128_relations.sql)
+overflowed the worker stack during `SELECT` even though `EXPLAIN` completed.
+The differential and forced-spill runs compare the query's three rows with
+PostgreSQL.
+
 A retained nested loop can give a `LATERAL` body its own reader when the
 body sorts, groups or joins eligible inputs. It also retains built-in function
 scans with arguments from the outer row, such as

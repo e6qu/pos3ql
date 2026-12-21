@@ -241,6 +241,7 @@ pub(super) fn expression_properties(
     // outlives the call.
     arena: &crate::mem::arena::Arena,
 ) -> Result<ExpressionProperties, SqlError> {
+    crate::sql::stack_depth::check_stack_depth()?;
     let mut result = ExpressionProperties {
         volatile: false,
         leaks_columns: false,
@@ -253,6 +254,21 @@ pub(super) fn expression_properties(
         result.columns |= child.columns;
         Ok(())
     })?;
+    classify_expression(expression, columns, storage, txid, stage, arena, result)
+}
+
+// Catalog resolution uses large stack buffers. Keep that frame out of the
+// recursive child walk so nested predicates use it only one node at a time.
+#[inline(never)]
+fn classify_expression(
+    expression: &Expr<'_>,
+    columns: &dyn ColTypeResolver,
+    storage: &Storage,
+    txid: u32,
+    stage: AnalysisStage,
+    arena: &crate::mem::arena::Arena,
+    mut result: ExpressionProperties,
+) -> Result<ExpressionProperties, SqlError> {
     let type_of = |expression: &Expr<'_>| infer_routine_argument_oid(expression, columns);
     let procedure = match expression {
         Expr::Column { .. }

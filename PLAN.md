@@ -145,14 +145,15 @@ recoverable.
 See [worker configuration](docs/operations.md#sql-workers) and the
 [execution model](docs/architecture.md#execution-model).
 
-`SET` and `RESET` of configuration parameters, `SET TRANSACTION` and local
-savepoint commands can share a worker batch. A rollback to a savepoint
-restores settings, rows, journal records and locks owned by that transaction.
+Configuration changes, role and session authorization changes, snapshot
+imports and local savepoints can share a worker batch. Rollback to a
+savepoint restores the transaction's settings, identity, rows, journal
+records and locks. An importer pins the exported image while checking its
+registration, so it can continue reading after the exporter expires it.
 
-- [ ] Run `COPY FROM`, role and session authorization changes, snapshot
-  import, remote savepoint operations, catalog undo, serializable writing
-  commits and two-phase commit beside other steps. A transaction block
-  runs exclusively after its first exclusive step:
+- [ ] Run `COPY FROM`, remote savepoint operations, catalog undo,
+  serializable writing commits and two-phase commit beside other steps.
+  A transaction block runs exclusively after its first exclusive step:
   - `COPY FROM STDIN` rows park on a lock wait and run again from the same
     CopyData message, but each row reads inside an atomic read scope that
     never yields, so a row cannot park on an object read and resume on

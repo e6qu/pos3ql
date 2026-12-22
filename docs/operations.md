@@ -62,10 +62,11 @@ run side by side: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and
 `SELECT ... FOR UPDATE`, in autocommit or in a `BEGIN` ... `COMMIT` block.
 Their foreign-key checks and triggers run beside other work too, and so do
 their commits, which take turns only under a short commit lock. Configuration
-changes such as `SET LOCAL work_mem` and local savepoint commands can share
-the workers too. Volatile calls other than `nextval`/`setval`, DDL, `COPY`,
-two-phase commit, replication, and a serializable commit that changed rows run
-alone. The rest of a block runs alone after its first exclusive step
+changes, `SET ROLE`, `SET SESSION AUTHORIZATION`, snapshot imports and local
+savepoint commands can share the workers too. Volatile calls other than
+`nextval`/`setval`, DDL, `COPY`, two-phase commit, replication commands and
+serializable commits that changed rows run alone. The rest of a block runs
+alone after its first exclusive step
 ([shared and exclusive steps](architecture.md#execution-model);
 [PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). Results
 are the same as running alone: a read that reaches `random()` reruns alone

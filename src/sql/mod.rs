@@ -25803,9 +25803,9 @@ impl Engine {
         reset_workspace: bool,
         capture: Option<&'capture mut ReturningCapture<'capture>>,
     ) -> Result<Result<(), SqlError>, WireFull> {
-        // Settings and savepoints change state owned by this connection or
-        // transaction. Remote savepoint commands and catalog undo have their
-        // own exclusive boundaries.
+        // Settings, identity and savepoints belong to this session or
+        // transaction. The snapshot registry pins an import under its lock.
+        // Remote savepoint commands and catalog undo need exclusive steps.
         let writer = shared_writer_statement(statement);
         let shared = writer
             || matches!(
@@ -25813,6 +25813,9 @@ impl Engine {
                 Stmt::Set { .. }
                     | Stmt::Reset(_)
                     | Stmt::SetTransaction { .. }
+                    | Stmt::SetTransactionSnapshot(_)
+                    | Stmt::SetRole { .. }
+                    | Stmt::SetSessionAuthorization { .. }
                     | Stmt::Savepoint(_)
                     | Stmt::ReleaseSavepoint(_)
                     | Stmt::RollbackToSavepoint(_)

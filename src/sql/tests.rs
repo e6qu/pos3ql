@@ -27709,6 +27709,75 @@ fn reset_role_uses_postgresql_reset_command_tag() {
 }
 
 #[test]
+fn identity_settings_accept_literal_role_names() {
+    let (mut engine, mut budget) = test_engine();
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "CREATE ROLE \"current_user\";
+         CREATE ROLE \"default\";
+         SET ROLE 'current_user';
+         SELECT current_user, session_user;
+         SET ROLE 'none';
+         SELECT current_user, session_user;
+         SET SESSION AUTHORIZATION 'default';
+         SELECT current_user, session_user;
+         SET SESSION AUTHORIZATION DEFAULT;
+         SELECT current_user, session_user",
+    );
+    assert_eq!(
+        data_rows(&output),
+        [
+            "current_user|postgres",
+            "postgres|postgres",
+            "default|default",
+            "postgres|postgres",
+        ],
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    for sql in [
+        "SET ROLE current_user",
+        "SET ROLE DEFAULT",
+        "SET SESSION AUTHORIZATION current_user",
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(error_sqlstates(&output), ["42601"], "{sql}");
+    }
+}
+
+#[test]
+fn identity_settings_report_local_warnings_and_unknown_roles() {
+    let (mut engine, mut budget) = test_engine();
+    let warning = "SET LOCAL can only be used in transaction blocks";
+    for sql in [
+        "SET LOCAL ROLE postgres",
+        "SET LOCAL SESSION AUTHORIZATION DEFAULT",
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(message_types(&output), [b'N', b'C'], "{sql}");
+        assert_eq!(notice_messages(&output), [warning], "{sql}");
+        assert!(String::from_utf8_lossy(&output).contains("25P01"), "{sql}");
+    }
+    for sql in [
+        "SET LOCAL ROLE missing_identity",
+        "SET LOCAL SESSION AUTHORIZATION missing_identity",
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(message_types(&output), [b'N', b'E'], "{sql}");
+        assert_eq!(notice_messages(&output), [warning], "{sql}");
+        assert_eq!(error_sqlstates(&output), ["22023"], "{sql}");
+    }
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "BEGIN; SET LOCAL ROLE postgres; SET LOCAL SESSION AUTHORIZATION DEFAULT; COMMIT",
+    );
+    assert!(notice_messages(&output).is_empty());
+    assert_eq!(command_tags(&output), ["BEGIN", "SET", "SET", "COMMIT"]);
+}
+
+#[test]
 fn session_authorization_is_transactional_and_resets_to_authenticated_role() {
     let (mut engine, mut budget) = test_engine();
     let output = run_with(
@@ -80854,6 +80923,36 @@ fn subscription_failure_policy_is_durable_and_typed() {
         "an explicit refresh clears the durable failure before restarting"
     );
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+#[test]
+fn replication_snapshot_reports_transaction_scope_before_import() {
+    let (mut engine, mut budget) = test_engine();
+    for sql in [
+        "SET TRANSACTION SNAPSHOT 'ABC'",
+        "SET SESSION TRANSACTION SNAPSHOT 'ABC'",
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(message_types(&output), [b'N', b'E'], "{sql}");
+        assert_eq!(
+            notice_messages(&output),
+            ["SET TRANSACTION can only be used in transaction blocks"],
+            "{sql}"
+        );
+        assert!(String::from_utf8_lossy(&output).contains("25P01"), "{sql}");
+        assert_eq!(error_sqlstates(&output), ["0A000"], "{sql}");
+    }
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL TRANSACTION SNAPSHOT 'ABC'",
+    );
+    assert!(notice_messages(&output).is_empty());
+    assert_eq!(error_sqlstates(&output), ["0A000"]);
+    assert!(
+        String::from_utf8_lossy(&output)
+            .contains("SET LOCAL TRANSACTION SNAPSHOT is not implemented")
+    );
 }
 
 #[test]

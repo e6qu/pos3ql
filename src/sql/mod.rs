@@ -1788,7 +1788,7 @@ fn statement_writes(statement: &Stmt<'_>) -> bool {
         | Stmt::SetCatalog(_)
         | Stmt::Reset(_)
         | Stmt::SetTransaction { .. }
-        | Stmt::SetTransactionSnapshot(_)
+        | Stmt::SetTransactionSnapshot { .. }
         | Stmt::SetRole { .. }
         | Stmt::SetSessionAuthorization { .. }
         | Stmt::Show(_)
@@ -2239,7 +2239,7 @@ pub(crate) fn unquoted_body_unsupported_tag(statement: &Stmt<'_>) -> Option<&'st
         | Stmt::SetSessionAuthorization { .. }
         | Stmt::SetTransaction { .. }
         | Stmt::SetCatalog { .. }
-        | Stmt::SetTransactionSnapshot(_) => "SET",
+        | Stmt::SetTransactionSnapshot { .. } => "SET",
         Stmt::Reset(_) => "RESET",
         Stmt::Show(_) | Stmt::ShowAll => "SHOW",
         Stmt::SetConstraints { .. } => "SET CONSTRAINTS",
@@ -2674,6 +2674,21 @@ impl StatementLevel {
     /// explicit, and no subtransaction.
     fn outside_transaction_block(self, txn: &TxnState) -> bool {
         self == Self::TopLevel && !txn.is_transaction_block() && !txn.has_savepoints()
+    }
+
+    fn warn_set_local(
+        self,
+        local: bool,
+        txn: &TxnState,
+        responder: &mut Responder,
+    ) -> Result<(), WireFull> {
+        if local && self.outside_transaction_block(txn) {
+            responder.warning(
+                sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+                "SET LOCAL can only be used in transaction blocks",
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -6440,6 +6455,33 @@ impl Engine {
         self.shared
             .storage
             .import_replication_snapshot(identifier, import.transaction(), |lsn| import.accept(lsn))
+    }
+
+    fn execute_transaction_snapshot(
+        &self,
+        snapshot: &str,
+        local: bool,
+        level: StatementLevel,
+        txn: &mut TxnState,
+        responder: &mut Responder,
+    ) -> Result<Result<(), SqlError>, WireFull> {
+        if local {
+            return Ok(Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "SET LOCAL TRANSACTION SNAPSHOT is not implemented"
+            )));
+        }
+        if level.outside_transaction_block(txn) {
+            responder.warning(
+                sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+                "SET TRANSACTION can only be used in transaction blocks",
+            )?;
+        }
+        if let Err(error) = self.import_replication_snapshot(txn, snapshot) {
+            return Ok(Err(error));
+        }
+        responder.command_complete("SET")?;
+        Ok(Ok(()))
     }
 
     /// Creates a durable logical-replication resume point outside SQL
@@ -12793,16 +12835,11 @@ impl Engine {
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
+        level.warn_set_local(local, txn, responder)?;
         if let Err(error) =
             guc::SettingAuthorization::set_in_session(&self.shared.storage, guc, name, txn.txid)
         {
             return Ok(Err(error));
-        }
-        if local && level.outside_transaction_block(txn) {
-            responder.warning(
-                sqlstate::NO_ACTIVE_SQL_TRANSACTION,
-                "SET LOCAL can only be used in transaction blocks",
-            )?;
         }
         if syntax == ast::SettingSyntax::FromCurrent {
             if let Some(characteristics) = guc.current_transaction_setting_from_current(
@@ -25813,7 +25850,7 @@ impl Engine {
                 Stmt::Set { .. }
                     | Stmt::Reset(_)
                     | Stmt::SetTransaction { .. }
-                    | Stmt::SetTransactionSnapshot(_)
+                    | Stmt::SetTransactionSnapshot { .. }
                     | Stmt::SetRole { .. }
                     | Stmt::SetSessionAuthorization { .. }
                     | Stmt::Savepoint(_)
@@ -25998,7 +26035,7 @@ impl Engine {
                 | Stmt::SetCatalog(_)
                 | Stmt::Reset(_)
                 | Stmt::SetTransaction { .. }
-                | Stmt::SetTransactionSnapshot(_)
+                | Stmt::SetTransactionSnapshot { .. }
                 | Stmt::SetRole { .. }
                 | Stmt::SetSessionAuthorization { .. }
                 | Stmt::SetConstraints { .. }
@@ -28936,16 +28973,20 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::SetRole { role, local, reset } => exec::set_role(
-                &self.shared.storage,
-                txn,
-                guc,
-                *role,
-                *local,
-                *reset,
-                responder,
-            ),
+            Stmt::SetRole { role, local, reset } => {
+                statement_level(reset_workspace).warn_set_local(*local, txn, responder)?;
+                exec::set_role(
+                    &self.shared.storage,
+                    txn,
+                    guc,
+                    *role,
+                    *local,
+                    *reset,
+                    responder,
+                )
+            }
             Stmt::SetSessionAuthorization { role, local, reset } => {
+                statement_level(reset_workspace).warn_set_local(*local, txn, responder)?;
                 exec::set_session_authorization(
                     &self.shared.storage,
                     txn,
@@ -29373,13 +29414,13 @@ impl Engine {
                 responder.command_complete("SET")?;
                 Ok(Ok(()))
             }
-            Stmt::SetTransactionSnapshot(snapshot) => {
-                if let Err(error) = self.import_replication_snapshot(txn, snapshot) {
-                    return Ok(Err(error));
-                }
-                responder.command_complete("SET")?;
-                Ok(Ok(()))
-            }
+            Stmt::SetTransactionSnapshot { snapshot, local } => self.execute_transaction_snapshot(
+                snapshot,
+                *local,
+                statement_level(reset_workspace),
+                txn,
+                responder,
+            ),
             Stmt::Show(name) => self.show(name, guc, txn, responder),
             Stmt::ShowAll => self.show_all(guc, txn, responder),
             Stmt::Discard(target) => self

@@ -150,6 +150,10 @@ imports and local savepoints can share a worker batch. Rollback to a
 savepoint restores the transaction's settings, identity, rows, journal
 records and locks. An importer pins the exported image while checking its
 registration, so it can continue reading after the exporter expires it.
+An import can also serve a batch sent as one query message when its
+transaction defaults to repeatable read. Standalone local identity changes
+warn and expire at statement end. A role reset inside a transaction restores
+the session authorization in effect at each scope.
 
 - [ ] Run `COPY FROM`, remote savepoint operations, catalog undo,
   serializable writing commits and two-phase commit beside other steps.

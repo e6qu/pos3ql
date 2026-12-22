@@ -1207,7 +1207,10 @@ pub enum Stmt<'a> {
         characteristics: TransactionCharacteristics,
     },
     /// SET TRANSACTION SNAPSHOT 'snapshot_id'.
-    SetTransactionSnapshot(&'a str),
+    SetTransactionSnapshot {
+        snapshot: &'a str,
+        local: bool,
+    },
     /// SET ROLE role | NONE and RESET ROLE.
     SetRole {
         role: Option<&'a str>,

@@ -6655,6 +6655,15 @@ mod tests {
             execute(&mut client, "RESET SESSION AUTHORIZATION").unwrap();
             assert_eq!(client.value(identity), "postgres:postgres");
             execute(&mut client, "COMMIT").unwrap();
+
+            for reset in ["RESET ROLE", "SET ROLE NONE"] {
+                execute(&mut client, "BEGIN").unwrap();
+                execute(&mut client, "SET LOCAL SESSION AUTHORIZATION worker_login").unwrap();
+                execute(&mut client, reset).unwrap();
+                assert_eq!(client.value(identity), "worker_login:worker_login");
+                execute(&mut client, "COMMIT").unwrap();
+                assert_eq!(client.value(identity), "postgres:postgres");
+            }
         }
         assert_eq!(exclusive_worker_steps(operations), before);
         drop(client);
@@ -6678,17 +6687,28 @@ mod tests {
         let snapshot = exported[0][2].as_ref().unwrap().replace('\'', "''");
         let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ";
         let import = format!("SET TRANSACTION SNAPSHOT '{snapshot}'");
+        let read = "SELECT id FROM snapshot_rows";
+        let mut implicit = TestClient::connect(address);
         let before = exclusive_worker_steps(operations);
         simple.query(begin).unwrap();
         extended.extended(begin).unwrap();
         simple.query(&import).unwrap();
         extended.extended(&import).unwrap();
         writer.query("UPDATE snapshot_rows SET id = 2").unwrap();
+        implicit
+            .query("SET default_transaction_isolation = 'repeatable read'")
+            .unwrap();
+        assert_eq!(
+            implicit.value(&format!(
+                "SET SESSION TRANSACTION SNAPSHOT '{snapshot}'; {read}"
+            )),
+            "1"
+        );
+        assert_eq!(implicit.value(read), "2");
         assert_eq!(exclusive_worker_steps(operations), before);
 
         exporter.query("IDENTIFY_SYSTEM").unwrap();
         let before = exclusive_worker_steps(operations);
-        let read = "SELECT id FROM snapshot_rows";
         assert_eq!(simple.value(read), "1");
         assert_eq!(
             extended.extended(read).unwrap(),
@@ -6703,6 +6723,7 @@ mod tests {
         assert_eq!(exclusive_worker_steps(operations), before);
         drop(simple);
         drop(extended);
+        drop(implicit);
         drop(exporter);
         drop(writer);
         drop(server);

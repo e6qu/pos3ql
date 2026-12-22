@@ -5,6 +5,9 @@ Track unfinished release work in [PLAN.md](PLAN.md). The
 [verification guide](CONTRIBUTING.md#verification) lists the worker and
 recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
+Worker coverage includes identity resets at commit and snapshot imports in
+implicit transaction blocks. The SQL fixtures check their diagnostics against
+behavior verified on PostgreSQL 18.7.
 
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|

@@ -2485,10 +2485,10 @@ impl TxnState {
     }
 
     fn check_snapshot_import(&self, assigned: bool) -> Result<(), SqlError> {
-        if !self.is_explicit() {
+        if !self.is_active() {
             return Err(sql_err!(
                 sqlstate::NO_ACTIVE_SQL_TRANSACTION,
-                "SET TRANSACTION SNAPSHOT can only be used in transaction blocks"
+                "there is no transaction in progress"
             ));
         }
         if self.snapshot_taken || assigned || self.has_savepoints() {

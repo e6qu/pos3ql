@@ -14122,7 +14122,7 @@ pub fn set_role(
     reset: bool,
     responder: &mut Responder,
 ) -> Outcome {
-    let Some(written) = role else {
+    let Some(name) = role else {
         guc.reset_role(local);
         super::eval::funcs::system::set_current_user(
             guc.current_identity().refresh(storage, txn.txid),
@@ -14130,12 +14130,11 @@ pub fn set_role(
         responder.command_complete(if reset { "RESET" } else { "SET" })?;
         return sql_ok();
     };
-    let resolved = resolve_role_name(written);
-    let Some(target) = storage.find_role_visible(resolved.as_str(), txn.txid) else {
+    let Some(target) = storage.find_role_visible(name, txn.txid) else {
         return sql_fail(sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
+            sqlstate::INVALID_PARAMETER_VALUE,
             "role \"{}\" does not exist",
-            resolved.as_str()
+            name
         ));
     };
     let current_slot = storage.session_role_slot(guc.session_identity().source(), txn.txid);
@@ -14147,7 +14146,7 @@ pub fn set_role(
         return sql_fail(sql_err!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied to set role \"{}\"",
-            resolved.as_str()
+            name
         ));
     }
     let target = match storage.capture_role_slot(target, txn.txid) {
@@ -14197,7 +14196,7 @@ pub fn set_session_authorization(
     let target_name = role.expect("the reset/default case returned above");
     let Some(target) = storage.find_role_visible(target_name, txn.txid) else {
         return sql_fail(sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
+            sqlstate::INVALID_PARAMETER_VALUE,
             "role \"{}\" does not exist",
             target_name
         ));
@@ -38261,15 +38260,13 @@ fn execute_bound_plpgsql_utility<'a>(
                     guc,
                     responder,
                 ),
-                Stmt::SetTransactionSnapshot(snapshot) => {
-                    match engine.import_replication_snapshot(txn, snapshot) {
-                        Ok(()) => {
-                            responder.command_complete("SET")?;
-                            Ok(Ok(()))
-                        }
-                        Err(error) => Ok(Err(error)),
-                    }
-                }
+                Stmt::SetTransactionSnapshot { snapshot, local } => engine.execute_transaction_snapshot(
+                    snapshot,
+                    *local,
+                    super::StatementLevel::Nested,
+                    txn,
+                    responder,
+                ),
                 Stmt::Checkpoint => engine.execute_checkpoint_statement(txn, responder),
                 Stmt::Vacuum { targets, options } => {
                     engine.execute_vacuum_statement(targets, *options, txn, responder)

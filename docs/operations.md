@@ -73,6 +73,12 @@ are the same as running alone: a read that reaches `random()` reruns alone
 before the call, and a write whose trigger calls one resumes alone where it
 stopped.
 
+`SET LOCAL ROLE` and `SET LOCAL SESSION AUTHORIZATION` expire at
+transaction end. Used alone in autocommit, they warn and expire at the end of
+the statement. To use an exported snapshot across separate query messages,
+start with `BEGIN ISOLATION LEVEL REPEATABLE READ` and run
+`SET TRANSACTION SNAPSHOT 'snapshot_id'` before the first query.
+
 **Example:** two clients each run `INSERT INTO orders ...` while a third
 runs `SELECT count(*) FROM orders`. With `sql_workers = 3` or more, the two
 inserts and the count run at the same time, and so do the inserts'

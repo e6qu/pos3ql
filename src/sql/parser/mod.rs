@@ -3062,7 +3062,7 @@ impl<'a> Parser<'a> {
                     let role = if self.eat_ident("default")? {
                         None
                     } else {
-                        Some(self.any_ident("role name")?)
+                        Some(self.identity_setting_name()?)
                     };
                     return Ok(Stmt::SetSessionAuthorization {
                         role,
@@ -3071,25 +3071,22 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if self.eat_ident("role")? {
-                    let role = if self.eat_ident("none")? {
-                        None
-                    } else {
-                        Some(self.any_ident("role name")?)
-                    };
+                    let name = self.identity_setting_name()?;
                     return Ok(Stmt::SetRole {
-                        role,
+                        role: (name != "none").then_some(name),
                         local,
                         reset: false,
                     });
                 }
                 let transaction = self.eat_ident("transaction")?;
+                if transaction && self.eat_ident("snapshot")? {
+                    return Ok(Stmt::SetTransactionSnapshot {
+                        snapshot: self.str_literal("snapshot identifier")?,
+                        local,
+                    });
+                }
                 if transaction && (session_modifier || local) {
                     return Err(self.err_here("SET TRANSACTION does not take a scope modifier"));
-                }
-                if transaction && self.eat_ident("snapshot")? {
-                    return Ok(Stmt::SetTransactionSnapshot(
-                        self.str_literal("snapshot identifier")?,
-                    ));
                 }
                 let target = if transaction {
                     Some(TransactionTarget::Current)
@@ -11181,6 +11178,17 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_error_here());
         }
         Ok(())
+    }
+
+    fn identity_setting_name(&mut self) -> Result<&'a str, ParseError> {
+        match self.peeked {
+            Tok::Str(name) => {
+                self.advance()?;
+                Ok(name)
+            }
+            Tok::Ident(word) if is_reserved_keyword(word) => Err(self.syntax_error_here()),
+            _ => self.any_ident("role name"),
+        }
     }
 
     /// [`Self::any_ident`] for a `ColId` position — a column name, a table name,

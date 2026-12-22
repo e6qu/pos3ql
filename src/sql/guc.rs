@@ -2796,8 +2796,13 @@ impl GucState {
     }
 
     pub fn reset_role(&self, local: bool) {
-        let session_user = self.store.borrow().current.session_authorization;
-        self.set_role(session_user, local);
+        let mut store = self.store.borrow_mut();
+        store.current.current_role = store.current.session_authorization;
+        if store.transaction.active && !local {
+            // The session role must follow the authorization left at commit.
+            store.transaction.session.current_role =
+                store.transaction.session.session_authorization;
+        }
     }
 
     pub(crate) fn set_session_authorization(

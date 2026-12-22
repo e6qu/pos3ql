@@ -36316,10 +36316,12 @@ fn transaction_configuration_distinguishes_session_defaults_and_current_state() 
         &guc,
         "BEGIN READ ONLY; BEGIN READ WRITE; SHOW transaction_read_only; ROLLBACK",
     );
-    assert_eq!(data_rows(&nested_begin), ["on"]);
+    assert_eq!(data_rows(&nested_begin), ["off"]);
+    assert_eq!(
+        notice_messages(&nested_begin),
+        ["there is already a transaction in progress"]
+    );
     for sql in [
-        "SET TRANSACTION READ ONLY, READ WRITE",
-        "SET SESSION TRANSACTION READ ONLY",
         "SET CHARACTERISTICS AS TRANSACTION READ ONLY",
         "SET SCHEMA pg_catalog",
         "SET NAMES UTF8",

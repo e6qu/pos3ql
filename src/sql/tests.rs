@@ -27775,6 +27775,13 @@ fn identity_settings_report_local_warnings_and_unknown_roles() {
     );
     assert!(notice_messages(&output).is_empty());
     assert_eq!(command_tags(&output), ["BEGIN", "SET", "SET", "COMMIT"]);
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "SET LOCAL ROLE postgres; SET LOCAL SESSION AUTHORIZATION DEFAULT",
+    );
+    assert!(notice_messages(&output).is_empty());
+    assert_eq!(command_tags(&output), ["SET", "SET"]);
 }
 
 #[test]
@@ -80953,6 +80960,13 @@ fn replication_snapshot_reports_transaction_scope_before_import() {
         String::from_utf8_lossy(&output)
             .contains("SET LOCAL TRANSACTION SNAPSHOT is not implemented")
     );
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "SET TRANSACTION SNAPSHOT 'ABC'; SELECT 1",
+    );
+    assert!(notice_messages(&output).is_empty());
+    assert_eq!(error_sqlstates(&output), ["0A000"]);
 }
 
 #[test]

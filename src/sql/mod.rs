@@ -15131,8 +15131,8 @@ impl Engine {
                 emit_parse_warnings(&mut parser, responder)?;
             }
             let source_copies = parser.source_copies();
-            let routine_transaction_context = if !txn.is_transaction_block() && statement_count == 1
-            {
+            let implicit_block = statement_count + usize::from(rejected.is_some()) > 1;
+            let routine_transaction_context = if !txn.is_transaction_block() && !implicit_block {
                 exec::PlpgsqlTransactionContext::NonAtomic
             } else {
                 exec::PlpgsqlTransactionContext::Atomic
@@ -15145,6 +15145,9 @@ impl Engine {
             {
                 let (statement, source_start, source_end, has_type_inputs) =
                     statement.as_ref().expect("parsed query statement");
+                if implicit_block {
+                    txn.begin_implicit_block();
+                }
                 let source = &text[*source_start..*source_end];
                 send_held_command_complete(txn, responder)?;
                 // A statement before this one finished and keeps the plans

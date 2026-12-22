@@ -80,6 +80,8 @@ start with `BEGIN ISOLATION LEVEL REPEATABLE READ` and run
 `SET TRANSACTION SNAPSHOT 'snapshot_id'` before the first query.
 `SHOW ROLE` reports the explicit role selection or `none`.
 `SHOW SESSION AUTHORIZATION` reports the session user.
+After a role rename, these settings keep the assigned spelling.
+`current_user` and `session_user` show the role's current name.
 
 `SET TRANSACTION` changes the current transaction. For example, run
 `SET TRANSACTION READ ONLY` after `BEGIN` to make that transaction

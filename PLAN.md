@@ -155,6 +155,7 @@ transaction defaults to repeatable read. Standalone local identity changes
 warn and expire at statement end. A role reset inside a transaction restores
 the session authorization in effect at each scope. Clients can inspect the
 selected role and session authorization with `SHOW` or `current_setting`.
+These settings preserve the names supplied when they were set.
 Transaction options apply in written order, including options on a repeated
 `BEGIN`, and a local change to session defaults expires at transaction end.
 

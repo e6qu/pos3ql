@@ -1085,11 +1085,35 @@ impl SeqSession {
     }
 }
 
+/// PostgreSQL displays the name supplied when setting an identity, while
+/// permission checks and SQL identity expressions follow the bound role.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IdentitySetting {
+    identity: crate::storage::SessionIdentity,
+    name: StackStr<64>,
+}
+
+impl IdentitySetting {
+    fn new(identity: crate::storage::SessionIdentity) -> Self {
+        Self {
+            identity,
+            name: identity.name(),
+        }
+    }
+
+    fn refresh(self, storage: &crate::storage::Storage, transaction: u32) -> Self {
+        Self {
+            identity: self.identity.refresh(storage, transaction),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GucValues {
     /// An explicit SET ROLE. Without one, permissions follow session authorization.
-    selected_role: Option<crate::storage::SessionIdentity>,
-    session_authorization: crate::storage::SessionIdentity,
+    selected_role: Option<IdentitySetting>,
+    session_authorization: IdentitySetting,
     datestyle: StackStr<48>,
     intervalstyle: IntervalStyle,
     lc_monetary: StackStr<16>,
@@ -1312,7 +1336,9 @@ impl GucValues {
     fn new() -> Self {
         let mut values = Self {
             selected_role: None,
-            session_authorization: crate::storage::SessionIdentity::bootstrap(),
+            session_authorization: IdentitySetting::new(
+                crate::storage::SessionIdentity::bootstrap(),
+            ),
             datestyle: StackStr::new(),
             intervalstyle: IntervalStyle::Postgres,
             lc_monetary: StackStr::from_str("C.UTF-8"),
@@ -2113,7 +2139,7 @@ pub struct GucState {
     /// Immutable authenticated identity from the startup packet. PostgreSQL
     /// uses this identity—not a later SET ROLE or SET SESSION
     /// AUTHORIZATION—as the authority for changing session authorization.
-    authenticated_user: Cell<crate::storage::SessionIdentity>,
+    authenticated_user: Cell<IdentitySetting>,
     /// A utility can execute as its owner without changing SET ROLE.
     execution_role: Cell<Option<crate::storage::SessionIdentity>>,
     /// This connection's `currval`/`lastval` state.
@@ -2614,7 +2640,9 @@ impl GucState {
                     savepoint_count: 0,
                 },
             }),
-            authenticated_user: Cell::new(crate::storage::SessionIdentity::bootstrap()),
+            authenticated_user: Cell::new(IdentitySetting::new(
+                crate::storage::SessionIdentity::bootstrap(),
+            )),
             execution_role: Cell::new(None),
             seq_session: SeqSession::new(),
             random: Cell::new(PrngState::UNINITIALIZED),
@@ -2765,11 +2793,11 @@ impl GucState {
     }
 
     pub fn session_user(&self) -> StackStr<64> {
-        self.store.borrow().current.session_authorization.name()
+        self.session_identity().name()
     }
 
     pub fn authenticated_user(&self) -> StackStr<64> {
-        self.authenticated_user.get().name()
+        self.authenticated_user.get().name
     }
 
     pub fn set_session_user(&mut self, user: &str) {
@@ -2777,6 +2805,7 @@ impl GucState {
     }
 
     pub(crate) fn bind_session_user(&mut self, role: crate::storage::SessionIdentity) {
+        let role = IdentitySetting::new(role);
         self.authenticated_user.set(role);
         let mut store = self.store.borrow_mut();
         store.current.selected_role = None;
@@ -2794,10 +2823,10 @@ impl GucState {
     }
 
     pub(crate) fn set_role(&self, role: crate::storage::SessionIdentity, local: bool) {
-        self.set_selected_role(Some(role), local);
+        self.set_selected_role(Some(IdentitySetting::new(role)), local);
     }
 
-    fn set_selected_role(&self, role: Option<crate::storage::SessionIdentity>, local: bool) {
+    fn set_selected_role(&self, role: Option<IdentitySetting>, local: bool) {
         let mut store = self.store.borrow_mut();
         store.current.selected_role = role;
         if store.transaction.active && !local {
@@ -2821,6 +2850,10 @@ impl GucState {
         role: crate::storage::SessionIdentity,
         local: bool,
     ) {
+        self.set_session_identity(IdentitySetting::new(role), local);
+    }
+
+    fn set_session_identity(&self, role: IdentitySetting, local: bool) {
         let mut store = self.store.borrow_mut();
         store.current.session_authorization = role;
         store.current.selected_role = None;
@@ -2831,24 +2864,23 @@ impl GucState {
     }
 
     pub fn reset_session_authorization(&self, local: bool) {
-        let authenticated_user = self.authenticated_user.get();
-        self.set_session_authorization(authenticated_user, local);
+        self.set_session_identity(self.authenticated_user.get(), local);
     }
 
     pub(crate) fn current_identity(&self) -> crate::storage::SessionIdentity {
         let store = self.store.borrow();
         self.execution_role
             .get()
-            .or(store.current.selected_role)
-            .unwrap_or(store.current.session_authorization)
+            .or(store.current.selected_role.map(|role| role.identity))
+            .unwrap_or(store.current.session_authorization.identity)
     }
 
     pub(crate) fn session_identity(&self) -> crate::storage::SessionIdentity {
-        self.store.borrow().current.session_authorization
+        self.store.borrow().current.session_authorization.identity
     }
 
     pub(crate) fn authenticated_identity(&self) -> crate::storage::SessionIdentity {
-        self.authenticated_user.get()
+        self.authenticated_user.get().identity
     }
 
     pub(crate) fn refresh_identities(&self, storage: &crate::storage::Storage, transaction: u32) {
@@ -4215,10 +4247,12 @@ fn owned_setting(values: &GucValues, custom: &CustomNames, name: &str) -> Option
             values
                 .selected_role
                 .as_ref()
-                .map_or("none", |role| role.as_str()),
+                .map_or("none", |role| role.name.as_str()),
         ))
     } else if name.eq_ignore_ascii_case("session_authorization") {
-        Some(StackStr::from_str(values.session_authorization.as_str()))
+        Some(StackStr::from_str(
+            values.session_authorization.name.as_str(),
+        ))
     } else if name.eq_ignore_ascii_case("standard_conforming_strings") {
         Some(StackStr::from_str("on"))
     } else if name.eq_ignore_ascii_case("datestyle") {

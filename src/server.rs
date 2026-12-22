@@ -6696,6 +6696,42 @@ mod tests {
     }
 
     #[test]
+    fn identity_settings_keep_assigned_names_after_role_renames() {
+        let (server, address, _) = start_four_worker_server("identity-rename", |_| {});
+        let mut client = TestClient::connect(address);
+        let mut peer = TestClient::connect(address);
+        peer.query("CREATE ROLE rename_selection; CREATE ROLE rename_authorization")
+            .unwrap();
+        client.query("SET ROLE rename_selection").unwrap();
+        peer.query("ALTER ROLE rename_selection RENAME TO new_selection")
+            .unwrap();
+        assert_eq!(
+            client.value("SELECT current_setting('role') || ':' || current_user::text"),
+            "rename_selection:new_selection"
+        );
+        client
+            .extended("SET SESSION AUTHORIZATION rename_authorization")
+            .unwrap();
+        peer.query("ALTER ROLE rename_authorization RENAME TO new_authorization")
+            .unwrap();
+        assert_eq!(
+            client.value("SHOW SESSION AUTHORIZATION"),
+            "rename_authorization"
+        );
+        assert_eq!(
+            client.value(
+                "SELECT current_setting('session_authorization') || ':' || session_user::text"
+            ),
+            "rename_authorization:new_authorization"
+        );
+        client.extended("RESET SESSION AUTHORIZATION").unwrap();
+        assert_eq!(client.value("SHOW SESSION AUTHORIZATION"), "postgres");
+        drop(client);
+        drop(peer);
+        drop(server);
+    }
+
+    #[test]
     fn shared_snapshot_import_keeps_exported_rows_after_expiration() {
         let (server, address, operations) = start_four_worker_server("shared-snapshot", |_| {});
         let mut writer = TestClient::connect(address);

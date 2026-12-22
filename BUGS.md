@@ -7,7 +7,9 @@ recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
 Worker coverage includes identity resets at commit and snapshot imports in
 implicit transaction blocks. The SQL fixtures check their diagnostics against
-behavior verified on PostgreSQL 18.7.
+behavior verified on PostgreSQL 18.7. Transaction fixtures also cover ordered
+options, local defaults, and the restrictions on changing transaction options
+after a query or inside a savepoint.
 
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|

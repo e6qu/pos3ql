@@ -72,7 +72,9 @@ set operations, `SHOW`, `EXPLAIN` of a read), writes
 ... FOR UPDATE`/`FOR SHARE`), `BEGIN`, `COMMIT` and `ROLLBACK`, configuration
 and role changes, snapshot imports, and local savepoints through both query
 protocols. `SET ROLE` and `SET SESSION AUTHORIZATION` change the connection's
-identity. The snapshot registry checks the export and pins its history under
+identity. A role selection is stored separately from session authorization
+and from the temporary identity used to run a utility as its owner.
+The snapshot registry checks the export and pins its history under
 one lock. Rollback to a local savepoint restores settings, identity, pending
 rows, journal records and locks. Savepoint operations that run a remote
 command or undo catalog changes need an exclusive step.

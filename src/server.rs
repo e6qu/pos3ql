@@ -6578,21 +6578,25 @@ mod tests {
                 let insert = format!("INSERT INTO changes VALUES ({id})");
                 for sql in [
                     "BEGIN",
-                    "SET TRANSACTION READ WRITE",
+                    "SET SESSION TRANSACTION READ ONLY, READ WRITE",
                     "SET work_mem = '8MB'",
                     "SAVEPOINT outer_point",
                     &insert,
                     "SET LOCAL work_mem = '16MB'",
+                    "SET LOCAL SESSION CHARACTERISTICS AS TRANSACTION DEFERRABLE",
                     "SAVEPOINT inner_point",
                     "RELEASE SAVEPOINT inner_point",
                 ] {
                     execute(&mut session, sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
                 }
                 assert_eq!(session.value("SHOW work_mem"), "16MB");
+                assert_eq!(session.value("SHOW default_transaction_deferrable"), "on");
+                assert_eq!(session.value("SHOW transaction_deferrable"), "off");
                 assert_eq!(peer.value("SHOW work_mem"), default_work_mem);
                 assert_eq!(execute(&mut session, &insert).unwrap_err().0, "23505");
                 execute(&mut session, "ROLLBACK TO SAVEPOINT outer_point").unwrap();
                 assert_eq!(session.value("SHOW work_mem"), "8MB");
+                assert_eq!(session.value("SHOW default_transaction_deferrable"), "off");
                 peer.query(&insert).unwrap();
                 execute(&mut session, "RELEASE SAVEPOINT outer_point").unwrap();
                 execute(&mut session, "RESET work_mem").unwrap();
@@ -6640,12 +6644,25 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
             }
             assert_eq!(client.value(identity), "worker_reader:worker_login");
+            assert_eq!(
+                execute(&mut client, "SHOW ROLE").unwrap(),
+                vec![vec![Some("worker_reader".to_owned())]]
+            );
+            assert_eq!(
+                execute(&mut client, "SHOW SESSION AUTHORIZATION").unwrap(),
+                vec![vec![Some("worker_login".to_owned())]]
+            );
+            let settings =
+                "SELECT current_setting('role') || ':' || current_setting('session_authorization')";
+            assert_eq!(client.value(settings), "worker_reader:worker_login");
+            assert_eq!(peer.value(settings), "none:postgres");
             assert_eq!(peer.value(identity), "postgres:postgres");
             assert_eq!(client.value("SELECT value FROM protected"), "73");
             let denied = execute(&mut client, "SET ROLE worker_denied").unwrap_err();
             assert_eq!(denied.0, "42501");
             execute(&mut client, "ROLLBACK TO SAVEPOINT before_role").unwrap();
             assert_eq!(client.value(identity), "worker_login:worker_login");
+            assert_eq!(client.value(settings), "none:worker_login");
             execute(&mut client, "SET ROLE worker_reader").unwrap();
             execute(&mut client, "RESET ROLE").unwrap();
             assert_eq!(client.value(identity), "worker_login:worker_login");
@@ -6654,7 +6671,14 @@ mod tests {
             execute(&mut client, "ROLLBACK TO SAVEPOINT before_role").unwrap();
             execute(&mut client, "RESET SESSION AUTHORIZATION").unwrap();
             assert_eq!(client.value(identity), "postgres:postgres");
+            assert_eq!(client.value(settings), "none:postgres");
             execute(&mut client, "COMMIT").unwrap();
+
+            execute(&mut client, "SET ROLE postgres").unwrap();
+            execute(&mut client, "RESET ALL").unwrap();
+            assert_eq!(client.value(settings), "postgres:postgres");
+            execute(&mut client, "RESET ROLE").unwrap();
+            assert_eq!(client.value(settings), "none:postgres");
 
             for reset in ["RESET ROLE", "SET ROLE NONE"] {
                 execute(&mut client, "BEGIN").unwrap();

@@ -78,6 +78,15 @@ transaction end. Used alone in autocommit, they warn and expire at the end of
 the statement. To use an exported snapshot across separate query messages,
 start with `BEGIN ISOLATION LEVEL REPEATABLE READ` and run
 `SET TRANSACTION SNAPSHOT 'snapshot_id'` before the first query.
+`SHOW ROLE` reports the explicit role selection or `none`.
+`SHOW SESSION AUTHORIZATION` reports the session user.
+
+`SET TRANSACTION` changes the current transaction. For example, run
+`SET TRANSACTION READ ONLY` after `BEGIN` to make that transaction
+read-only. `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` sets
+the default for later transactions. With `SET LOCAL SESSION
+CHARACTERISTICS`, changes to the defaults expire with the current
+transaction.
 
 **Example:** two clients each run `INSERT INTO orders ...` while a third
 runs `SELECT count(*) FROM orders`. With `sql_workers = 3` or more, the two

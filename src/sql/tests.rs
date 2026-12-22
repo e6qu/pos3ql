@@ -80933,6 +80933,71 @@ fn subscription_failure_policy_is_durable_and_typed() {
 }
 
 #[test]
+fn transaction_options_keep_order_and_scope() {
+    let (mut engine, mut budget) = test_engine();
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "BEGIN READ ONLY, READ WRITE;
+         SHOW transaction_read_only;
+         BEGIN READ ONLY;
+         SHOW transaction_read_only;
+         SET SESSION TRANSACTION READ WRITE;
+         SHOW transaction_read_only;
+         SET LOCAL SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
+         SHOW default_transaction_read_only;
+         SHOW transaction_read_only;
+         COMMIT;
+         SHOW default_transaction_read_only",
+    );
+    assert_eq!(data_rows(&output), ["off", "on", "off", "on", "off", "off"]);
+    assert_eq!(
+        notice_messages(&output),
+        ["there is already a transaction in progress"]
+    );
+
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "SET LOCAL TRANSACTION READ ONLY; SHOW transaction_read_only",
+    );
+    assert_eq!(data_rows(&output), ["on"]);
+    assert!(notice_messages(&output).is_empty());
+
+    let output = run_with(&mut engine, &mut budget, "SET TRANSACTION READ ONLY");
+    assert_eq!(command_tags(&output), ["SET"]);
+    assert_eq!(
+        notice_messages(&output),
+        ["SET TRANSACTION can only be used in transaction blocks"]
+    );
+}
+
+#[test]
+fn transaction_options_validate_each_change_in_sql_order() {
+    let (mut engine, mut budget) = test_engine();
+    for (sql, message) in [
+        (
+            "BEGIN; SAVEPOINT option_check; SET TRANSACTION READ ONLY, READ WRITE",
+            "cannot set transaction read-write mode inside a read-only transaction",
+        ),
+        (
+            "BEGIN; SAVEPOINT option_check; SELECT 1; \
+             SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, NOT DEFERRABLE",
+            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+        ),
+        (
+            "BEGIN; SAVEPOINT option_check; SELECT 1; \
+             SET TRANSACTION NOT DEFERRABLE, ISOLATION LEVEL REPEATABLE READ",
+            "SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction",
+        ),
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(error_sqlstates(&output), ["25001"], "{sql}");
+        assert!(String::from_utf8_lossy(&output).contains(message), "{sql}");
+    }
+}
+
+#[test]
 fn replication_snapshot_reports_transaction_scope_before_import() {
     let (mut engine, mut budget) = test_engine();
     for sql in [

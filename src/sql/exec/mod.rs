@@ -36530,12 +36530,10 @@ fn execute_bound_plpgsql_utility<'a>(
                     let PlpgsqlExecHost::Routine { guc, .. } = &mut context.host else {
                         unreachable!("schema creation requires a routine execution host")
                     };
-                    let prior_role = guc.current_identity();
-                    if let Some(owner) = authorization_identity {
-                        guc.set_role(owner, true);
+                    authorization_identity.map(|owner| {
                         crate::sql::eval::funcs::system::set_current_user(owner);
-                    }
-                    prior_role
+                        guc.replace_execution_role(Some(owner))
+                    })
                 };
 
                 // CREATE SCHEMA elements retain their static, typed qualification and
@@ -36634,11 +36632,11 @@ fn execute_bound_plpgsql_utility<'a>(
                     }
                     Ok(())
                 })();
-                if resolved.authorization.is_some() {
+                if let Some(prior_role) = prior_role {
                     let PlpgsqlExecHost::Routine { guc, .. } = &mut context.host else {
                         unreachable!("schema creation requires a routine execution host")
                     };
-                    guc.set_role(prior_role, true);
+                    guc.replace_execution_role(prior_role);
                     crate::sql::eval::funcs::system::set_current_user(prior_user);
                 }
                 return elements_result;
@@ -38222,35 +38220,14 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::Reset(name) => engine.execute_reset_statement(*name, txn, guc, responder),
-                Stmt::SetTransaction {
-                    target,
-                    characteristics,
-                } => {
-                    if *target == crate::sql::ast::TransactionTarget::SessionDefaults {
-                        match guc.set_transaction_defaults(*characteristics) {
-                            Ok(()) => {
-                                responder.command_complete("SET")?;
-                                Ok(Ok(()))
-                            }
-                            Err(error) => Ok(Err(error)),
-                        }
-                    } else if !txn.is_explicit() {
-                        responder.warning(
-                            sqlstate::NO_ACTIVE_SQL_TRANSACTION,
-                            "SET TRANSACTION can only be used in transaction blocks",
-                        )?;
-                        responder.command_complete("SET")?;
-                        Ok(Ok(()))
-                    } else {
-                        match super::apply_current_transaction_setting(&engine.shared.storage, txn, *characteristics) {
-                            Ok(()) => {
-                                responder.command_complete("SET")?;
-                                Ok(Ok(()))
-                            }
-                            Err(error) => Ok(Err(error)),
-                        }
-                    }
-                }
+                Stmt::SetTransaction { target, options } => engine.execute_set_transaction(
+                    *target,
+                    options,
+                    super::StatementLevel::Nested,
+                    txn,
+                    guc,
+                    responder,
+                ),
                 Stmt::AlterSystem { name, value } => super::exec::alter_system(
                     &engine.shared.storage,
                     &engine.shared.wal,

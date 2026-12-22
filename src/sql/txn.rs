@@ -2368,24 +2368,6 @@ impl TxnState {
         self.sources = TransactionSources::default();
     }
 
-    fn apply_begin_characteristics(
-        &mut self,
-        characteristics: super::ast::TransactionCharacteristics,
-    ) {
-        if let Some(isolation) = characteristics.isolation {
-            self.isolation = isolation;
-            self.sources.isolation = true;
-        }
-        if let Some(read_only) = characteristics.read_only {
-            self.read_only = read_only;
-            self.sources.read_only = true;
-        }
-        if let Some(deferrable) = characteristics.deferrable {
-            self.deferrable = deferrable;
-            self.sources.deferrable = true;
-        }
-    }
-
     pub(crate) fn capture_configuration(&self) -> TransactionConfiguration {
         TransactionConfiguration {
             isolation: self.isolation,
@@ -2423,49 +2405,65 @@ impl TxnState {
         })
     }
 
-    pub(crate) fn apply_characteristics(
+    pub(crate) fn apply_transaction_option(
         &mut self,
-        characteristics: super::ast::TransactionCharacteristics,
+        option: super::ast::TransactionOption,
     ) -> Result<(), SqlError> {
-        if characteristics
-            .isolation
-            .is_some_and(|isolation| isolation != self.isolation)
-            && self.has_savepoints()
-        {
-            return Err(sql_err!(
-                sqlstate::ACTIVE_SQL_TRANSACTION,
-                "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction"
-            ));
+        use super::ast::TransactionOption;
+        match option {
+            TransactionOption::Isolation(isolation) => {
+                if isolation != self.isolation {
+                    if self.snapshot_taken {
+                        return Err(sql_err!(
+                            sqlstate::ACTIVE_SQL_TRANSACTION,
+                            "SET TRANSACTION ISOLATION LEVEL must be called before any query"
+                        ));
+                    }
+                    if self.has_savepoints() {
+                        return Err(sql_err!(
+                            sqlstate::ACTIVE_SQL_TRANSACTION,
+                            "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction"
+                        ));
+                    }
+                }
+                self.isolation = isolation;
+                self.sources.isolation = true;
+            }
+            TransactionOption::ReadOnly(read_only) => {
+                if !read_only && self.read_only {
+                    if self.has_savepoints() {
+                        return Err(sql_err!(
+                            sqlstate::ACTIVE_SQL_TRANSACTION,
+                            "cannot set transaction read-write mode inside a read-only transaction"
+                        ));
+                    }
+                    if self.snapshot_taken {
+                        return Err(sql_err!(
+                            sqlstate::ACTIVE_SQL_TRANSACTION,
+                            "transaction read-write mode must be set before any query"
+                        ));
+                    }
+                }
+                self.read_only = read_only;
+                self.sources.read_only = true;
+            }
+            TransactionOption::Deferrable(deferrable) => {
+                if self.has_savepoints() {
+                    return Err(sql_err!(
+                        sqlstate::ACTIVE_SQL_TRANSACTION,
+                        "SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction"
+                    ));
+                }
+                if self.snapshot_taken {
+                    return Err(sql_err!(
+                        sqlstate::ACTIVE_SQL_TRANSACTION,
+                        "SET TRANSACTION [NOT] DEFERRABLE must be called before any query"
+                    ));
+                }
+                self.deferrable = deferrable;
+                self.sources.deferrable = true;
+            }
         }
-        if characteristics.deferrable.is_some() && self.has_savepoints() {
-            return Err(sql_err!(
-                sqlstate::ACTIVE_SQL_TRANSACTION,
-                "SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction"
-            ));
-        }
-        if characteristics
-            .isolation
-            .is_some_and(|isolation| isolation != self.isolation)
-            && self.snapshot_taken
-        {
-            return Err(sql_err!(
-                sqlstate::ACTIVE_SQL_TRANSACTION,
-                "SET TRANSACTION ISOLATION LEVEL must be called before any query"
-            ));
-        }
-        if characteristics.read_only == Some(false) && self.read_only && self.snapshot_taken {
-            return Err(sql_err!(
-                sqlstate::ACTIVE_SQL_TRANSACTION,
-                "transaction read-write mode must be set before any query"
-            ));
-        }
-        if characteristics.deferrable.is_some() && self.snapshot_taken {
-            return Err(sql_err!(
-                sqlstate::ACTIVE_SQL_TRANSACTION,
-                "SET TRANSACTION [NOT] DEFERRABLE must be called before any query"
-            ));
-        }
-        self.apply_begin_characteristics(characteristics);
         Ok(())
     }
 

@@ -2126,7 +2126,7 @@ pub(crate) fn dispatch<'a>(
                         Datum::Bool(true)
                     );
                 match session_setting(name_value)
-                    .or_else(|| crate::sql::guc::active_custom_setting(name_value))
+                    .or_else(|| crate::sql::guc::active_unlisted_setting(name_value))
                 {
                     Some(v) => Ok(Datum::Text(
                         arena.alloc_str(v.as_str()).map_err(|_| arena_full())?,

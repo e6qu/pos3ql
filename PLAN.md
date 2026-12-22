@@ -153,7 +153,10 @@ registration, so it can continue reading after the exporter expires it.
 An import can also serve a batch sent as one query message when its
 transaction defaults to repeatable read. Standalone local identity changes
 warn and expire at statement end. A role reset inside a transaction restores
-the session authorization in effect at each scope.
+the session authorization in effect at each scope. Clients can inspect the
+selected role and session authorization with `SHOW` or `current_setting`.
+Transaction options apply in written order, including options on a repeated
+`BEGIN`, and a local change to session defaults expires at transaction end.
 
 - [ ] Run `COPY FROM`, remote savepoint operations, catalog undo,
   serializable writing commits and two-phase commit beside other steps.

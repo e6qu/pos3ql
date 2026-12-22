@@ -117,9 +117,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Shard a also reloads sql_workers under load over a 5 ms store.
-          - { name: a, seed: 20260723, storage_delays_ms: "0", workers_delay_ms: "5" }
-          - { name: b, seed: 20260725, storage_delays_ms: "0 1 5", workers_delay_ms: "" }
+          - { name: a, seed: 20260723, storage_delays_ms: "0" }
+          - { name: b, seed: 20260725, storage_delays_ms: "0 1 5" }
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:18@sha256:885953109528ad3dfc90362b1a6f50a78620b5315be19f187753d267e484dc5b
@@ -147,7 +146,6 @@ jobs:
           POS3QL_TORTURE_ROUNDS: "6"
           POS3QL_TORTURE_SEED: ${{ matrix.seed }}
           POS3QL_TORTURE_STORAGE_DELAYS_MS: ${{ matrix.storage_delays_ms }}
-          POS3QL_WORKERS_STORAGE_DELAY_MS: ${{ matrix.workers_delay_ms }}
         run: |
           set -eu
           cargo build --release --locked
@@ -157,17 +155,46 @@ jobs:
             POS3QL_RUN_GROUPS=torture POS3QL_BIN="$PWD/target/release/pos3ql" \
               bash tests/external/run.sh
           done
-          if [ -n "$POS3QL_WORKERS_STORAGE_DELAY_MS" ]; then
-            POS3QL_TEST_ARTIFACTS="$RUNNER_TEMP/crash-failure/workers" \
-            POS3QL_TEST_S3_LATENCY_MS="$POS3QL_WORKERS_STORAGE_DELAY_MS" \
-            POS3QL_RUN_GROUPS=workers POS3QL_BIN="$PWD/target/release/pos3ql" \
-              bash tests/external/run.sh
-          fi
       - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: crash-failure-${{ matrix.name }}
           path: ${{ runner.temp }}/crash-failure/
+          if-no-files-found: error
+          retention-days: 7
+
+  worker-reload:
+    needs: formatting
+    name: Worker reload and recovery (${{ matrix.transaction_mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        transaction_mode: [mvcc, locking]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/python-test-environment
+      - run: cargo build --release --locked
+      - name: Reload during mixed client traffic and recover after an interrupted reload
+        env:
+          POS3QL_VENV: ${{ github.workspace }}/venv
+          POS3QL_PSQL: psql
+          POS3QL_RUN_GROUPS: workers
+          POS3QL_WORKERS_TRANSACTION_MODE: ${{ matrix.transaction_mode }}
+          POS3QL_TEST_S3_LATENCY_MS: "5"
+          POS3QL_TEST_ARTIFACTS: ${{ runner.temp }}/worker-reload
+          POS3QL_BIN: ${{ github.workspace }}/target/release/pos3ql
+        run: |
+          set -o pipefail
+          mkdir -p "$POS3QL_TEST_ARTIFACTS"
+          bash tests/external/run.sh 2>&1 | tee "$POS3QL_TEST_ARTIFACTS/run.log"
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: worker-reload-${{ matrix.transaction_mode }}-failure
+          path: ${{ runner.temp }}/worker-reload/
           if-no-files-found: error
           retention-days: 7
 

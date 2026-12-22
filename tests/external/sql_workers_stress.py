@@ -1,26 +1,23 @@
 #!/usr/bin/env python3
-"""SQL worker reload stress: mixed client load while sql_workers moves
-between 1 and max_sql_workers through configuration reloads, then kill -9
-under load and recovery.
+"""Check reads, writes and cursor rows while SQL workers are reloaded.
 
-Each client owns its rows, so the checks need no reference database:
-- every acknowledged autocommit insert and transaction is stored exactly
-  once, and each statement's sequence value is used by one row only;
-- every read sees exactly its own acknowledged writes;
-- each reload either applies (SHOW sql_workers follows the file) or, for an
-  out-of-range value, keeps the count and increases the failure counter;
-- after kill -9 during load, every acknowledged write survives once, and a
-  write whose acknowledgement was lost is stored at most once.
+A crash interrupts the next reload's configuration read under client load.
+Recovery starts from object storage with an empty data directory. Every
+acknowledged write keeps its sequence value and exactly one trigger audit row.
+A write whose commit acknowledgement was lost may also survive.
 
 Determinism: --seed fixes each client's statement mix and the reload
 sequence; thread interleaving still varies, which is the point.
 
 Env: P3_BIN, P3_CONF, P3_PORT, P3_OPERATIONS_PORT, P3_LOG, P3_INITIAL_PID.
-The configuration must set max_sql_workers; the script restores its
-sql_workers line before it exits and leaves no server running.
+The configuration must set max_sql_workers and data_dir. The script restores
+the original configuration and stops its replacement server before it exits.
 """
 
 import argparse
+from collections import Counter
+from dataclasses import dataclass
+import errno
 import math
 import os
 import random
@@ -28,7 +25,7 @@ import re
 import signal
 import socket
 import subprocess
-import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -56,8 +53,8 @@ def connect(port, *, timeout=30):
 
 
 def wait_for_bindable_port(port):
-    deadline = time.time() + 30
-    while time.time() < deadline:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
         probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -92,6 +89,8 @@ class ConfigFile:
         if not match or not re.search(r"^sql_workers\s*=", self.original, re.M):
             raise SystemExit("configuration must set max_sql_workers and sql_workers")
         self.max_workers = int(match.group(1))
+        if self.max_workers < 2:
+            raise SystemExit("worker stress needs max_sql_workers of at least two")
 
     def write(self, text):
         temporary = self.path + ".reload"
@@ -99,13 +98,46 @@ class ConfigFile:
             file.write(text)
         os.replace(temporary, self.path)
 
-    def set_workers(self, workers):
-        self.write(
-            re.sub(r"^sql_workers\s*=.*$", f"sql_workers = {workers}", self.original, flags=re.M)
+    def set_workers(self, workers, *, data_directory=None):
+        text = re.sub(
+            r"^sql_workers\s*=.*$", f"sql_workers = {workers}", self.original, flags=re.M
         )
+        if data_directory is not None:
+            text, replaced = re.subn(
+                r"^data_dir\s*=.*$", lambda _: f"data_dir = {data_directory}", text, flags=re.M
+            )
+            if replaced != 1:
+                raise SystemExit("worker stress needs one explicit data_dir setting")
+        self.write(text)
+
+    def open_reload_pipe(self, pid):
+        """Return the write end once the reactor opens the config for a reload."""
+        pipe = self.path + ".reload-pipe"
+        os.mkfifo(pipe, mode=0o600)
+        os.replace(pipe, self.path)
+        os.kill(pid, signal.SIGHUP)
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                return os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as error:
+                if error.errno != errno.ENXIO:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise SystemExit(
+                        "server did not open the configuration during reload"
+                    ) from error
+                time.sleep(0.01)
 
     def restore(self):
         self.write(self.original)
+
+
+@dataclass(frozen=True)
+class PendingWrite:
+    row: int
+    explicit: bool
+    value: int | None = None
 
 
 class Client(threading.Thread):
@@ -118,10 +150,9 @@ class Client(threading.Thread):
         # Rows from first_row on are this load's; earlier loads' rows of the
         # same client stay in the table.
         self.first_row = self.next_row = first_row
-        self.acknowledged = {}  # row -> sequence value
-        self.transactions = 0
-        self.in_flight = set()  # rows whose acknowledgement may be lost
-        self.transaction_in_flight = False
+        self.acknowledged = {}  # row -> (sequence value, explicit transaction)
+        self.in_flight = None  # a commit that could have reached the server
+        self.completed_cursors = 0
         self.failure = None
 
     def run(self):
@@ -130,50 +161,45 @@ class Client(threading.Thread):
                 while not self.stop.is_set():
                     self.step(connection.cursor())
         except Exception as error:  # noqa: BLE001 - reported by the main thread
-            if not (self.stop.crashing and isinstance(error, psycopg.Error)):
+            if not (
+                self.stop.crashing
+                and isinstance(error, psycopg.OperationalError)
+                and error.sqlstate is None
+            ):
                 self.failure = f"client {self.index}: {error!r}"
 
-    def insert(self, cursor):
+    def insert(self, cursor, explicit, prepare):
         row = self.next_row
         self.next_row += 1
-        self.in_flight.add(row)
-        cursor.execute(
-            "INSERT INTO worker_rows VALUES (%s, %s, nextval('worker_ids')) RETURNING id",
-            (self.index, row),
-        )
-        self.acknowledged[row] = cursor.fetchone()[0]
-        self.in_flight.discard(row)
-
-    def step(self, cursor):
-        choice = self.random.random()
-        if choice < 0.4:
-            self.insert(cursor)
-        elif choice < 0.65:
-            row = self.next_row
-            self.next_row += 1
-            self.in_flight.add(row)
-            self.transaction_in_flight = True
+        if explicit:
             cursor.execute("BEGIN")
             cursor.execute(
                 "UPDATE worker_counts SET transactions = transactions + 1 WHERE client = %s",
                 (self.index,),
             )
-            cursor.execute(
-                "INSERT INTO worker_rows VALUES (%s, %s, nextval('worker_ids')) RETURNING id",
-                (self.index, row),
-            )
-            value = cursor.fetchone()[0]
-            if choice < 0.5:
-                # Two-phase commit: the second phase usually runs on another
-                # worker than the first.
+        else:
+            self.in_flight = PendingWrite(row, False)
+        cursor.execute(
+            "INSERT INTO worker_rows VALUES (%s, %s, nextval('worker_ids'), %s) RETURNING id",
+            (self.index, row, explicit),
+        )
+        value = cursor.fetchone()[0]
+        if explicit:
+            if prepare:
+                # The prepare can survive without publishing the insert.
                 cursor.execute(f"PREPARE TRANSACTION 'worker_{self.index}_{row}'")
+            self.in_flight = PendingWrite(row, True, value)
+            if prepare:
                 cursor.execute(f"COMMIT PREPARED 'worker_{self.index}_{row}'")
             else:
                 cursor.execute("COMMIT")
-            self.acknowledged[row] = value
-            self.transactions += 1
-            self.in_flight.discard(row)
-            self.transaction_in_flight = False
+        self.acknowledged[row] = (value, explicit)
+        self.in_flight = None
+
+    def step(self, cursor):
+        choice = self.random.random()
+        if choice < 0.65:
+            self.insert(cursor, explicit=choice >= 0.4, prepare=0.4 <= choice < 0.5)
         elif choice < 0.85:
             cursor.execute(
                 "SELECT count(*), coalesce(sum(id), 0) FROM worker_rows "
@@ -181,7 +207,9 @@ class Client(threading.Thread):
                 (self.index, self.first_row),
             )
             count, total = cursor.fetchone()
-            expected = (len(self.acknowledged), sum(self.acknowledged.values()))
+            expected = (
+                len(self.acknowledged), sum(value for value, _ in self.acknowledged.values())
+            )
             if (count, total) != expected:
                 raise AssertionError(
                     f"client {self.index} read {(count, total)}, acknowledged {expected}"
@@ -190,18 +218,20 @@ class Client(threading.Thread):
             # A cursor's rows come back over several steps.
             cursor.execute("BEGIN")
             cursor.execute(
-                "DECLARE scan CURSOR FOR SELECT g, md5(g::text) FROM generate_series(1, 2000) g"
+                "DECLARE scan CURSOR FOR SELECT g, g * 3 FROM generate_series(1, 2000) g ORDER BY g"
             )
-            fetched = 0
-            while True:
+            for first in range(1, 2001, 400):
                 cursor.execute("FETCH 400 FROM scan")
                 rows = cursor.fetchall()
-                if not rows:
-                    break
-                fetched += len(rows)
+                if rows != [(value, value * 3) for value in range(first, first + 400)]:
+                    raise AssertionError(
+                        f"client {self.index}: cursor batch starting at {first} differs"
+                    )
+            cursor.execute("FETCH 1 FROM scan")
+            if cursor.fetchone() is not None:
+                raise AssertionError(f"client {self.index}: cursor returned more than 2000 rows")
             cursor.execute("COMMIT")
-            if fetched != 2000:
-                raise AssertionError(f"client {self.index} fetched {fetched} cursor rows")
+            self.completed_cursors += 1
 
 
 class Stop(threading.Event):
@@ -213,10 +243,14 @@ def run_load(port, clients, seed, seconds, during, first_row=0):
     workers = [Client(port, index, seed, stop, first_row) for index in range(clients)]
     for worker in workers:
         worker.start()
-    during(stop, seconds)
-    stop.set()
+    try:
+        during(stop, seconds)
+    finally:
+        stop.set()
+        deadline = time.monotonic() + 60
+        for worker in workers:
+            worker.join(max(0, deadline - time.monotonic()))
     for worker in workers:
-        worker.join(60)
         if worker.is_alive():
             raise SystemExit(f"client {worker.index} did not finish")
         if worker.failure:
@@ -225,53 +259,62 @@ def run_load(port, clients, seed, seconds, during, first_row=0):
 
 
 def verify(port, clients, context):
-    """Every acknowledged write is stored once; lost acknowledgements at most once."""
+    """Compare data, audit rows and transaction counts with the client records."""
     with connect(port) as connection:
         cursor = connection.cursor()
-        cursor.execute("SELECT client, row, id FROM worker_rows")
+        cursor.execute("SELECT client, row, id, explicit_transaction FROM worker_rows")
+        rows = cursor.fetchall()
         stored = {}
-        for client, row, value in cursor.fetchall():
-            stored.setdefault(client, {})[row] = value
+        for client, row, value, explicit in rows:
+            stored.setdefault(client, {})[row] = (value, explicit)
+        cursor.execute("SELECT client, row, id, explicit_transaction FROM worker_audit")
+        audit = Counter(cursor.fetchall())
         cursor.execute("SELECT client, transactions FROM worker_counts")
         counts = dict(cursor.fetchall())
-        cursor.execute("SELECT count(*), count(DISTINCT id) FROM worker_rows")
-        rows, distinct = cursor.fetchone()
         cursor.execute("SELECT last_value FROM worker_ids")
         last_value = cursor.fetchone()[0]
-    if rows != distinct:
-        raise SystemExit(f"{context}: {rows - distinct} sequence values used twice")
-    # Phases reuse client numbers with disjoint row ranges; judge per number.
-    acknowledged, in_flight, committed, uncertain = {}, {}, {}, {}
+    keys = {(client, row) for client, row, _, _ in rows}
+    values = {value for _, _, value, _ in rows}
+    if len(keys) != len(rows) or len(values) != len(rows):
+        raise SystemExit(f"{context}: duplicate row keys or sequence values")
+    if any(value > last_value for value in values):
+        raise SystemExit(f"{context}: stored a value above sequence last_value {last_value}")
+    expected_audit = Counter(rows)
+    if audit != expected_audit:
+        missing = list((expected_audit - audit).items())[:5]
+        extra = list((audit - expected_audit).items())[:5]
+        raise SystemExit(f"{context}: audit mismatch, missing {missing}, extra {extra}")
+
+    # Both phases use the same client numbers with disjoint row ranges.
+    acknowledged, in_flight = {}, {}
     for client in clients:
         acknowledged.setdefault(client.index, {}).update(client.acknowledged)
-        in_flight.setdefault(client.index, set()).update(client.in_flight)
-        committed[client.index] = committed.get(client.index, 0) + client.transactions
-        uncertain[client.index] = uncertain.get(client.index, 0) + int(
-            client.transaction_in_flight
-        )
+        if client.in_flight is not None:
+            in_flight[client.index] = client.in_flight
+    if stored.keys() - acknowledged.keys() or counts.keys() != acknowledged.keys():
+        raise SystemExit(f"{context}: stored an unexpected client number")
     for index, sent in acknowledged.items():
         mine = stored.get(index, {})
-        for row, value in sent.items():
-            if mine.get(row) != value:
+        for row, record in sent.items():
+            if mine.get(row) != record:
                 raise SystemExit(
-                    f"{context}: client {index} row {row} acknowledged with id "
-                    f"{value}, stored {mine.get(row)}"
+                    f"{context}: client {index} row {row} acknowledged {record}, stored {mine.get(row)}"
                 )
-        extra = set(mine) - set(sent) - in_flight[index]
+        extra = mine.keys() - sent.keys()
         if extra:
-            raise SystemExit(f"{context}: client {index} stored unsent rows {sorted(extra)[:10]}")
-        if not committed[index] <= counts[index] <= committed[index] + uncertain[index]:
+            pending = in_flight.get(index)
+            if pending is None or extra != {pending.row}:
+                raise SystemExit(f"{context}: client {index} stored unsent rows {sorted(extra)[:10]}")
+            value, explicit = mine[pending.row]
+            if explicit != pending.explicit or (pending.value is not None and value != pending.value):
+                raise SystemExit(f"{context}: client {index} stored the wrong unacknowledged row")
+        expected_count = sum(explicit for _, explicit in mine.values())
+        if counts[index] != expected_count:
             raise SystemExit(
-                f"{context}: client {index} committed {committed[index]} "
-                f"transactions, stored {counts[index]}"
+                f"{context}: client {index} stored {counts[index]} transaction effects for "
+                f"{expected_count} committed transaction rows"
             )
-        beyond = sorted(value for value in mine.values() if value > last_value)
-        if beyond:
-            raise SystemExit(
-                f"{context}: client {index} stored ids {beyond[:10]} above the "
-                f"sequence's last value {last_value}"
-            )
-    return rows
+    return len(rows)
 
 
 def main():
@@ -293,12 +336,24 @@ def main():
     try:
         with connect(port) as connection:
             cursor = connection.cursor()
-            cursor.execute("DROP TABLE IF EXISTS worker_rows, worker_counts")
+            cursor.execute("DROP TABLE IF EXISTS worker_rows, worker_counts, worker_audit")
             cursor.execute("DROP SEQUENCE IF EXISTS worker_ids")
             cursor.execute("CREATE SEQUENCE worker_ids")
             cursor.execute(
                 "CREATE TABLE worker_rows (client int, row int, id bigint NOT NULL, "
-                "PRIMARY KEY (client, row))"
+                "explicit_transaction boolean NOT NULL, PRIMARY KEY (client, row))"
+            )
+            cursor.execute(
+                "CREATE TABLE worker_audit (client int, row int, id bigint, explicit_transaction boolean)"
+            )
+            cursor.execute(
+                "CREATE OR REPLACE FUNCTION audit_worker_insert() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$ BEGIN INSERT INTO worker_audit VALUES "
+                "(NEW.client, NEW.row, NEW.id, NEW.explicit_transaction); RETURN NEW; END $$"
+            )
+            cursor.execute(
+                "CREATE TRIGGER worker_insert AFTER INSERT ON worker_rows FOR EACH ROW "
+                "EXECUTE FUNCTION audit_worker_insert()"
             )
             cursor.execute("CREATE TABLE worker_counts (client int PRIMARY KEY, transactions int)")
             cursor.execute(
@@ -309,12 +364,11 @@ def main():
         applied = {"successes": 0, "failures": 0, "counts": set()}
 
         def reload_repeatedly(stop, seconds):
-            deadline = time.time() + seconds
-            # Walk 1 -> max -> 1 first, then random values and invalid ones.
-            plan = [1, config.max_workers, 1]
+            deadline = time.monotonic() + seconds
+            plan = [1, config.max_workers, 1, 0, config.max_workers + 1]
             with connect(port) as control:
                 cursor = control.cursor()
-                while time.time() < deadline:
+                while plan or time.monotonic() < deadline:
                     workers = plan.pop(0) if plan else reloads.choice(
                         [1, config.max_workers, reloads.randint(1, config.max_workers), 0,
                          config.max_workers + 1]
@@ -341,34 +395,47 @@ def main():
             name = f"pos3ql_sql_workers_reload_{kind}_total"
             if after[name] - before[name] != applied[kind]:
                 raise SystemExit(f"{name} grew by {after[name] - before[name]}, expected {applied[kind]}")
-        steps = sum(value for name, value in after.items() if name.startswith("pos3ql_sql_worker_steps_total"))
         used = [
-            name for name, value in after.items()
+            value - before.get(name, 0) for name, value in after.items()
             if name.startswith("pos3ql_sql_worker_steps_total") and value > before.get(name, 0)
         ]
         if len(used) < 2:
-            raise SystemExit(f"only {used} ran steps across {sorted(applied['counts'])} workers")
+            raise SystemExit(f"only {len(used)} workers ran steps across {sorted(applied['counts'])}")
+        completed_cursors = sum(client.completed_cursors for client in reloaded)
+        if not rows or not completed_cursors:
+            raise SystemExit("reload stress completed without both writes and full cursor reads")
         print(
             f"reloads: {applied['successes']} applied, {applied['failures']} refused; "
-            f"{rows} rows; {int(steps)} steps on {len(used)} workers"
+            f"{rows} rows; {completed_cursors} complete cursors; {int(sum(used))} steps "
+            f"on {len(used)} workers"
         )
 
-        # kill -9 while clients write, then recover from the bucket.
-        config.set_workers(config.max_workers)
-        with connect(port) as control:
-            control.execute("SELECT pg_reload_conf()")
+        next_workers = config.max_workers if after["pos3ql_sql_workers"] == 1 else 1
 
         def crash(stop, seconds):
             time.sleep(seconds)
-            stop.crashing = True
-            os.kill(pid, signal.SIGKILL)
+            pipe = config.open_reload_pipe(pid)
+            try:
+                # The reader is inside the reload. Hold it before EOF, where
+                # it would apply the new count.
+                os.write(pipe, f"sql_workers = {next_workers}\n".encode())
+                stop.crashing = True
+                os.kill(pid, signal.SIGKILL)
+            finally:
+                os.close(pipe)
 
         crashed = run_load(
             port, args.clients, args.seed + 1, args.seconds / 4, crash, first_row=1_000_000
         )
+        if not any(client.acknowledged or client.in_flight for client in crashed):
+            raise SystemExit("no client attempted a commit during the crash phase")
         # The killed server is the caller's child, which reaps it only after
         # this script exits; its closed listener shows it is gone.
         wait_for_bindable_port(port)
+        recovery_directory = tempfile.mkdtemp(
+            prefix="worker-recovery-", dir=os.path.dirname(os.path.abspath(config.path))
+        )
+        config.set_workers(next_workers, data_directory=recovery_directory)
         process = subprocess.Popen([binary, "--config", config.path], stdout=log, stderr=log)
         # With the injected object-store delay, recovering the writes can
         # outlast the driver's default connection timeout.
@@ -382,15 +449,21 @@ def main():
         rows = verify(port, reloaded + crashed, "after kill -9")
         with connect(port) as connection:
             shown = connection.execute("SHOW sql_workers").fetchone()[0]
-        if shown != str(config.max_workers):
-            raise SystemExit(f"restart read sql_workers = {config.max_workers}, SHOW gives {shown}")
-        lost = sum(len(client.in_flight) for client in crashed)
-        print(f"kill -9 under load: {rows} rows recovered, {lost} unacknowledged writes at most once")
+        if shown != str(next_workers):
+            raise SystemExit(f"restart read sql_workers = {next_workers}, SHOW gives {shown}")
+        lost = sum(client.in_flight is not None for client in crashed)
+        print(f"kill -9 during reload: {rows} rows and their audit records recovered from object "
+              f"storage, {lost} uncertain commits checked")
     finally:
-        config.restore()
         if process is not None:
-            process.send_signal(signal.SIGKILL)
-            process.wait()
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        log.close()
+        config.restore()
 
 
 if __name__ == "__main__":

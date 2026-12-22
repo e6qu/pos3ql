@@ -176,12 +176,13 @@ restores settings, rows, journal records and locks owned by that transaction.
   regression schedule, MVCC comparison, empty-cache recovery) with
   several workers. `run.sh`, `differential.sh` and `ci_drivers.sh` start
   multiple workers. Other stand-alone harnesses still start one.
-- [ ] Extend the worker stress check to both transaction modes. Crash while
-  a reload is in progress and verify exact audit writes as well as delivered
-  rows and sequence values. CI already reloads `sql_workers` repeatedly under
-  mixed `mvcc` traffic with a delayed object store and checks acknowledged
-  writes after a crash. ThreadSanitizer runs the server, carried state, storage,
-  memory and runtime shards.
+
+CI reloads `sql_workers` under mixed traffic in both transaction modes with a
+5 ms object-store delay. It checks ordered cursor rows, sequence values and
+exact trigger audit writes. It kills the server during the configuration read
+and verifies acknowledged commits after recovery into an empty data directory.
+ThreadSanitizer runs the server, carried state, storage, memory and runtime
+shards.
 
 **Done when:** read, write and mixed workloads scale with workers, every
 correctness gate passes with several workers and while their number changes,

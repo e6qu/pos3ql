@@ -95,8 +95,9 @@ write_credentials "$POS3QL_CREDENTIALS_FILE" "$S3_TEST_ACCESS_KEY" "$S3_TEST_SEC
 #              value-indexed uniqueness enforcement across the spill boundary
 #   ingest     beyond-memtable ingest, paced compaction, cold starts
 #   workers    sql_workers reloads between 1 and max_sql_workers under
-#              mixed client load, then kill -9 under load and recovery
-#              (POS3QL_WORKERS_SECONDS sizes the reload phase)
+#              mixed client load, then crash during reload and cold recovery
+#              (POS3QL_WORKERS_SECONDS sizes the reload phase; for this group
+#              alone POS3QL_WORKERS_TRANSACTION_MODE selects mvcc or locking)
 #   torture    randomized crash torture against real PostgreSQL
 #              (POS3QL_TORTURE_ROUNDS / POS3QL_TORTURE_SEED size one run,
 #              so CI can split the depth across seeds)
@@ -183,7 +184,7 @@ cleanup() {
   release_test_ports
   if [[ -n "${POS3QL_TEST_ARTIFACTS:-}" ]]; then
     mkdir -p "$POS3QL_TEST_ARTIFACTS"
-    for artifact in server.log object-store.log object-audit.jsonl torture.out; do
+    for artifact in server.log object-store.log object-audit.jsonl torture.out workers.out; do
       if [[ -f "$WORK/$artifact" ]]; then
         cp "$WORK/$artifact" "$POS3QL_TEST_ARTIFACTS/"
       fi
@@ -243,13 +244,20 @@ if ! server_alive "$S3_TEST_PID" || ! nc -z 127.0.0.1 "$S3_TEST_PORT"; then
 fi
 ok "S3-compatible test server (pid $S3_TEST_PID)"
 
-write_main_config() { # <object prefix> [data directory name]
+write_main_config() { # <object prefix> [data directory name] [transaction mode]
   local object_prefix=$1
   local data_name=${2:-data}
+  local transaction_mode=${3:-mvcc}
+  local catalog_history=16MiB row_history=65536
+  case "$transaction_mode" in
+    mvcc) ;;
+    locking) catalog_history=0; row_history=0 ;;
+    *) bad "unknown transaction mode $transaction_mode"; exit 1 ;;
+  esac
   cat > "$WORK/server.conf" <<EOF
-transaction_mode = mvcc
-catalog_history_bytes = 16MiB
-row_history_slots = 65536
+transaction_mode = ${transaction_mode}
+catalog_history_bytes = ${catalog_history}
+row_history_slots = ${row_history}
 listen_addr = 127.0.0.1:${PG_PORT}
 operations_listen_addr = 127.0.0.1:${OPERATIONS_PORT}
 operations_max_connections = 4
@@ -323,7 +331,11 @@ EOF
 }
 
 step "write config and start pos3ql"
-write_main_config "run-$$/"
+main_transaction_mode=mvcc
+if [[ "$SELECTED_GROUPS" == workers ]]; then
+  main_transaction_mode=${POS3QL_WORKERS_TRANSACTION_MODE:-mvcc}
+fi
+write_main_config "run-$$/" data "$main_transaction_mode"
 start_pos3ql "$WORK/server.conf" "$WORK/server.log" "$PG_PORT"
 SERVER_PID=$START_PID
 ok "server up (pid $SERVER_PID)"
@@ -956,24 +968,26 @@ fi # ingest
 
 if want workers; then
 
-step "SQL workers: reload sql_workers under load, then kill -9 and recover"
+step "SQL workers ($main_transaction_mode): crash during reload and recover from object storage"
 ensure_psycopg_venv || exit 1
 if P3_BIN="$POS3QL_BIN" P3_CONF="$WORK/server.conf" P3_PORT=$PG_PORT \
    P3_OPERATIONS_PORT=$OPERATIONS_PORT P3_LOG="$WORK/server.log" P3_INITIAL_PID=$SERVER_PID \
    "$VENV/bin/python" "$EXT/sql_workers_stress.py" \
      --seconds "${POS3QL_WORKERS_SECONDS:-20}" > "$WORK/workers.out" 2>&1; then
+  wait "$SERVER_PID" 2>/dev/null || true
   ok "SQL workers ($(tr '\n' ' ' < "$WORK/workers.out"))"
 else
+  stop_pos3ql "$SERVER_PID"
   bad "SQL workers"
   tail -40 "$WORK/workers.out"
   printf '%s\n' '--- pos3ql server log after SQL worker stress ---'
   tail -80 "$WORK/server.log"
 fi
-# The script killed the server it was given; start the next one.
-lsof -ti tcp:"$PG_PORT" -sTCP:LISTEN | xargs kill -9 2>/dev/null || true
-sleep 0.3
-start_pos3ql "$WORK/server.conf" "$WORK/server.log" "$PG_PORT"
-SERVER_PID=$START_PID
+SERVER_PID=""
+if [[ "$SELECTED_GROUPS" != workers ]]; then
+  start_pos3ql "$WORK/server.conf" "$WORK/server.log" "$PG_PORT"
+  SERVER_PID=$START_PID
+fi
 
 fi # workers
 

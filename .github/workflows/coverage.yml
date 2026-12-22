@@ -180,12 +180,16 @@ jobs:
       - name: Reload during mixed client traffic and recover after an interrupted reload
         env:
           POS3QL_VENV: ${{ github.workspace }}/venv
+          POS3QL_PSQL: psql
           POS3QL_RUN_GROUPS: workers
           POS3QL_WORKERS_TRANSACTION_MODE: ${{ matrix.transaction_mode }}
           POS3QL_TEST_S3_LATENCY_MS: "5"
           POS3QL_TEST_ARTIFACTS: ${{ runner.temp }}/worker-reload
           POS3QL_BIN: ${{ github.workspace }}/target/release/pos3ql
-        run: bash tests/external/run.sh
+        run: |
+          set -o pipefail
+          mkdir -p "$POS3QL_TEST_ARTIFACTS"
+          bash tests/external/run.sh 2>&1 | tee "$POS3QL_TEST_ARTIFACTS/run.log"
       - uses: actions/upload-artifact@v6
         if: failure()
         with:

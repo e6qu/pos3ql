@@ -5745,6 +5745,11 @@ mod tests {
         }
 
         fn begin_copy_in(&mut self, sql: &str, extended: bool) {
+            self.send_copy_command(sql, extended);
+            self.read_copy_in_response(sql, extended);
+        }
+
+        fn send_copy_command(&mut self, sql: &str, extended: bool) {
             use std::io::Write;
             fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
                 let mut message = vec![kind];
@@ -5767,6 +5772,9 @@ mod tests {
                 message.extend(frame(b'Q', &query));
             }
             self.stream.write_all(&message).unwrap();
+        }
+
+        fn read_copy_in_response(&mut self, sql: &str, extended: bool) {
             loop {
                 let (kind, payload) = self.message();
                 match kind {
@@ -6632,13 +6640,13 @@ mod tests {
         use crate::config::{Config, TransactionMode};
 
         type Configure = fn(&mut Config);
-        let modes: [(&str, Configure); 2] = [
-            ("shared-copy-mvcc", |_| {}),
-            ("shared-copy-locking", |config| {
+        let modes: [(&str, bool, Configure); 2] = [
+            ("shared-copy-mvcc", false, |_| {}),
+            ("shared-copy-locking", true, |config| {
                 config.transaction_mode = TransactionMode::Locking;
             }),
         ];
-        for (name, configure) in modes {
+        for (name, locking, configure) in modes {
             let (server, address, operations) = start_four_worker_server(name, configure);
             let mut observer = TestClient::connect(address);
             let mut blocker = TestClient::connect(address);
@@ -6654,7 +6662,15 @@ mod tests {
                         base + 2
                     ))
                     .unwrap();
-                loader.begin_copy_in("COPY load_rows FROM STDIN", extended);
+                let command = "COPY load_rows FROM STDIN";
+                loader.send_copy_command(command, extended);
+                if locking {
+                    // This mode protects writes with an exclusive table lock.
+                    await_lock_waiters(&mut observer, 1);
+                    assert_eq!(observer.value("SELECT 42"), "42");
+                    blocker.query("ROLLBACK").unwrap();
+                }
+                loader.read_copy_in_response(command, extended);
                 let input = format!(
                     "{}\tfirst\n{}\twaited\n{}\tlast",
                     base + 1,
@@ -6662,9 +6678,11 @@ mod tests {
                     base + 3
                 );
                 loader.send_copy_input(input.as_bytes(), input.len(), extended);
-                await_lock_waiters(&mut observer, 1);
-                assert_eq!(observer.value("SELECT 42"), "42");
-                blocker.query("ROLLBACK").unwrap();
+                if !locking {
+                    await_lock_waiters(&mut observer, 1);
+                    assert_eq!(observer.value("SELECT 42"), "42");
+                    blocker.query("ROLLBACK").unwrap();
+                }
                 loader.read_until_ready().unwrap();
                 let rows = observer
                     .query(&format!(
@@ -6732,7 +6750,7 @@ mod tests {
             );
             assert_eq!(exclusive_worker_steps(operations), before, "{name}");
 
-            if name == "shared-copy-mvcc" {
+            if !locking {
                 loader
                     .query(
                         "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE",

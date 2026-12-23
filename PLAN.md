@@ -163,7 +163,9 @@ Plain local `COPY FROM STDIN` loads share workers through both query
 protocols. When a row waits, the connection keeps its input and prior rows
 and retries the waiting row. Shared loads can park on a cold key lookup or
 a lock. The wire tests exercise fragmented text, CSV and binary input,
-lock waits and rollback in both transaction modes.
+rollback in both transaction modes, a row wait in MVCC mode, and a table
+lock wait during COPY startup in locking mode. Pending catalog changes
+require an exclusive step through rollback.
 
 - [ ] Run the remaining `COPY FROM` targets, remote savepoint operations, catalog undo,
   serializable writing commits and two-phase commit beside other steps.

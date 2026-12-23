@@ -1799,10 +1799,10 @@ impl TxnState {
         }
     }
 
-    /// Whether only an exclusive step may continue this transaction: one
-    /// worked in it, or the commit under way must run alone.
+    /// Whether only an exclusive step may continue this transaction: it has
+    /// work beyond owned rows, or the commit under way must run alone.
     pub(crate) fn needs_exclusive_step(&self) -> bool {
-        self.is_active() && self.exclusive_work
+        self.is_active() && !self.changed_only_rows()
             || (self.staged_commit.is_some()
                 || self.commit_admission.is_some()
                 || self.commit_preparation.is_some())

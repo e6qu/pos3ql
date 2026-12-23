@@ -12,6 +12,8 @@ Transaction fixtures also cover ordered options, local defaults, and the
 restrictions on changing transaction options after a query or inside a
 savepoint. Worker fixtures also cover resuming a blocked `COPY FROM STDIN`
 row from the same input without loading earlier rows again.
+The COPY definition-change fixture verifies that pending catalog changes
+route rollback through an exclusive step.
 
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|

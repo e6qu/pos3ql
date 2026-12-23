@@ -587,24 +587,16 @@ impl TransactionStart {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TransactionCharacteristics {
-    pub isolation: Option<TransactionIsolation>,
-    pub read_only: Option<bool>,
-    pub deferrable: Option<bool>,
-}
-
-impl TransactionCharacteristics {
-    pub const EMPTY: Self = Self {
-        isolation: None,
-        read_only: None,
-        deferrable: None,
-    };
+pub enum TransactionOption {
+    Isolation(TransactionIsolation),
+    ReadOnly(bool),
+    Deferrable(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionTarget {
     Current,
-    SessionDefaults,
+    SessionDefaults { local: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,7 +674,7 @@ pub enum Stmt<'a> {
     Update(Update<'a>),
     Delete(Delete<'a>),
     Merge(Merge<'a>),
-    Begin(TransactionCharacteristics, TransactionStart),
+    Begin(&'a [TransactionOption], TransactionStart),
     Commit,
     Rollback,
     PrepareTransaction(PreparedTransactionId),
@@ -1204,10 +1196,13 @@ pub enum Stmt<'a> {
     },
     SetTransaction {
         target: TransactionTarget,
-        characteristics: TransactionCharacteristics,
+        options: &'a [TransactionOption],
     },
     /// SET TRANSACTION SNAPSHOT 'snapshot_id'.
-    SetTransactionSnapshot(&'a str),
+    SetTransactionSnapshot {
+        snapshot: &'a str,
+        local: bool,
+    },
     /// SET ROLE role | NONE and RESET ROLE.
     SetRole {
         role: Option<&'a str>,

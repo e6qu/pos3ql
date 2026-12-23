@@ -70,15 +70,19 @@ side by side. A **shared** step runs beside other shared steps; an
 set operations, `SHOW`, `EXPLAIN` of a read), writes
 (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, a data-modifying `WITH`, `SELECT
 ... FOR UPDATE`/`FOR SHARE`), `BEGIN`, `COMMIT` and `ROLLBACK`, configuration
-changes (`SET`, `RESET`, `SET TRANSACTION`) and local savepoints through both
-query protocols. Rolling back to a local savepoint restores that transaction's
-settings, pending rows, journal records and locks. Savepoint operations that
-run a remote command or undo catalog changes need an exclusive step.
+and role changes, snapshot imports, and local savepoints through both query
+protocols. `SET ROLE` and `SET SESSION AUTHORIZATION` change the connection's
+identity. A role selection is stored separately from session authorization
+and from the temporary identity used to run a utility as its owner.
+The snapshot registry checks the export and pins its history under
+one lock. Rollback to a local savepoint restores settings, identity, pending
+rows, journal records and locks. Savepoint operations that run a remote
+command or undo catalog changes need an exclusive step.
 
-DDL, `COPY`, `CALL`, `DO`, `LOCK TABLE`, two-phase commit, cursors, replication,
-role and session authorization changes, and snapshot import run exclusively.
-So do serializable commits that changed rows and the rest of a block after
-its first exclusive step. With one active worker every step is exclusive.
+DDL, `COPY`, `CALL`, `DO`, `LOCK TABLE`, two-phase commit, cursors and
+replication commands run exclusively. So do serializable commits that
+changed rows and the rest of a block after its first exclusive step. With one
+active worker every step is exclusive.
 
 **Example:** with `sql_workers = 4`, four clients each running `INSERT INTO
 orders ...` write their rows, check their foreign keys, fire their triggers

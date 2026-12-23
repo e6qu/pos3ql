@@ -62,15 +62,33 @@ run side by side: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and
 `SELECT ... FOR UPDATE`, in autocommit or in a `BEGIN` ... `COMMIT` block.
 Their foreign-key checks and triggers run beside other work too, and so do
 their commits, which take turns only under a short commit lock. Configuration
-changes such as `SET LOCAL work_mem` and local savepoint commands can share
-the workers too. Volatile calls other than `nextval`/`setval`, DDL, `COPY`,
-two-phase commit, replication, and a serializable commit that changed rows run
-alone. The rest of a block runs alone after its first exclusive step
+changes, `SET ROLE`, `SET SESSION AUTHORIZATION`, snapshot imports and local
+savepoint commands can share the workers too. Volatile calls other than
+`nextval`/`setval`, DDL, `COPY`, two-phase commit, replication commands and
+serializable commits that changed rows run alone. The rest of a block runs
+alone after its first exclusive step
 ([shared and exclusive steps](architecture.md#execution-model);
 [PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). Results
 are the same as running alone: a read that reaches `random()` reruns alone
 before the call, and a write whose trigger calls one resumes alone where it
 stopped.
+
+`SET LOCAL ROLE` and `SET LOCAL SESSION AUTHORIZATION` expire at
+transaction end. Used alone in autocommit, they warn and expire at the end of
+the statement. To use an exported snapshot across separate query messages,
+start with `BEGIN ISOLATION LEVEL REPEATABLE READ` and run
+`SET TRANSACTION SNAPSHOT 'snapshot_id'` before the first query.
+`SHOW ROLE` reports the explicit role selection or `none`.
+`SHOW SESSION AUTHORIZATION` reports the session user.
+After a role rename, these settings keep the assigned spelling.
+`current_user` and `session_user` show the role's current name.
+
+`SET TRANSACTION` changes the current transaction. For example, run
+`SET TRANSACTION READ ONLY` after `BEGIN` to make that transaction
+read-only. `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` sets
+the default for later transactions. With `SET LOCAL SESSION
+CHARACTERISTICS`, changes to the defaults expire with the current
+transaction.
 
 **Example:** two clients each run `INSERT INTO orders ...` while a third
 runs `SELECT count(*) FROM orders`. With `sql_workers = 3` or more, the two

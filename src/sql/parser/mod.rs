@@ -3049,20 +3049,14 @@ impl<'a> Parser<'a> {
                 } else {
                     self.eat_ident("local")?
                 };
-                // SESSION is both the optional scope modifier and the first
-                // word of SESSION AUTHORIZATION. Thus PostgreSQL accepts all
-                // of SET SESSION AUTHORIZATION, SET LOCAL SESSION
-                // AUTHORIZATION, and SET SESSION SESSION AUTHORIZATION.
-                if (session_modifier && self.eat_ident("authorization")?)
-                    || (self.eat_ident("session")? && {
-                        self.expect_ident("authorization")?;
-                        true
-                    })
-                {
+                // SESSION can be the scope modifier or introduce a clause.
+                let session_keyword = self.eat_ident("session")?;
+                let session_clause = session_modifier || session_keyword;
+                if session_clause && self.eat_ident("authorization")? {
                     let role = if self.eat_ident("default")? {
                         None
                     } else {
-                        Some(self.any_ident("role name")?)
+                        Some(self.identity_setting_name()?)
                     };
                     return Ok(Stmt::SetSessionAuthorization {
                         role,
@@ -3070,44 +3064,35 @@ impl<'a> Parser<'a> {
                         reset: false,
                     });
                 }
+                if session_clause && self.eat_ident("characteristics")? {
+                    self.expect_ident("as")?;
+                    self.expect_ident("transaction")?;
+                    return Ok(Stmt::SetTransaction {
+                        target: TransactionTarget::SessionDefaults { local },
+                        options: self.transaction_options(false)?,
+                    });
+                }
+                if session_keyword {
+                    return Err(self.syntax_error_here());
+                }
                 if self.eat_ident("role")? {
-                    let role = if self.eat_ident("none")? {
-                        None
-                    } else {
-                        Some(self.any_ident("role name")?)
-                    };
+                    let name = self.identity_setting_name()?;
                     return Ok(Stmt::SetRole {
-                        role,
+                        role: (name != "none").then_some(name),
                         local,
                         reset: false,
                     });
                 }
-                let transaction = self.eat_ident("transaction")?;
-                if transaction && (session_modifier || local) {
-                    return Err(self.err_here("SET TRANSACTION does not take a scope modifier"));
-                }
-                if transaction && self.eat_ident("snapshot")? {
-                    return Ok(Stmt::SetTransactionSnapshot(
-                        self.str_literal("snapshot identifier")?,
-                    ));
-                }
-                let target = if transaction {
-                    Some(TransactionTarget::Current)
-                } else if session_modifier && self.eat_ident("characteristics")? {
-                    self.expect_ident("as")?;
-                    self.expect_ident("transaction")?;
-                    Some(TransactionTarget::SessionDefaults)
-                } else {
-                    None
-                };
-                if let Some(target) = target {
-                    let characteristics = self.parse_transaction_characteristics()?;
-                    if characteristics == TransactionCharacteristics::EMPTY {
-                        return Err(self.syntax_error_here());
+                if self.eat_ident("transaction")? {
+                    if self.eat_ident("snapshot")? {
+                        return Ok(Stmt::SetTransactionSnapshot {
+                            snapshot: self.str_literal("snapshot identifier")?,
+                            local,
+                        });
                     }
                     return Ok(Stmt::SetTransaction {
-                        target,
-                        characteristics,
+                        target: TransactionTarget::Current,
+                        options: self.transaction_options(false)?,
                     });
                 }
                 if self.eat_ident("catalog")? {
@@ -3291,6 +3276,10 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 if self.eat_ident("all")? {
                     return Ok(Stmt::ShowAll);
+                }
+                if self.eat_ident("session")? {
+                    self.expect_ident("authorization")?;
+                    return Ok(Stmt::Show("session_authorization"));
                 }
                 // SHOW TRANSACTION ISOLATION LEVEL, SHOW TIME ZONE — multi-word
                 // spellings the SQL standard and JDBC use.
@@ -10828,67 +10817,62 @@ impl<'a> Parser<'a> {
     fn transaction_modifiers(
         &mut self,
         allow_work: bool,
-    ) -> Result<TransactionCharacteristics, ParseError> {
+    ) -> Result<&'a [TransactionOption], ParseError> {
         if allow_work && !self.eat_ident("work")? {
             let _ = self.eat_ident("transaction")?;
         }
-        self.parse_transaction_characteristics()
+        self.transaction_options(true)
     }
 
-    fn parse_transaction_characteristics(
+    fn transaction_options(
         &mut self,
-    ) -> Result<TransactionCharacteristics, ParseError> {
-        let mut parsed = TransactionCharacteristics::EMPTY;
-        loop {
-            let before = parsed;
-            if self.eat_ident("isolation")? {
-                self.expect_ident("level")?;
-                let isolation = if self.eat_ident("serializable")? {
-                    TransactionIsolation::Serializable
-                } else if self.eat_ident("repeatable")? {
-                    self.expect_ident("read")?;
-                    TransactionIsolation::RepeatableRead
-                } else {
-                    self.expect_ident("read")?;
-                    if self.eat_ident("committed")? {
-                        TransactionIsolation::ReadCommitted
-                    } else if self.eat_ident("uncommitted")? {
-                        TransactionIsolation::ReadUncommitted
-                    } else {
-                        return Err(self.syntax_error_here());
-                    }
-                };
-                if parsed.isolation.replace(isolation).is_some() {
-                    return Err(self.err_here("conflicting or redundant transaction options"));
-                }
-            } else if self.eat_ident("read")? {
-                let read_only = if self.eat_ident("only")? {
-                    true
-                } else {
-                    self.expect_ident("write")?;
-                    false
-                };
-                if parsed.read_only.replace(read_only).is_some() {
-                    return Err(self.err_here("conflicting or redundant transaction options"));
-                }
-            } else if self.eat_ident("deferrable")? {
-                if parsed.deferrable.replace(true).is_some() {
-                    return Err(self.err_here("conflicting or redundant transaction options"));
-                }
-            } else if self.eat_ident("not")? {
-                self.expect_ident("deferrable")?;
-                if parsed.deferrable.replace(false).is_some() {
-                    return Err(self.err_here("conflicting or redundant transaction options"));
-                }
-            }
-            if parsed == before {
-                break;
-            }
-            if self.eat_op(",")? && matches!(self.peeked, Tok::Op(";") | Tok::Eof) {
-                return Err(self.syntax_error_here());
-            }
+        allow_empty: bool,
+    ) -> Result<&'a [TransactionOption], ParseError> {
+        let mut options = ArenaList::new(self.arena);
+        let mut required = !allow_empty;
+        while let Some(option) = self.transaction_option()? {
+            self.push(&mut options, option)?;
+            required = self.eat_op(",")?;
         }
-        Ok(parsed)
+        if required {
+            return Err(self.syntax_error_here());
+        }
+        Ok(options.as_slice())
+    }
+
+    fn transaction_option(&mut self) -> Result<Option<TransactionOption>, ParseError> {
+        let option = if self.eat_ident("isolation")? {
+            self.expect_ident("level")?;
+            let isolation = if self.eat_ident("serializable")? {
+                TransactionIsolation::Serializable
+            } else if self.eat_ident("repeatable")? {
+                self.expect_ident("read")?;
+                TransactionIsolation::RepeatableRead
+            } else {
+                self.expect_ident("read")?;
+                if self.eat_ident("committed")? {
+                    TransactionIsolation::ReadCommitted
+                } else {
+                    self.expect_ident("uncommitted")?;
+                    TransactionIsolation::ReadUncommitted
+                }
+            };
+            TransactionOption::Isolation(isolation)
+        } else if self.eat_ident("read")? {
+            let read_only = self.eat_ident("only")?;
+            if !read_only {
+                self.expect_ident("write")?;
+            }
+            TransactionOption::ReadOnly(read_only)
+        } else if self.eat_ident("deferrable")? {
+            TransactionOption::Deferrable(true)
+        } else if self.eat_ident("not")? {
+            self.expect_ident("deferrable")?;
+            TransactionOption::Deferrable(false)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(option))
     }
 
     fn configuration_value_list(
@@ -11181,6 +11165,17 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_error_here());
         }
         Ok(())
+    }
+
+    fn identity_setting_name(&mut self) -> Result<&'a str, ParseError> {
+        match self.peeked {
+            Tok::Str(name) => {
+                self.advance()?;
+                Ok(name)
+            }
+            Tok::Ident(word) if is_reserved_keyword(word) => Err(self.syntax_error_here()),
+            _ => self.any_ident("role name"),
+        }
     }
 
     /// [`Self::any_ident`] for a `ColId` position — a column name, a table name,
@@ -14674,7 +14669,7 @@ mod tests {
                 assert!(matches!(expression, Expr::IsNull { negated: true, .. }));
                 assert!(matches!(
                     p.next_stmt().unwrap().unwrap(),
-                    Stmt::Begin(TransactionCharacteristics::EMPTY, _)
+                    Stmt::Begin([], _)
                 ));
                 assert!(matches!(p.next_stmt().unwrap().unwrap(), Stmt::Commit));
                 assert!(matches!(p.next_stmt().unwrap().unwrap(), Stmt::Rollback));

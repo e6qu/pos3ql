@@ -5832,6 +5832,22 @@ mod tests {
             .unwrap()
     }
 
+    fn exclusive_worker_steps(address: std::net::SocketAddr) -> f64 {
+        let metrics = fetch_metrics(address);
+        let workers = metric(&metrics, "pos3ql_sql_workers_max") as usize;
+        (0..workers)
+            .map(|worker| {
+                metric(
+                    &metrics,
+                    &format!("pos3ql_sql_worker_steps_total{{worker=\"{worker}\"}}"),
+                ) - metric(
+                    &metrics,
+                    &format!("pos3ql_sql_worker_shared_steps_total{{worker=\"{worker}\"}}"),
+                )
+            })
+            .sum()
+    }
+
     /// Clients run reads, writes, sequences and transactions on several SQL
     /// workers while `pg_reload_conf()` moves `sql_workers` between 1 and 4.
     /// Every write and sequence value happens exactly once.
@@ -6556,41 +6572,31 @@ mod tests {
             peer.query("CREATE TABLE changes (id int PRIMARY KEY)")
                 .unwrap();
             let default_work_mem = peer.value("SHOW work_mem");
-            let exclusive_steps = || {
-                let metrics = fetch_metrics(operations);
-                (0..4)
-                    .map(|worker| {
-                        metric(
-                            &metrics,
-                            &format!("pos3ql_sql_worker_steps_total{{worker=\"{worker}\"}}"),
-                        ) - metric(
-                            &metrics,
-                            &format!("pos3ql_sql_worker_shared_steps_total{{worker=\"{worker}\"}}"),
-                        )
-                    })
-                    .sum::<f64>()
-            };
-            let before = exclusive_steps();
+            let before = exclusive_worker_steps(operations);
             let protocols: [Run; 2] = [TestClient::query, TestClient::extended];
             for (id, execute) in protocols.into_iter().enumerate() {
                 let insert = format!("INSERT INTO changes VALUES ({id})");
                 for sql in [
                     "BEGIN",
-                    "SET TRANSACTION READ WRITE",
+                    "SET SESSION TRANSACTION READ ONLY, READ WRITE",
                     "SET work_mem = '8MB'",
                     "SAVEPOINT outer_point",
                     &insert,
                     "SET LOCAL work_mem = '16MB'",
+                    "SET LOCAL SESSION CHARACTERISTICS AS TRANSACTION DEFERRABLE",
                     "SAVEPOINT inner_point",
                     "RELEASE SAVEPOINT inner_point",
                 ] {
                     execute(&mut session, sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
                 }
                 assert_eq!(session.value("SHOW work_mem"), "16MB");
+                assert_eq!(session.value("SHOW default_transaction_deferrable"), "on");
+                assert_eq!(session.value("SHOW transaction_deferrable"), "off");
                 assert_eq!(peer.value("SHOW work_mem"), default_work_mem);
                 assert_eq!(execute(&mut session, &insert).unwrap_err().0, "23505");
                 execute(&mut session, "ROLLBACK TO SAVEPOINT outer_point").unwrap();
                 assert_eq!(session.value("SHOW work_mem"), "8MB");
+                assert_eq!(session.value("SHOW default_transaction_deferrable"), "off");
                 peer.query(&insert).unwrap();
                 execute(&mut session, "RELEASE SAVEPOINT outer_point").unwrap();
                 execute(&mut session, "RESET work_mem").unwrap();
@@ -6603,11 +6609,184 @@ mod tests {
                 assert_eq!(session.value("SHOW work_mem"), default_work_mem);
             }
             assert_eq!(peer.value("SELECT count(*) FROM changes"), "4");
-            assert_eq!(exclusive_steps(), before, "{name}");
+            assert_eq!(exclusive_worker_steps(operations), before, "{name}");
             drop(session);
             drop(peer);
             drop(server);
         }
+    }
+
+    #[test]
+    fn shared_session_identity_keeps_permissions_and_savepoint_state() {
+        let (server, address, operations) = start_four_worker_server("shared-identity", |_| {});
+        let mut client = TestClient::connect(address);
+        let mut peer = TestClient::connect(address);
+        peer.query(
+            "CREATE ROLE worker_login; CREATE ROLE worker_reader; CREATE ROLE worker_denied; \
+             GRANT worker_reader TO worker_login WITH INHERIT FALSE, SET TRUE; \
+             CREATE TABLE protected (value int); INSERT INTO protected VALUES (73); \
+             GRANT SELECT ON protected TO worker_reader",
+        )
+        .unwrap();
+        let before = exclusive_worker_steps(operations);
+        let identity = "SELECT current_user::text || ':' || session_user::text";
+
+        type Query = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        let protocols: [Query; 2] = [TestClient::query, TestClient::extended];
+        for execute in protocols {
+            for statement in [
+                "BEGIN",
+                "SET SESSION AUTHORIZATION worker_login",
+                "SAVEPOINT before_role",
+                "SET LOCAL ROLE worker_reader",
+            ] {
+                execute(&mut client, statement)
+                    .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+            }
+            assert_eq!(client.value(identity), "worker_reader:worker_login");
+            assert_eq!(
+                execute(&mut client, "SHOW ROLE").unwrap(),
+                vec![vec![Some("worker_reader".to_owned())]]
+            );
+            assert_eq!(
+                execute(&mut client, "SHOW SESSION AUTHORIZATION").unwrap(),
+                vec![vec![Some("worker_login".to_owned())]]
+            );
+            let settings =
+                "SELECT current_setting('role') || ':' || current_setting('session_authorization')";
+            assert_eq!(client.value(settings), "worker_reader:worker_login");
+            assert_eq!(peer.value(settings), "none:postgres");
+            assert_eq!(peer.value(identity), "postgres:postgres");
+            assert_eq!(client.value("SELECT value FROM protected"), "73");
+            let denied = execute(&mut client, "SET ROLE worker_denied").unwrap_err();
+            assert_eq!(denied.0, "42501");
+            execute(&mut client, "ROLLBACK TO SAVEPOINT before_role").unwrap();
+            assert_eq!(client.value(identity), "worker_login:worker_login");
+            assert_eq!(client.value(settings), "none:worker_login");
+            execute(&mut client, "SET ROLE worker_reader").unwrap();
+            execute(&mut client, "RESET ROLE").unwrap();
+            assert_eq!(client.value(identity), "worker_login:worker_login");
+            let denied = execute(&mut client, "SELECT value FROM protected").unwrap_err();
+            assert_eq!(denied.0, "42501");
+            execute(&mut client, "ROLLBACK TO SAVEPOINT before_role").unwrap();
+            execute(&mut client, "RESET SESSION AUTHORIZATION").unwrap();
+            assert_eq!(client.value(identity), "postgres:postgres");
+            assert_eq!(client.value(settings), "none:postgres");
+            execute(&mut client, "COMMIT").unwrap();
+
+            execute(&mut client, "SET ROLE postgres").unwrap();
+            execute(&mut client, "RESET ALL").unwrap();
+            assert_eq!(client.value(settings), "postgres:postgres");
+            execute(&mut client, "RESET ROLE").unwrap();
+            assert_eq!(client.value(settings), "none:postgres");
+
+            for reset in ["RESET ROLE", "SET ROLE NONE"] {
+                execute(&mut client, "BEGIN").unwrap();
+                execute(&mut client, "SET LOCAL SESSION AUTHORIZATION worker_login").unwrap();
+                execute(&mut client, reset).unwrap();
+                assert_eq!(client.value(identity), "worker_login:worker_login");
+                execute(&mut client, "COMMIT").unwrap();
+                assert_eq!(client.value(identity), "postgres:postgres");
+            }
+        }
+        assert_eq!(exclusive_worker_steps(operations), before);
+        drop(client);
+        drop(peer);
+        drop(server);
+    }
+
+    #[test]
+    fn identity_settings_keep_assigned_names_after_role_renames() {
+        let (server, address, _) = start_four_worker_server("identity-rename", |_| {});
+        let mut client = TestClient::connect(address);
+        let mut peer = TestClient::connect(address);
+        peer.query("CREATE ROLE rename_selection; CREATE ROLE rename_authorization")
+            .unwrap();
+        client.query("SET ROLE rename_selection").unwrap();
+        peer.query("ALTER ROLE rename_selection RENAME TO new_selection")
+            .unwrap();
+        assert_eq!(
+            client.value("SELECT current_setting('role') || ':' || current_user::text"),
+            "rename_selection:new_selection"
+        );
+        client
+            .extended("SET SESSION AUTHORIZATION rename_authorization")
+            .unwrap();
+        peer.query("ALTER ROLE rename_authorization RENAME TO new_authorization")
+            .unwrap();
+        assert_eq!(
+            client.value("SHOW SESSION AUTHORIZATION"),
+            "rename_authorization"
+        );
+        assert_eq!(
+            client.value(
+                "SELECT current_setting('session_authorization') || ':' || session_user::text"
+            ),
+            "rename_authorization:new_authorization"
+        );
+        client.extended("RESET SESSION AUTHORIZATION").unwrap();
+        assert_eq!(client.value("SHOW SESSION AUTHORIZATION"), "postgres");
+        drop(client);
+        drop(peer);
+        drop(server);
+    }
+
+    #[test]
+    fn shared_snapshot_import_keeps_exported_rows_after_expiration() {
+        let (server, address, operations) = start_four_worker_server("shared-snapshot", |_| {});
+        let mut writer = TestClient::connect(address);
+        writer
+            .query("CREATE TABLE snapshot_rows (id int); INSERT INTO snapshot_rows VALUES (1)")
+            .unwrap();
+        let mut simple = TestClient::connect(address);
+        let mut extended = TestClient::connect(address);
+        let mut exporter = TestClient::connect_with(address, b"replication\0database\0");
+        let exported = exporter
+            .query("CREATE_REPLICATION_SLOT worker_snapshot LOGICAL pgoutput EXPORT_SNAPSHOT")
+            .unwrap();
+        let snapshot = exported[0][2].as_ref().unwrap().replace('\'', "''");
+        let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ";
+        let import = format!("SET TRANSACTION SNAPSHOT '{snapshot}'");
+        let read = "SELECT id FROM snapshot_rows";
+        let mut implicit = TestClient::connect(address);
+        let before = exclusive_worker_steps(operations);
+        simple.query(begin).unwrap();
+        extended.extended(begin).unwrap();
+        simple.query(&import).unwrap();
+        extended.extended(&import).unwrap();
+        writer.query("UPDATE snapshot_rows SET id = 2").unwrap();
+        implicit
+            .query("SET default_transaction_isolation = 'repeatable read'")
+            .unwrap();
+        assert_eq!(
+            implicit.value(&format!(
+                "SET SESSION TRANSACTION SNAPSHOT '{snapshot}'; {read}"
+            )),
+            "1"
+        );
+        assert_eq!(implicit.value(read), "2");
+        assert_eq!(exclusive_worker_steps(operations), before);
+
+        exporter.query("IDENTIFY_SYSTEM").unwrap();
+        let before = exclusive_worker_steps(operations);
+        assert_eq!(simple.value(read), "1");
+        assert_eq!(
+            extended.extended(read).unwrap(),
+            vec![vec![Some("1".to_owned())]]
+        );
+        assert_eq!(writer.value(read), "2");
+        simple.query("COMMIT").unwrap();
+        extended.extended("COMMIT").unwrap();
+        extended.extended(begin).unwrap();
+        assert_eq!(extended.extended(&import).unwrap_err().0, "42704");
+        extended.extended("ROLLBACK").unwrap();
+        assert_eq!(exclusive_worker_steps(operations), before);
+        drop(simple);
+        drop(extended);
+        drop(implicit);
+        drop(exporter);
+        drop(writer);
+        drop(server);
     }
 
     /// Commits wait for a free `commit_queue_slots` slot instead of

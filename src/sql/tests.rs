@@ -27709,6 +27709,82 @@ fn reset_role_uses_postgresql_reset_command_tag() {
 }
 
 #[test]
+fn identity_settings_accept_literal_role_names() {
+    let (mut engine, mut budget) = test_engine();
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "CREATE ROLE \"current_user\";
+         CREATE ROLE \"default\";
+         SET ROLE 'current_user';
+         SELECT current_user, session_user;
+         SET ROLE 'none';
+         SELECT current_user, session_user;
+         SET SESSION AUTHORIZATION 'default';
+         SELECT current_user, session_user;
+         SET SESSION AUTHORIZATION DEFAULT;
+         SELECT current_user, session_user",
+    );
+    assert_eq!(
+        data_rows(&output),
+        [
+            "current_user|postgres",
+            "postgres|postgres",
+            "default|default",
+            "postgres|postgres",
+        ],
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    for sql in [
+        "SET ROLE current_user",
+        "SET ROLE DEFAULT",
+        "SET SESSION AUTHORIZATION current_user",
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(error_sqlstates(&output), ["42601"], "{sql}");
+    }
+}
+
+#[test]
+fn identity_settings_report_local_warnings_and_unknown_roles() {
+    let (mut engine, mut budget) = test_engine();
+    let warning = "SET LOCAL can only be used in transaction blocks";
+    for sql in [
+        "SET LOCAL ROLE postgres",
+        "SET LOCAL SESSION AUTHORIZATION DEFAULT",
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(message_types(&output), [b'N', b'C'], "{sql}");
+        assert_eq!(notice_messages(&output), [warning], "{sql}");
+        assert!(String::from_utf8_lossy(&output).contains("25P01"), "{sql}");
+    }
+    for sql in [
+        "SET LOCAL ROLE missing_identity",
+        "SET LOCAL SESSION AUTHORIZATION missing_identity",
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(message_types(&output), [b'N', b'E'], "{sql}");
+        assert_eq!(notice_messages(&output), [warning], "{sql}");
+        assert_eq!(error_sqlstates(&output), ["22023"], "{sql}");
+    }
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "BEGIN; SET LOCAL ROLE postgres; SET LOCAL SESSION AUTHORIZATION DEFAULT; COMMIT",
+    );
+    assert!(notice_messages(&output).is_empty());
+    assert_eq!(command_tags(&output), ["BEGIN", "SET", "SET", "COMMIT"]);
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "SET LOCAL ROLE postgres; SET LOCAL SESSION AUTHORIZATION DEFAULT",
+    );
+    assert!(notice_messages(&output).is_empty());
+    assert_eq!(command_tags(&output), ["SET", "SET"]);
+}
+
+#[test]
 fn session_authorization_is_transactional_and_resets_to_authenticated_role() {
     let (mut engine, mut budget) = test_engine();
     let output = run_with(
@@ -36240,10 +36316,12 @@ fn transaction_configuration_distinguishes_session_defaults_and_current_state() 
         &guc,
         "BEGIN READ ONLY; BEGIN READ WRITE; SHOW transaction_read_only; ROLLBACK",
     );
-    assert_eq!(data_rows(&nested_begin), ["on"]);
+    assert_eq!(data_rows(&nested_begin), ["off"]);
+    assert_eq!(
+        notice_messages(&nested_begin),
+        ["there is already a transaction in progress"]
+    );
     for sql in [
-        "SET TRANSACTION READ ONLY, READ WRITE",
-        "SET SESSION TRANSACTION READ ONLY",
         "SET CHARACTERISTICS AS TRANSACTION READ ONLY",
         "SET SCHEMA pg_catalog",
         "SET NAMES UTF8",
@@ -80854,6 +80932,108 @@ fn subscription_failure_policy_is_durable_and_typed() {
         "an explicit refresh clears the durable failure before restarting"
     );
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+#[test]
+fn transaction_options_keep_order_and_scope() {
+    let (mut engine, mut budget) = test_engine();
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "BEGIN READ ONLY, READ WRITE;
+         SHOW transaction_read_only;
+         BEGIN READ ONLY;
+         SHOW transaction_read_only;
+         SET SESSION TRANSACTION READ WRITE;
+         SHOW transaction_read_only;
+         SET LOCAL SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
+         SHOW default_transaction_read_only;
+         SHOW transaction_read_only;
+         COMMIT;
+         SHOW default_transaction_read_only",
+    );
+    assert_eq!(data_rows(&output), ["off", "on", "off", "on", "off", "off"]);
+    assert_eq!(
+        notice_messages(&output),
+        ["there is already a transaction in progress"]
+    );
+
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "SET LOCAL TRANSACTION READ ONLY; SHOW transaction_read_only",
+    );
+    assert_eq!(data_rows(&output), ["on"]);
+    assert!(notice_messages(&output).is_empty());
+
+    let output = run_with(&mut engine, &mut budget, "SET TRANSACTION READ ONLY");
+    assert_eq!(command_tags(&output), ["SET"]);
+    assert_eq!(
+        notice_messages(&output),
+        ["SET TRANSACTION can only be used in transaction blocks"]
+    );
+}
+
+#[test]
+fn transaction_options_validate_each_change_in_sql_order() {
+    let (mut engine, mut budget) = test_engine();
+    for (sql, message) in [
+        (
+            "BEGIN; SAVEPOINT option_check; SET TRANSACTION READ ONLY, READ WRITE",
+            "cannot set transaction read-write mode inside a read-only transaction",
+        ),
+        (
+            "BEGIN; SAVEPOINT option_check; SELECT 1; \
+             SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, NOT DEFERRABLE",
+            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+        ),
+        (
+            "BEGIN; SAVEPOINT option_check; SELECT 1; \
+             SET TRANSACTION NOT DEFERRABLE, ISOLATION LEVEL REPEATABLE READ",
+            "SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction",
+        ),
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(error_sqlstates(&output), ["25001"], "{sql}");
+        assert!(String::from_utf8_lossy(&output).contains(message), "{sql}");
+    }
+}
+
+#[test]
+fn replication_snapshot_reports_transaction_scope_before_import() {
+    let (mut engine, mut budget) = test_engine();
+    for sql in [
+        "SET TRANSACTION SNAPSHOT 'ABC'",
+        "SET SESSION TRANSACTION SNAPSHOT 'ABC'",
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert_eq!(message_types(&output), [b'N', b'E'], "{sql}");
+        assert_eq!(
+            notice_messages(&output),
+            ["SET TRANSACTION can only be used in transaction blocks"],
+            "{sql}"
+        );
+        assert!(String::from_utf8_lossy(&output).contains("25P01"), "{sql}");
+        assert_eq!(error_sqlstates(&output), ["0A000"], "{sql}");
+    }
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL TRANSACTION SNAPSHOT 'ABC'",
+    );
+    assert!(notice_messages(&output).is_empty());
+    assert_eq!(error_sqlstates(&output), ["0A000"]);
+    assert!(
+        String::from_utf8_lossy(&output)
+            .contains("SET LOCAL TRANSACTION SNAPSHOT is not implemented")
+    );
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "SET TRANSACTION SNAPSHOT 'ABC'; SELECT 1",
+    );
+    assert!(notice_messages(&output).is_empty());
+    assert_eq!(error_sqlstates(&output), ["0A000"]);
 }
 
 #[test]

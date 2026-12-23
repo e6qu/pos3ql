@@ -11,7 +11,7 @@ use crate::sql_err;
 use crate::storage::{SequenceCacheIdentity, SequenceDef};
 use crate::util::StackStr;
 
-use super::ast::{TransactionCharacteristics, TransactionIsolation};
+use super::ast::{TransactionIsolation, TransactionOption};
 use super::datetime::{DateFormat, DateStyle, FieldOrder, IntervalStyle};
 use super::eval::SqlError;
 
@@ -572,8 +572,8 @@ pub fn set_active_config(
         // for exactly the dynamic extent of execute_stmt and its Drop guard
         // clears it on every exit. GucState mutation is behind RefCell.
         let guc = unsafe { &*pointer };
-        if let Some(characteristics) = guc.current_transaction_value(name, value) {
-            let characteristics = characteristics?;
+        if let Some(option) = guc.current_transaction_value(name, value) {
+            let option = option?;
             let txn_pointer = ACTIVE_TXN.with(Cell::get);
             if txn_pointer.is_null() {
                 return Err(sql_err!(
@@ -584,7 +584,10 @@ pub fn set_active_config(
             // SAFETY: EvalScope installs the live transaction beside the GUC
             // and clears both pointers on every exit.
             let txn = unsafe { &mut *txn_pointer };
-            txn.apply_characteristics(characteristics)?;
+            if let TransactionOption::Isolation(isolation) = option {
+                super::txn::validate_isolation_mode(guc.transaction_mode, isolation)?;
+            }
+            txn.apply_transaction_option(option)?;
             let result =
                 transaction_setting_owned(txn, name).expect("recognized transaction setting");
             let reset = guc
@@ -632,15 +635,14 @@ pub(crate) fn take_plpgsql_use() -> bool {
     PLPGSQL_USED.with(|used| used.replace(false))
 }
 
-/// The value of a custom parameter the running statement's session defined,
-/// read live: custom parameters are not in the published setting snapshot.
-pub(crate) fn active_custom_setting(name: &str) -> Option<StackStr<256>> {
+/// Custom parameters and identity settings are read live. They are absent
+/// from the published settings used to build the catalog view.
+pub(crate) fn active_unlisted_setting(name: &str) -> Option<StackStr<256>> {
     ACTIVE_GUC.with(|active| {
         let pointer = active.get();
         // SAFETY: `enter_eval_scope` keeps the GucState alive while installed.
         let guc = (!pointer.is_null()).then(|| unsafe { &*pointer })?;
-        guc.custom
-            .is_custom(name)
+        (guc.custom.is_custom(name) || identity_setting(name))
             .then(|| guc.get_owned(name))
             .flatten()
     })
@@ -1083,14 +1085,35 @@ impl SeqSession {
     }
 }
 
+/// PostgreSQL displays the name supplied when setting an identity, while
+/// permission checks and SQL identity expressions follow the bound role.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IdentitySetting {
+    identity: crate::storage::SessionIdentity,
+    name: StackStr<64>,
+}
+
+impl IdentitySetting {
+    fn new(identity: crate::storage::SessionIdentity) -> Self {
+        Self {
+            identity,
+            name: identity.name(),
+        }
+    }
+
+    fn refresh(self, storage: &crate::storage::Storage, transaction: u32) -> Self {
+        Self {
+            identity: self.identity.refresh(storage, transaction),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GucValues {
-    /// Effective authorization identifier. Kept in the transactional GUC
-    /// snapshot so SET ROLE follows PostgreSQL's rollback/savepoint behavior.
-    current_role: crate::storage::SessionIdentity,
-    /// Transactional session authorization identifier. SET SESSION
-    /// AUTHORIZATION changes this and current_role together.
-    session_authorization: crate::storage::SessionIdentity,
+    /// An explicit SET ROLE. Without one, permissions follow session authorization.
+    selected_role: Option<IdentitySetting>,
+    session_authorization: IdentitySetting,
     datestyle: StackStr<48>,
     intervalstyle: IntervalStyle,
     lc_monetary: StackStr<16>,
@@ -1273,7 +1296,7 @@ impl GucValues {
         // The stored time-zone name determines its private parsed cache.
         macro_rules! equal { ($($field:ident),+ $(,)?) => { true $(&& self.$field == other.$field)+ }; }
         equal!(
-            current_role,
+            selected_role,
             session_authorization,
             datestyle,
             intervalstyle,
@@ -1312,8 +1335,10 @@ impl GucValues {
 
     fn new() -> Self {
         let mut values = Self {
-            current_role: crate::storage::SessionIdentity::bootstrap(),
-            session_authorization: crate::storage::SessionIdentity::bootstrap(),
+            selected_role: None,
+            session_authorization: IdentitySetting::new(
+                crate::storage::SessionIdentity::bootstrap(),
+            ),
             datestyle: StackStr::new(),
             intervalstyle: IntervalStyle::Postgres,
             lc_monetary: StackStr::from_str("C.UTF-8"),
@@ -2114,7 +2139,9 @@ pub struct GucState {
     /// Immutable authenticated identity from the startup packet. PostgreSQL
     /// uses this identity—not a later SET ROLE or SET SESSION
     /// AUTHORIZATION—as the authority for changing session authorization.
-    authenticated_user: Cell<crate::storage::SessionIdentity>,
+    authenticated_user: Cell<IdentitySetting>,
+    /// A utility can execute as its owner without changing SET ROLE.
+    execution_role: Cell<Option<crate::storage::SessionIdentity>>,
     /// This connection's `currval`/`lastval` state.
     seq_session: SeqSession,
     random: Cell<PrngState>,
@@ -2328,6 +2355,7 @@ impl GucState {
         destination.transaction.savepoint_count = count;
         target.transaction_mode = self.transaction_mode;
         target.authenticated_user.set(self.authenticated_user.get());
+        target.execution_role.set(self.execution_role.get());
         target.random.set(self.random.get());
         target.seq_session.discard();
         for (source, destination) in self
@@ -2441,6 +2469,9 @@ impl GucState {
     /// define (a custom one defined here is a placeholder).
     pub(crate) fn setting_flags(&self, name: &str) -> Option<&'static [&'static str]> {
         const NOT_IN_SAMPLE: &[&str] = &["NOT_IN_SAMPLE"];
+        if identity_setting(name) {
+            return Some(&["NO_RESET_ALL", "NO_SHOW_ALL", "NOT_IN_SAMPLE"]);
+        }
         if self.custom.is_custom(name) {
             return self
                 .custom
@@ -2609,7 +2640,10 @@ impl GucState {
                     savepoint_count: 0,
                 },
             }),
-            authenticated_user: Cell::new(crate::storage::SessionIdentity::bootstrap()),
+            authenticated_user: Cell::new(IdentitySetting::new(
+                crate::storage::SessionIdentity::bootstrap(),
+            )),
+            execution_role: Cell::new(None),
             seq_session: SeqSession::new(),
             random: Cell::new(PrngState::UNINITIALIZED),
             custom: CustomNames::new(),
@@ -2759,11 +2793,11 @@ impl GucState {
     }
 
     pub fn session_user(&self) -> StackStr<64> {
-        self.store.borrow().current.session_authorization.name()
+        self.session_identity().name()
     }
 
     pub fn authenticated_user(&self) -> StackStr<64> {
-        self.authenticated_user.get().name()
+        self.authenticated_user.get().name
     }
 
     pub fn set_session_user(&mut self, user: &str) {
@@ -2771,33 +2805,44 @@ impl GucState {
     }
 
     pub(crate) fn bind_session_user(&mut self, role: crate::storage::SessionIdentity) {
+        let role = IdentitySetting::new(role);
         self.authenticated_user.set(role);
         let mut store = self.store.borrow_mut();
-        store.current.current_role = role;
+        store.current.selected_role = None;
         store.current.session_authorization = role;
-        store.defaults.current_role = role;
+        store.defaults.selected_role = None;
         store.defaults.session_authorization = role;
-        store.transaction.start.current_role = role;
+        store.transaction.start.selected_role = None;
         store.transaction.start.session_authorization = role;
-        store.transaction.session.current_role = role;
+        store.transaction.session.selected_role = None;
         store.transaction.session.session_authorization = role;
     }
 
     pub fn current_role(&self) -> StackStr<64> {
-        self.store.borrow().current.current_role.name()
+        self.current_identity().name()
     }
 
     pub(crate) fn set_role(&self, role: crate::storage::SessionIdentity, local: bool) {
+        self.set_selected_role(Some(IdentitySetting::new(role)), local);
+    }
+
+    fn set_selected_role(&self, role: Option<IdentitySetting>, local: bool) {
         let mut store = self.store.borrow_mut();
-        store.current.current_role = role;
+        store.current.selected_role = role;
         if store.transaction.active && !local {
-            store.transaction.session.current_role = role;
+            store.transaction.session.selected_role = role;
         }
     }
 
     pub fn reset_role(&self, local: bool) {
-        let session_user = self.store.borrow().current.session_authorization;
-        self.set_role(session_user, local);
+        self.set_selected_role(None, local);
+    }
+
+    pub(crate) fn replace_execution_role(
+        &self,
+        role: Option<crate::storage::SessionIdentity>,
+    ) -> Option<crate::storage::SessionIdentity> {
+        self.execution_role.replace(role)
     }
 
     pub(crate) fn set_session_authorization(
@@ -2805,37 +2850,52 @@ impl GucState {
         role: crate::storage::SessionIdentity,
         local: bool,
     ) {
+        self.set_session_identity(IdentitySetting::new(role), local);
+    }
+
+    fn set_session_identity(&self, role: IdentitySetting, local: bool) {
         let mut store = self.store.borrow_mut();
         store.current.session_authorization = role;
-        store.current.current_role = role;
+        store.current.selected_role = None;
         if store.transaction.active && !local {
             store.transaction.session.session_authorization = role;
-            store.transaction.session.current_role = role;
+            store.transaction.session.selected_role = None;
         }
     }
 
     pub fn reset_session_authorization(&self, local: bool) {
-        let authenticated_user = self.authenticated_user.get();
-        self.set_session_authorization(authenticated_user, local);
+        self.set_session_identity(self.authenticated_user.get(), local);
     }
 
     pub(crate) fn current_identity(&self) -> crate::storage::SessionIdentity {
-        self.store.borrow().current.current_role
+        let store = self.store.borrow();
+        self.execution_role
+            .get()
+            .or(store.current.selected_role.map(|role| role.identity))
+            .unwrap_or(store.current.session_authorization.identity)
     }
 
     pub(crate) fn session_identity(&self) -> crate::storage::SessionIdentity {
-        self.store.borrow().current.session_authorization
+        self.store.borrow().current.session_authorization.identity
     }
 
     pub(crate) fn authenticated_identity(&self) -> crate::storage::SessionIdentity {
-        self.authenticated_user.get()
+        self.authenticated_user.get().identity
     }
 
     pub(crate) fn refresh_identities(&self, storage: &crate::storage::Storage, transaction: u32) {
         self.authenticated_user
             .set(self.authenticated_user.get().refresh(storage, transaction));
         let mut store = self.store.borrow_mut();
-        store.current.current_role = store.current.current_role.refresh(storage, transaction);
+        self.execution_role.set(
+            self.execution_role
+                .get()
+                .map(|role| role.refresh(storage, transaction)),
+        );
+        store.current.selected_role = store
+            .current
+            .selected_role
+            .map(|role| role.refresh(storage, transaction));
         store.current.session_authorization = store
             .current
             .session_authorization
@@ -2897,46 +2957,38 @@ impl GucState {
         )
     }
 
-    pub(crate) fn set_transaction_defaults(
+    pub(crate) fn set_transaction_default(
         &self,
-        characteristics: TransactionCharacteristics,
+        option: TransactionOption,
+        local: bool,
     ) -> Result<(), SqlError> {
-        if let Some(isolation) = characteristics.isolation {
-            self.assign(
-                "default_transaction_isolation",
-                Some(isolation.as_str()),
-                false,
-            )?;
-        }
-        if let Some(read_only) = characteristics.read_only {
-            self.assign(
+        let (name, value) = match option {
+            TransactionOption::Isolation(isolation) => {
+                ("default_transaction_isolation", isolation.as_str())
+            }
+            TransactionOption::ReadOnly(read_only) => (
                 "default_transaction_read_only",
-                Some(if read_only { "on" } else { "off" }),
-                false,
-            )?;
-        }
-        if let Some(deferrable) = characteristics.deferrable {
-            self.assign(
+                if read_only { "on" } else { "off" },
+            ),
+            TransactionOption::Deferrable(deferrable) => (
                 "default_transaction_deferrable",
-                Some(if deferrable { "on" } else { "off" }),
-                false,
-            )?;
-        }
-        Ok(())
+                if deferrable { "on" } else { "off" },
+            ),
+        };
+        self.assign(name, Some(value), local)
     }
 
     pub(crate) fn current_transaction_value(
         &self,
         name: &str,
         value: Option<&str>,
-    ) -> Option<Result<TransactionCharacteristics, SqlError>> {
+    ) -> Option<Result<TransactionOption, SqlError>> {
         if !name.eq_ignore_ascii_case("transaction_isolation")
             && !name.eq_ignore_ascii_case("transaction_read_only")
             && !name.eq_ignore_ascii_case("transaction_deferrable")
         {
             return None;
         }
-        let mut characteristics = TransactionCharacteristics::EMPTY;
         let Some(value) = value else {
             return Some(Err(sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -2944,7 +2996,7 @@ impl GucState {
                 name
             )));
         };
-        if name.eq_ignore_ascii_case("transaction_isolation") {
+        let option = if name.eq_ignore_ascii_case("transaction_isolation") {
             let isolation = match parse_transaction_isolation(value) {
                 Some(isolation) => isolation,
                 None => {
@@ -2955,23 +3007,21 @@ impl GucState {
                     )));
                 }
             };
-            characteristics.isolation = Some(isolation);
+            TransactionOption::Isolation(isolation)
         } else if name.eq_ignore_ascii_case("transaction_read_only") {
             let read_only = match parse_on_off(value) {
                 Some(read_only) => read_only,
                 None => return Some(Err(invalid_setting_value("transaction_read_only", value))),
             };
-            characteristics.read_only = Some(read_only);
-        } else if name.eq_ignore_ascii_case("transaction_deferrable") {
+            TransactionOption::ReadOnly(read_only)
+        } else {
             let deferrable = match parse_on_off(value) {
                 Some(deferrable) => deferrable,
                 None => return Some(Err(invalid_setting_value("transaction_deferrable", value))),
             };
-            characteristics.deferrable = Some(deferrable);
-        } else {
-            return None;
-        }
-        Some(Ok(characteristics))
+            TransactionOption::Deferrable(deferrable)
+        };
+        Some(Ok(option))
     }
 
     pub(crate) fn current_transaction_setting_from_current(
@@ -2980,18 +3030,16 @@ impl GucState {
         isolation: TransactionIsolation,
         read_only: bool,
         deferrable: bool,
-    ) -> Option<Result<TransactionCharacteristics, SqlError>> {
-        let mut characteristics = TransactionCharacteristics::EMPTY;
-        if name.eq_ignore_ascii_case("transaction_isolation") {
-            characteristics.isolation = Some(isolation);
+    ) -> Option<TransactionOption> {
+        Some(if name.eq_ignore_ascii_case("transaction_isolation") {
+            TransactionOption::Isolation(isolation)
         } else if name.eq_ignore_ascii_case("transaction_read_only") {
-            characteristics.read_only = Some(read_only);
+            TransactionOption::ReadOnly(read_only)
         } else if name.eq_ignore_ascii_case("transaction_deferrable") {
-            characteristics.deferrable = Some(deferrable);
+            TransactionOption::Deferrable(deferrable)
         } else {
             return None;
-        }
-        Some(Ok(characteristics))
+        })
     }
 
     pub(crate) fn set_from_current(&self, name: &str, local: bool) -> Result<(), SqlError> {
@@ -3158,7 +3206,7 @@ impl GucState {
         let old_start = state.transaction.start;
         let old_session = state.transaction.session;
         let mut defaults = state.cluster_defaults;
-        defaults.current_role = old_defaults.current_role;
+        defaults.selected_role = old_defaults.selected_role;
         defaults.session_authorization = old_defaults.session_authorization;
         copy_guc_values(
             &mut defaults,
@@ -3168,18 +3216,18 @@ impl GucState {
         state.defaults = defaults;
 
         let mut current = defaults;
-        current.current_role = old_current.current_role;
+        current.selected_role = old_current.selected_role;
         current.session_authorization = old_current.session_authorization;
         copy_guc_values(&mut current, &old_current, state.session_overrides);
         state.current = current;
         if state.transaction.active {
             let mut start = defaults;
-            start.current_role = old_start.current_role;
+            start.selected_role = old_start.selected_role;
             start.session_authorization = old_start.session_authorization;
             copy_guc_values(&mut start, &old_start, state.transaction.start_overrides);
             state.transaction.start = start;
             let mut session = defaults;
-            session.current_role = old_session.current_role;
+            session.selected_role = old_session.selected_role;
             session.session_authorization = old_session.session_authorization;
             copy_guc_values(
                 &mut session,
@@ -3191,7 +3239,7 @@ impl GucState {
                 let old_current = savepoint.current;
                 let old_session = savepoint.session;
                 savepoint.current = defaults;
-                savepoint.current.current_role = old_current.current_role;
+                savepoint.current.selected_role = old_current.selected_role;
                 savepoint.current.session_authorization = old_current.session_authorization;
                 copy_guc_values(
                     &mut savepoint.current,
@@ -3199,7 +3247,7 @@ impl GucState {
                     savepoint.current_overrides,
                 );
                 savepoint.session = defaults;
-                savepoint.session.current_role = old_session.current_role;
+                savepoint.session.selected_role = old_session.selected_role;
                 savepoint.session.session_authorization = old_session.session_authorization;
                 copy_guc_values(
                     &mut savepoint.session,
@@ -4194,7 +4242,18 @@ fn owned_setting(values: &GucValues, custom: &CustomNames, name: &str) -> Option
             .find(name)
             .map(|slot| StackStr::from_str(values.custom[slot].as_str()));
     }
-    if name.eq_ignore_ascii_case("standard_conforming_strings") {
+    if name.eq_ignore_ascii_case("role") {
+        Some(StackStr::from_str(
+            values
+                .selected_role
+                .as_ref()
+                .map_or("none", |role| role.name.as_str()),
+        ))
+    } else if name.eq_ignore_ascii_case("session_authorization") {
+        Some(StackStr::from_str(
+            values.session_authorization.name.as_str(),
+        ))
+    } else if name.eq_ignore_ascii_case("standard_conforming_strings") {
         Some(StackStr::from_str("on"))
     } else if name.eq_ignore_ascii_case("datestyle") {
         Some(StackStr::from_str(values.datestyle.as_str()))
@@ -4332,6 +4391,10 @@ fn owned_setting(values: &GucValues, custom: &CustomNames, name: &str) -> Option
     } else {
         None
     }
+}
+
+fn identity_setting(name: &str) -> bool {
+    name.eq_ignore_ascii_case("role") || name.eq_ignore_ascii_case("session_authorization")
 }
 
 /// Parses a PostgreSQL boolean GUC value (on/off/true/false/1/0), allocation-free.

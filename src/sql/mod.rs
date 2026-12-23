@@ -1788,7 +1788,7 @@ fn statement_writes(statement: &Stmt<'_>) -> bool {
         | Stmt::SetCatalog(_)
         | Stmt::Reset(_)
         | Stmt::SetTransaction { .. }
-        | Stmt::SetTransactionSnapshot(_)
+        | Stmt::SetTransactionSnapshot { .. }
         | Stmt::SetRole { .. }
         | Stmt::SetSessionAuthorization { .. }
         | Stmt::Show(_)
@@ -1957,13 +1957,13 @@ fn statement_writes(statement: &Stmt<'_>) -> bool {
 fn apply_current_transaction_setting(
     storage: &Storage,
     txn: &mut TxnState,
-    characteristics: ast::TransactionCharacteristics,
+    option: ast::TransactionOption,
 ) -> Result<(), SqlError> {
-    if let Some(isolation) = characteristics.isolation {
+    if let ast::TransactionOption::Isolation(isolation) = option {
         storage.validate_transaction_isolation(isolation)?;
     }
 
-    txn.apply_characteristics(characteristics)
+    txn.apply_transaction_option(option)
 }
 
 fn created_access_object(undo: txn::DdlUndo) -> Option<crate::storage::AccessObject> {
@@ -2239,7 +2239,7 @@ pub(crate) fn unquoted_body_unsupported_tag(statement: &Stmt<'_>) -> Option<&'st
         | Stmt::SetSessionAuthorization { .. }
         | Stmt::SetTransaction { .. }
         | Stmt::SetCatalog { .. }
-        | Stmt::SetTransactionSnapshot(_) => "SET",
+        | Stmt::SetTransactionSnapshot { .. } => "SET",
         Stmt::Reset(_) => "RESET",
         Stmt::Show(_) | Stmt::ShowAll => "SHOW",
         Stmt::SetConstraints { .. } => "SET CONSTRAINTS",
@@ -2674,6 +2674,35 @@ impl StatementLevel {
     /// explicit, and no subtransaction.
     fn outside_transaction_block(self, txn: &TxnState) -> bool {
         self == Self::TopLevel && !txn.is_transaction_block() && !txn.has_savepoints()
+    }
+
+    fn warn_set_local(
+        self,
+        local: bool,
+        txn: &TxnState,
+        responder: &mut Responder,
+    ) -> Result<(), WireFull> {
+        if local && self.outside_transaction_block(txn) {
+            responder.warning(
+                sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+                "SET LOCAL can only be used in transaction blocks",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn warn_set_transaction(
+        self,
+        txn: &TxnState,
+        responder: &mut Responder,
+    ) -> Result<(), WireFull> {
+        if self.outside_transaction_block(txn) {
+            responder.warning(
+                sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+                "SET TRANSACTION can only be used in transaction blocks",
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -6440,6 +6469,67 @@ impl Engine {
         self.shared
             .storage
             .import_replication_snapshot(identifier, import.transaction(), |lsn| import.accept(lsn))
+    }
+
+    fn execute_transaction_snapshot(
+        &self,
+        snapshot: &str,
+        local: bool,
+        level: StatementLevel,
+        txn: &mut TxnState,
+        responder: &mut Responder,
+    ) -> Result<Result<(), SqlError>, WireFull> {
+        if local {
+            return Ok(Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "SET LOCAL TRANSACTION SNAPSHOT is not implemented"
+            )));
+        }
+        level.warn_set_transaction(txn, responder)?;
+        if let Err(error) = self.import_replication_snapshot(txn, snapshot) {
+            return Ok(Err(error));
+        }
+        responder.command_complete("SET")?;
+        Ok(Ok(()))
+    }
+
+    fn apply_transaction_options(
+        &self,
+        txn: &mut TxnState,
+        options: &[ast::TransactionOption],
+    ) -> Result<(), SqlError> {
+        for &option in options {
+            apply_current_transaction_setting(&self.shared.storage, txn, option)?;
+        }
+        Ok(())
+    }
+
+    fn execute_set_transaction(
+        &self,
+        target: TransactionTarget,
+        options: &[ast::TransactionOption],
+        level: StatementLevel,
+        txn: &mut TxnState,
+        guc: &GucState,
+        responder: &mut Responder,
+    ) -> Result<Result<(), SqlError>, WireFull> {
+        match target {
+            TransactionTarget::Current => {
+                level.warn_set_transaction(txn, responder)?;
+                if let Err(error) = self.apply_transaction_options(txn, options) {
+                    return Ok(Err(error));
+                }
+            }
+            TransactionTarget::SessionDefaults { local } => {
+                for &option in options {
+                    if let Err(error) = guc.set_transaction_default(option, local) {
+                        return Ok(Err(error));
+                    }
+                }
+            }
+        }
+        responder.command_complete("SET")?;
+        Ok(Ok(()))
     }
 
     /// Creates a durable logical-replication resume point outside SQL
@@ -12793,30 +12883,21 @@ impl Engine {
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
+        level.warn_set_local(local, txn, responder)?;
         if let Err(error) =
             guc::SettingAuthorization::set_in_session(&self.shared.storage, guc, name, txn.txid)
         {
             return Ok(Err(error));
         }
-        if local && level.outside_transaction_block(txn) {
-            responder.warning(
-                sqlstate::NO_ACTIVE_SQL_TRANSACTION,
-                "SET LOCAL can only be used in transaction blocks",
-            )?;
-        }
         if syntax == ast::SettingSyntax::FromCurrent {
-            if let Some(characteristics) = guc.current_transaction_setting_from_current(
+            if let Some(option) = guc.current_transaction_setting_from_current(
                 name,
                 txn.isolation,
                 txn.read_only,
                 txn.deferrable,
             ) {
-                let characteristics = match characteristics {
-                    Ok(characteristics) => characteristics,
-                    Err(error) => return Ok(Err(error)),
-                };
                 if let Err(error) =
-                    apply_current_transaction_setting(&self.shared.storage, txn, characteristics)
+                    apply_current_transaction_setting(&self.shared.storage, txn, option)
                 {
                     return Ok(Err(error));
                 }
@@ -12834,18 +12915,17 @@ impl Engine {
                 name
             )));
         }
-        let characteristics = match syntax {
+        let option = match syntax {
             ast::SettingSyntax::DecodedValue => guc.current_transaction_value(name, Some(value)),
             ast::SettingSyntax::Default => guc.current_transaction_value(name, None),
             _ => None,
         };
-        if let Some(characteristics) = characteristics {
-            let characteristics = match characteristics {
-                Ok(characteristics) => characteristics,
+        if let Some(option) = option {
+            let option = match option {
+                Ok(option) => option,
                 Err(error) => return Ok(Err(error)),
             };
-            if let Err(error) =
-                apply_current_transaction_setting(&self.shared.storage, txn, characteristics)
+            if let Err(error) = apply_current_transaction_setting(&self.shared.storage, txn, option)
             {
                 return Ok(Err(error));
             }
@@ -15094,8 +15174,8 @@ impl Engine {
                 emit_parse_warnings(&mut parser, responder)?;
             }
             let source_copies = parser.source_copies();
-            let routine_transaction_context = if !txn.is_transaction_block() && statement_count == 1
-            {
+            let implicit_block = statement_count + usize::from(rejected.is_some()) > 1;
+            let routine_transaction_context = if !txn.is_transaction_block() && !implicit_block {
                 exec::PlpgsqlTransactionContext::NonAtomic
             } else {
                 exec::PlpgsqlTransactionContext::Atomic
@@ -15108,6 +15188,9 @@ impl Engine {
             {
                 let (statement, source_start, source_end, has_type_inputs) =
                     statement.as_ref().expect("parsed query statement");
+                if implicit_block {
+                    txn.begin_implicit_block();
+                }
                 let source = &text[*source_start..*source_end];
                 send_held_command_complete(txn, responder)?;
                 // A statement before this one finished and keeps the plans
@@ -25803,9 +25886,9 @@ impl Engine {
         reset_workspace: bool,
         capture: Option<&'capture mut ReturningCapture<'capture>>,
     ) -> Result<Result<(), SqlError>, WireFull> {
-        // Settings and savepoints change state owned by this connection or
-        // transaction. Remote savepoint commands and catalog undo have their
-        // own exclusive boundaries.
+        // Settings, identity and savepoints belong to this session or
+        // transaction. The snapshot registry pins an import under its lock.
+        // Remote savepoint commands and catalog undo need exclusive steps.
         let writer = shared_writer_statement(statement);
         let shared = writer
             || matches!(
@@ -25813,6 +25896,9 @@ impl Engine {
                 Stmt::Set { .. }
                     | Stmt::Reset(_)
                     | Stmt::SetTransaction { .. }
+                    | Stmt::SetTransactionSnapshot { .. }
+                    | Stmt::SetRole { .. }
+                    | Stmt::SetSessionAuthorization { .. }
                     | Stmt::Savepoint(_)
                     | Stmt::ReleaseSavepoint(_)
                     | Stmt::RollbackToSavepoint(_)
@@ -25995,7 +26081,7 @@ impl Engine {
                 | Stmt::SetCatalog(_)
                 | Stmt::Reset(_)
                 | Stmt::SetTransaction { .. }
-                | Stmt::SetTransactionSnapshot(_)
+                | Stmt::SetTransactionSnapshot { .. }
                 | Stmt::SetRole { .. }
                 | Stmt::SetSessionAuthorization { .. }
                 | Stmt::SetConstraints { .. }
@@ -28731,17 +28817,18 @@ impl Engine {
                     if let Err(e) = out {
                         return Ok(Err(e));
                     }
-                    let prior_role = guc.current_identity();
                     let prior_user = eval::funcs::system::current_identity();
-                    if let Some(owner) = resolved.authorization.as_ref() {
+                    let prior_role = if let Some(owner) = resolved.authorization.as_ref() {
                         let owner = match self.shared.storage.capture_role(owner.as_str(), txn.txid)
                         {
                             Ok(role) => crate::storage::SessionIdentity::bound(role),
                             Err(error) => return Ok(Err(error)),
                         };
-                        guc.set_role(owner, true);
                         eval::funcs::system::set_current_user(owner);
-                    }
+                        Some(guc.replace_execution_role(Some(owner)))
+                    } else {
+                        None
+                    };
                     // Schema elements run with the new schema as their creation
                     // target; an element naming a different schema is refused, as
                     // PostgreSQL has it (42P15).
@@ -28821,8 +28908,8 @@ impl Engine {
                         }
                         Ok(Ok(()))
                     })();
-                    if resolved.authorization.is_some() {
-                        guc.set_role(prior_role, true);
+                    if let Some(prior_role) = prior_role {
+                        guc.replace_execution_role(prior_role);
                         eval::funcs::system::set_current_user(prior_user);
                     }
                     elements_result
@@ -28933,16 +29020,20 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::SetRole { role, local, reset } => exec::set_role(
-                &self.shared.storage,
-                txn,
-                guc,
-                *role,
-                *local,
-                *reset,
-                responder,
-            ),
+            Stmt::SetRole { role, local, reset } => {
+                statement_level(reset_workspace).warn_set_local(*local, txn, responder)?;
+                exec::set_role(
+                    &self.shared.storage,
+                    txn,
+                    guc,
+                    *role,
+                    *local,
+                    *reset,
+                    responder,
+                )
+            }
             Stmt::SetSessionAuthorization { role, local, reset } => {
+                statement_level(reset_workspace).warn_set_local(*local, txn, responder)?;
                 exec::set_session_authorization(
                     &self.shared.storage,
                     txn,
@@ -29120,35 +29211,21 @@ impl Engine {
                         responder,
                     },
                 ),
-            Stmt::Begin(characteristics, start) => {
+            Stmt::Begin(options, start) => {
                 if txn.is_explicit() {
                     // PostgreSQL warns and continues.
                     responder.warning(
                         crate::sql::eval::sqlstate::ACTIVE_SQL_TRANSACTION,
                         "there is already a transaction in progress",
                     )?;
-                    responder.command_complete(start.command_name())?;
-                    return Ok(Ok(()));
-                }
-                if let Some(isolation) = characteristics.isolation
-                    && let Err(error) = self
-                        .shared
-                        .storage
-                        .validate_transaction_isolation(isolation)
-                {
-                    return Ok(Err(error));
                 }
                 // In a multi-statement Query, BEGIN turns the implicit
                 // transaction block, with the statements before it, into an
-                // explicit one, as PostgreSQL does. Characteristics a query
-                // before it already fixed fail the implicit transaction.
-                let applied = if txn.is_active() {
-                    txn.apply_characteristics(*characteristics)
-                        .and_then(|()| self.ensure_txn(txn, TxnMode::Explicit, guc))
-                } else {
-                    self.ensure_txn(txn, TxnMode::Explicit, guc)
-                        .and_then(|()| txn.apply_characteristics(*characteristics))
-                };
+                // explicit one. Options still apply in an existing block.
+                let applied = self
+                    .ensure_txn(txn, TxnMode::Implicit, guc)
+                    .and_then(|()| self.apply_transaction_options(txn, options))
+                    .and_then(|()| self.ensure_txn(txn, TxnMode::Explicit, guc));
                 if let Err(error) = applied {
                     return Ok(Err(error));
                 }
@@ -29343,40 +29420,21 @@ impl Engine {
                 responder,
             ),
             Stmt::Reset(name) => self.execute_reset_statement(*name, txn, guc, responder),
-            Stmt::SetTransaction {
-                target,
-                characteristics,
-            } => {
-                if *target == TransactionTarget::SessionDefaults {
-                    if let Err(error) = guc.set_transaction_defaults(*characteristics) {
-                        return Ok(Err(error));
-                    }
-                    responder.command_complete("SET")?;
-                    return Ok(Ok(()));
-                }
-                if !txn.is_explicit() {
-                    responder.warning(
-                        sqlstate::NO_ACTIVE_SQL_TRANSACTION,
-                        "SET TRANSACTION can only be used in transaction blocks",
-                    )?;
-                    responder.command_complete("SET")?;
-                    return Ok(Ok(()));
-                }
-                if let Err(error) =
-                    apply_current_transaction_setting(&self.shared.storage, txn, *characteristics)
-                {
-                    return Ok(Err(error));
-                }
-                responder.command_complete("SET")?;
-                Ok(Ok(()))
-            }
-            Stmt::SetTransactionSnapshot(snapshot) => {
-                if let Err(error) = self.import_replication_snapshot(txn, snapshot) {
-                    return Ok(Err(error));
-                }
-                responder.command_complete("SET")?;
-                Ok(Ok(()))
-            }
+            Stmt::SetTransaction { target, options } => self.execute_set_transaction(
+                *target,
+                options,
+                statement_level(reset_workspace),
+                txn,
+                guc,
+                responder,
+            ),
+            Stmt::SetTransactionSnapshot { snapshot, local } => self.execute_transaction_snapshot(
+                snapshot,
+                *local,
+                statement_level(reset_workspace),
+                txn,
+                responder,
+            ),
             Stmt::Show(name) => self.show(name, guc, txn, responder),
             Stmt::ShowAll => self.show_all(guc, txn, responder),
             Stmt::Discard(target) => self
@@ -29836,63 +29894,50 @@ impl Engine {
         guc: &GucState,
         responder: &mut Responder,
     ) -> Result<Result<crate::storage::ExtensionPackage, SqlError>, WireFull> {
-        let prior_role = guc.current_identity();
-        if plan.run_as_bootstrap {
-            guc.set_role(crate::storage::SessionIdentity::bootstrap(), true);
-        }
-        for script in &plan.scripts[..plan.script_count] {
-            let effective = self
-                .shared
-                .storage
-                .extension_script(*script as usize)
-                .effective;
-            if let Err(error) =
-                self.reconcile_extension_requirements(plan.extension, effective, txn)
-            {
-                if plan.run_as_bootstrap {
-                    guc.set_role(prior_role, true);
-                }
-                return Ok(Err(error));
-            }
-            txn.enter_extension_script();
-            let script_result = self.execute_extension_script(
-                plan.extension,
-                plan.package,
-                *script as usize,
-                owner,
-                arena,
-                params,
-                txn,
-                sqlprep,
-                cursors,
-                guc,
-                responder,
-            );
-            txn.leave_extension_script();
-            match script_result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    if plan.run_as_bootstrap {
-                        guc.set_role(prior_role, true);
-                    }
+        let prior_role = plan.run_as_bootstrap.then(|| {
+            guc.replace_execution_role(Some(crate::storage::SessionIdentity::bootstrap()))
+        });
+        let result = (|| {
+            for script in &plan.scripts[..plan.script_count] {
+                let effective = self
+                    .shared
+                    .storage
+                    .extension_script(*script as usize)
+                    .effective;
+                if let Err(error) =
+                    self.reconcile_extension_requirements(plan.extension, effective, txn)
+                {
                     return Ok(Err(error));
                 }
-                Err(full) => {
-                    if plan.run_as_bootstrap {
-                        guc.set_role(prior_role, true);
-                    }
-                    return Err(full);
+                txn.enter_extension_script();
+                let script_result = self.execute_extension_script(
+                    plan.extension,
+                    plan.package,
+                    *script as usize,
+                    owner,
+                    arena,
+                    params,
+                    txn,
+                    sqlprep,
+                    cursors,
+                    guc,
+                    responder,
+                );
+                txn.leave_extension_script();
+                if let Err(error) = script_result? {
+                    return Ok(Err(error));
                 }
             }
+            Ok(Ok(self
+                .shared
+                .storage
+                .extension_script(plan.scripts[plan.script_count - 1] as usize)
+                .effective))
+        })();
+        if let Some(prior_role) = prior_role {
+            guc.replace_execution_role(prior_role);
         }
-        if plan.run_as_bootstrap {
-            guc.set_role(prior_role, true);
-        }
-        Ok(Ok(self
-            .shared
-            .storage
-            .extension_script(plan.scripts[plan.script_count - 1] as usize)
-            .effective))
+        result
     }
 
     fn execute_extension_config_dump(

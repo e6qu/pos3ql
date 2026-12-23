@@ -96,6 +96,30 @@ SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
 ROLLBACK;
 SHOW default_transaction_read_only;
 
+BEGIN READ ONLY, READ WRITE;
+SHOW transaction_read_only;
+SET LOCAL TRANSACTION READ ONLY;
+SHOW transaction_read_only;
+SET SESSION TRANSACTION READ WRITE;
+SHOW transaction_read_only;
+SET LOCAL SESSION CHARACTERISTICS AS TRANSACTION DEFERRABLE;
+SHOW default_transaction_deferrable;
+SHOW transaction_deferrable;
+COMMIT;
+SHOW default_transaction_deferrable;
+
+BEGIN;
+DO $$ BEGIN SET TRANSACTION READ ONLY; END $$;
+SHOW transaction_read_only;
+ROLLBACK;
+
+BEGIN;
+SAVEPOINT characteristics;
+SET TRANSACTION READ ONLY, READ WRITE;
+ROLLBACK TO characteristics;
+SHOW transaction_read_only;
+ROLLBACK;
+
 SET SCHEMA 'pg_catalog';
 SHOW search_path;
 SET application_name = 'transaction-differential';

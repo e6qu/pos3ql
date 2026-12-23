@@ -14122,7 +14122,7 @@ pub fn set_role(
     reset: bool,
     responder: &mut Responder,
 ) -> Outcome {
-    let Some(written) = role else {
+    let Some(name) = role else {
         guc.reset_role(local);
         super::eval::funcs::system::set_current_user(
             guc.current_identity().refresh(storage, txn.txid),
@@ -14130,12 +14130,11 @@ pub fn set_role(
         responder.command_complete(if reset { "RESET" } else { "SET" })?;
         return sql_ok();
     };
-    let resolved = resolve_role_name(written);
-    let Some(target) = storage.find_role_visible(resolved.as_str(), txn.txid) else {
+    let Some(target) = storage.find_role_visible(name, txn.txid) else {
         return sql_fail(sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
+            sqlstate::INVALID_PARAMETER_VALUE,
             "role \"{}\" does not exist",
-            resolved.as_str()
+            name
         ));
     };
     let current_slot = storage.session_role_slot(guc.session_identity().source(), txn.txid);
@@ -14147,7 +14146,7 @@ pub fn set_role(
         return sql_fail(sql_err!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied to set role \"{}\"",
-            resolved.as_str()
+            name
         ));
     }
     let target = match storage.capture_role_slot(target, txn.txid) {
@@ -14197,7 +14196,7 @@ pub fn set_session_authorization(
     let target_name = role.expect("the reset/default case returned above");
     let Some(target) = storage.find_role_visible(target_name, txn.txid) else {
         return sql_fail(sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
+            sqlstate::INVALID_PARAMETER_VALUE,
             "role \"{}\" does not exist",
             target_name
         ));
@@ -36531,12 +36530,10 @@ fn execute_bound_plpgsql_utility<'a>(
                     let PlpgsqlExecHost::Routine { guc, .. } = &mut context.host else {
                         unreachable!("schema creation requires a routine execution host")
                     };
-                    let prior_role = guc.current_identity();
-                    if let Some(owner) = authorization_identity {
-                        guc.set_role(owner, true);
+                    authorization_identity.map(|owner| {
                         crate::sql::eval::funcs::system::set_current_user(owner);
-                    }
-                    prior_role
+                        guc.replace_execution_role(Some(owner))
+                    })
                 };
 
                 // CREATE SCHEMA elements retain their static, typed qualification and
@@ -36635,11 +36632,11 @@ fn execute_bound_plpgsql_utility<'a>(
                     }
                     Ok(())
                 })();
-                if resolved.authorization.is_some() {
+                if let Some(prior_role) = prior_role {
                     let PlpgsqlExecHost::Routine { guc, .. } = &mut context.host else {
                         unreachable!("schema creation requires a routine execution host")
                     };
-                    guc.set_role(prior_role, true);
+                    guc.replace_execution_role(prior_role);
                     crate::sql::eval::funcs::system::set_current_user(prior_user);
                 }
                 return elements_result;
@@ -38223,35 +38220,14 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::Reset(name) => engine.execute_reset_statement(*name, txn, guc, responder),
-                Stmt::SetTransaction {
-                    target,
-                    characteristics,
-                } => {
-                    if *target == crate::sql::ast::TransactionTarget::SessionDefaults {
-                        match guc.set_transaction_defaults(*characteristics) {
-                            Ok(()) => {
-                                responder.command_complete("SET")?;
-                                Ok(Ok(()))
-                            }
-                            Err(error) => Ok(Err(error)),
-                        }
-                    } else if !txn.is_explicit() {
-                        responder.warning(
-                            sqlstate::NO_ACTIVE_SQL_TRANSACTION,
-                            "SET TRANSACTION can only be used in transaction blocks",
-                        )?;
-                        responder.command_complete("SET")?;
-                        Ok(Ok(()))
-                    } else {
-                        match super::apply_current_transaction_setting(&engine.shared.storage, txn, *characteristics) {
-                            Ok(()) => {
-                                responder.command_complete("SET")?;
-                                Ok(Ok(()))
-                            }
-                            Err(error) => Ok(Err(error)),
-                        }
-                    }
-                }
+                Stmt::SetTransaction { target, options } => engine.execute_set_transaction(
+                    *target,
+                    options,
+                    super::StatementLevel::Nested,
+                    txn,
+                    guc,
+                    responder,
+                ),
                 Stmt::AlterSystem { name, value } => super::exec::alter_system(
                     &engine.shared.storage,
                     &engine.shared.wal,
@@ -38261,15 +38237,13 @@ fn execute_bound_plpgsql_utility<'a>(
                     guc,
                     responder,
                 ),
-                Stmt::SetTransactionSnapshot(snapshot) => {
-                    match engine.import_replication_snapshot(txn, snapshot) {
-                        Ok(()) => {
-                            responder.command_complete("SET")?;
-                            Ok(Ok(()))
-                        }
-                        Err(error) => Ok(Err(error)),
-                    }
-                }
+                Stmt::SetTransactionSnapshot { snapshot, local } => engine.execute_transaction_snapshot(
+                    snapshot,
+                    *local,
+                    super::StatementLevel::Nested,
+                    txn,
+                    responder,
+                ),
                 Stmt::Checkpoint => engine.execute_checkpoint_statement(txn, responder),
                 Stmt::Vacuum { targets, options } => {
                     engine.execute_vacuum_statement(targets, *options, txn, responder)

@@ -1,10 +1,16 @@
 # Blocked defects
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
-Open release work, including work on worker scaling and deployment,
-belongs in [PLAN.md](PLAN.md). Add a row here only with a reproducer, the observed
-behavior and the exact external blocker or reason it cannot be repaired.
-[CONTRIBUTING.md](CONTRIBUTING.md) covers verification and failure diagnosis.
+Track unfinished release work in [PLAN.md](PLAN.md). The
+[verification guide](CONTRIBUTING.md#verification) lists the worker and
+recovery checks. Add a row here only with a reproducer, the observed behavior
+and the exact external blocker or reason the defect cannot be repaired.
+Worker coverage includes identity resets at commit, role renames across
+connections, and snapshot imports in implicit transaction blocks. The SQL
+fixtures check diagnostics against behavior verified on PostgreSQL 18.7.
+Transaction fixtures also cover ordered options, local defaults, and the
+restrictions on changing transaction options after a query or inside a
+savepoint.
 
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|

@@ -14093,29 +14093,30 @@ impl SequenceDef {
     }
 
     pub(crate) fn definition_for(&self, txid: u32) -> Self {
-        self.pending_definition
+        let Some(pending) = self
+            .pending_definition
             .filter(|pending| pending.txid == txid)
-            .map_or_else(
-                || *self,
-                |pending| Self {
-                    version: pending.version,
-                    schema: pending.schema,
-                    name: pending.name,
-                    data_type: pending.spec.data_type,
-                    increment: pending.spec.increment,
-                    min_value: pending.spec.min_value,
-                    max_value: pending.spec.max_value,
-                    start_value: pending.spec.start_value,
-                    cache: pending.spec.cache,
-                    cycle: pending.spec.cycle,
-                    owner: pending.owner,
-                    generator_for: pending.generator_for,
-                    persistence: pending.persistence,
-                    cache_generation: self.cache_generation.wrapping_add(1),
-                    pending_definition: None,
-                    ..*self
-                },
-            )
+        else {
+            return *self;
+        };
+        Self {
+            version: pending.version,
+            schema: pending.schema,
+            name: pending.name,
+            data_type: pending.spec.data_type,
+            increment: pending.spec.increment,
+            min_value: pending.spec.min_value,
+            max_value: pending.spec.max_value,
+            start_value: pending.spec.start_value,
+            cache: pending.spec.cache,
+            cycle: pending.spec.cycle,
+            owner: pending.owner,
+            generator_for: pending.generator_for,
+            persistence: pending.persistence,
+            cache_generation: self.cache_generation.wrapping_add(1),
+            pending_definition: None,
+            ..*self
+        }
     }
 
     fn next_after(&self, current: i64) -> Result<i64, SqlError> {

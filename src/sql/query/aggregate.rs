@@ -3383,11 +3383,11 @@ impl<'a> AggState<'a> {
                 let samp_ok = self.count >= 2;
                 let value = match self.kind {
                     AggKind::VarPop => Some(sxx / n),
-                    AggKind::VarSamp => samp_ok.then(|| sxx / (n - 1.0)),
+                    AggKind::VarSamp if samp_ok => Some(sxx / (n - 1.0)),
                     AggKind::StddevPop => Some((sxx / n).sqrt()),
                     AggKind::StddevSamp => samp_ok.then(|| (sxx / (n - 1.0)).sqrt()),
                     AggKind::CovarPop => Some(sxy / n),
-                    AggKind::CovarSamp => samp_ok.then(|| sxy / (n - 1.0)),
+                    AggKind::CovarSamp if samp_ok => Some(sxy / (n - 1.0)),
                     AggKind::Corr => {
                         if sxx == 0.0 || syy == 0.0 {
                             None
@@ -3395,9 +3395,9 @@ impl<'a> AggState<'a> {
                             Some(sxy / (sxx * syy).sqrt())
                         }
                     }
-                    AggKind::RegrSlope => (sxx != 0.0).then(|| sxy / sxx),
-                    AggKind::RegrIntercept => {
-                        (sxx != 0.0).then(|| (self.sum_y - self.sum_float * sxy / sxx) / n)
+                    AggKind::RegrSlope if sxx != 0.0 => Some(sxy / sxx),
+                    AggKind::RegrIntercept if sxx != 0.0 => {
+                        Some((self.sum_y - self.sum_float * sxy / sxx) / n)
                     }
                     AggKind::RegrR2 => {
                         if sxx == 0.0 {

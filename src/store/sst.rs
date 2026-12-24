@@ -3009,10 +3009,7 @@ impl<'a> SstReader<'a> {
         let start_leaf = self.leaf_for(store, handle, start_key)?;
         let mut leaf_ordinal = start_leaf;
         let mut emitted_rowid: Option<u64> = None;
-        'leaves: loop {
-            let Some(count) = self.load_leaf(store, handle, leaf_ordinal)? else {
-                break 'leaves;
-            };
+        'leaves: while let Some(count) = self.load_leaf(store, handle, leaf_ordinal)? {
             // The block `lo` falls in, or — when `lo` precedes every key — the
             // first block, since the range may still cover it from the left.
             let start = if leaf_ordinal == start_leaf {

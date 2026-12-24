@@ -13,7 +13,8 @@ return explicit errors; the [compatibility guide](docs/postgresql-18-compatibili
 lists the limits.
 
 SQL runs on a reloadable pool of CPU workers. Reads, writes and many commits
-overlap. DDL, `COPY FROM` and some transaction steps still run exclusively.
+overlap. Plain local `COPY FROM STDIN` loads can share workers even when
+rows route to partitions. DDL and some transaction steps still run exclusively.
 Object-store requests overlap, and transactions can share one durable upload.
 See the [execution model](docs/architecture.md#execution-model).
 

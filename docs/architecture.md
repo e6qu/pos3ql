@@ -79,10 +79,13 @@ one lock. Rollback to a local savepoint restores settings, identity, pending
 rows, journal records and locks. Savepoint operations that run a remote
 command or undo catalog changes need an exclusive step.
 
-Plain local `COPY FROM STDIN` writes share workers. Each input message
-keeps its bytes until the last complete row succeeds. A row can park on a
-lock or cold read and resume from its own input. Earlier rows, the line
-number and the buffered index diagnostics stay with the connection.
+Plain local `COPY FROM STDIN` writes share workers, including writes routed
+through nested partitions. Each input message keeps its bytes until the last
+complete row succeeds. A row can park on a lock or cold read and resume from
+its own input. Earlier rows, the line number and the buffered index diagnostics
+stay with the connection. The order of completed rows determines when
+partition buffers first enter the flush order. A leaf that needs an exclusive
+step switches before its row changes that order or runs a callback.
 
 DDL, remaining `COPY` paths, `CALL`, `DO`, `LOCK TABLE`, two-phase commit, cursors and
 replication commands run exclusively. So do serializable commits that
@@ -535,7 +538,8 @@ the sorted rows the same way.
 | `AFTER` work of a top-level rule-rewritten write's steps | Yields; finished steps and events are kept |
 | A data-modifying `WITH` main statement's row selection; `AFTER` work of writes inside routine bodies | Blocks until the next step's rows or that work ends |
 | Routine calls inside a write's rows (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, data-modifying `WITH`, rule actions, `INSTEAD OF` view triggers): row expressions, row triggers, `RETURNING`; `BEFORE` and `INSTEAD OF` trigger bodies that need the engine; the `AFTER` work of writes through views | Run on the engine between attempts; the write keeps its changed rows and finished steps. When an earlier trigger body in the row already changed data, that firing also reruns on the engine, so the call sees its changes. A storage or lock wait inside the call restarts the whole statement |
-| DDL, `COPY FROM` setup, row writes, flush and statement triggers | Blocks |
+| Plain local `COPY FROM STDIN` row writes, including partition routing | Yields on lock waits and cold key reads. The unfinished row resumes from its own input |
+| DDL and exclusive `COPY FROM` row writes, flush and statement triggers | Blocks |
 | Top-level `CALL` and `DO` bodies: queries and write scans before the statement's first effect | Yields; the body resumes at its waiting statement |
 | Statements after the first effect inside a `CALL` or `DO` body | Blocks |
 | PL/pgSQL retained cursor reads, including grouped `FETCH` and cursor `FOR` loops in procedures | Yields with cursor positions and previous effects kept |

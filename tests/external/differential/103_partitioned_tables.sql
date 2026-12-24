@@ -81,6 +81,23 @@ ALTER TABLE partition_tree_mid DETACH PARTITION partition_tree_other;
 SELECT id, region FROM partition_tree ORDER BY id;
 SELECT id, region FROM partition_tree_other ORDER BY id;
 
+CREATE TABLE partition_copy_window (id int, payload text) PARTITION BY RANGE (id);
+CREATE TABLE partition_copy_first PARTITION OF partition_copy_window FOR VALUES FROM (0) TO (10);
+CREATE TABLE partition_copy_second (payload text, id int PRIMARY KEY);
+ALTER TABLE partition_copy_window ATTACH PARTITION partition_copy_second FOR VALUES FROM (10) TO (20);
+ALTER TABLE partition_copy_first ADD PRIMARY KEY (id);
+COPY partition_copy_window FROM STDIN;
+1	first
+11	second
+\.
+-- The first partition buffer reports its error before the second's earlier duplicate.
+COPY partition_copy_window FROM STDIN;
+2	buffer
+11	duplicate-second
+1	duplicate-first
+\.
+SELECT id, payload FROM partition_copy_window ORDER BY id;
+
 CREATE TABLE partition_invalid_unique (id integer UNIQUE, region integer) PARTITION BY RANGE (id);
 CREATE TABLE partition_invalid_unique_mid PARTITION OF partition_invalid_unique
   FOR VALUES FROM (0) TO (10) PARTITION BY LIST (region);

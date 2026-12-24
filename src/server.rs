@@ -6773,6 +6773,130 @@ mod tests {
     }
 
     #[test]
+    fn partitioned_copy_shares_workers_across_a_waiting_leaf() {
+        use crate::config::{Config, TransactionMode};
+
+        type Configure = fn(&mut Config);
+        let modes: [(&str, Configure); 2] = [
+            ("partition-copy-mvcc", |_| {}),
+            ("partition-copy-locking", |config| {
+                config.transaction_mode = TransactionMode::Locking;
+            }),
+        ];
+        for (name, configure) in modes {
+            let (_server, address, operations) = start_four_worker_server(name, configure);
+            let mut observer = TestClient::connect(address);
+            let mut blocker = TestClient::connect(address);
+            let mut loader = TestClient::connect(address);
+            observer
+                .query(
+                    "CREATE TABLE copy_tree (id int, payload text) PARTITION BY RANGE (id); \
+                     CREATE TABLE copy_low PARTITION OF copy_tree FOR VALUES FROM (0) TO (100); \
+                     ALTER TABLE copy_low ADD PRIMARY KEY (id); \
+                     CREATE TABLE copy_branch PARTITION OF copy_tree \
+                       FOR VALUES FROM (100) TO (200) PARTITION BY LIST (id); \
+                     CREATE TABLE copy_high (payload text, id int PRIMARY KEY); \
+                     ALTER TABLE copy_branch ATTACH PARTITION copy_high DEFAULT",
+                )
+                .unwrap();
+            let before = exclusive_worker_steps(operations);
+            for (base, extended) in [(0, false), (10, true)] {
+                loader.begin_copy_in("COPY copy_tree (payload, id) FROM STDIN", extended);
+                blocker
+                    .query(&format!(
+                        "BEGIN; INSERT INTO copy_high VALUES ('held', {})",
+                        base + 102
+                    ))
+                    .unwrap();
+                let input = format!(
+                    "first\t{}\nwaited\t{}\nlast\t{}",
+                    base + 1,
+                    base + 102,
+                    base + 3
+                );
+                loader.send_copy_input(input.as_bytes(), 5, extended);
+                await_lock_waiters(&mut observer, 1);
+                assert_eq!(observer.value("SELECT 42"), "42");
+                blocker.query("ROLLBACK").unwrap();
+                loader.read_until_ready().unwrap();
+                assert_eq!(
+                    observer
+                        .query(&format!(
+                            "SELECT payload FROM copy_tree WHERE id IN ({}, {}, {}) ORDER BY id",
+                            base + 1,
+                            base + 3,
+                            base + 102
+                        ))
+                        .unwrap(),
+                    ["first", "last", "waited"].map(|value| vec![Some(value.to_owned())])
+                );
+            }
+            assert_eq!(observer.value("SELECT count(*) FROM copy_low"), "4");
+            assert_eq!(observer.value("SELECT count(*) FROM copy_high"), "2");
+            assert_eq!(exclusive_worker_steps(operations), before, "{name}");
+        }
+    }
+
+    #[test]
+    fn partitioned_copy_promotes_before_inherited_triggers_or_buffer_flush() {
+        let (_server, address, operations) =
+            start_four_worker_server("partition-copy-trigger", |_| {});
+        let mut observer = TestClient::connect(address);
+        let mut loader = TestClient::connect(address);
+        observer
+            .query(
+                "CREATE TABLE copy_tree (id int, payload text) PARTITION BY RANGE (id); \
+                 CREATE TABLE copy_plain PARTITION OF copy_tree FOR VALUES FROM (0) TO (10); \
+                 ALTER TABLE copy_plain ADD PRIMARY KEY (id); \
+                 CREATE TABLE copy_branch PARTITION OF copy_tree \
+                   FOR VALUES FROM (10) TO (20) PARTITION BY LIST (id); \
+                 CREATE TABLE copy_triggered PARTITION OF copy_branch DEFAULT; \
+                 CREATE TABLE copy_audit (id int); \
+                 CREATE FUNCTION audit_copy_row() RETURNS trigger LANGUAGE plpgsql AS \
+                   'BEGIN IF NEW.id = 18 THEN RAISE EXCEPTION ''trigger ran before flush''; END IF; \
+                    INSERT INTO copy_audit VALUES (NEW.id); RETURN NEW; END'; \
+                 CREATE TRIGGER copy_leaf_audit BEFORE INSERT ON copy_branch \
+                   FOR EACH ROW EXECUTE FUNCTION audit_copy_row()",
+            )
+            .unwrap();
+        let before = exclusive_worker_steps(operations);
+        loader.begin_copy_in("COPY copy_tree FROM STDIN", true);
+        assert_eq!(exclusive_worker_steps(operations), before);
+        loader.send_copy_input(b"1\tfirst\n11\taudited\n2\tlast", 32, true);
+        loader.read_until_ready().unwrap();
+        assert!(exclusive_worker_steps(operations) > before);
+        assert_eq!(observer.value("SELECT count(*) FROM copy_tree"), "3");
+        assert_eq!(
+            observer
+                .query("SELECT id FROM copy_audit ORDER BY id")
+                .unwrap(),
+            [vec![Some("11".to_owned())]]
+        );
+
+        let error = loader
+            .copy_in(
+                "COPY copy_tree FROM STDIN",
+                b"1\tduplicate\n18\tmust not fire\n",
+                64,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(error.0, "23505", "{error:?}");
+        assert!(error.1.contains("copy_plain_pkey"), "{error:?}");
+        assert_eq!(observer.value("SELECT count(*) FROM copy_tree"), "3");
+
+        loader
+            .copy_in("COPY copy_triggered FROM STDIN", b"12\tdirect\n", 3, true)
+            .unwrap();
+        assert_eq!(
+            observer
+                .query("SELECT id FROM copy_audit ORDER BY id")
+                .unwrap(),
+            [vec![Some("11".to_owned())], vec![Some("12".to_owned())]]
+        );
+    }
+
+    #[test]
     fn shared_session_identity_keeps_permissions_and_savepoint_state() {
         let (server, address, operations) = start_four_worker_server("shared-identity", |_| {});
         let mut client = TestClient::connect(address);

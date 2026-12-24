@@ -83182,8 +83182,7 @@ pub struct CopySetup {
 }
 
 impl CopySetup {
-    /// A target whose row attempts can restart without replaying a callback or
-    /// changing a partition or foreign table's buffering window.
+    /// A target that can start before knowing which partition a row will use.
     pub(super) fn can_share(&self, storage: &Storage, txn: &TxnState) -> bool {
         let Ok(definition) = self
             .definitions
@@ -83191,23 +83190,8 @@ impl CopySetup {
         else {
             return false;
         };
-        definition.kind == crate::storage::TableKind::Local
-            && definition.persistence == crate::storage::RelationPersistence::Permanent
-            && !definition.partition.is_partitioned()
-            && definition.partition.attachment.is_none()
-            && definition.n_checks == 0
-            && definition.n_fkeys == 0
-            && definition.n_exclusions == 0
-            && matches!(self.filter.mode, CopyFilterMode::All)
-            && definition.columns().iter().all(|column| {
-                column.user_type.is_none()
-                    && !column.auto_increment
-                    && column.default.expression().is_none()
-            })
-            && !storage.has_computed_index_keys(self.table_index, txn.txid)
-            && !storage
-                .triggers_for_table(self.table_index, txn.txid)
-                .any(|(_, trigger)| trigger.events.contains(TriggerEvents::INSERT))
+        matches!(self.filter.mode, CopyFilterMode::All)
+            && copy_target_can_share(storage, self.table_index, definition, txn.txid)
     }
 
     pub(crate) fn retain_snapshot(
@@ -83253,6 +83237,58 @@ impl CopySetup {
         let lease = self.snapshot_lease.lock().unwrap().take();
         drop(lease);
     }
+}
+
+/// COPY attempts can replay a row whose input and writes do not call user code.
+fn copy_target_can_share(
+    storage: &Storage,
+    table: usize,
+    definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    txid: u32,
+) -> bool {
+    definition.kind == crate::storage::TableKind::Local
+        && definition.persistence == crate::storage::RelationPersistence::Permanent
+        && definition.n_checks == 0
+        && definition.n_fkeys == 0
+        && definition.n_exclusions == 0
+        && definition.columns().iter().all(|column| {
+            column.user_type.is_none()
+                && !column.auto_increment
+                && column.default.expression().is_none()
+        })
+        && !storage.has_computed_index_keys(table, txid)
+        && !storage
+            .triggers_for_table(table, txid)
+            .any(|(_, trigger)| trigger.events.contains(TriggerEvents::INSERT))
+}
+
+/// A leaf runs row triggers declared on its ancestors, including when COPY
+/// names the leaf directly.
+fn copy_partition_leaf_can_share(
+    storage: &Storage,
+    target: usize,
+    logical: usize,
+    definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    txid: u32,
+) -> bool {
+    if target != logical && !copy_target_can_share(storage, target, definition, txid) {
+        return false;
+    }
+    let mut attachment = definition.partition.attachment;
+    while let Some(partition) = attachment {
+        let parent = usize::from(partition.parent);
+        if storage
+            .triggers_for_table(parent, txid)
+            .any(|(_, trigger)| {
+                matches!(trigger.level, TriggerLevel::Row)
+                    && trigger.events.contains(TriggerEvents::INSERT)
+            })
+        {
+            return false;
+        }
+        attachment = storage.table_def(parent, txid).partition.attachment;
+    }
+    true
 }
 
 /// COPY FROM either admits every decoded candidate or evaluates the one
@@ -85151,6 +85187,19 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
         arena,
         |storage, row_target, physical, values, mapping| {
             let target = row_target.table();
+            // Promote before changing the buffering window or calling the
+            // leaf's code. Earlier input rows stay in this transaction.
+            if crate::sql::step_gate::in_shared_step()
+                && !copy_partition_leaf_can_share(
+                    storage,
+                    target,
+                    logical_table,
+                    physical,
+                    txn.txid,
+                )
+            {
+                crate::sql::step_gate::require_exclusive()?;
+            }
             if txn.replication_apply {
                 storage.require_subscription_target(target, txn.txid)?;
             }

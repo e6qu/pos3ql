@@ -51,7 +51,6 @@ pub(crate) struct CopyBatch {
     /// Partition buffers in the order a flush writes them out.
     buffers: [u32; MAX_LIVE_BUFFERS],
     buffer_count: usize,
-    previous_leaf: Option<usize>,
     /// The leaf whose buffer holds the current row, once routed.
     current: Option<usize>,
     deferred: Option<DeferredIndexError>,
@@ -76,7 +75,6 @@ impl CopyBatch {
             bytes: 0,
             buffers: [0; MAX_LIVE_BUFFERS],
             buffer_count: 0,
-            previous_leaf: None,
             current: None,
             deferred: None,
             failed: None,
@@ -100,29 +98,36 @@ impl CopyBatch {
             CopyInsertMethod::Single => false,
             CopyInsertMethod::Multi => true,
             CopyInsertMethod::MultiConditional => {
-                if self.previous_leaf != Some(leaf) {
-                    self.previous_leaf = Some(leaf);
-                    if !leaf_batches
-                        && self.tuples > 0
-                        && let Err(failure) = self.flush(Some(leaf))
-                    {
-                        self.failed = Some(failure);
-                        return None;
-                    }
+                if !leaf_batches
+                    && self.tuples > 0
+                    && let Err(failure) = self.flush(Some(leaf))
+                {
+                    self.failed = Some(failure);
+                    return None;
                 }
                 leaf_batches
             }
         };
         if buffered {
-            let slot = u32::try_from(leaf).expect("table slots fit u32");
-            if !self.buffers[..self.buffer_count].contains(&slot) {
-                // A window adds at most one buffer per row to the kept ones.
-                self.buffers[self.buffer_count] = slot;
-                self.buffer_count += 1;
-            }
             self.current = Some(leaf);
         }
         Some(buffered)
+    }
+
+    /// Retains a buffer in flush order only when the row has finished.
+    fn retain_buffer(&mut self, leaf: usize) -> usize {
+        let slot = u32::try_from(leaf).expect("table slots fit u32");
+        if let Some(buffer) = self.buffers[..self.buffer_count]
+            .iter()
+            .position(|&candidate| candidate == slot)
+        {
+            return buffer;
+        }
+        // A window adds at most one buffer per finished row to the kept ones.
+        let buffer = self.buffer_count;
+        self.buffers[buffer] = slot;
+        self.buffer_count += 1;
+        buffer
     }
 
     /// The flushes so far; a change means buffered rows were written out.
@@ -141,11 +146,7 @@ impl CopyBatch {
         let leaf = self
             .current
             .expect("a deferred index error belongs to a buffered row");
-        let slot = u32::try_from(leaf).expect("table slots fit u32");
-        let buffer = self.buffers[..self.buffer_count]
-            .iter()
-            .position(|&candidate| candidate == slot)
-            .expect("a buffered row's leaf has a buffer");
+        let buffer = self.retain_buffer(leaf);
         if self
             .deferred
             .as_ref()
@@ -166,6 +167,7 @@ impl CopyBatch {
         let Some(leaf) = self.current.take() else {
             return Ok(());
         };
+        self.retain_buffer(leaf);
         self.tuples += 1;
         self.bytes = self.bytes.saturating_add(line_bytes);
         if self.tuples >= MAX_BUFFERED_TUPLES || self.bytes >= MAX_BUFFERED_BYTES {
@@ -294,6 +296,21 @@ mod tests {
         single.begin_row();
         assert_eq!(single.route(3, true), Some(false));
         assert!(single.finish_row(5).is_ok() && single.finish().is_ok());
+    }
+
+    #[test]
+    fn a_retried_row_leaves_no_buffer_in_flush_order() {
+        let mut batch = CopyBatch::new(CopyInsertMethod::MultiConditional);
+        batch.begin_row();
+        assert_eq!(batch.route(10, true), Some(true));
+        // The row waited and returns through another visible partition.
+        for (line, leaf) in [(1, 11), (2, 10)] {
+            batch.begin_row();
+            assert_eq!(batch.route(leaf, true), Some(true));
+            batch.defer(duplicate("dup"), None, line);
+            assert!(batch.finish_row(1).is_ok());
+        }
+        assert_eq!(failure(batch.finish()).0, 1);
     }
 
     #[test]

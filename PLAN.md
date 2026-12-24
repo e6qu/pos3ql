@@ -160,19 +160,24 @@ Transaction options apply in written order, including options on a repeated
 `BEGIN`, and a local change to session defaults expires at transaction end.
 
 Plain local `COPY FROM STDIN` loads share workers through both query
-protocols. When a row waits, the connection keeps its input and prior rows
-and retries the waiting row. Shared loads can park on a cold key lookup or
-a lock. The wire tests exercise fragmented text, CSV and binary input,
-rollback in both transaction modes, a row wait in MVCC mode, and a table
-lock wait during COPY startup in locking mode. Pending catalog changes
-require an exclusive step through rollback.
+protocols, including through nested partitions with a different physical
+column order. A row can wait on a lock or a cold key lookup while the
+connection keeps its input and prior rows. A partition that needs exclusive
+execution switches before its first row changes the buffering window or
+runs a callback. Buffer order reflects completed rows, so a retry preserves
+which index error the next flush reports. Wire tests exercise fragmented
+input, row and table lock waits in both transaction modes, rollback and
+promotion before inherited triggers. Pending catalog changes require an
+exclusive step through rollback.
 
 - [ ] Run the remaining `COPY FROM` targets, remote savepoint operations, catalog undo,
   serializable writing commits and two-phase commit beside other steps.
   A transaction block runs exclusively after its first exclusive step:
-  - Partitioned and foreign `COPY FROM STDIN` targets and loads with
-    expressions or triggers still run alone. Their retries must keep any
-    completed callbacks, buffer flushes and partition work.
+  - Foreign `COPY FROM STDIN` targets and loads with expressions or
+    triggers still need exclusive steps. For a plain local partitioned
+    target, only rows that reach an ineligible leaf and subsequent steps
+    in the transaction run alone. Keep completed callbacks and foreign
+    buffer flushes when extending shared execution to those paths.
   - A serializable writing commit validates against the conflicts other
     steps record while they run; validation and publication are not atomic
     against that recording.
@@ -258,7 +263,7 @@ worker instead of the server.
 - [ ] Keep `LATERAL` bodies with windows, grouping sets, routine calls,
   binding-dependent `WITH` producers, or expression subqueries that need
   a statement-wide slot, the current child input row, or a shared producer.
-- [ ] Pause `INSTEAD OF` view writes, DDL, `COPY FROM` and non-streaming
+- [ ] Pause `INSTEAD OF` view writes, DDL, exclusive `COPY FROM` and non-streaming
   `COPY TO`, replication initial copy and apply, large-object calls, login
   triggers, manual `CHECKPOINT` and deferred triggers on cold reads.
 - [ ] `INSERT ... SELECT` from a source calling user routines streams with

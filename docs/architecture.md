@@ -79,7 +79,12 @@ one lock. Rollback to a local savepoint restores settings, identity, pending
 rows, journal records and locks. Savepoint operations that run a remote
 command or undo catalog changes need an exclusive step.
 
-DDL, `COPY`, `CALL`, `DO`, `LOCK TABLE`, two-phase commit, cursors and
+Plain local `COPY FROM STDIN` writes share workers. Each input message
+keeps its bytes until the last complete row succeeds. A row can park on a
+lock or cold read and resume from its own input. Earlier rows, the line
+number and the buffered index diagnostics stay with the connection.
+
+DDL, remaining `COPY` paths, `CALL`, `DO`, `LOCK TABLE`, two-phase commit, cursors and
 replication commands run exclusively. So do serializable commits that
 changed rows and the rest of a block after its first exclusive step. With one
 active worker every step is exclusive.

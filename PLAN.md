@@ -159,14 +159,20 @@ These settings preserve the names supplied when they were set.
 Transaction options apply in written order, including options on a repeated
 `BEGIN`, and a local change to session defaults expires at transaction end.
 
-- [ ] Run `COPY FROM`, remote savepoint operations, catalog undo,
+Plain local `COPY FROM STDIN` loads share workers through both query
+protocols. When a row waits, the connection keeps its input and prior rows
+and retries the waiting row. Shared loads can park on a cold key lookup or
+a lock. The wire tests exercise fragmented text, CSV and binary input,
+rollback in both transaction modes, a row wait in MVCC mode, and a table
+lock wait during COPY startup in locking mode. Pending catalog changes
+require an exclusive step through rollback.
+
+- [ ] Run the remaining `COPY FROM` targets, remote savepoint operations, catalog undo,
   serializable writing commits and two-phase commit beside other steps.
   A transaction block runs exclusively after its first exclusive step:
-  - `COPY FROM STDIN` rows park on a lock wait and run again from the same
-    CopyData message, but each row reads inside an atomic read scope that
-    never yields, so a row cannot park on an object read and resume on
-    another worker; a writing step that reached an exclusive-only action
-    would have nowhere to resume.
+  - Partitioned and foreign `COPY FROM STDIN` targets and loads with
+    expressions or triggers still run alone. Their retries must keep any
+    completed callbacks, buffer flushes and partition work.
   - A serializable writing commit validates against the conflicts other
     steps record while they run; validation and publication are not atomic
     against that recording.

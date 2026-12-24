@@ -63,8 +63,11 @@ run side by side: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and
 Their foreign-key checks and triggers run beside other work too, and so do
 their commits, which take turns only under a short commit lock. Configuration
 changes, `SET ROLE`, `SET SESSION AUTHORIZATION`, snapshot imports and local
-savepoint commands can share the workers too. Volatile calls other than
-`nextval`/`setval`, DDL, `COPY`, two-phase commit, replication commands and
+savepoint commands can share the workers too. `COPY FROM STDIN` can share
+workers for ordinary permanent, unpartitioned tables with built-in column
+types, plain indexes and no defaults, filters, checks, foreign keys,
+exclusion constraints or INSERT triggers. Volatile calls other than
+`nextval`/`setval`, DDL, remaining `COPY` paths, two-phase commit, replication commands and
 serializable commits that changed rows run alone. The rest of a block runs
 alone after its first exclusive step
 ([shared and exclusive steps](architecture.md#execution-model);

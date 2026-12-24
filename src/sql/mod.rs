@@ -1763,6 +1763,7 @@ fn shared_writer_statement(statement: &Stmt<'_>) -> bool {
         | Stmt::Delete(_)
         | Stmt::Merge(_)
         | Stmt::With { .. } => true,
+        Stmt::Copy(copy) => !copy.to,
         Stmt::Select(_) | Stmt::SetQuery(_) => !shared_read_statement(statement),
         _ => false,
     }
@@ -14350,6 +14351,10 @@ impl Engine {
         Ok(scope)
     }
 
+    pub(crate) fn copy_can_share(&self, setup: &exec::CopySetup, txn: &TxnState) -> bool {
+        txn.trigger_queue_is_empty() && setup.can_share(&self.shared.storage, txn)
+    }
+
     /// Runs one part of a statement its connection streams: a `COPY FROM`
     /// row or end, or a replicated change. The part replays the sequence
     /// values (and, with `advisory`, the advisory locks) a run of it took
@@ -14471,6 +14476,11 @@ impl Engine {
                 Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {}
                 outcome => return outcome,
             }
+            // COPY can reach a user-defined input cast through a built-in
+            // column. Move it before executing the pending routine.
+            if step_gate::in_shared_step() {
+                step_gate::require_exclusive()?;
+            }
             let moved = calls.move_inline_firing_to_engine();
             if !moved
                 && txn.transaction_effect_mark() != effects
@@ -14532,10 +14542,15 @@ impl Engine {
             transition_rows,
             attempt,
         } = context;
+        let shared = step_gate::in_shared_step();
+        let _writer = shared.then(step_gate::WriterStatement::enter);
         let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
         query::check_timeout()?;
         self.maintenance().check_writer_fence()?;
-        let _atomic_reads = self.atomic_block_read_scope();
+        if shared {
+            self.begin_stream_row_reads(attempt != StreamedAttempt::First)?;
+        }
+        let _atomic_reads = (!shared).then(|| self.atomic_block_read_scope()).flatten();
         // The row's work, its routine calls included, keeps its files with
         // the COPY's, which last until it ends.
         let _files = setup.enter_files(&self.shared.storage)?;
@@ -14662,6 +14677,9 @@ impl Engine {
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
+        if step_gate::in_shared_step() && !self.copy_can_share(setup, txn) {
+            step_gate::require_exclusive()?;
+        }
         let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
         let _atomic_reads = self.atomic_block_read_scope();
         exec::copy_statement_begin(self, guc, sqlprep, cursors, txn, setup, arena, responder)
@@ -14696,6 +14714,7 @@ impl Engine {
         finish: CopyFinishMode,
         attempt: StreamedAttempt,
     ) -> Result<(), SqlError> {
+        let _writer = step_gate::in_shared_step().then(step_gate::WriterStatement::enter);
         let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
         let _active_cursors = cursor::enter_active(&*cursors.cursors as *const _);
         let arena = cursors.arena;

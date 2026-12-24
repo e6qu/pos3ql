@@ -83182,6 +83182,34 @@ pub struct CopySetup {
 }
 
 impl CopySetup {
+    /// A target whose row attempts can restart without replaying a callback or
+    /// changing a partition or foreign table's buffering window.
+    pub(super) fn can_share(&self, storage: &Storage, txn: &TxnState) -> bool {
+        let Ok(definition) = self
+            .definitions
+            .definition(storage, self.table_index, txn.txid)
+        else {
+            return false;
+        };
+        definition.kind == crate::storage::TableKind::Local
+            && definition.persistence == crate::storage::RelationPersistence::Permanent
+            && !definition.partition.is_partitioned()
+            && definition.partition.attachment.is_none()
+            && definition.n_checks == 0
+            && definition.n_fkeys == 0
+            && definition.n_exclusions == 0
+            && matches!(self.filter.mode, CopyFilterMode::All)
+            && definition.columns().iter().all(|column| {
+                column.user_type.is_none()
+                    && !column.auto_increment
+                    && column.default.expression().is_none()
+            })
+            && !storage.has_computed_index_keys(self.table_index, txn.txid)
+            && !storage
+                .triggers_for_table(self.table_index, txn.txid)
+                .any(|(_, trigger)| trigger.events.contains(TriggerEvents::INSERT))
+    }
+
     pub(crate) fn retain_snapshot(
         &mut self,
         lease: Option<crate::storage::StatementSnapshotLease>,

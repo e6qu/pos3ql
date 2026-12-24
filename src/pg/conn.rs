@@ -1461,14 +1461,13 @@ impl Conn {
     }
 
     /// Whether this connection's next step must run alone (see
-    /// `sql::step_gate`). Only a ready client outside replication, COPY and
+    /// `sql::step_gate`). Only a ready client outside replication and
     /// termination, in no transaction an exclusive step worked in, may share.
     pub(crate) fn needs_exclusive_step(&self) -> bool {
         !matches!(self.phase, Phase::Ready | Phase::SkipToSync)
             || self.replication != ReplicationMode::None
             || self.replication_stream.is_some()
             || self.replication_completion_pending
-            || self.copy.is_some()
             || self.copy_refused.is_some()
             || self.is_terminating()
             || self
@@ -2330,10 +2329,9 @@ impl Conn {
             return Step::Close;
         }
 
-        // A shared step takes only the messages of ordinary queries and
-        // Terminate, which only ends the connection: the reactor tears the
-        // session down between batches, before a later query runs. Any
-        // other message waits, unread, for an exclusive step.
+        // A shared step admits query messages and input to a COPY already in
+        // progress. Terminate only ends the connection. The reactor tears it
+        // down between batches.
         if crate::sql::step_gate::in_shared_step()
             && !matches!(
                 msg_type,
@@ -2347,6 +2345,11 @@ impl Conn {
                     | wire::FMSG_FLUSH
                     | wire::FMSG_CLOSE
             )
+            && !(self.copy.is_some()
+                && matches!(
+                    msg_type,
+                    wire::FMSG_COPY_DATA | wire::FMSG_COPY_DONE | wire::FMSG_COPY_FAIL
+                ))
         {
             self.park(crate::sql::StatementWait::ExclusiveStep, 0);
             return Step::Parked;
@@ -2787,6 +2790,14 @@ impl Conn {
     /// but keeps draining, as PostgreSQL does; CopyDone settles the
     /// transaction and answers; CopyFail aborts on the client's behalf.
     fn process_copy_message(&mut self, engine: &mut Engine, msg_type: u8, total: usize) -> Step {
+        if crate::sql::step_gate::in_shared_step()
+            && let Some(copy) = &self.copy
+            && !engine.copy_can_share(&copy.setup, &self.txn)
+        {
+            // Catalog changes between messages can change what COPY calls.
+            // Stop before staging input or advancing the end of the COPY.
+            return self.park_copy(engine, &SqlError::exclusive_step_wait());
+        }
         match msg_type {
             wire::FMSG_COPY_DATA => self.copy_data_chunk(engine, total),
             wire::FMSG_COPY_DONE => self.copy_finish(engine),
@@ -3394,6 +3405,16 @@ impl Conn {
     }
 
     fn copy_finish(&mut self, engine: &mut Engine) -> Step {
+        let copy = self.copy.as_ref().expect("in copy-in mode");
+        // The last buffered line may write a row before this message commits.
+        if crate::sql::step_gate::in_shared_step()
+            && !copy.extended
+            && self.txn.is_implicit()
+            && (self.txn.isolation == crate::sql::ast::TransactionIsolation::Serializable
+                || !self.txn.commits_shared())
+        {
+            return self.park_copy(engine, &SqlError::exclusive_step_wait());
+        }
         let lock_timeout_expired = self.lock_timeout_expired();
         if let Err(error) =
             engine.check_cancellable_commit_wait(&mut self.txn, &self.guc, lock_timeout_expired)

@@ -1192,6 +1192,7 @@ fn statement_row_copy_chunks_reject_a_definition_changed_after_copy_begin() {
         assert_eq!(transaction.touched().len(), 1);
         engine.copy_abort(&mut transaction, &guc);
         drop(setup);
+        assert!(transaction.needs_exclusive_step());
         run_txn(&mut engine, &mut budget, &mut transaction, "ROLLBACK");
         assert_eq!(
             data_rows(&run_txn_bytes(

@@ -5739,6 +5739,17 @@ mod tests {
             chunk: usize,
             extended: bool,
         ) -> Result<QueryRows, (String, String)> {
+            self.begin_copy_in(sql, extended);
+            self.send_copy_input(data, chunk, extended);
+            self.read_until_ready()
+        }
+
+        fn begin_copy_in(&mut self, sql: &str, extended: bool) {
+            self.send_copy_command(sql, extended);
+            self.read_copy_in_response(sql, extended);
+        }
+
+        fn send_copy_command(&mut self, sql: &str, extended: bool) {
             use std::io::Write;
             fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
                 let mut message = vec![kind];
@@ -5761,6 +5772,9 @@ mod tests {
                 message.extend(frame(b'Q', &query));
             }
             self.stream.write_all(&message).unwrap();
+        }
+
+        fn read_copy_in_response(&mut self, sql: &str, extended: bool) {
             loop {
                 let (kind, payload) = self.message();
                 match kind {
@@ -5777,16 +5791,21 @@ mod tests {
                     kind => panic!("{sql}: unexpected message {}", kind as char),
                 }
             }
+        }
+
+        fn send_copy_input(&mut self, data: &[u8], chunk: usize, extended: bool) {
+            use std::io::Write;
             let mut messages = Vec::new();
             for part in data.chunks(chunk) {
-                messages.extend(frame(b'd', part));
+                messages.push(b'd');
+                messages.extend_from_slice(&((part.len() + 4) as u32).to_be_bytes());
+                messages.extend_from_slice(part);
             }
-            messages.extend(frame(b'c', b""));
+            messages.extend_from_slice(b"c\0\0\0\x04");
             if extended {
-                messages.extend(frame(b'S', b""));
+                messages.extend_from_slice(b"S\0\0\0\x04");
             }
             self.stream.write_all(&messages).unwrap();
-            self.read_until_ready()
         }
 
         /// Runs `sql` through the extended protocol, unnamed statement and
@@ -6612,6 +6631,143 @@ mod tests {
             assert_eq!(exclusive_worker_steps(operations), before, "{name}");
             drop(session);
             drop(peer);
+            drop(server);
+        }
+    }
+
+    #[test]
+    fn copy_input_shares_workers_and_replays_the_waiting_row_only() {
+        use crate::config::{Config, TransactionMode};
+
+        type Configure = fn(&mut Config);
+        let modes: [(&str, bool, Configure); 2] = [
+            ("shared-copy-mvcc", false, |_| {}),
+            ("shared-copy-locking", true, |config| {
+                config.transaction_mode = TransactionMode::Locking;
+            }),
+        ];
+        for (name, locking, configure) in modes {
+            let (server, address, operations) = start_four_worker_server(name, configure);
+            let mut observer = TestClient::connect(address);
+            let mut blocker = TestClient::connect(address);
+            let mut loader = TestClient::connect(address);
+            observer
+                .query("CREATE TABLE load_rows (id int PRIMARY KEY, payload text)")
+                .unwrap();
+            let before = exclusive_worker_steps(operations);
+            for (base, extended) in [(0, false), (10, true)] {
+                blocker
+                    .query(&format!(
+                        "BEGIN; INSERT INTO load_rows VALUES ({}, 'held')",
+                        base + 2
+                    ))
+                    .unwrap();
+                let command = "COPY load_rows FROM STDIN";
+                loader.send_copy_command(command, extended);
+                if locking {
+                    // This mode protects writes with an exclusive table lock.
+                    await_lock_waiters(&mut observer, 1);
+                    assert_eq!(observer.value("SELECT 42"), "42");
+                    blocker.query("ROLLBACK").unwrap();
+                }
+                loader.read_copy_in_response(command, extended);
+                let input = format!(
+                    "{}\tfirst\n{}\twaited\n{}\tlast",
+                    base + 1,
+                    base + 2,
+                    base + 3
+                );
+                loader.send_copy_input(input.as_bytes(), input.len(), extended);
+                if !locking {
+                    await_lock_waiters(&mut observer, 1);
+                    assert_eq!(observer.value("SELECT 42"), "42");
+                    blocker.query("ROLLBACK").unwrap();
+                }
+                loader.read_until_ready().unwrap();
+                let rows = observer
+                    .query(&format!(
+                        "SELECT payload FROM load_rows WHERE id BETWEEN {} AND {} ORDER BY id",
+                        base + 1,
+                        base + 3
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    rows,
+                    ["first", "waited", "last"].map(|value| vec![Some(value.to_owned())])
+                );
+            }
+
+            loader.query("BEGIN; SAVEPOINT before_copy").unwrap();
+            assert_eq!(
+                loader
+                    .copy_in(
+                        "COPY load_rows FROM STDIN",
+                        b"20\tundo\ninvalid\tbad\n",
+                        4,
+                        true
+                    )
+                    .unwrap_err()
+                    .0,
+                "22P02"
+            );
+            loader.query("ROLLBACK TO before_copy; COMMIT").unwrap();
+            assert_eq!(
+                observer.value("SELECT count(*) FROM load_rows WHERE id = 20"),
+                "0"
+            );
+
+            loader
+                .copy_in(
+                    "COPY load_rows FROM STDIN WITH (FORMAT csv, HEADER MATCH)",
+                    b"id,payload\n21,\"split\nline\"\n",
+                    3,
+                    false,
+                )
+                .unwrap();
+            let mut binary = b"PGCOPY\n\xff\r\n\0".to_vec();
+            binary.extend_from_slice(&[0; 8]);
+            binary.extend_from_slice(&2_i16.to_be_bytes());
+            binary.extend_from_slice(&4_i32.to_be_bytes());
+            binary.extend_from_slice(&22_i32.to_be_bytes());
+            binary.extend_from_slice(&6_i32.to_be_bytes());
+            binary.extend_from_slice(b"binary");
+            binary.extend_from_slice(&(-1_i16).to_be_bytes());
+            loader
+                .copy_in(
+                    "COPY load_rows FROM STDIN (FORMAT binary)",
+                    &binary,
+                    3,
+                    true,
+                )
+                .unwrap();
+            assert_eq!(
+                observer.value("SELECT payload FROM load_rows WHERE id = 21"),
+                "split\nline"
+            );
+            assert_eq!(
+                observer.value("SELECT payload FROM load_rows WHERE id = 22"),
+                "binary"
+            );
+            assert_eq!(exclusive_worker_steps(operations), before, "{name}");
+
+            if !locking {
+                loader
+                    .query(
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                    )
+                    .unwrap();
+                loader
+                    .copy_in("COPY load_rows FROM STDIN", b"30\tserial", 4, false)
+                    .unwrap();
+                assert_eq!(
+                    observer.value("SELECT payload FROM load_rows WHERE id = 30"),
+                    "serial"
+                );
+                assert!(exclusive_worker_steps(operations) > before);
+            }
+            drop(loader);
+            drop(blocker);
+            drop(observer);
             drop(server);
         }
     }

@@ -65,13 +65,16 @@ their commits, which take turns only under a short commit lock. Configuration
 changes, `SET ROLE`, `SET SESSION AUTHORIZATION`, snapshot imports and local
 savepoint commands can share the workers too. `COPY FROM STDIN` can share
 workers for ordinary permanent tables and partitions with built-in column
-types, plain indexes and no defaults, filters, checks, foreign keys,
-exclusion constraints or INSERT triggers. For example, a load into a table
-partitioned by date can wait for one partition while another client keeps
-working. If a row reaches a leaf that needs exclusive execution, such as a
-partition with an inherited INSERT trigger, the load switches before
-processing that row. Volatile calls other than
-`nextval`/`setval`, DDL, remaining `COPY` paths, two-phase commit, replication commands and
+types, plain indexes and no foreign keys, exclusion constraints or INSERT
+triggers. Defaults, generated columns, CHECK constraints and WHERE filters
+can run on shared workers. A waiting row reuses the sequence values it
+already took for defaults or identity columns. A COPY row switches to an
+exclusive step before running a routine or a volatile built-in other than a
+sequence call. A load into a table partitioned by date can wait for one
+partition while another client keeps working. If a row reaches a leaf that
+needs exclusive execution, such as a partition with an inherited INSERT
+trigger, the load switches before processing that row.
+DDL, remaining `COPY` paths, two-phase commit, replication commands and
 serializable commits that changed rows run alone. The rest of a block runs
 alone after its first exclusive step
 ([shared and exclusive steps](architecture.md#execution-model);

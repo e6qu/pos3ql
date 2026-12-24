@@ -7163,6 +7163,9 @@ impl StorageCatalog<'_, '_, '_, '_> {
             return Ok(Some(Datum::Null));
         }
         if let crate::storage::RoutineLanguage::Native(native) = routine.language {
+            // Native routines bypass the stored-call handoff and can change
+            // the backend's remote connections.
+            super::step_gate::require_exclusive()?;
             return super::foreign::call_native(self.storage, self.txid, native, arguments)
                 .map(Some);
         }

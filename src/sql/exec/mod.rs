@@ -83190,8 +83190,7 @@ impl CopySetup {
         else {
             return false;
         };
-        matches!(self.filter.mode, CopyFilterMode::All)
-            && copy_target_can_share(storage, self.table_index, definition, txn.txid)
+        copy_target_can_share(storage, self.table_index, definition, txn.txid)
     }
 
     pub(crate) fn retain_snapshot(
@@ -83239,7 +83238,8 @@ impl CopySetup {
     }
 }
 
-/// COPY attempts can replay a row whose input and writes do not call user code.
+/// COPY rows replay sequences and check for effectful expression calls at
+/// evaluation. These target features still need an exclusive step.
 fn copy_target_can_share(
     storage: &Storage,
     table: usize,
@@ -83248,14 +83248,12 @@ fn copy_target_can_share(
 ) -> bool {
     definition.kind == crate::storage::TableKind::Local
         && definition.persistence == crate::storage::RelationPersistence::Permanent
-        && definition.n_checks == 0
         && definition.n_fkeys == 0
         && definition.n_exclusions == 0
-        && definition.columns().iter().all(|column| {
-            column.user_type.is_none()
-                && !column.auto_increment
-                && column.default.expression().is_none()
-        })
+        && definition
+            .columns()
+            .iter()
+            .all(|column| column.user_type.is_none())
         && !storage.has_computed_index_keys(table, txid)
         && !storage
             .triggers_for_table(table, txid)

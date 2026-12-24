@@ -16,6 +16,9 @@ The COPY definition-change fixture verifies that pending catalog changes
 route rollback through an exclusive step. Partitioned COPY fixtures cover
 lock waits on the routed leaf, inherited trigger execution once per row
 and buffered index errors surfacing before the next unbuffered row.
+COPY expression fixtures cover sequence replay across a row wait, defaults
+consumed by a filtered row, CHECK failure with `ON_ERROR ignore`, and moving
+to an exclusive step before stored, native and volatile calls.
 
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|

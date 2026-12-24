@@ -170,14 +170,21 @@ input, row and table lock waits in both transaction modes, rollback and
 promotion before inherited triggers. Pending catalog changes require an
 exclusive step through rollback.
 
+Local COPY rows can evaluate defaults, identity and serial values, generated
+columns, CHECK constraints and WHERE filters on shared workers. Retrying a
+row reuses the sequence values it already took. Filtered rows still consume
+defaults that ran before the filter. A stored routine or a volatile function
+other than a sequence call moves the row to an exclusive step before it runs.
+
 - [ ] Run the remaining `COPY FROM` targets, remote savepoint operations, catalog undo,
   serializable writing commits and two-phase commit beside other steps.
   A transaction block runs exclusively after its first exclusive step:
-  - Foreign `COPY FROM STDIN` targets and loads with expressions or
-    triggers still need exclusive steps. For a plain local partitioned
-    target, only rows that reach an ineligible leaf and subsequent steps
-    in the transaction run alone. Keep completed callbacks and foreign
-    buffer flushes when extending shared execution to those paths.
+  - Foreign `COPY FROM STDIN` targets, INSERT triggers, computed indexes,
+    foreign keys, exclusion constraints and user-defined column types
+    still need exclusive steps. For a local partitioned target, a row
+    that reaches an ineligible leaf moves to an exclusive step and its
+    transaction stays there. Keep completed callbacks and foreign buffer
+    flushes when extending shared execution to those paths.
   - A serializable writing commit validates against the conflicts other
     steps record while they run; validation and publication are not atomic
     against that recording.

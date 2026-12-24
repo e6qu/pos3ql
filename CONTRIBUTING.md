@@ -225,6 +225,7 @@ temporary validation workflows before the final head.
   `POS3QL_EXACT_SHARDS`, like the SQLLogicTest query slices. Instrumented
   runs use twelve exact slices; on the hosted runners one slice of eight took
   over 13 minutes, and runner speed varies by up to two times.
+  ThreadSanitizer runs worker tests in ten slices and connection tests in eight.
   Coverage tracing and `runtest:` correctness shards stay in separate matrix
   entries.
 - Bound debug data and split compilation rather than adding time. Native arm64

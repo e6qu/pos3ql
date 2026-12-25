@@ -6922,8 +6922,9 @@ mod tests {
                        FOR VALUES FROM (0) TO (10); \
                      CREATE TABLE copy_child_high PARTITION OF copy_child \
                        FOR VALUES FROM (10) TO (20); \
+                     CREATE TABLE copy_deferred_parent (id int PRIMARY KEY); \
                      CREATE TABLE copy_deferred (id int PRIMARY KEY, parent int \
-                       REFERENCES copy_parent DEFERRABLE INITIALLY DEFERRED)",
+                       REFERENCES copy_deferred_parent DEFERRABLE INITIALLY DEFERRED)",
                 )
                 .unwrap();
             let before = exclusive_worker_steps(operations);
@@ -6979,7 +6980,7 @@ mod tests {
                 .unwrap();
             assert_eq!(exclusive_worker_steps(operations), before, "{name}");
             loader
-                .query("INSERT INTO copy_parent VALUES (10), (11); COMMIT")
+                .query("INSERT INTO copy_deferred_parent VALUES (10), (11); COMMIT")
                 .unwrap();
             for extended in [false, true] {
                 assert_eq!(

@@ -34,6 +34,8 @@ rows, and retaining a finished callback while a later callback waits.
 Static and dynamic INSERT sources in the later callback see a concurrent
 commit made during the wait at read committed isolation and keep the
 transaction's snapshot at repeatable read isolation.
+The extended Execute fixture also verifies that a BEFORE statement trigger
+that waits for an exclusive worker reuses sequence values already taken.
 Foreign COPY fixtures check the local-to-remote worker handoff at a
 partition change, a full window and CopyDone. A remote INSERT that already
 ran cannot be reissued by a row retry. Temporary COPY fixtures cover

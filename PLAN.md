@@ -194,9 +194,10 @@ Local BEFORE INSERT triggers can run on shared workers. COPY end uses the
 ordinary write completion cursor for AFTER INSERT callbacks and immediate
 checks, so a wait keeps completed events and their transition rows. Static
 and dynamic `INSERT ... SELECT` in a callback read under their nested
-command's snapshot. Local temporary and unlogged tables use the same path.
-A foreign target can decode
-and queue rows on shared workers. It moves to an exclusive step before its
+command's snapshot. Extended Execute keeps the replay records of a BEFORE
+statement trigger when it switches workers. Local temporary and unlogged
+tables use the same path. A foreign target can decode and queue rows on
+shared workers. It moves to an exclusive step before its
 first remote INSERT or batch flush, preserving the rows already queued.
 
 - [ ] Run remote commands and savepoint operations, catalog undo, serializable

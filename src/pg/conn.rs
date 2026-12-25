@@ -4390,7 +4390,6 @@ impl Conn {
                 // COPY uses CopyData framing, not DataRow/PortalSuspended.
                 // Stream it even when Execute carries a nonzero max_rows.
                 paged = false;
-                self.arena.reset();
             }
             // The statement may prepare or close statements, so it runs from
             // an arena copy.

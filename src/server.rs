@@ -5657,6 +5657,19 @@ mod tests {
             (header[0], payload)
         }
 
+        fn error_fields(payload: &[u8]) -> (String, String) {
+            let mut code = String::new();
+            let mut message = String::new();
+            for field in payload.split(|byte| *byte == 0) {
+                match field.first() {
+                    Some(b'C') => code = String::from_utf8_lossy(&field[1..]).into(),
+                    Some(b'M') => message = String::from_utf8_lossy(&field[1..]).into(),
+                    _ => {}
+                }
+            }
+            (code, message)
+        }
+
         /// The rows of a simple query, or its error's SQLSTATE and message.
         fn read_until_ready(&mut self) -> Result<QueryRows, (String, String)> {
             let mut rows = Vec::new();
@@ -5684,20 +5697,7 @@ mod tests {
                         }
                         rows.push(row);
                     }
-                    b'E' => {
-                        let mut code = String::new();
-                        let mut message = String::new();
-                        for field in payload.split(|byte| *byte == 0) {
-                            match field.first() {
-                                Some(b'C') => code = String::from_utf8_lossy(&field[1..]).into(),
-                                Some(b'M') => {
-                                    message = String::from_utf8_lossy(&field[1..]).into();
-                                }
-                                _ => {}
-                            }
-                        }
-                        error = Some((code, message));
-                    }
+                    b'E' => error = Some(Self::error_fields(&payload)),
                     b'N' => {
                         let message = payload
                             .split(|byte| *byte == 0)
@@ -5788,6 +5788,10 @@ mod tests {
                             .push(String::from_utf8_lossy(message).into_owned());
                     }
                     b'1' | b'2' if extended => {}
+                    b'E' => {
+                        let (code, message) = Self::error_fields(&payload);
+                        panic!("{sql}: {code} {message}");
+                    }
                     kind => panic!("{sql}: unexpected message {}", kind as char),
                 }
             }

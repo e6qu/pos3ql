@@ -5742,10 +5742,14 @@ impl Engine {
     /// applies only to row-returning portals; COPY has its own streaming
     /// protocol and must never be staged in the bounded portal buffer.
     pub fn is_copy_statement(&self, text: &str, arena: &Arena) -> bool {
-        Parser::new(text, arena)
-            .ok()
-            .and_then(|mut parser| parser.next_stmt().ok().flatten())
-            .is_some_and(|statement| matches!(statement, Stmt::Copy(_)))
+        arena
+            .with_remaining_region(|scratch| {
+                Parser::new(text, scratch)
+                    .ok()
+                    .and_then(|mut parser| parser.next_stmt().ok().flatten())
+                    .is_some_and(|statement| matches!(statement, Stmt::Copy(_)))
+            })
+            .unwrap_or(false)
     }
 
     /// Bytes drawn beyond the row heap, for the memory plan.

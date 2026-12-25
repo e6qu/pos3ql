@@ -14482,8 +14482,8 @@ impl Engine {
                 Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {}
                 outcome => return outcome,
             }
-            // COPY can reach a user-defined input cast through a built-in
-            // column. Move it before executing the pending routine.
+            // COPY input, defaults and filters can reach a routine that
+            // needs the engine. Move the row before running that call.
             if step_gate::in_shared_step() {
                 step_gate::require_exclusive()?;
             }

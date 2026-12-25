@@ -24,6 +24,11 @@ the load, deferred checks across successive loads, and rechecking exclusion
 and unique keys after a concurrent insert or delete finishes. A queued
 check keeps its own read snapshot across a lock wait, even when earlier
 checks of the same constraint run again.
+COPY index fixtures cover expression and partial indexes on a routed leaf,
+sequence replay while an index key waits, and the order of index and input
+errors. Named-type fixtures cover input decoding in the presence of a
+SQL assignment cast, skipped invalid domain values and rollback on a hard
+exception from a domain CHECK.
 
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|

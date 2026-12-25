@@ -83248,11 +83248,6 @@ fn copy_target_can_share(
 ) -> bool {
     definition.kind == crate::storage::TableKind::Local
         && definition.persistence == crate::storage::RelationPersistence::Permanent
-        && definition
-            .columns()
-            .iter()
-            .all(|column| column.user_type.is_none())
-        && !storage.has_computed_index_keys(table, txid)
         && !storage
             .triggers_for_table(table, txid)
             .any(|(_, trigger)| trigger.events.contains(TriggerEvents::INSERT))
@@ -84787,7 +84782,9 @@ fn copy_row_in_frame<'a>(
         values[col_index] = match field {
             None => Datum::Null,
             Some(_) if use_default => Datum::Null,
-            Some(text) => coerce(
+            // COPY calls the column's input function rather than an SQL
+            // assignment cast from text.
+            Some(text) => coerce_column_value(
                 Datum::Text(text),
                 col,
                 storage,
@@ -84961,7 +84958,7 @@ fn copy_row_binary_in_frame<'a>(
                     coercion_txid,
                 )),
             )?;
-            coerce(
+            coerce_column_value(
                 decoded,
                 &col,
                 storage,

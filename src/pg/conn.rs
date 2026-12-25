@@ -6745,8 +6745,8 @@ fn fail_copy(copy: &mut CopyInProgress, context: &mut FixedBuf, error: SqlError)
     copy.failed = Some(error);
 }
 
-/// A row error. With `ON_ERROR ignore`, an input conversion error skips the
-/// row, as `NextCopyFrom`'s soft errors do; every other error fails the copy.
+/// `ON_ERROR ignore` skips a soft failure from an input conversion, as
+/// `NextCopyFrom` does. An exception in a domain expression fails the load.
 fn record_copy_input_error(
     send: &mut FixedBuf,
     copy: &mut CopyInProgress,
@@ -6758,7 +6758,7 @@ fn record_copy_input_error(
         matches!(
             copy.setup.on_error,
             crate::sql::ast::CopyErrorAction::Ignore
-        ),
+        ) && error.sqlstate.can_report_input_failure(),
         conversion,
     ) else {
         fail_copy(copy, context, error);

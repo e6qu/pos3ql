@@ -183,15 +183,20 @@ Deferred checks keep their transaction boundary, which takes an exclusive
 step when events remain. Exclusion checks wait for overlapping keys in
 concurrent inserts and deletes, then check again against the result.
 
+Local COPY loads can also share workers when rows use named column types
+or when their indexes have expression keys or predicates. A row that waits
+reuses the sequence values consumed by its index expressions. COPY decodes
+the declared type directly, and `ON_ERROR ignore` skips bad input values
+while reporting exceptions raised by domain expressions.
+
 - [ ] Run the remaining `COPY FROM` targets, remote savepoint operations, catalog undo,
   serializable writing commits and two-phase commit beside other steps.
   A transaction block runs exclusively after its first exclusive step:
-  - Foreign `COPY FROM STDIN` targets, INSERT triggers, computed indexes,
-    user-defined column types and commits with deferred constraint events
-    still need exclusive steps. For a local partitioned target, a row
-    that reaches an ineligible leaf moves to an exclusive step and its
-    transaction stays there. Keep completed callbacks and foreign buffer
-    flushes when extending shared execution to those paths.
+  - Foreign `COPY FROM STDIN` targets, INSERT triggers and commits with
+    deferred constraint events still need exclusive steps. A local load
+    that reaches an ineligible partition moves to an exclusive step and
+    its transaction stays there. Keep completed callbacks and foreign
+    buffer flushes when extending shared execution to those paths.
   - A serializable writing commit validates against the conflicts other
     steps record while they run; validation and publication are not atomic
     against that recording.

@@ -7061,6 +7061,141 @@ mod tests {
     }
 
     #[test]
+    fn copy_computed_indexes_replay_key_effects_across_a_wait() {
+        let (_server, address, operations) = start_four_worker_server("copy-index-keys", |_| {});
+        let mut observer = TestClient::connect(address);
+        let mut blocker = TestClient::connect(address);
+        let mut loader = TestClient::connect(address);
+        observer
+            .query(
+                "CREATE SEQUENCE copy_key_calls; \
+                 CREATE FUNCTION copy_observed_key(n int) RETURNS int LANGUAGE sql IMMUTABLE AS \
+                   'SELECT n + 0 * nextval(''public.copy_key_calls'')::int'; \
+                 CREATE TABLE copy_indexed (id int, active bool) PARTITION BY RANGE (id); \
+                 CREATE TABLE copy_indexed_leaf PARTITION OF copy_indexed \
+                   FOR VALUES FROM (-100) TO (100); \
+                 CREATE INDEX copy_observed ON copy_indexed_leaf (copy_observed_key(id)) \
+                   WHERE active; \
+                 CREATE UNIQUE INDEX copy_active_key ON copy_indexed_leaf (abs(id)) WHERE active; \
+                 CREATE TABLE copy_index_error (id int); \
+                 CREATE INDEX copy_division ON copy_index_error ((10 / id))",
+            )
+            .unwrap();
+        let before = exclusive_worker_steps(operations);
+        for (base, calls, binary) in [(0i32, 0, false), (10, 4, true)] {
+            blocker
+                .query(&format!(
+                    "BEGIN; INSERT INTO copy_indexed VALUES ({}, true)",
+                    base + 2
+                ))
+                .unwrap();
+            let rows = [
+                (base + 1, true),
+                (-(base + 2), true),
+                (base + 2, false),
+                (base + 3, true),
+            ];
+            if binary {
+                let mut data = b"PGCOPY\n\xff\r\n\0".to_vec();
+                data.extend_from_slice(&[0; 8]);
+                for (id, active) in rows {
+                    data.extend_from_slice(&2i16.to_be_bytes());
+                    data.extend_from_slice(&4i32.to_be_bytes());
+                    data.extend_from_slice(&id.to_be_bytes());
+                    data.extend_from_slice(&1i32.to_be_bytes());
+                    data.push(u8::from(active));
+                }
+                data.extend_from_slice(&(-1i16).to_be_bytes());
+                loader.begin_copy_in("COPY copy_indexed FROM STDIN (FORMAT binary)", true);
+                loader.send_copy_input(&data, 5, true);
+            } else {
+                let data = rows
+                    .map(|(id, active)| format!("{id}\t{active}"))
+                    .join("\n");
+                loader.begin_copy_in("COPY copy_indexed FROM STDIN", false);
+                loader.send_copy_input(data.as_bytes(), 5, false);
+            }
+            await_lock_waiters(&mut observer, 1);
+            assert_eq!(
+                observer.value("SELECT last_value FROM copy_key_calls"),
+                (calls + 3).to_string()
+            );
+            blocker.query("ROLLBACK").unwrap();
+            loader.read_until_ready().unwrap();
+            assert_eq!(
+                observer.value("SELECT last_value FROM copy_key_calls"),
+                (calls + 4).to_string()
+            );
+        }
+        assert_eq!(observer.value("SELECT count(*) FROM copy_indexed"), "8");
+        assert_eq!(
+            observer.value("SELECT count(*) FROM copy_indexed WHERE active"),
+            "6"
+        );
+        for (sql, input, state) in [
+            (
+                "COPY copy_index_error FROM STDIN",
+                &b"0\ninvalid\n"[..],
+                "22P02",
+            ),
+            (
+                "COPY copy_index_error FROM STDIN (ON_ERROR ignore)",
+                &b"0\n"[..],
+                "22012",
+            ),
+        ] {
+            assert_eq!(loader.copy_in(sql, input, 3, true).unwrap_err().0, state);
+        }
+        assert_eq!(observer.value("SELECT count(*) FROM copy_index_error"), "0");
+        assert_eq!(exclusive_worker_steps(operations), before);
+    }
+
+    #[test]
+    fn copy_named_types_follow_input_rules_and_report_hard_errors() {
+        let (_server, address, operations) = start_four_worker_server("copy-named-input", |_| {});
+        let mut observer = TestClient::connect(address);
+        let mut loader = TestClient::connect(address);
+        observer
+            .query(
+                "CREATE DOMAIN copy_positive AS int CHECK (10 / VALUE > 0); \
+                 CREATE TYPE copy_state AS ENUM ('ready', 'sent'); \
+                 CREATE TYPE copy_item AS (code int, state copy_state); \
+                 CREATE TABLE copy_named (id int, amount copy_positive, item copy_item); \
+                 CREATE INDEX copy_named_amount ON copy_named ((amount * 2)) WHERE id > 0; \
+                 CREATE FUNCTION copy_assignment(text) RETURNS int LANGUAGE sql IMMUTABLE \
+                   AS 'SELECT 99'; \
+                 CREATE CAST (text AS int) WITH FUNCTION copy_assignment(text) AS ASSIGNMENT",
+            )
+            .unwrap();
+        assert_eq!(observer.value("SELECT '2'::text::int"), "99");
+        let before = exclusive_worker_steps(operations);
+        let sql = "COPY copy_named FROM STDIN (ON_ERROR ignore)";
+        loader
+            .copy_in(
+                sql,
+                b"1\t2\t(7,ready)\n2\t-2\t(8,sent)\n3\t3\t(9,sent)",
+                5,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            loader
+                .copy_in(sql, b"4\t2\t(10,ready)\n5\t0\t(11,sent)\n", 4, true)
+                .unwrap_err()
+                .0,
+            "22012"
+        );
+        assert_eq!(
+            observer
+                .query("SELECT id, amount, item FROM copy_named ORDER BY id")
+                .unwrap(),
+            [["1", "2", "(7,ready)"], ["3", "3", "(9,sent)"]]
+                .map(|row| row.map(|value| Some(value.to_owned())).to_vec())
+        );
+        assert_eq!(exclusive_worker_steps(operations), before);
+    }
+
+    #[test]
     fn copy_expressions_share_workers_and_replay_sequence_defaults() {
         use crate::config::{Config, TransactionMode};
 

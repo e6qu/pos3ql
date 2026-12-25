@@ -86,6 +86,10 @@ its own input. Earlier rows, the line number and the buffered index diagnostics
 stay with the connection. The order of completed rows determines when
 partition buffers first enter the flush order. A leaf that needs an exclusive
 step switches before its row changes that order or runs a callback.
+The row can evaluate defaults, generated columns, CHECK constraints and
+WHERE filters. A retry reuses sequence values already taken by that row.
+The evaluator switches to an exclusive step before a routine handoff,
+a native routine call or a volatile built-in other than a sequence call.
 
 DDL, remaining `COPY` paths, `CALL`, `DO`, `LOCK TABLE`, two-phase commit, cursors and
 replication commands run exclusively. So do serializable commits that

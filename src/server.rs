@@ -6990,7 +6990,9 @@ mod tests {
                 "CREATE TABLE copy_booking (slot int4range, active bool, \
                    CONSTRAINT no_overlap EXCLUDE USING gist (slot WITH &&) WHERE (active)); \
                  CREATE TABLE copy_reused_key (id int PRIMARY KEY); \
-                 INSERT INTO copy_reused_key VALUES (1)",
+                 INSERT INTO copy_reused_key VALUES (1); \
+                 CREATE TABLE copy_deferred_booking (slot int4range, \
+                   EXCLUDE USING gist (slot WITH &&) DEFERRABLE INITIALLY DEFERRED)",
             )
             .unwrap();
         let before = exclusive_worker_steps(operations);
@@ -7025,7 +7027,21 @@ mod tests {
         unique_loader.read_until_ready().unwrap();
         assert_eq!(observer.value("SELECT slot FROM copy_booking"), "[3,7)");
         assert_eq!(observer.value("SELECT id FROM copy_reused_key"), "1");
+
+        blocker
+            .query("BEGIN; INSERT INTO copy_deferred_booking VALUES ('[1,5)')")
+            .unwrap();
+        loader.query("BEGIN").unwrap();
+        loader
+            .copy_in("COPY copy_deferred_booking FROM STDIN", b"[3,7)\n", 3, true)
+            .unwrap();
         assert_eq!(exclusive_worker_steps(operations), before);
+        blocker.query("COMMIT").unwrap();
+        assert_eq!(loader.query("COMMIT").unwrap_err().0, "23P01");
+        assert_eq!(
+            observer.value("SELECT slot FROM copy_deferred_booking"),
+            "[1,5)"
+        );
     }
 
     #[test]

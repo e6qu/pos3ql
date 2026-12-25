@@ -2223,30 +2223,6 @@ pub(crate) fn for_each_key_holder(
             })
         })
     };
-    let signature = match probe {
-        KeyProbe::Columns { .. } => crate::storage::PendingKeySignature::new(
-            table_index,
-            &physical_columns[..columns.len()],
-        )?,
-        KeyProbe::Index(key) => crate::storage::PendingKeySignature::evaluated(
-            table_index,
-            crate::storage::EvaluatedKey::Index(key.index.created_at),
-        ),
-    };
-    // Probe pending keys before committed ones. Publication can move a key
-    // from the pending directory to the committed binding during the check.
-    let mut flow = ControlFlow::Continue(());
-    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, image| {
-        if let Some(image) = image
-            && Some(rowid) != self_rowid
-        {
-            flow = compare(rowid, Some(pending), image, false)?;
-        }
-        Ok(flow)
-    })?;
-    if flow.is_break() {
-        return Ok(flow);
-    }
     let pending_definition = storage.has_pending_table_def(table_index, txid);
     // A rewrite made every row this transaction's own: the pending pass
     // reads them all.
@@ -2269,6 +2245,7 @@ pub(crate) fn for_each_key_holder(
                         && storage.value_binding_holds_null_keys(table_index, binding))
             })
         };
+        let mut flow = ControlFlow::Continue(());
         let served = match binding {
             Some(binding) => for_each_binding_candidate(
                 storage,
@@ -2331,7 +2308,32 @@ pub(crate) fn for_each_key_holder(
                 },
             )?;
         }
+        if flow.is_break() {
+            return Ok(flow);
+        }
     }
+    let signature = match probe {
+        KeyProbe::Columns { .. } => crate::storage::PendingKeySignature::new(
+            table_index,
+            &physical_columns[..columns.len()],
+        )?,
+        KeyProbe::Index(key) => crate::storage::PendingKeySignature::evaluated(
+            table_index,
+            crate::storage::EvaluatedKey::Index(key.index.created_at),
+        ),
+    };
+    let mut flow = ControlFlow::Continue(());
+    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, image| {
+        if Some(rowid) == self_rowid {
+            return Ok(ControlFlow::Continue(()));
+        }
+        // A pending delete has no key.
+        let Some(image) = image else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        flow = compare(rowid, Some(pending), image, false)?;
+        Ok(flow)
+    })?;
     Ok(flow)
 }
 
@@ -2456,6 +2458,7 @@ fn enforce_key_uniqueness(
     nulls_not_distinct: bool,
     name: SqlName,
     duplicate: DuplicateKey,
+    wait: bool,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     // A holder is an error, so the visit never breaks.
@@ -2470,7 +2473,7 @@ fn enforce_key_uniqueness(
         txid,
         arena,
         &mut |holder| {
-            if let Some(pending) = holder.pending.filter(|pending| pending.txid != txid) {
+            if wait && let Some(pending) = holder.pending.filter(|pending| pending.txid != txid) {
                 storage.wait_for_transaction(txid, pending.txid)?;
                 return Err(sql_err!(
                     sqlstate::INTERNAL_LOCK_WAIT,
@@ -2719,6 +2722,7 @@ fn check_row_keys(
     } else {
         DuplicateKey::Write
     };
+    let can_recheck = row.stored().is_some() && txn.is_some();
     // A deferrable key of a stored row is checked now, and only a row that
     // meets a possible conflict is queued for the recheck, as PostgreSQL's
     // partial unique check queues only those rows. The recheck then reports
@@ -2734,8 +2738,7 @@ fn check_row_keys(
         if let Some(rowid) = row.stored()
             && let Some(transaction) = txn.as_deref_mut()
             && (error.sqlstate == sqlstate::UNIQUE_VIOLATION
-                || error.sqlstate == sqlstate::EXCLUSION_VIOLATION
-                || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
+                || error.sqlstate == sqlstate::EXCLUSION_VIOLATION)
         {
             crate::sql::eval::take_diagnostic();
             if !recheck.fires_in(crate::sql::guc::active_session_replication_role()?) {
@@ -2786,10 +2789,12 @@ fn check_row_keys(
                 false,
                 name,
                 duplicate,
+                true,
                 arena,
             )
         }
         RowKey::Table(key) => {
+            let recheck = can_recheck && key.timing.is_deferrable();
             let checked = enforce_key_uniqueness(
                 storage,
                 table_index,
@@ -2801,9 +2806,10 @@ fn check_row_keys(
                 key.kind.nulls_not_distinct(),
                 key.name,
                 duplicate,
+                !recheck,
                 arena,
             );
-            if key.timing.is_deferrable() {
+            if recheck {
                 defer_on_conflict(key.name, key.recheck, checked)
             } else {
                 checked
@@ -2818,6 +2824,7 @@ fn check_row_keys(
         }
         RowKey::Exclusion(position) => {
             let exclusion = &def.exclusions()[position];
+            let recheck = can_recheck && exclusion.timing.is_deferrable();
             let checked = enforce_exclusion_constraint(
                 storage,
                 table_index,
@@ -2831,8 +2838,9 @@ fn check_row_keys(
                 arena,
                 row.validation_read(),
                 duplicate,
+                !recheck,
             );
-            if exclusion.timing.is_deferrable() {
+            if recheck {
                 defer_on_conflict(exclusion.name, exclusion.recheck, checked)
             } else {
                 checked
@@ -3385,6 +3393,7 @@ fn check_unique_index(
             index.nulls_not_distinct,
             name,
             DuplicateKey::Write,
+            true,
             arena,
         ),
     }
@@ -4007,6 +4016,7 @@ fn enforce_exclusion_constraint<'a>(
     arena: &'a Arena,
     read: Option<ValidationRead>,
     duplicate: DuplicateKey,
+    wait: bool,
 ) -> Result<(), SqlError> {
     let mark = arena.mark();
     let result = enforce_exclusion_constraint_in(
@@ -4021,6 +4031,7 @@ fn enforce_exclusion_constraint<'a>(
         arena,
         read,
         duplicate,
+        wait,
     );
     // SAFETY: the parsed elements and every evaluated key are consumed by the
     // scan; only an owned error with its stashed diagnostic escapes.
@@ -4041,6 +4052,7 @@ fn enforce_exclusion_constraint_in<'a>(
     arena: &'a Arena,
     read: Option<ValidationRead>,
     duplicate: DuplicateKey,
+    wait: bool,
 ) -> Result<(), SqlError> {
     if duplicate == DuplicateKey::Write {
         // As for unique keys, the check and the row's publication are one
@@ -4079,7 +4091,8 @@ fn enforce_exclusion_constraint_in<'a>(
         arena,
         read,
         &mut |holder, other_keys| {
-            if duplicate == DuplicateKey::Write
+            if wait
+                && duplicate == DuplicateKey::Write
                 && let Some(pending) = holder.pending.filter(|pending| pending.txid != txid)
             {
                 storage.wait_for_transaction(txid, pending.txid)?;
@@ -4187,30 +4200,16 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
             flow
         })
     };
-    // A concurrent commit can move a key out of the pending directory.
-    let signature = crate::storage::PendingKeySignature::evaluated(
-        table_index,
-        crate::storage::EvaluatedKey::Exclusion(scan.exclusion.name),
-    );
-    let mut flow = ControlFlow::Continue(());
-    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, image| {
-        if let Some(home) = image
-            && (read.is_none() || pending.txid == txid)
-        {
-            flow = visit(rowid, Some(pending), home)?;
-        }
-        Ok(flow)
-    })?;
-    if flow.is_break() {
-        return Ok(flow);
-    }
-    let current = read.unwrap_or_else(|| storage.validation_read());
     let mut committed = |rowid, state: crate::storage::RowRead<'_>| {
         let pending = state.pending_last();
         if self_rowid == Some(rowid) || pending.is_some_and(|change| change.txid == txid) {
             return Ok(ControlFlow::Continue(()));
         }
-        let Some(home) = current.visible_row_home(storage, table_index, rowid, state, txid)? else {
+        let home = match read {
+            Some(read) => read.visible_row_home(storage, table_index, rowid, state, txid)?,
+            None => storage.uniqueness_row_home(table_index, rowid, state, txid)?,
+        };
+        let Some(home) = home else {
             return Ok(ControlFlow::Continue(()));
         };
         visit(rowid, pending, home)
@@ -4236,6 +4235,7 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
             }),
         }
     };
+    let mut flow = ControlFlow::Continue(());
     let served = match binding {
         Some(binding) => for_each_binding_candidate(
             storage,
@@ -4255,11 +4255,27 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
     };
     if !served {
         count_key_table_walk();
-        current.for_each_row_state(storage, table_index, &mut |rowid, state| {
-            flow = committed(rowid, state)?;
-            Ok(flow)
-        })?;
+        read.unwrap_or_else(|| storage.validation_read())
+            .for_each_row_state(storage, table_index, &mut |rowid, state| {
+                flow = committed(rowid, state)?;
+                Ok(flow)
+            })?;
     }
+    if flow.is_break() {
+        return Ok(flow);
+    }
+    let signature = crate::storage::PendingKeySignature::evaluated(
+        table_index,
+        crate::storage::EvaluatedKey::Exclusion(scan.exclusion.name),
+    );
+    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, image| {
+        if let Some(home) = image
+            && (read.is_none() || pending.txid == txid)
+        {
+            flow = visit(rowid, Some(pending), home)?;
+        }
+        Ok(flow)
+    })?;
     Ok(flow)
 }
 
@@ -4941,6 +4957,7 @@ pub(crate) fn validate_constraint_obligation(
                     key.kind.nulls_not_distinct(),
                     key.name,
                     DuplicateKey::Write,
+                    true,
                     arena,
                 )?;
             } else if let Some(foreign_key) = foreign_key {
@@ -4974,6 +4991,7 @@ pub(crate) fn validate_constraint_obligation(
                     arena,
                     None,
                     DuplicateKey::Write,
+                    true,
                 )?;
             }
             Ok(())

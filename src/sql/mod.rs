@@ -1047,8 +1047,8 @@ struct InflightPublication {
 
 #[derive(Clone, Copy)]
 pub(crate) enum CopyFinishMode {
-    Statement,
-    ImplicitTransaction,
+    Statement { rows: u64 },
+    ImplicitTransaction { rows: u64 },
 }
 
 /// The cursors a transaction end closes or saves, and the session's
@@ -14418,16 +14418,20 @@ impl Engine {
                 ))
             }
             Err(error) if is_commit_wait(&error) => {
-                if let Err(error) = sequence::ensure_statement_effects_replayable() {
+                if txn.pending_write_completion.is_none()
+                    && let Err(error) = sequence::ensure_statement_effects_replayable()
+                {
                     scope.discard(guc.seq_session());
                     return Err(error);
                 }
                 if advisory {
                     self.shared.storage.preserve_advisory_statement();
                 }
-                self.rollback_waiting_statement(txn, start);
-                responder.truncate_to(output)?;
-                guc.restore_statement_settings(settings);
+                if txn.pending_write_completion.is_none() {
+                    self.rollback_waiting_statement(txn, start);
+                    responder.truncate_to(output)?;
+                    guc.restore_statement_settings(settings);
+                }
                 Err(error)
             }
             Err(error) => {
@@ -14487,6 +14491,7 @@ impl Engine {
             if step_gate::in_shared_step() {
                 step_gate::require_exclusive()?;
             }
+            sequence::ensure_statement_effects_replayable()?;
             let moved = calls.move_inline_firing_to_engine();
             if !moved
                 && txn.transaction_effect_mark() != effects
@@ -14728,24 +14733,24 @@ impl Engine {
             return self.commit_client_transaction(txn, guc, cursors, arena, responder);
         }
         let transaction_boundary =
-            txn.is_implicit() && matches!(finish, CopyFinishMode::ImplicitTransaction);
-        let result = (|| {
-            let _atomic_reads = self.atomic_block_read_scope();
-            // A resumed end wrote its rows out before its statement triggers waited.
-            if attempt == StreamedAttempt::First {
-                exec::copy_flush(&self.shared.storage, txn, setup, arena, inserted).map_err(
-                    |error| {
-                        if is_commit_wait(&error) {
-                            sql_err!(
-                                sqlstate::INTERNAL_ERROR,
-                                "COPY FROM's row flush attempted to wait"
-                            )
-                        } else {
-                            error
-                        }
-                    },
-                )?;
+            txn.is_implicit() && matches!(finish, CopyFinishMode::ImplicitTransaction { .. });
+        let rows = match finish {
+            CopyFinishMode::Statement { rows } | CopyFinishMode::ImplicitTransaction { rows } => {
+                rows
             }
+        };
+        let result = (|| {
+            // A completed flush leaves its queues empty. A flush that needs
+            // the exclusive worker leaves them untouched for this retry.
+            if txn.pending_write_completion.is_none() {
+                let _atomic_reads = self.atomic_block_read_scope();
+                exec::copy_flush(&self.shared.storage, txn, setup, arena, inserted)?;
+            }
+            if step_gate::in_shared_step() {
+                self.begin_stream_row_reads(attempt != StreamedAttempt::First)?;
+            }
+            let effects = self.deferred_block_read_scope();
+            let _effects = query::enter_statement_read_effect_scope(effects.as_ref());
             // The statement end keeps its files with the COPY's.
             let _files = setup.enter_files(&self.shared.storage)?;
             let owner = cursors.plans.transient_owner(0)?;
@@ -14767,6 +14772,7 @@ impl Engine {
                         arena,
                         responder,
                         inserted,
+                        Some(rows),
                         exec::TriggerQueueBoundary::Statement,
                     )
                 },
@@ -14842,6 +14848,7 @@ impl Engine {
                     arena,
                     responder,
                     workspace.transition_rows,
+                    None,
                     boundary,
                 )
             },
@@ -14869,14 +14876,48 @@ impl Engine {
         arena: &Arena,
         responder: &mut Responder,
         inserted: &exec::CopyTransitionRows,
+        rows: Option<u64>,
         boundary: exec::TriggerQueueBoundary,
     ) -> Result<(), SqlError> {
-        exec::copy_after_triggers(
-            self, guc, sqlprep, cursors, txn, setup, arena, responder, inserted,
-        )?;
-        self.fire_constraint_trigger_boundary(
-            txn, guc, cursors, sqlprep, arena, responder, boundary,
-        )?;
+        if txn.pending_write_completion.is_none() {
+            let prior = txn.write_completion_boundary;
+            if rows.is_some() {
+                txn.write_completion_boundary = Some(txn::WriteCompletionBoundary {
+                    mark: txn.statement_mark(
+                        self.shared.wal.stage_mark(txn.txid),
+                        self.shared.storage.lock_mark(),
+                    ),
+                    command: txn.command_id(),
+                    depth: txn.trigger_depth(),
+                    retained: true,
+                    statement_end: true,
+                    step: false,
+                });
+            }
+            let after = exec::copy_after_triggers(
+                self, guc, sqlprep, cursors, txn, setup, arena, responder, inserted, rows,
+            );
+            txn.write_completion_boundary = prior;
+            match after {
+                Err(error)
+                    if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION
+                        && txn.pending_write_completion.is_some() => {}
+                outcome => outcome?,
+            }
+        }
+        if txn.pending_write_completion.is_some() {
+            exec::resume_write_completion(self, txn, arena, sqlprep, cursors, guc, responder)
+                .map_err(|_| {
+                    sql_err!(
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "COPY completion response exceeds the send buffer"
+                    )
+                })??;
+        } else if rows.is_none() {
+            self.fire_constraint_trigger_boundary(
+                txn, guc, cursors, sqlprep, arena, responder, boundary,
+            )?;
+        }
         txn.compact_trigger_events();
         Ok(())
     }
@@ -14885,6 +14926,7 @@ impl Engine {
     /// outright; an explicit one is marked failed, as any errored statement
     /// leaves it.
     pub fn copy_abort(&mut self, txn: &mut TxnState, guc: &GucState) {
+        drop(txn.pending_write_completion.take());
         if txn.is_implicit() {
             self.rollback_txn(txn, guc);
         } else {

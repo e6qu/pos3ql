@@ -19043,7 +19043,7 @@ fn finish_copy(
         },
         &mut Responder::new(&mut send),
         inserted,
-        CopyFinishMode::ImplicitTransaction,
+        CopyFinishMode::ImplicitTransaction { rows: 0 },
         super::StreamedAttempt::First,
     );
     inserted.clear();
@@ -100878,7 +100878,7 @@ fn statement_files_streamed_copy_keeps_trigger_sources_between_data_messages() {
                         },
                         &mut Responder::new(&mut send),
                         &mut transition,
-                        CopyFinishMode::ImplicitTransaction,
+                        CopyFinishMode::ImplicitTransaction { rows: 0 },
                         super::StreamedAttempt::First,
                     )
                     .unwrap();

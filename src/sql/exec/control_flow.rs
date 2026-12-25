@@ -2127,7 +2127,7 @@ fn catch_diagnostic(
         context
             .txn
             .catch_query_cancellation(super::super::datetime::now_micros());
-        super::super::sequence::record_caught_cancellation(context.seq_session());
+        super::super::sequence::record_unreplayable_statement_effect(context.seq_session());
     }
     let _ = crate::sql::eval::take_diagnostic();
     error.catch(buffers)

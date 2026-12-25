@@ -3539,9 +3539,9 @@ impl Conn {
                         &mut responder,
                         &mut self.copy_transition_scratch,
                         if extended {
-                            crate::sql::CopyFinishMode::Statement
+                            crate::sql::CopyFinishMode::Statement { rows: copy.count }
                         } else {
-                            crate::sql::CopyFinishMode::ImplicitTransaction
+                            crate::sql::CopyFinishMode::ImplicitTransaction { rows: copy.count }
                         },
                         crate::sql::StreamedAttempt::after(ending, lock_timeout_expired),
                     )

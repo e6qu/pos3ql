@@ -173,8 +173,9 @@ exclusive step through rollback.
 Local COPY rows can evaluate defaults, identity and serial values, generated
 columns, CHECK constraints and WHERE filters on shared workers. Retrying a
 row reuses the sequence values it already took. Filtered rows still consume
-defaults that ran before the filter. A stored routine or a volatile function
-other than a sequence call moves the row to an exclusive step before it runs.
+defaults that ran before the filter. A routine that needs the statement
+executor or a volatile function other than a sequence call moves the row
+to an exclusive step before it runs.
 
 Local COPY loads can share workers while checking foreign keys and exclusion
 constraints, including foreign keys inherited by a partition. Immediate
@@ -189,14 +190,19 @@ reuses the sequence values consumed by its index expressions. COPY decodes
 the declared type directly, and `ON_ERROR ignore` skips bad input values
 while reporting exceptions raised by domain expressions.
 
-- [ ] Run the remaining `COPY FROM` targets, remote savepoint operations, catalog undo,
-  serializable writing commits and two-phase commit beside other steps.
+Local BEFORE INSERT triggers can run on shared workers. COPY end uses the
+ordinary write completion cursor for AFTER INSERT callbacks and immediate
+checks, so a wait keeps completed events and their transition rows. Local
+temporary and unlogged tables use the same path. A foreign target can decode
+and queue rows on shared workers. It moves to an exclusive step before its
+first remote INSERT or batch flush, preserving the rows already queued.
+
+- [ ] Run remote commands and savepoint operations, catalog undo, serializable
+  writing commits and two-phase commit beside other steps.
   A transaction block runs exclusively after its first exclusive step:
-  - Foreign `COPY FROM STDIN` targets, INSERT triggers and commits with
-    deferred constraint events still need exclusive steps. A local load
-    that reaches an ineligible partition moves to an exclusive step and
-    its transaction stays there. Keep completed callbacks and foreign
-    buffer flushes when extending shared execution to those paths.
+  - Remote exchanges use blocking socket I/O and require an exclusive step.
+    Commits with deferred constraint events and trigger work that requires
+    catalog changes take an exclusive step too.
   - A serializable writing commit validates against the conflicts other
     steps record while they run; validation and publication are not atomic
     against that recording.

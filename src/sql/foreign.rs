@@ -18,6 +18,8 @@ use crate::storage::{
 use crate::util::StackStr;
 
 pub(crate) mod deparse;
+#[cfg(test)]
+pub(crate) mod test_server;
 
 const DEFAULT_CONNECT_TIMEOUT_SECONDS: u64 = 10;
 

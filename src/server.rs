@@ -6838,7 +6838,7 @@ mod tests {
     }
 
     #[test]
-    fn partitioned_copy_promotes_before_inherited_triggers_or_buffer_flush() {
+    fn partitioned_copy_fires_inherited_triggers_after_flushing_earlier_rows() {
         let (_server, address, operations) =
             start_four_worker_server("partition-copy-trigger", |_| {});
         let mut observer = TestClient::connect(address);
@@ -6864,7 +6864,7 @@ mod tests {
         assert_eq!(exclusive_worker_steps(operations), before);
         loader.send_copy_input(b"1\tfirst\n11\taudited\n2\tlast", 32, true);
         loader.read_until_ready().unwrap();
-        assert!(exclusive_worker_steps(operations) > before);
+        assert_eq!(exclusive_worker_steps(operations), before);
         assert_eq!(observer.value("SELECT count(*) FROM copy_tree"), "3");
         assert_eq!(
             observer
@@ -6894,6 +6894,134 @@ mod tests {
                 .unwrap(),
             [vec![Some("11".to_owned())], vec![Some("12".to_owned())]]
         );
+        assert_eq!(exclusive_worker_steps(operations), before);
+    }
+
+    #[test]
+    fn copy_keeps_completed_insert_triggers_when_an_after_trigger_waits() {
+        let (_server, address, operations) = start_four_worker_server("copy-trigger-wait", |_| {});
+        let mut observer = TestClient::connect(address);
+        let mut blocker = TestClient::connect(address);
+        let mut loader = TestClient::connect(address);
+        observer
+            .query(
+                "CREATE TABLE copy_target (id int PRIMARY KEY, payload int); \
+                 CREATE TABLE copy_lookup (value int); INSERT INTO copy_lookup VALUES (10); \
+                 CREATE TABLE copy_gate (id int PRIMARY KEY, n int); \
+                 INSERT INTO copy_gate VALUES (1, 0); \
+                 CREATE TABLE copy_audit (stage int, id int, observed int); \
+                 CREATE FUNCTION copy_before_statement() RETURNS trigger LANGUAGE plpgsql AS \
+                   'BEGIN INSERT INTO copy_audit VALUES (0, 0, 0); RETURN NULL; END'; \
+                 CREATE FUNCTION copy_before_row() RETURNS trigger LANGUAGE plpgsql AS \
+                   'BEGIN NEW.payload := NEW.payload + 1; RETURN NEW; END'; \
+                 CREATE FUNCTION copy_after_row() RETURNS trigger LANGUAGE plpgsql AS \
+                   'BEGIN IF NEW.id = 2 THEN UPDATE copy_gate SET n = n + 1 WHERE id = 1; END IF; \
+                    INSERT INTO copy_audit SELECT 1, NEW.id, value FROM copy_lookup; RETURN NULL; END'; \
+                 CREATE FUNCTION copy_after_statement() RETURNS trigger LANGUAGE plpgsql AS \
+                   'BEGIN INSERT INTO copy_audit SELECT 2, count(*)::int, sum(payload)::int \
+                    FROM copied; RETURN NULL; END'; \
+                 CREATE TRIGGER copy_bs BEFORE INSERT ON copy_target \
+                   FOR EACH STATEMENT EXECUTE FUNCTION copy_before_statement(); \
+                 CREATE TRIGGER copy_br BEFORE INSERT ON copy_target \
+                   FOR EACH ROW EXECUTE FUNCTION copy_before_row(); \
+                 CREATE TRIGGER copy_ar AFTER INSERT ON copy_target \
+                   FOR EACH ROW EXECUTE FUNCTION copy_after_row(); \
+                 CREATE TRIGGER copy_as AFTER INSERT ON copy_target REFERENCING NEW TABLE AS copied \
+                   FOR EACH STATEMENT EXECUTE FUNCTION copy_after_statement()",
+            )
+            .unwrap();
+        let before = exclusive_worker_steps(operations);
+        blocker
+            .query("BEGIN; SELECT id FROM copy_gate WHERE id = 1 FOR UPDATE")
+            .unwrap();
+        loader.begin_copy_in("COPY copy_target FROM STDIN", true);
+        loader.send_copy_input(b"1\t10\n2\t20\n", 3, true);
+        await_lock_waiters(&mut observer, 1);
+        observer.query("UPDATE copy_lookup SET value = 20").unwrap();
+        blocker.query("ROLLBACK").unwrap();
+        loader.read_until_ready().unwrap();
+        assert_eq!(observer.value("SELECT n FROM copy_gate"), "1");
+        assert_eq!(
+            observer
+                .query("SELECT stage, id, observed FROM copy_audit ORDER BY stage, id")
+                .unwrap(),
+            [
+                ["0", "0", "0"],
+                ["1", "1", "10"],
+                ["1", "2", "20"],
+                ["2", "2", "32"]
+            ]
+            .map(|row| row.map(|value| Some(value.to_owned())).to_vec())
+        );
+        assert_eq!(exclusive_worker_steps(operations), before);
+    }
+
+    #[test]
+    fn foreign_copy_buffers_on_shared_workers_before_sending_each_window() {
+        use std::io::Write;
+
+        let (port, commands) = crate::sql::foreign::test_server::scripted_server();
+        let (_server, address, operations) =
+            start_four_worker_server("copy-foreign-window", |_| {});
+        let mut observer = TestClient::connect(address);
+        let mut loader = TestClient::connect(address);
+        observer
+            .query(&format!(
+                "CREATE EXTENSION postgres_fdw; CREATE SEQUENCE copy_parsed; \
+                 CREATE SERVER copy_remote FOREIGN DATA WRAPPER postgres_fdw \
+                   OPTIONS (host '127.0.0.1', port '{port}', dbname 'remote', sslmode 'disable'); \
+                 CREATE USER MAPPING FOR CURRENT_USER SERVER copy_remote OPTIONS (user 'remote'); \
+                 CREATE TABLE copy_mixed (id int, token bigint DEFAULT nextval('copy_parsed')) \
+                   PARTITION BY RANGE (id); \
+                 CREATE FOREIGN TABLE copy_foreign PARTITION OF copy_mixed \
+                   FOR VALUES FROM (0) TO (2000) SERVER copy_remote OPTIONS (batch_size '1000'); \
+                 CREATE TABLE copy_local PARTITION OF copy_mixed FOR VALUES FROM (2000) TO (3000); \
+                 CREATE FUNCTION keep_copy_row() RETURNS trigger LANGUAGE plpgsql AS \
+                   'BEGIN RETURN NEW; END'; \
+                 CREATE TRIGGER copy_local_keep BEFORE INSERT ON copy_local \
+                   FOR EACH ROW EXECUTE FUNCTION keep_copy_row()"
+            ))
+            .unwrap();
+
+        let before = exclusive_worker_steps(operations);
+        loader.begin_copy_in("COPY copy_mixed (id) FROM STDIN", false);
+        // A nonterminal CopyData message leaves the remote window queued.
+        loader.stream.write_all(b"d\0\0\0\x08\x31\n\x32\n").unwrap();
+        for _ in 0..2000 {
+            if observer.value("SELECT last_value FROM copy_parsed") == "2" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(observer.value("SELECT last_value FROM copy_parsed"), "2");
+        assert!(commands.lock().unwrap().is_empty());
+        assert_eq!(exclusive_worker_steps(operations), before);
+        loader.send_copy_input(b"2001\n3", 3, false);
+        loader.read_until_ready().unwrap();
+        assert!(exclusive_worker_steps(operations) > before);
+        assert_eq!(observer.value("SELECT last_value FROM copy_parsed"), "4");
+        assert_eq!(observer.value("SELECT token FROM copy_local"), "3");
+
+        // Filling a foreign window parks before consuming the threshold
+        // row. The next row must get a fresh sequence value after that retry.
+        let input = (1..=1001).map(|id| format!("{id}\n")).collect::<String>();
+        loader
+            .copy_in(
+                "COPY copy_foreign (id) FROM STDIN",
+                input.as_bytes(),
+                53,
+                true,
+            )
+            .unwrap();
+        assert_eq!(observer.value("SELECT last_value FROM copy_parsed"), "1005");
+        let log = commands.lock().unwrap();
+        let batch_sizes = log
+            .iter()
+            .flatten()
+            .filter(|command| command.starts_with("INSERT "))
+            .map(|command| command.matches("($").count())
+            .collect::<Vec<_>>();
+        assert_eq!(batch_sizes, [2, 1, 1000, 1]);
     }
 
     #[test]
@@ -7192,6 +7320,33 @@ mod tests {
             [["1", "2", "(7,ready)"], ["3", "3", "(9,sent)"]]
                 .map(|row| row.map(|value| Some(value.to_owned())).to_vec())
         );
+        assert_eq!(exclusive_worker_steps(operations), before);
+    }
+
+    #[test]
+    fn copy_temporary_and_unlogged_tables_share_workers() {
+        let (_server, address, operations) =
+            start_four_worker_server("copy-local-relations", |_| {});
+        let mut loader = TestClient::connect(address);
+        let mut observer = TestClient::connect(address);
+        loader
+            .query(
+                "CREATE TEMP TABLE copy_temp (id int) ON COMMIT DELETE ROWS; \
+                 CREATE UNLOGGED TABLE copy_unlogged (id int PRIMARY KEY)",
+            )
+            .unwrap();
+        let before = exclusive_worker_steps(operations);
+        loader.query("BEGIN").unwrap();
+        loader
+            .copy_in("COPY copy_temp FROM STDIN", b"1\n2\n", 2, false)
+            .unwrap();
+        assert_eq!(loader.value("SELECT count(*) FROM copy_temp"), "2");
+        loader.query("COMMIT").unwrap();
+        assert_eq!(loader.value("SELECT count(*) FROM copy_temp"), "0");
+        loader
+            .copy_in("COPY copy_unlogged FROM STDIN", b"3\n4", 2, true)
+            .unwrap();
+        assert_eq!(observer.value("SELECT count(*) FROM copy_unlogged"), "2");
         assert_eq!(exclusive_worker_steps(operations), before);
     }
 

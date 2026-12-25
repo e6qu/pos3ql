@@ -83182,15 +83182,11 @@ pub struct CopySetup {
 }
 
 impl CopySetup {
-    /// A target that can start before knowing which partition a row will use.
+    /// A changed COPY target takes an exclusive step through rollback.
     pub(super) fn can_share(&self, storage: &Storage, txn: &TxnState) -> bool {
-        let Ok(definition) = self
-            .definitions
+        self.definitions
             .definition(storage, self.table_index, txn.txid)
-        else {
-            return false;
-        };
-        copy_target_can_share(storage, self.table_index, definition, txn.txid)
+            .is_ok()
     }
 
     pub(crate) fn retain_snapshot(
@@ -83236,50 +83232,6 @@ impl CopySetup {
         let lease = self.snapshot_lease.lock().unwrap().take();
         drop(lease);
     }
-}
-
-/// COPY rows replay sequences and check for effectful expression calls at
-/// evaluation. These target features still need an exclusive step.
-fn copy_target_can_share(
-    storage: &Storage,
-    table: usize,
-    definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    txid: u32,
-) -> bool {
-    definition.kind == crate::storage::TableKind::Local
-        && definition.persistence == crate::storage::RelationPersistence::Permanent
-        && !storage
-            .triggers_for_table(table, txid)
-            .any(|(_, trigger)| trigger.events.contains(TriggerEvents::INSERT))
-}
-
-/// A leaf runs row triggers declared on its ancestors, including when COPY
-/// names the leaf directly.
-fn copy_partition_leaf_can_share(
-    storage: &Storage,
-    target: usize,
-    logical: usize,
-    definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    txid: u32,
-) -> bool {
-    if target != logical && !copy_target_can_share(storage, target, definition, txid) {
-        return false;
-    }
-    let mut attachment = definition.partition.attachment;
-    while let Some(partition) = attachment {
-        let parent = usize::from(partition.parent);
-        if storage
-            .triggers_for_table(parent, txid)
-            .any(|(_, trigger)| {
-                matches!(trigger.level, TriggerLevel::Row)
-                    && trigger.events.contains(TriggerEvents::INSERT)
-            })
-        {
-            return false;
-        }
-        attachment = storage.table_def(parent, txid).partition.attachment;
-    }
-    true
 }
 
 /// COPY FROM either admits every decoded candidate or evaluates the one
@@ -84387,7 +84339,10 @@ pub(crate) fn copy_flush(
     let definition = setup
         .definitions
         .definition(storage, setup.table_index, txn.txid)?;
-    let flushed = setup.batch.lock().unwrap().finish();
+    let mut batch = setup.batch.lock().unwrap();
+    batch.require_flush_worker(!inserted.foreign.is_empty())?;
+    let flushed = batch.finish();
+    drop(batch);
     if let Err(failure) = flushed {
         return Err(failure.raise(definition.name.as_str(), setup.fmt.binary));
     }
@@ -84410,6 +84365,7 @@ pub(crate) fn copy_after_triggers(
     arena: &Arena,
     responder: &mut Responder,
     inserted: &CopyTransitionRows,
+    row_count: Option<u64>,
 ) -> Result<(), SqlError> {
     let shared = std::sync::Arc::clone(&engine.shared);
     let storage = &shared.storage;
@@ -84438,17 +84394,42 @@ pub(crate) fn copy_after_triggers(
             capture.push_new(&values[..definition.n_columns], arena)?;
         }
     }
+    let rows = TransitionRowSets {
+        inserted: transition_capture.take().map(TransitionCapture::into_rows),
+        updated: None,
+        deleted: None,
+    };
+    let target = setup.table_index.into();
+    let context = engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder);
+    if let Some(rows_loaded) = row_count {
+        // The connection's COPY tag follows statement completion and, for
+        // simple-query autocommit, the transaction's commit.
+        return write_completion::WriteCompletion::Insert {
+            rows: rows_loaded,
+            conflict_update: None,
+        }
+        .finish(
+            context,
+            target,
+            definition,
+            rows,
+            write_completion::CompletionReply::CountOnly,
+            write_completion::RowPhaseEnd::Exhausted,
+        )
+        .map_err(|_| {
+            sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "COPY completion response exceeds the send buffer"
+            )
+        })?;
+    }
     fire_after_triggers_with_rows(
-        engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder),
-        setup.table_index.into(),
+        context,
+        target,
         definition,
         TriggerEvents::INSERT,
         ColumnSet::EMPTY,
-        TransitionRowSets {
-            inserted: transition_capture.take().map(TransitionCapture::into_rows),
-            updated: None,
-            deleted: None,
-        },
+        rows,
     )
 }
 
@@ -84586,6 +84567,9 @@ fn finish_copy_row_window(
         Some(failure) => Err(failure),
         None => {
             let outcome = outcome?;
+            if batch.flushes_after_row(line_bytes) {
+                batch.require_flush_worker(!inserted.foreign.is_empty())?;
+            }
             batch.finish_row(line_bytes).map(|()| outcome)
         }
     };
@@ -85180,19 +85164,6 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
         arena,
         |storage, row_target, physical, values, mapping| {
             let target = row_target.table();
-            // Promote before changing the buffering window or calling the
-            // leaf's code. Earlier input rows stay in this transaction.
-            if crate::sql::step_gate::in_shared_step()
-                && !copy_partition_leaf_can_share(
-                    storage,
-                    target,
-                    logical_table,
-                    physical,
-                    txn.txid,
-                )
-            {
-                crate::sql::step_gate::require_exclusive()?;
-            }
             if txn.replication_apply {
                 storage.require_subscription_target(target, txn.txid)?;
             }
@@ -85200,6 +85171,9 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
             let leaf_batches = copy_buffers_rows(storage, target, txn.txid)
                 && (!foreign || foreign_copy_batches(storage, target, txn.txid)?);
             let mut window = batch.lock().unwrap();
+            if window.flushes_before_route(leaf_batches) {
+                window.require_flush_worker(!inserted.foreign.is_empty())?;
+            }
             let before = window.flushes();
             let routed = window.route(target, leaf_batches);
             let wrote = window.flushes() != before;
@@ -85210,6 +85184,9 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
             };
             if wrote {
                 send_copy_foreign_rows(storage, logical_table, txn.txid, inserted, arena)?;
+            }
+            if foreign && !buffered {
+                crate::sql::step_gate::require_exclusive()?;
             }
             let leaf_checks;
             let checks = if target == logical_table {
@@ -85311,6 +85288,9 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
                 )?;
                 inserted.foreign.push(target, fields)?;
             } else if foreign {
+                // The remote writer may have stored the row before decoding
+                // its reply or evaluating an AFTER trigger condition waits.
+                super::sequence::record_unreplayable_statement_effect(seq_session);
                 let retrieved = crate::sql::foreign::deparse::RemoteReturning {
                     columns: if foreign_insert_has_after_row_trigger(storage, target, txn.txid) {
                         ColumnSet::all(physical.n_columns)

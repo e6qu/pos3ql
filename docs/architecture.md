@@ -542,9 +542,10 @@ the sorted rows the same way.
 | `AFTER` work of a top-level rule-rewritten write's steps | Yields; finished steps and events are kept |
 | A data-modifying `WITH` main statement's row selection; `AFTER` work of writes inside routine bodies | Blocks until the next step's rows or that work ends |
 | Routine calls inside a write's rows (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, data-modifying `WITH`, rule actions, `INSTEAD OF` view triggers): row expressions, row triggers, `RETURNING`; `BEFORE` and `INSTEAD OF` trigger bodies that need the engine; the `AFTER` work of writes through views | Run on the engine between attempts; the write keeps its changed rows and finished steps. When an earlier trigger body in the row already changed data, that firing also reruns on the engine, so the call sees its changes. A storage or lock wait inside the call restarts the whole statement |
-| Shared local `COPY FROM STDIN` row writes, including partition routing, named type input and index expressions | Yields on lock waits and cold key reads. The unfinished row resumes from its own input and reuses sequence values it already took |
-| Immediate foreign-key checks at `CopyDone` | Yields on parent row lock waits. Cold reads block until the checks finish or wait for a lock |
-| DDL and exclusive `COPY FROM` row writes, flush and statement triggers | Blocks |
+| Shared `COPY FROM STDIN` row writes, partition routing, named type input, index expressions and local BEFORE INSERT triggers | Yields on lock waits and cold key reads. The unfinished row resumes from its own input and reuses sequence values it already took |
+| Immediate foreign-key checks and AFTER INSERT callbacks at `CopyDone` | Yield through the write completion cursor. Finished events and captured transition rows are kept |
+| Foreign COPY's remote INSERTs and flushes | Block once they start. Rows and buffers can be formed before switching to an exclusive step |
+| DDL and exclusive `COPY FROM` row writes | Blocks |
 | Top-level `CALL` and `DO` bodies: queries and write scans before the statement's first effect | Yields; the body resumes at its waiting statement |
 | Statements after the first effect inside a `CALL` or `DO` body | Blocks |
 | PL/pgSQL retained cursor reads, including grouped `FETCH` and cursor `FOR` loops in procedures | Yields with cursor positions and previous effects kept |

@@ -29,6 +29,12 @@ sequence replay while an index key waits, and the order of index and input
 errors. Named-type fixtures cover input decoding in the presence of a
 SQL assignment cast, skipped invalid domain values and rollback on a hard
 exception from a domain CHECK.
+COPY trigger fixtures cover inherited and statement callbacks, transition
+rows, and retaining a finished callback while a later callback waits.
+Foreign COPY fixtures check the local-to-remote worker handoff at a
+partition change, a full window and CopyDone. A remote INSERT that already
+ran cannot be reissued by a row retry. Temporary COPY fixtures cover
+`ON COMMIT DELETE ROWS`.
 
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|

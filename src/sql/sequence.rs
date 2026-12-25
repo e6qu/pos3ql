@@ -535,7 +535,7 @@ pub(super) fn keep_commit_event_effects(session: &SeqSession) {
     session.statement_replay.set(replay);
 }
 
-pub(crate) fn record_caught_cancellation(session: &SeqSession) {
+pub(crate) fn record_unreplayable_statement_effect(session: &SeqSession) {
     let mut replay = session.statement_replay.get();
     replay.nonreplayable = true;
     session.statement_replay.set(replay);

@@ -65,8 +65,12 @@ their commits, which take turns only under a short commit lock. Configuration
 changes, `SET ROLE`, `SET SESSION AUTHORIZATION`, snapshot imports and local
 savepoint commands can share the workers too. `COPY FROM STDIN` can share
 workers for ordinary permanent tables and partitions with built-in column
-types, plain indexes and no foreign keys, exclusion constraints or INSERT
-triggers. Defaults, generated columns, CHECK constraints and WHERE filters
+types, plain indexes and no INSERT triggers. Immediate foreign-key checks
+run when the client finishes sending the rows. They can wait for a parent
+row lock while other clients keep working. Exclusion constraints can wait
+for a concurrent writer and recheck when it finishes. If deferred constraint
+events remain at commit, the commit runs alone. Defaults, generated columns,
+CHECK constraints and WHERE filters
 can run on shared workers. A waiting row reuses the sequence values it
 already took for defaults or identity columns. A COPY row switches to an
 exclusive step before running a routine or a volatile built-in other than a

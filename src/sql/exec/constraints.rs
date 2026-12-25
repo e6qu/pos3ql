@@ -2223,6 +2223,30 @@ pub(crate) fn for_each_key_holder(
             })
         })
     };
+    let signature = match probe {
+        KeyProbe::Columns { .. } => crate::storage::PendingKeySignature::new(
+            table_index,
+            &physical_columns[..columns.len()],
+        )?,
+        KeyProbe::Index(key) => crate::storage::PendingKeySignature::evaluated(
+            table_index,
+            crate::storage::EvaluatedKey::Index(key.index.created_at),
+        ),
+    };
+    // Probe pending keys before committed ones. Publication can move a key
+    // from the pending directory to the committed binding during the check.
+    let mut flow = ControlFlow::Continue(());
+    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, image| {
+        if let Some(image) = image
+            && Some(rowid) != self_rowid
+        {
+            flow = compare(rowid, Some(pending), image, false)?;
+        }
+        Ok(flow)
+    })?;
+    if flow.is_break() {
+        return Ok(flow);
+    }
     let pending_definition = storage.has_pending_table_def(table_index, txid);
     // A rewrite made every row this transaction's own: the pending pass
     // reads them all.
@@ -2245,7 +2269,6 @@ pub(crate) fn for_each_key_holder(
                         && storage.value_binding_holds_null_keys(table_index, binding))
             })
         };
-        let mut flow = ControlFlow::Continue(());
         let served = match binding {
             Some(binding) => for_each_binding_candidate(
                 storage,
@@ -2308,32 +2331,7 @@ pub(crate) fn for_each_key_holder(
                 },
             )?;
         }
-        if flow.is_break() {
-            return Ok(flow);
-        }
     }
-    let signature = match probe {
-        KeyProbe::Columns { .. } => crate::storage::PendingKeySignature::new(
-            table_index,
-            &physical_columns[..columns.len()],
-        )?,
-        KeyProbe::Index(key) => crate::storage::PendingKeySignature::evaluated(
-            table_index,
-            crate::storage::EvaluatedKey::Index(key.index.created_at),
-        ),
-    };
-    let mut flow = ControlFlow::Continue(());
-    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, image| {
-        if Some(rowid) == self_rowid {
-            return Ok(ControlFlow::Continue(()));
-        }
-        // A pending delete has no key.
-        let Some(image) = image else {
-            return Ok(ControlFlow::Continue(()));
-        };
-        flow = compare(rowid, Some(pending), image, false)?;
-        Ok(flow)
-    })?;
     Ok(flow)
 }
 
@@ -2376,10 +2374,7 @@ fn enforce_expression_index_uniqueness<'a>(
         txid,
         arena,
         &mut |holder| {
-            if let Some(pending) = holder.pending
-                && pending.txid != txid
-                && holder.snapshot.committed_lsn().is_none()
-            {
+            if let Some(pending) = holder.pending.filter(|pending| pending.txid != txid) {
                 storage.wait_for_transaction(txid, pending.txid)?;
                 return Err(sql_err!(
                     sqlstate::INTERNAL_LOCK_WAIT,
@@ -2475,10 +2470,7 @@ fn enforce_key_uniqueness(
         txid,
         arena,
         &mut |holder| {
-            if let Some(pending) = holder.pending
-                && pending.txid != txid
-                && holder.snapshot.committed_lsn().is_none()
-            {
+            if let Some(pending) = holder.pending.filter(|pending| pending.txid != txid) {
                 storage.wait_for_transaction(txid, pending.txid)?;
                 return Err(sql_err!(
                     sqlstate::INTERNAL_LOCK_WAIT,
@@ -4086,7 +4078,16 @@ fn enforce_exclusion_constraint_in<'a>(
         txid,
         arena,
         read,
-        &mut |_, other_keys| {
+        &mut |holder, other_keys| {
+            if duplicate == DuplicateKey::Write
+                && let Some(pending) = holder.pending.filter(|pending| pending.txid != txid)
+            {
+                storage.wait_for_transaction(txid, pending.txid)?;
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_LOCK_WAIT,
+                    "statement is waiting for a concurrent exclusion-key writer"
+                ));
+            }
             scan.stash_conflict(
                 duplicate,
                 storage,
@@ -4113,9 +4114,9 @@ pub(crate) type ExclusionConflictVisit<'v> =
 /// equality elements are found by their hash: rows whose visible version is
 /// this transaction's newest pending one through the pending key index,
 /// every other row through the value binding on those columns, else a walk
-/// of the table. Rows are read through `read` (the latest committed version
-/// and every own change), or the statement's snapshot without one. The
-/// elements of a row `found` breaks at stay in the arena.
+/// of the table. Writes check current committed rows and concurrent pending
+/// keys. Validation supplies its own read and includes only its pending keys.
+/// The elements of a row `found` breaks at stay in the arena.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn for_each_exclusion_conflict<'a>(
     storage: &Storage,
@@ -4133,18 +4134,12 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
 ) -> Result<ControlFlow<()>, SqlError> {
     let decoder =
         crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
-    let mut visit = |rowid: u64, state: crate::storage::RowRead<'_>| {
+    let mut visit = |rowid: u64,
+                     pending: Option<crate::storage::PendingChange>,
+                     home: crate::storage::VisibleRowHome| {
         if self_rowid == Some(rowid) {
             return Ok(ControlFlow::Continue(()));
         }
-        let pending = state.pending_last();
-        let home = match read {
-            Some(read) => read.visible_row_home(storage, table_index, rowid, state, txid)?,
-            None => storage.visible_row_home(table_index, rowid, state, txid)?,
-        };
-        let Some(home) = home else {
-            return Ok(ControlFlow::Continue(()));
-        };
         let snapshot = home.snapshot();
         storage.with_row_bytes(table_index, rowid, home, |bytes| {
             count_key_candidate();
@@ -4192,12 +4187,34 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
             flow
         })
     };
-    let own_snapshot = match read {
-        Some(_) => crate::storage::SNAPSHOT_ALL,
-        None => storage.read_snapshot(),
+    // A concurrent commit can move a key out of the pending directory.
+    let signature = crate::storage::PendingKeySignature::evaluated(
+        table_index,
+        crate::storage::EvaluatedKey::Exclusion(scan.exclusion.name),
+    );
+    let mut flow = ControlFlow::Continue(());
+    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, image| {
+        if let Some(home) = image
+            && (read.is_none() || pending.txid == txid)
+        {
+            flow = visit(rowid, Some(pending), home)?;
+        }
+        Ok(flow)
+    })?;
+    if flow.is_break() {
+        return Ok(flow);
+    }
+    let current = read.unwrap_or_else(|| storage.validation_read());
+    let mut committed = |rowid, state: crate::storage::RowRead<'_>| {
+        let pending = state.pending_last();
+        if self_rowid == Some(rowid) || pending.is_some_and(|change| change.txid == txid) {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let Some(home) = current.visible_row_home(storage, table_index, rowid, state, txid)? else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        visit(rowid, pending, home)
     };
-    let pending_seen =
-        |change: crate::storage::PendingChange| change.txid == txid && change.cid < own_snapshot;
     // A binding holds the committed table shape.
     let binding = if storage.has_pending_table_def(table_index, txid) {
         None
@@ -4219,7 +4236,6 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
             }),
         }
     };
-    let mut flow = ControlFlow::Continue(());
     let served = match binding {
         Some(binding) => for_each_binding_candidate(
             storage,
@@ -4229,10 +4245,8 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
             arena,
             &mut |_| Ok(true),
             &mut |rowid, _| {
-                if let Some(state) = storage.row_state(table_index, rowid)?
-                    && !state.pending_last().is_some_and(pending_seen)
-                {
-                    flow = visit(rowid, state)?;
+                if let Some(state) = storage.row_state(table_index, rowid)? {
+                    flow = committed(rowid, state)?;
                 }
                 Ok(flow)
             },
@@ -4241,34 +4255,11 @@ pub(crate) fn for_each_exclusion_conflict<'a>(
     };
     if !served {
         count_key_table_walk();
-        let mut others = |rowid, state: crate::storage::RowRead<'_>| {
-            if state.pending_last().is_some_and(pending_seen) {
-                return Ok(ControlFlow::Continue(()));
-            }
-            flow = visit(rowid, state)?;
+        current.for_each_row_state(storage, table_index, &mut |rowid, state| {
+            flow = committed(rowid, state)?;
             Ok(flow)
-        };
-        match read {
-            Some(read) => read.for_each_row_state(storage, table_index, &mut others)?,
-            None => storage.for_each_row_state(table_index, &mut others)?,
-        }
+        })?;
     }
-    if flow.is_break() {
-        return Ok(flow);
-    }
-    let signature = crate::storage::PendingKeySignature::evaluated(
-        table_index,
-        crate::storage::EvaluatedKey::Exclusion(scan.exclusion.name),
-    );
-    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, _| {
-        if !pending_seen(pending) {
-            return Ok(ControlFlow::Continue(()));
-        }
-        if let Some(state) = storage.row_state(table_index, rowid)? {
-            flow = visit(rowid, state)?;
-        }
-        Ok(flow)
-    })?;
     Ok(flow)
 }
 
@@ -4361,9 +4352,11 @@ fn check_or_defer_fk_child(
         // PostgreSQL's check query keeps the snapshot it started with while
         // it waits for the parent row's lock; the statement's next attempt
         // runs the waiting check again under that snapshot.
-        let identity = transaction.constraint_identity(constraint_table as u32, fk.name);
+        let check = crate::sql::txn::ParentCheck::Row(
+            transaction.constraint_identity(constraint_table as u32, fk.name),
+        );
         let current = transaction
-            .take_awaited_parent_read(identity)
+            .take_awaited_parent_read(check)
             .unwrap_or_else(|| storage.validation_read());
         let read = ParentRead::Write {
             isolation: transaction.isolation,
@@ -4371,7 +4364,7 @@ fn check_or_defer_fk_child(
         };
         if let Err(error) = check_fk_child_one_at(storage, def, fk, values, txid, read, arena) {
             if error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT {
-                transaction.await_parent_read(identity, current);
+                transaction.await_parent_read(check, current);
             }
             return Err(error);
         }
@@ -4796,7 +4789,11 @@ fn fire_key_check_event(
         return txn.fire_trigger_event(index);
     }
     let current = txn.current_constraint_identity(identity);
-    let awaited_read = txn.take_awaited_parent_read(current);
+    let parent_check = crate::sql::txn::ParentCheck::Queued {
+        index,
+        constraint: current,
+    };
+    let awaited_read = txn.take_awaited_parent_read(parent_check);
     let read = retained_read
         .or(awaited_read)
         .unwrap_or_else(|| storage.validation_read());
@@ -4848,7 +4845,7 @@ fn fire_key_check_event(
     };
     if let Err(error) = result {
         if error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT {
-            txn.await_parent_read(current, read);
+            txn.await_parent_read(parent_check, read);
         }
         return Err(error);
     }

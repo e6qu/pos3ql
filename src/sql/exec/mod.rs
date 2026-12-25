@@ -9359,7 +9359,7 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
                     None,
                     txid,
                     arena,
-                    Some(storage.validation_read()),
+                    None,
                     &mut |holder, _| hit(holder),
                 )?
             }
@@ -83248,8 +83248,6 @@ fn copy_target_can_share(
 ) -> bool {
     definition.kind == crate::storage::TableKind::Local
         && definition.persistence == crate::storage::RelationPersistence::Permanent
-        && definition.n_fkeys == 0
-        && definition.n_exclusions == 0
         && definition
             .columns()
             .iter()

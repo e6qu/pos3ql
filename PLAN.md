@@ -176,11 +176,18 @@ row reuses the sequence values it already took. Filtered rows still consume
 defaults that ran before the filter. A stored routine or a volatile function
 other than a sequence call moves the row to an exclusive step before it runs.
 
+Local COPY loads can share workers while checking foreign keys and exclusion
+constraints, including foreign keys inherited by a partition. Immediate
+foreign-key checks run at CopyDone and can wait for a parent row lock.
+Deferred checks keep their transaction boundary, which takes an exclusive
+step when events remain. Exclusion checks wait for overlapping keys in
+concurrent inserts and deletes, then check again against the result.
+
 - [ ] Run the remaining `COPY FROM` targets, remote savepoint operations, catalog undo,
   serializable writing commits and two-phase commit beside other steps.
   A transaction block runs exclusively after its first exclusive step:
   - Foreign `COPY FROM STDIN` targets, INSERT triggers, computed indexes,
-    foreign keys, exclusion constraints and user-defined column types
+    user-defined column types and commits with deferred constraint events
     still need exclusive steps. For a local partitioned target, a row
     that reaches an ineligible leaf moves to an exclusive step and its
     transaction stays there. Keep completed callbacks and foreign buffer

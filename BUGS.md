@@ -19,6 +19,11 @@ and buffered index errors surfacing before the next unbuffered row.
 COPY expression fixtures cover sequence replay across a row wait, defaults
 consumed by a filtered row, CHECK failure with `ON_ERROR ignore`, and moving
 to an exclusive step before stored, native and volatile calls.
+COPY constraint fixtures cover waits at CopyDone, failures that roll back
+the load, deferred checks across successive loads, and rechecking exclusion
+and unique keys after a concurrent insert or delete finishes. A queued
+check keeps its own read snapshot across a lock wait, even when earlier
+checks of the same constraint run again.
 
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|

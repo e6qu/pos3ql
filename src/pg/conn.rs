@@ -3410,8 +3410,7 @@ impl Conn {
         if crate::sql::step_gate::in_shared_step()
             && !copy.extended
             && self.txn.is_implicit()
-            && (self.txn.isolation == crate::sql::ast::TransactionIsolation::Serializable
-                || !self.txn.commits_shared())
+            && self.txn.isolation == crate::sql::ast::TransactionIsolation::Serializable
         {
             return self.park_copy(engine, &SqlError::exclusive_step_wait());
         }

@@ -4120,11 +4120,10 @@ pub(crate) type ExclusionConflictVisit<'v> =
 /// Visits each row other than `self_rowid` that conflicts under `scan`
 /// with `keys`, a written row's elements hashing to `hash`, until `found`
 /// breaks; `found` also receives the row's elements. Rows sharing the
-/// equality elements are found by their hash: rows whose visible version is
-/// this transaction's newest pending one through the pending key index,
-/// every other row through the value binding on those columns, else a walk
-/// of the table. Writes check current committed rows and concurrent pending
-/// keys. Validation supplies its own read and includes only its pending keys.
+/// equality elements are found by their hash. Committed candidates come from
+/// a value binding on those columns or a table walk. Pending candidates come
+/// from the pending key index. Writes also check other transactions' pending
+/// keys. Validation uses its supplied read and checks its own pending keys.
 /// The elements of a row `found` breaks at stay in the arena.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn for_each_exclusion_conflict<'a>(

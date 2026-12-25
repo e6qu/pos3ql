@@ -6901,13 +6901,13 @@ mod tests {
         use crate::config::{Config, TransactionMode};
 
         type Configure = fn(&mut Config);
-        let modes: [(&str, Configure); 2] = [
-            ("copy-fk-mvcc", |_| {}),
-            ("copy-fk-locking", |config| {
+        let modes: [(&str, bool, Configure); 2] = [
+            ("copy-fk-mvcc", false, |_| {}),
+            ("copy-fk-locking", true, |config| {
                 config.transaction_mode = TransactionMode::Locking;
             }),
         ];
-        for (name, configure) in modes {
+        for (name, locking, configure) in modes {
             let (_server, address, operations) = start_four_worker_server(name, configure);
             let mut observer = TestClient::connect(address);
             let mut blocker = TestClient::connect(address);
@@ -6915,7 +6915,7 @@ mod tests {
             observer
                 .query(
                     "CREATE TABLE copy_parent (id int PRIMARY KEY); \
-                     INSERT INTO copy_parent VALUES (1), (2); \
+                     INSERT INTO copy_parent VALUES (1), (2), (3); \
                      CREATE TABLE copy_child (id int, parent int REFERENCES copy_parent) \
                        PARTITION BY RANGE (id); \
                      CREATE TABLE copy_child_low PARTITION OF copy_child \
@@ -6951,6 +6951,21 @@ mod tests {
                         .0,
                     "23503"
                 );
+            }
+            if !locking {
+                // Both rows use the same constraint. The second check must
+                // keep its snapshot when the first check runs again.
+                blocker
+                    .query(
+                        "BEGIN; DELETE FROM copy_parent WHERE id = 3; \
+                         INSERT INTO copy_parent VALUES (3)",
+                    )
+                    .unwrap();
+                loader.begin_copy_in("COPY copy_child FROM STDIN", false);
+                loader.send_copy_input(b"5\t1\n6\t3\n", 3, false);
+                await_lock_waiters(&mut observer, 1);
+                blocker.query("COMMIT").unwrap();
+                assert_eq!(loader.read_until_ready().unwrap_err().0, "23503");
             }
             assert_eq!(observer.value("SELECT count(*) FROM copy_child"), "4");
             assert_eq!(exclusive_worker_steps(operations), before, "{name}");

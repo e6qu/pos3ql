@@ -3374,7 +3374,7 @@ impl TxnState {
         self.trigger_events.end()
     }
 
-    /// No row event or trigger event was ever queued in this transaction.
+    /// There are no pending row events or retained trigger events.
     pub(crate) fn trigger_queue_is_empty(&self) -> bool {
         self.pending_row_events.entries.is_empty() && self.trigger_events.end() == 0
     }

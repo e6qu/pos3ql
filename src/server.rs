@@ -6897,6 +6897,170 @@ mod tests {
     }
 
     #[test]
+    fn copy_foreign_keys_share_workers_until_their_constraint_boundary() {
+        use crate::config::{Config, TransactionMode};
+
+        type Configure = fn(&mut Config);
+        let modes: [(&str, bool, Configure); 2] = [
+            ("copy-fk-mvcc", false, |_| {}),
+            ("copy-fk-locking", true, |config| {
+                config.transaction_mode = TransactionMode::Locking;
+            }),
+        ];
+        for (name, locking, configure) in modes {
+            let (_server, address, operations) = start_four_worker_server(name, configure);
+            let mut observer = TestClient::connect(address);
+            let mut blocker = TestClient::connect(address);
+            let mut loader = TestClient::connect(address);
+            observer
+                .query(
+                    "CREATE TABLE copy_parent (id int PRIMARY KEY); \
+                     INSERT INTO copy_parent VALUES (1), (2), (3); \
+                     CREATE TABLE copy_child (id int, parent int REFERENCES copy_parent) \
+                       PARTITION BY RANGE (id); \
+                     CREATE TABLE copy_child_low PARTITION OF copy_child \
+                       FOR VALUES FROM (0) TO (10); \
+                     CREATE TABLE copy_child_high PARTITION OF copy_child \
+                       FOR VALUES FROM (10) TO (20); \
+                     CREATE TABLE copy_deferred_parent (id int PRIMARY KEY); \
+                     CREATE TABLE copy_deferred (id int PRIMARY KEY, parent int \
+                       REFERENCES copy_deferred_parent DEFERRABLE INITIALLY DEFERRED)",
+                )
+                .unwrap();
+            let before = exclusive_worker_steps(operations);
+            for (base, extended) in [(0, false), (10, true)] {
+                blocker
+                    .query("BEGIN; SELECT id FROM copy_parent WHERE id = 2 FOR UPDATE")
+                    .unwrap();
+                loader.begin_copy_in("COPY copy_child FROM STDIN", extended);
+                let input = format!("{}\t1\n{}\t2", base + 1, base + 2);
+                loader.send_copy_input(input.as_bytes(), 3, extended);
+                await_lock_waiters(&mut observer, 1);
+                assert_eq!(observer.value("SELECT 42"), "42");
+                blocker.query("ROLLBACK").unwrap();
+                loader.read_until_ready().unwrap();
+                let invalid = format!("{},1\n{},99\n", base + 3, base + 4);
+                assert_eq!(
+                    loader
+                        .copy_in(
+                            "COPY copy_child FROM STDIN (FORMAT csv, ON_ERROR ignore)",
+                            invalid.as_bytes(),
+                            3,
+                            extended,
+                        )
+                        .unwrap_err()
+                        .0,
+                    "23503"
+                );
+            }
+            if !locking {
+                // Both rows use the same constraint. The second check must
+                // keep its snapshot when the first check runs again.
+                blocker
+                    .query(
+                        "BEGIN; DELETE FROM copy_parent WHERE id = 3; \
+                         INSERT INTO copy_parent VALUES (3)",
+                    )
+                    .unwrap();
+                loader.begin_copy_in("COPY copy_child FROM STDIN", false);
+                loader.send_copy_input(b"5\t1\n6\t3\n", 3, false);
+                await_lock_waiters(&mut observer, 1);
+                blocker.query("COMMIT").unwrap();
+                assert_eq!(loader.read_until_ready().unwrap_err().0, "23503");
+            }
+            assert_eq!(observer.value("SELECT count(*) FROM copy_child"), "4");
+            assert_eq!(exclusive_worker_steps(operations), before, "{name}");
+
+            loader.query("BEGIN").unwrap();
+            loader
+                .copy_in("COPY copy_deferred FROM STDIN", b"1\t10\n", 2, false)
+                .unwrap();
+            loader
+                .copy_in("COPY copy_deferred FROM STDIN", b"2\t11", 2, true)
+                .unwrap();
+            assert_eq!(exclusive_worker_steps(operations), before, "{name}");
+            loader
+                .query("INSERT INTO copy_deferred_parent VALUES (10), (11); COMMIT")
+                .unwrap();
+            for extended in [false, true] {
+                assert_eq!(
+                    loader
+                        .copy_in("COPY copy_deferred FROM STDIN", b"3\t99\n", 3, extended)
+                        .unwrap_err()
+                        .0,
+                    "23503"
+                );
+            }
+            assert_eq!(observer.value("SELECT count(*) FROM copy_deferred"), "2");
+        }
+    }
+
+    #[test]
+    fn copy_exclusion_checks_wait_for_pending_inserts_and_deletes() {
+        let (_server, address, operations) = start_four_worker_server("copy-exclusion", |_| {});
+        let mut observer = TestClient::connect(address);
+        let mut blocker = TestClient::connect(address);
+        let mut loader = TestClient::connect(address);
+        let mut unique_loader = TestClient::connect(address);
+        observer
+            .query(
+                "CREATE TABLE copy_booking (slot int4range, active bool, \
+                   CONSTRAINT no_overlap EXCLUDE USING gist (slot WITH &&) WHERE (active)); \
+                 CREATE TABLE copy_reused_key (id int PRIMARY KEY); \
+                 INSERT INTO copy_reused_key VALUES (1); \
+                 CREATE TABLE copy_deferred_booking (slot int4range, \
+                   EXCLUDE USING gist (slot WITH &&) DEFERRABLE INITIALLY DEFERRED)",
+            )
+            .unwrap();
+        let before = exclusive_worker_steps(operations);
+        for (finish, extended) in [("ROLLBACK", false), ("COMMIT", true)] {
+            blocker
+                .query("BEGIN; INSERT INTO copy_booking VALUES ('[1,5)', true)")
+                .unwrap();
+            loader.begin_copy_in("COPY copy_booking FROM STDIN", extended);
+            loader.send_copy_input(b"[3,7)\ttrue\n[3,7)\tfalse", 4, extended);
+            await_lock_waiters(&mut observer, 1);
+            assert_eq!(observer.value("SELECT 42"), "42");
+            blocker.query(finish).unwrap();
+            if extended {
+                assert_eq!(loader.read_until_ready().unwrap_err().0, "23P01");
+            } else {
+                loader.read_until_ready().unwrap();
+                observer.query("DELETE FROM copy_booking").unwrap();
+            }
+        }
+        blocker
+            .query("BEGIN; DELETE FROM copy_booking WHERE active; DELETE FROM copy_reused_key")
+            .unwrap();
+        loader.begin_copy_in("COPY copy_booking FROM STDIN", false);
+        loader.send_copy_input(b"[3,7)\ttrue\n", 3, false);
+        await_lock_waiters(&mut observer, 1);
+        unique_loader.begin_copy_in("COPY copy_reused_key FROM STDIN", true);
+        unique_loader.send_copy_input(b"1\n", 1, true);
+        await_lock_waiters(&mut observer, 2);
+        blocker.query("COMMIT").unwrap();
+        loader.read_until_ready().unwrap();
+        unique_loader.read_until_ready().unwrap();
+        assert_eq!(observer.value("SELECT slot FROM copy_booking"), "[3,7)");
+        assert_eq!(observer.value("SELECT id FROM copy_reused_key"), "1");
+
+        blocker
+            .query("BEGIN; INSERT INTO copy_deferred_booking VALUES ('[1,5)')")
+            .unwrap();
+        loader.query("BEGIN").unwrap();
+        loader
+            .copy_in("COPY copy_deferred_booking FROM STDIN", b"[3,7)\n", 3, true)
+            .unwrap();
+        assert_eq!(exclusive_worker_steps(operations), before);
+        blocker.query("COMMIT").unwrap();
+        assert_eq!(loader.query("COMMIT").unwrap_err().0, "23P01");
+        assert_eq!(
+            observer.value("SELECT slot FROM copy_deferred_booking"),
+            "[1,5)"
+        );
+    }
+
+    #[test]
     fn copy_expressions_share_workers_and_replay_sequence_defaults() {
         use crate::config::{Config, TransactionMode};
 

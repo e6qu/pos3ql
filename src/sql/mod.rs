@@ -10780,6 +10780,12 @@ impl Engine {
                     .map_err(|error| (is_commit_wait(&error), error))?;
                 }
             }
+            // COPY can reach this boundary after checking its immediate
+            // constraints in a shared step. Preserve the completed statement
+            // when its remaining commit work needs an exclusive step.
+            if step_gate::in_shared_step() && !txn.commits_shared() {
+                return Err((true, SqlError::exclusive_step_wait()));
+            }
             if txn.commit_preparing()
                 && let Some(owner) = self.read_owner
             {
@@ -14352,7 +14358,7 @@ impl Engine {
     }
 
     pub(crate) fn copy_can_share(&self, setup: &exec::CopySetup, txn: &TxnState) -> bool {
-        txn.trigger_queue_is_empty() && setup.can_share(&self.shared.storage, txn)
+        setup.can_share(&self.shared.storage, txn)
     }
 
     /// Runs one part of a statement its connection streams: a `COPY FROM`

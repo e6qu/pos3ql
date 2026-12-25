@@ -502,7 +502,7 @@ pub struct TxnState {
     retained_write: Option<super::exec::RetainedWrite>,
     /// The snapshot of the foreign key check that made the running statement
     /// wait for a parent row's lock; that check runs again under it.
-    awaited_parent_read: Option<(ConstraintIdentity, crate::storage::ValidationRead)>,
+    awaited_parent_read: Option<(ParentCheck, crate::storage::ValidationRead)>,
     /// Saved procedure bodies currently running, and whether a wait inside
     /// one reached a position no saved frame can own, so the whole statement
     /// must instead roll back and run again.
@@ -941,6 +941,15 @@ pub(crate) enum KeyCheck {
     /// exclusion key is checked again (PostgreSQL's `unique_key_recheck`,
     /// fired by `PK_ConstraintTrigger_*` or `Unique_ConstraintTrigger_*`).
     Unique,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentCheck {
+    Row(ConstraintIdentity),
+    Queued {
+        index: u64,
+        constraint: ConstraintIdentity,
+    },
 }
 
 /// The rewriting referential actions.
@@ -2199,23 +2208,22 @@ impl TxnState {
         Ok(())
     }
 
-    /// Keeps the snapshot of the foreign key check `constraint` that waits for
-    /// a parent row's lock.
+    /// Keeps the snapshot of the check that waits for a row lock. Earlier
+    /// events replayed by the same statement must use their own snapshots.
     pub(crate) fn await_parent_read(
         &mut self,
-        constraint: ConstraintIdentity,
+        check: ParentCheck,
         read: crate::storage::ValidationRead,
     ) {
-        self.awaited_parent_read = Some((constraint, read));
+        self.awaited_parent_read = Some((check, read));
     }
 
-    /// The snapshot the waiting foreign key check `constraint` started with.
     pub(crate) fn take_awaited_parent_read(
         &mut self,
-        constraint: ConstraintIdentity,
+        check: ParentCheck,
     ) -> Option<crate::storage::ValidationRead> {
         let (awaited, read) = self.awaited_parent_read?;
-        (awaited == constraint).then(|| {
+        (awaited == check).then(|| {
             self.awaited_parent_read = None;
             read
         })
@@ -3366,7 +3374,7 @@ impl TxnState {
         self.trigger_events.end()
     }
 
-    /// No row event or trigger event was ever queued in this transaction.
+    /// There are no pending row events or retained trigger events.
     pub(crate) fn trigger_queue_is_empty(&self) -> bool {
         self.pending_row_events.entries.is_empty() && self.trigger_events.end() == 0
     }

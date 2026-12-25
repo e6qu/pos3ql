@@ -7001,6 +7001,7 @@ mod tests {
         let mut observer = TestClient::connect(address);
         let mut blocker = TestClient::connect(address);
         let mut loader = TestClient::connect(address);
+        let mut unique_loader = TestClient::connect(address);
         observer
             .query(
                 "CREATE TABLE copy_booking (slot int4range, active bool, \
@@ -7034,7 +7035,6 @@ mod tests {
         loader.begin_copy_in("COPY copy_booking FROM STDIN", false);
         loader.send_copy_input(b"[3,7)\ttrue\n", 3, false);
         await_lock_waiters(&mut observer, 1);
-        let mut unique_loader = TestClient::connect(address);
         unique_loader.begin_copy_in("COPY copy_reused_key FROM STDIN", true);
         unique_loader.send_copy_input(b"1\n", 1, true);
         await_lock_waiters(&mut observer, 2);

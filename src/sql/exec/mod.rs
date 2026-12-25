@@ -33749,6 +33749,57 @@ struct TriggerQueryExecution<'params, 'session, 'result> {
     seq_session: &'session crate::sql::guc::SeqSession,
 }
 
+fn stage_nested_insert_source<'a>(
+    statement: &Insert<'a>,
+    storage: &Storage,
+    txn: &TxnState,
+    arena: &'a Arena,
+    execution: TriggerQueryExecution<'_, '_, 'a>,
+    scope: Option<&dyn ColumnLookup<'a>>,
+) -> Result<InsertSource<'a>, SqlError> {
+    let Some(select) = statement.select else {
+        return Ok(InsertSource::Statement);
+    };
+    // The source reads the nested INSERT's snapshot. A retry can see earlier
+    // commands of the routine, but cannot select rows it already inserted.
+    let _snapshot = storage.dml_expression_snapshot(txn.command_id());
+    let assignments =
+        prepare_dml_assignment_casts(&Stmt::Insert(*statement), storage, txn.txid, arena, scope)?;
+    let casts = prepare_insert_select_casts(statement, select, storage, txn.txid, arena, scope)?;
+    let mut deferred =
+        deferred_source::defer_source_calls(select, storage, txn.txid, arena, scope)?;
+    let select = match deferred.as_mut() {
+        Some(source) => bind_deferred_window(
+            source,
+            storage,
+            txn.txid,
+            txn.command_id(),
+            execution.seq_session,
+            arena,
+            execution.params,
+            scope,
+        )?,
+        None => select,
+    };
+    let rows = materialize_trigger_insert_source(
+        storage,
+        statement,
+        select,
+        casts,
+        arena,
+        arena,
+        txn.txid,
+        execution,
+        scope,
+        deferred.is_some(),
+    )?;
+    Ok(InsertSource::MaterializedSelect {
+        rows,
+        assignments,
+        deferred,
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "trigger INSERT source and assignment context"
@@ -36113,65 +36164,6 @@ fn execute_nested_write<'a>(
     }
     match statement {
         Stmt::Insert(statement) => {
-            let assignment_casts = prepare_dml_assignment_casts(
-                &Stmt::Insert(*statement),
-                context.storage(),
-                context.txn.txid,
-                context.arena,
-                None,
-            )?;
-            let source_casts = match statement.select {
-                Some(select) => Some(prepare_insert_select_casts(
-                    statement,
-                    select,
-                    context.storage(),
-                    context.txn.txid,
-                    context.arena,
-                    None,
-                )?),
-                None => None,
-            };
-            let mut deferred = match statement.select {
-                Some(select) => deferred_source::defer_source_calls(
-                    select,
-                    context.storage(),
-                    context.txn.txid,
-                    context.arena,
-                    None,
-                )?,
-                None => None,
-            };
-            let materialized = match (statement.select, deferred.as_mut()) {
-                (Some(_), Some(split)) => Some(bind_deferred_window(
-                    split,
-                    context.storage(),
-                    context.txn.txid,
-                    context.txn.command_id(),
-                    context.seq_session(),
-                    context.arena,
-                    arguments,
-                    None,
-                )?),
-                (select, _) => select,
-            };
-            let prepared_select = match materialized {
-                Some(select) => Some(materialize_trigger_insert_source(
-                    context.storage(),
-                    statement,
-                    select,
-                    source_casts.expect("prepared SELECT has a cast plan"),
-                    context.arena,
-                    context.arena,
-                    context.txn.txid,
-                    TriggerQueryExecution {
-                        params: arguments,
-                        seq_session: context.seq_session(),
-                    },
-                    None,
-                    deferred.is_some(),
-                )?),
-                None => None,
-            };
             let arena = context.arena;
             let params = arguments;
             let boundary = context.nested_write_boundary();
@@ -36180,6 +36172,24 @@ fn execute_nested_write<'a>(
             let mut command =
                 enter_write_command(txn, storage, progress.as_deref_mut(), shared_command)?;
             let txn = &mut *command;
+            let source = stage_nested_insert_source(
+                statement,
+                storage,
+                txn,
+                arena,
+                TriggerQueryExecution {
+                    params,
+                    seq_session: services.seq_session,
+                },
+                None,
+            );
+            let source = match source {
+                Ok(source) => source,
+                Err(error) => {
+                    leave_write_command(command, progress);
+                    return Err(error);
+                }
+            };
             let parent_boundary = txn.write_completion_boundary;
             txn.write_completion_boundary =
                 boundary.map(|(mark, retained)| super::txn::WriteCompletionBoundary {
@@ -36206,13 +36216,7 @@ fn execute_nested_write<'a>(
                     None,
                     transition_relations,
                     None,
-                    prepared_select.map_or(InsertSource::Statement, |rows| {
-                        InsertSource::MaterializedSelect {
-                            rows,
-                            assignments: assignment_casts,
-                            deferred,
-                        }
-                    }),
+                    source,
                     progress.as_deref_mut(),
                 )
             });
@@ -44606,62 +44610,6 @@ fn execute_trigger_step_in<'a>(
                     context.arena,
                     Some(&scope),
                 )?;
-                let assignment_casts = prepare_dml_assignment_casts(
-                    &Stmt::Insert(statement),
-                    context.storage(),
-                    context.txn.txid,
-                    context.arena,
-                    Some(&scope),
-                )?;
-                let mut deferred = None;
-                let prepared_select = match statement.select {
-                    Some(select) => {
-                        let casts = prepare_insert_select_casts(
-                            &statement,
-                            select,
-                            context.storage(),
-                            context.txn.txid,
-                            context.arena,
-                            Some(&scope),
-                        )?;
-                        deferred = deferred_source::defer_source_calls(
-                            select,
-                            context.storage(),
-                            context.txn.txid,
-                            context.arena,
-                            Some(&scope),
-                        )?;
-                        let select = match deferred.as_mut() {
-                            Some(split) => bind_deferred_window(
-                                split,
-                                context.storage(),
-                                context.txn.txid,
-                                context.txn.command_id(),
-                                context.seq_session(),
-                                context.arena,
-                                context.params,
-                                Some(&scope),
-                            )?,
-                            None => select,
-                        };
-                        Some(materialize_trigger_insert_source(
-                            context.storage(),
-                            &statement,
-                            select,
-                            casts,
-                            context.arena,
-                            context.arena,
-                            context.txn.txid,
-                            TriggerQueryExecution {
-                                params: context.params,
-                                seq_session: context.seq_session(),
-                            },
-                            Some(&scope),
-                            deferred.is_some(),
-                        )?)
-                    }
-                    None => None,
-                };
                 let conflict_scope = match statement.on_conflict {
                     Some(_) => Some(snapshot_trigger_dml_scope(&scope, context.arena)?),
                     None => None,
@@ -44683,6 +44631,24 @@ fn execute_trigger_step_in<'a>(
                 let mut command =
                     enter_write_command(txn, storage, progress.as_deref_mut(), shared_command)?;
                 let txn = &mut *command;
+                let source = stage_nested_insert_source(
+                    &statement,
+                    storage,
+                    txn,
+                    arena,
+                    TriggerQueryExecution {
+                        params,
+                        seq_session: services.seq_session,
+                    },
+                    Some(&scope),
+                );
+                let source = match source {
+                    Ok(source) => source,
+                    Err(error) => {
+                        leave_write_command(command, progress);
+                        return Err(error);
+                    }
+                };
                 let parent_boundary = txn.write_completion_boundary;
                 txn.write_completion_boundary =
                     boundary.map(|(mark, retained)| super::txn::WriteCompletionBoundary {
@@ -44713,13 +44679,7 @@ fn execute_trigger_step_in<'a>(
                         Some(&scope),
                         transition_relations,
                         conflict_scope,
-                        prepared_select.map_or(InsertSource::Statement, |rows| {
-                            InsertSource::MaterializedSelect {
-                                rows,
-                                assignments: assignment_casts,
-                                deferred,
-                            }
-                        }),
+                        source,
                         progress.as_deref_mut(),
                     )
                 });
@@ -84369,7 +84329,6 @@ pub(crate) fn copy_after_triggers(
 ) -> Result<(), SqlError> {
     let shared = std::sync::Arc::clone(&engine.shared);
     let storage = &shared.storage;
-    let _files = setup.restore_snapshot(storage)?;
     let definition = setup
         .definitions
         .definition(storage, setup.table_index, txn.txid)?;

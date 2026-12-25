@@ -6916,9 +6916,11 @@ mod tests {
                    'BEGIN NEW.payload := NEW.payload + 1; RETURN NEW; END'; \
                  CREATE FUNCTION copy_after_row() RETURNS trigger LANGUAGE plpgsql AS \
                    'BEGIN IF NEW.id = 2 THEN UPDATE copy_gate SET n = n + 1 WHERE id = 1; END IF; \
-                    INSERT INTO copy_audit SELECT 1, NEW.id, value FROM copy_lookup; RETURN NULL; END'; \
+                    INSERT INTO copy_audit SELECT 1, NEW.id, value FROM copy_lookup; \
+                    EXECUTE ''INSERT INTO copy_audit SELECT 2, $1, value FROM copy_lookup'' USING NEW.id; \
+                    RETURN NULL; END'; \
                  CREATE FUNCTION copy_after_statement() RETURNS trigger LANGUAGE plpgsql AS \
-                   'BEGIN INSERT INTO copy_audit SELECT 2, count(*)::int, sum(payload)::int \
+                   'BEGIN INSERT INTO copy_audit SELECT 3, count(*)::int, sum(payload)::int \
                     FROM copied; RETURN NULL; END'; \
                  CREATE TRIGGER copy_bs BEFORE INSERT ON copy_target \
                    FOR EACH STATEMENT EXECUTE FUNCTION copy_before_statement(); \
@@ -6931,28 +6933,43 @@ mod tests {
             )
             .unwrap();
         let before = exclusive_worker_steps(operations);
-        blocker
-            .query("BEGIN; SELECT id FROM copy_gate WHERE id = 1 FOR UPDATE")
-            .unwrap();
-        loader.begin_copy_in("COPY copy_target FROM STDIN", true);
-        loader.send_copy_input(b"1\t10\n2\t20\n", 3, true);
-        await_lock_waiters(&mut observer, 1);
-        observer.query("UPDATE copy_lookup SET value = 20").unwrap();
-        blocker.query("ROLLBACK").unwrap();
-        loader.read_until_ready().unwrap();
-        assert_eq!(observer.value("SELECT n FROM copy_gate"), "1");
-        assert_eq!(
+        for (isolation, second_value) in [("READ COMMITTED", "20"), ("REPEATABLE READ", "10")] {
             observer
-                .query("SELECT stage, id, observed FROM copy_audit ORDER BY stage, id")
-                .unwrap(),
-            [
-                ["0", "0", "0"],
-                ["1", "1", "10"],
-                ["1", "2", "20"],
-                ["2", "2", "32"]
-            ]
-            .map(|row| row.map(|value| Some(value.to_owned())).to_vec())
-        );
+                .query(
+                    "DELETE FROM copy_target; DELETE FROM copy_audit; \
+                     UPDATE copy_lookup SET value = 10; UPDATE copy_gate SET n = 0",
+                )
+                .unwrap();
+            blocker
+                .query("BEGIN; SELECT id FROM copy_gate WHERE id = 1 FOR UPDATE")
+                .unwrap();
+            loader
+                .query(&format!("BEGIN ISOLATION LEVEL {isolation}"))
+                .unwrap();
+            loader.begin_copy_in("COPY copy_target FROM STDIN", true);
+            loader.send_copy_input(b"1\t10\n2\t20\n", 3, true);
+            await_lock_waiters(&mut observer, 1);
+            observer.query("UPDATE copy_lookup SET value = 20").unwrap();
+            blocker.query("ROLLBACK").unwrap();
+            loader.read_until_ready().unwrap();
+            loader.query("COMMIT").unwrap();
+            assert_eq!(observer.value("SELECT n FROM copy_gate"), "1");
+            assert_eq!(
+                observer
+                    .query("SELECT stage, id, observed FROM copy_audit ORDER BY stage, id")
+                    .unwrap(),
+                [
+                    ["0", "0", "0"],
+                    ["1", "1", "10"],
+                    ["1", "2", second_value],
+                    ["2", "1", "10"],
+                    ["2", "2", second_value],
+                    ["3", "2", "32"],
+                ]
+                .map(|row| row.map(|value| Some(value.to_owned())).to_vec()),
+                "{isolation}"
+            );
+        }
         assert_eq!(exclusive_worker_steps(operations), before);
     }
 

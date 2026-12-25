@@ -167,7 +167,7 @@ execution switches before its first row changes the buffering window or
 runs a callback. Buffer order reflects completed rows, so a retry preserves
 which index error the next flush reports. Wire tests exercise fragmented
 input, row and table lock waits in both transaction modes, rollback and
-promotion before inherited triggers. Pending catalog changes require an
+inherited triggers. Pending catalog changes require an
 exclusive step through rollback.
 
 Local COPY rows can evaluate defaults, identity and serial values, generated
@@ -192,8 +192,10 @@ while reporting exceptions raised by domain expressions.
 
 Local BEFORE INSERT triggers can run on shared workers. COPY end uses the
 ordinary write completion cursor for AFTER INSERT callbacks and immediate
-checks, so a wait keeps completed events and their transition rows. Local
-temporary and unlogged tables use the same path. A foreign target can decode
+checks, so a wait keeps completed events and their transition rows. Static
+and dynamic `INSERT ... SELECT` in a callback read under their nested
+command's snapshot. Local temporary and unlogged tables use the same path.
+A foreign target can decode
 and queue rows on shared workers. It moves to an exclusive step before its
 first remote INSERT or batch flush, preserving the rows already queued.
 

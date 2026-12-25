@@ -14751,8 +14751,6 @@ impl Engine {
             }
             let effects = self.deferred_block_read_scope();
             let _effects = query::enter_statement_read_effect_scope(effects.as_ref());
-            // The statement end keeps its files with the COPY's.
-            let _files = setup.enter_files(&self.shared.storage)?;
             let owner = cursors.plans.transient_owner(0)?;
             self.run_streamed_part(
                 txn,
@@ -14879,6 +14877,9 @@ impl Engine {
         rows: Option<u64>,
         boundary: exec::TriggerQueueBoundary,
     ) -> Result<(), SqlError> {
+        // A fired callback can resume on another worker. Reattach the COPY
+        // snapshot and files before either selecting or resuming an event.
+        let _files = setup.restore_snapshot(&self.shared.storage)?;
         if txn.pending_write_completion.is_none() {
             let prior = txn.write_completion_boundary;
             if rows.is_some() {

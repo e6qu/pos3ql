@@ -90,6 +90,11 @@ The row can evaluate defaults, generated columns, CHECK constraints and
 WHERE filters. A retry reuses sequence values already taken by that row.
 The evaluator switches to an exclusive step before a routine handoff,
 a native routine call or a volatile built-in other than a sequence call.
+At CopyDone, the write completion cursor retains earlier AFTER INSERT
+events and transition rows if a callback waits. Each nested `INSERT ...
+SELECT` reads under its own command's snapshot. Foreign rows can be staged
+on shared workers, with the switch to an exclusive step immediately before
+the first blocking remote send.
 
 DDL, remaining `COPY` paths, `CALL`, `DO`, `LOCK TABLE`, two-phase commit, cursors and
 replication commands run exclusively. So do serializable commits that

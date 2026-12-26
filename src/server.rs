@@ -1565,10 +1565,9 @@ impl Server {
     /// takes a final checkpoint, and returns cleanly.
     pub fn run(&mut self) -> Result<(), RunError> {
         self.engine.enable_async_block_reads();
-        self.reconcile_subscriptions()
+        self.with_reactor_workspace(Self::reconcile_subscriptions)
             .during("reconcile subscriptions at startup")?;
-        self.engine
-            .commit_wal()
+        self.with_reactor_workspace(|server| server.engine.commit_wal())
             .map_err(|error| {
                 crate::logging::error_args(
                     "startup_publication_failed",
@@ -1862,16 +1861,17 @@ impl Server {
         use crate::sql::CommitProgressMode;
         let gate = self.workers.gate();
         let now = Instant::now();
-        if let Ok(_exclusive) = gate.try_write() {
-            self.engine
+        let publish = |server: &mut Self| {
+            server
+                .engine
                 .advance_wal_publication(now, CommitProgressMode::Reactor)?;
-            self.engine.promote_ready_commits()?;
+            server.engine.promote_ready_commits()
+        };
+        if let Ok(_exclusive) = gate.try_write() {
+            self.with_reactor_workspace(publish)?;
         } else if let Ok(_shared) = gate.try_read() {
-            let result = crate::sql::step_gate::run_step(true, || {
-                self.engine
-                    .advance_wal_publication(now, CommitProgressMode::Reactor)?;
-                self.engine.promote_ready_commits()
-            });
+            let result =
+                crate::sql::step_gate::run_step(true, || self.with_reactor_workspace(publish));
             if let Err(error) = result {
                 if !error.sqlstate.awaits_exclusive_step() {
                     return Err(error);
@@ -1917,6 +1917,10 @@ impl Server {
             }
         }
         self.reactor_exclusive = true;
+        self.with_reactor_workspace(Self::finish_shutdown);
+    }
+
+    fn finish_shutdown(&mut self) {
         for index in 0..self.operations_slots.len() {
             if self.operations_slots[index].stream.is_some() {
                 self.release_operations(index);
@@ -2383,10 +2387,13 @@ impl Server {
             server
                 .engine
                 .restore_execution_identity(server.slots[index].conn().execution_identity());
-            let conn = server.slots[index].conn_mut();
-            conn.enter_thread();
-            let cancelled = conn.cancel_parked(&mut server.engine);
-            conn.leave_thread();
+            let cancelled = server.with_reactor_workspace(|server| {
+                let conn = server.slots[index].conn_mut();
+                conn.enter_thread();
+                let cancelled = conn.cancel_parked(&mut server.engine);
+                conn.leave_thread();
+                cancelled
+            });
             if cancelled {
                 server.sync_write_interest(index);
             }
@@ -2428,14 +2435,17 @@ impl Server {
                 self.release(index);
             } else if self.slots[index].terminate {
                 self.try_reactor_exclusive(|server| {
-                    let slot = &mut server.slots[index];
-                    slot.terminate = false;
-                    slot.pending_response = None;
-                    slot.interrupted.store(false, Ordering::Release);
-                    let conn = slot.conn_mut();
-                    conn.enter_thread();
-                    let kept = terminate_connection_by_administrator(&mut server.engine, conn);
-                    conn.leave_thread();
+                    let kept = server.with_reactor_workspace(|server| {
+                        let slot = &mut server.slots[index];
+                        slot.terminate = false;
+                        slot.pending_response = None;
+                        slot.interrupted.store(false, Ordering::Release);
+                        let conn = slot.conn_mut();
+                        conn.enter_thread();
+                        let kept = terminate_connection_by_administrator(&mut server.engine, conn);
+                        conn.leave_thread();
+                        kept
+                    });
                     if kept {
                         server.sync_write_interest(index);
                     } else {

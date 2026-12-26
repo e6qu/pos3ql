@@ -693,7 +693,9 @@ impl QueryWorkspacePool {
 
     fn for_connection(&self, connection: i32) -> QueryWorkspaceId {
         let connection = usize::try_from(connection).unwrap_or(0);
-        QueryWorkspaceId(connection % self.len())
+        // Embedded statements use the same client range as server dispatches.
+        // The last workspace is reserved for the reactor.
+        QueryWorkspaceId(connection % (self.len() - 1))
     }
 
     fn take(&self, workspace: QueryWorkspaceId) -> (QueryWorkspace, exec::DmlScratch) {

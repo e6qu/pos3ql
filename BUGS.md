@@ -49,6 +49,8 @@ exclusive execution runs the trigger once before authentication succeeds.
 Backend request admission covers literal and parameter arguments. A compound
 query takes the exclusive gate before it can issue a request and then
 encounter an expression that would make it run again.
+Embedded execution stays within the client workspace range. Statistics
+receipts and row metadata reserve entries for the reactor's workspace too.
 The hosted differential fixture uses three workers for the regression
 schedule and the two-session MVCC comparison. Journal publication takes its
 range and durable position together, so a concurrent append cannot be

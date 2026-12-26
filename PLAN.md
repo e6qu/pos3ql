@@ -226,6 +226,8 @@ A retiring worker finishes its dispatch before parking. Exclusive
 subscription work, catalog teardown and checkpoint work wait for the
 execution gate. Journal publication captures the synced range and its
 position under one lock before acknowledging responses.
+The reactor uses its own reserved workspace for publication and teardown,
+including the row metadata and statistics receipts indexed by workspace.
 
 - [ ] Shared rows, definitions, catalog images, locks, transactions,
   sequences, statistics and caches are protected without a global statement

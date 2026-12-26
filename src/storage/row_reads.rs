@@ -185,7 +185,7 @@ impl Drop for MetadataLease {
 impl RowMetadataPool {
     pub(super) fn allocation_bytes(config: &Config) -> usize {
         let slots = config
-            .query_workspace_slots
+            .execution_workspace_slots()
             .saturating_mul(METADATA_READS_PER_WORKSPACE);
         (size_of::<Self>() + 2 * size_of::<usize>()).saturating_add(slots.saturating_mul(
             size_of::<MetadataSlot>().saturating_add(
@@ -202,7 +202,7 @@ impl RowMetadataPool {
             "row metadata pool owner",
         )?;
         let count = config
-            .query_workspace_slots
+            .execution_workspace_slots()
             .saturating_mul(METADATA_READS_PER_WORKSPACE);
         let mut slots = FixedVec::new(budget, "row metadata read slots", count)?;
         for _ in 0..count {
@@ -972,7 +972,7 @@ mod tests {
         let mut budget = Budget::new(RowMetadataPool::allocation_bytes(&config));
         let pool = RowMetadataPool::new(&config, &mut budget).unwrap();
         assert_eq!(budget.remaining(), 0);
-        assert_eq!(pool.slots.len(), 2 * METADATA_READS_PER_WORKSPACE);
+        assert_eq!(pool.slots.len(), 3 * METADATA_READS_PER_WORKSPACE);
         for slot in pool.slots.iter() {
             let image = slot.image.read().unwrap();
             assert_eq!(image.pending.capacity(), 3);

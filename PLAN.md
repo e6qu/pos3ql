@@ -229,8 +229,9 @@ position under one lock before acknowledging responses.
 - [ ] Overload returns explicit errors.
 - [ ] Run every correctness gate (differential corpora, drivers,
   regression schedule, MVCC comparison, empty-cache recovery) with
-  several workers. `run.sh`, `differential.sh` and `ci_drivers.sh` start
-  multiple workers. Other stand-alone harnesses still start one.
+  several workers. `ci_diff.sh` runs the PostgreSQL regression schedule
+  and MVCC comparison with three workers. `run.sh`, `differential.sh`
+  and `ci_drivers.sh` also start multiple workers.
 
 CI reloads `sql_workers` under mixed traffic in both transaction modes with a
 5 ms object-store delay. It checks ordered cursor rows, sequence values and

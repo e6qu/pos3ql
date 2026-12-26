@@ -36293,11 +36293,14 @@ fn replay_transaction_batches(
                         apply_committed_batch(storage, &records, Some(*lsn), arena)?;
                     }
                     prepared.release(slot);
-                    storage.set_lsn(*lsn);
-                } else {
-                    if *lsn > apply_floor {
-                        apply_committed_batch(storage, &batch, None, arena)?;
+                    if *lsn <= apply_floor {
+                        storage.set_lsn(*lsn);
                     }
+                }
+                // A resolution also carries the resolver's records, such
+                // as a sequence advance from another active transaction.
+                if *lsn > apply_floor {
+                    apply_committed_batch(storage, &batch, None, arena)?;
                 }
             }
             _ => unreachable!("terminal marker was matched above"),

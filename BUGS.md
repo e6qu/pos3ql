@@ -80,6 +80,10 @@ range. The retry checks the durable position even without a new I/O event.
 Login and prepared-transaction tests also exercise an I/O retry before
 publication and verify that it cannot acknowledge the commit early.
 The hosted subscription comparison captures both servers' stacks on failure.
+Crash recovery applies sequence advances carried by COMMIT PREPARED and
+ROLLBACK PREPARED. The worker reload shard found a durable row whose sequence
+value was greater than the recovered counter. The recovery regression advances
+the counter in another transaction and checks the next value after restart.
 The driver fixture waits for the server to remove a disconnected client's
 temporary tables.
 The hosted differential fixture uses three workers for the regression

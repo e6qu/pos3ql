@@ -67,6 +67,11 @@ run on different workers. A startup can authenticate beside other shared
 steps. A login trigger takes an exclusive step before it starts. The
 connection becomes ready after the trigger transaction commits.
 
+For object-store durability, the reactor collects committed journal records
+for two milliseconds before starting an upload. Further appends keep the
+first deadline. The reactor continues serving sockets during the window,
+and commit responses wait for durable publication.
+
 **Shared and exclusive steps.** An execution gate decides which steps run
 side by side. A **shared** step runs beside other shared steps; an
 **exclusive** step runs alone. Shared steps run reads (`SELECT`, `VALUES`,

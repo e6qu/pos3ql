@@ -55,6 +55,9 @@ The readiness queue fixture checks that a paused socket stays quiet when
 its peer closes and reports the close when reading resumes.
 Checkpoint maintenance fixtures budget spill reader scratch with the same
 slot count their setup allocates.
+An object-store journal batch keeps the first commit's collection deadline
+when another worker appends to it. The performance smoke test checks PUT
+amplification under synchronized commits.
 The hosted differential fixture uses three workers for the regression
 schedule and the two-session MVCC comparison. Journal publication takes its
 range and durable position together, so a concurrent append cannot be

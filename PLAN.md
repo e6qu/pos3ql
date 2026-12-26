@@ -225,7 +225,8 @@ before issuing the request.
 A retiring worker finishes its dispatch before parking. Exclusive
 subscription work, catalog teardown and checkpoint work wait for the
 execution gate. Journal publication captures the synced range and its
-position under one lock before acknowledging responses.
+position under one lock before acknowledging responses. A two-millisecond
+window groups concurrent object-store commits without holding the reactor.
 The reactor uses its own reserved workspace for publication and teardown,
 including row metadata, statistics receipts and spill reader scratch.
 While a worker owns a connection, both socket interests are paused.

@@ -2,9 +2,8 @@
 //! workers that run connection steps.
 //!
 //! Eligible reads, uploads and commit waits retain their buffers while the
-//! reactor runs other connections and bounded maintenance. Each reactor turn
-//! hands its queued connection steps to the SQL workers as one batch and
-//! waits for it; the steps take the execution gate one at a time.
+//! reactor runs other connections and bounded maintenance. Each SQL step
+//! owns its connection until the worker posts a completion.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -38,6 +37,7 @@ const OPERATIONS_REQUEST_BYTES: usize = 2048;
 /// The `/metrics` body: fixed series plus three per SQL worker.
 const METRICS_BODY_BYTES: usize = 12_000 + crate::config::MAX_SQL_WORKERS * 240;
 const OPERATIONS_RESPONSE_BYTES: usize = METRICS_BODY_BYTES + 4 * 1024;
+const COMMIT_BATCH_WINDOW: Duration = Duration::from_millis(2);
 
 /// A deadline prevents incoming traffic from bypassing maintenance backoff.
 #[derive(Default)]
@@ -1577,6 +1577,7 @@ impl Server {
             })
             .during("publish the startup journal")?;
         self.engine.enable_async_durability();
+        self.engine.set_commit_batch_window(COMMIT_BATCH_WINDOW);
         let result = self.run_loop();
         self.shutdown();
         result

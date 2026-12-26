@@ -1292,6 +1292,8 @@ pub(crate) struct Publisher {
     checkpoint_failure: Option<(u64, SqlError)>,
     cache_capacity_failure: Option<(u64, SqlError)>,
     inflight_publication: Option<InflightPublication>,
+    commit_batch_window: std::time::Duration,
+    commit_batch_at: Option<std::time::Instant>,
     unpromoted_commits: usize,
     transaction_publication: commit::PublicationState,
     #[cfg(test)]
@@ -6203,6 +6205,8 @@ impl Engine {
             checkpoint_failure: None,
             cache_capacity_failure: None,
             inflight_publication: None,
+            commit_batch_window: std::time::Duration::ZERO,
+            commit_batch_at: None,
             unpromoted_commits: 0,
             transaction_publication: commit::PublicationState::Idle,
             #[cfg(test)]
@@ -11833,6 +11837,10 @@ impl Engine {
         self.set_commit_progress(CommitProgressMode::Reactor);
     }
 
+    pub(crate) fn set_commit_batch_window(&mut self, window: std::time::Duration) {
+        self.publisher().commit_batch_window = window;
+    }
+
     #[cfg(test)]
     pub(crate) fn journal_lsn(&self) -> u64 {
         self.shared.wal.last_lsn()
@@ -11862,18 +11870,28 @@ impl Engine {
             }
             pending.retry_at = None;
         } else {
-            // Reactor publication yields while credentials drain. An inline
-            // boundary must finish its accepted journal range before returning
-            // to the reactor that installs credentials. Every request keeps the
-            // installed credentials until its owner completes.
-            if progress == CommitProgressMode::Reactor
-                && self
-                    .publisher()
-                    .ckpt
-                    .as_ref()
-                    .is_some_and(Checkpointer::credential_install_pending)
             {
-                return Ok(false);
+                let mut maintenance = self.maintenance();
+                let publisher = &mut *maintenance.publisher;
+                if progress == CommitProgressMode::Reactor {
+                    if publisher
+                        .ckpt
+                        .as_ref()
+                        .is_some_and(Checkpointer::credential_install_pending)
+                    {
+                        return Ok(false);
+                    }
+                    let window = publisher.commit_batch_window;
+                    if !window.is_zero()
+                        && maintenance.shared.wal.pending_batch_bytes() != 0
+                        && now < *publisher.commit_batch_at.get_or_insert(now + window)
+                    {
+                        return Ok(false);
+                    }
+                }
+                // Inline publication drains immediately. Reactor publication
+                // starts a fresh window only after it has claimed this range.
+                publisher.commit_batch_at = None;
             }
             let (through_lsn, Some(batch)) = self.shared.wal.sync_publication(true) else {
                 return Ok(true);
@@ -33478,7 +33496,11 @@ impl Maintenance<'_> {
                         .ckpt
                         .as_ref()
                         .is_some_and(Checkpointer::credential_install_pending))
-                .then(std::time::Instant::now)
+                .then(|| {
+                    self.publisher
+                        .commit_batch_at
+                        .unwrap_or_else(std::time::Instant::now)
+                })
             });
         [
             journal,

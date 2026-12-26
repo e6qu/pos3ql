@@ -805,6 +805,82 @@ fn transaction_publication_rollback_restores_rows_and_definitions_before_unlocki
 }
 
 #[test]
+fn reactor_publishes_concurrent_commits_at_the_first_batch_deadline() {
+    use std::time::{Duration, Instant};
+
+    let mut config = test_config("commit-batch-deadline");
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.object_store_bucket = format!("commit-batch-deadline-{}", std::process::id());
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut first = ConfiguredTransactionSession::new(&config, &mut budget);
+    let mut second = ConfiguredTransactionSession::new(&config, &mut budget);
+    second.connection_id = 2;
+    first.success(&mut engine, SETUP, false);
+    engine.commit_wal().unwrap();
+    first.success(
+        &mut engine,
+        "BEGIN; UPDATE publication_orders SET total=20 WHERE id=1",
+        false,
+    );
+    second.success(
+        &mut engine,
+        "BEGIN; UPDATE publication_invoices SET total=20 WHERE id=1",
+        false,
+    );
+    let window = Duration::from_millis(2);
+    let durable = engine.durable_lsn();
+    engine.enable_async_durability();
+    engine.set_commit_batch_window(window);
+    let stage = |engine: &mut Engine, session: &mut ConfiguredTransactionSession| {
+        engine.bind_query_connection(session.connection_id);
+        assert_eq!(
+            engine
+                .commit_txn(&mut session.transaction, &session.guc)
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::INTERNAL_IO_WAIT
+        );
+    };
+    stage(&mut engine, &mut first);
+    let start = Instant::now();
+    assert!(
+        !engine
+            .advance_wal_publication(start, CommitProgressMode::Reactor)
+            .unwrap()
+    );
+    stage(&mut engine, &mut second);
+    let deadline = start + window;
+    assert!(
+        !engine
+            .advance_wal_publication(start + window / 2, CommitProgressMode::Reactor)
+            .unwrap()
+    );
+    let scheduled = engine.maintenance().next_publication_deadline();
+    assert_eq!(scheduled, Some(deadline));
+    assert_eq!(engine.durable_lsn(), durable);
+    let through = engine.journal_lsn();
+    assert!(through > durable);
+    engine
+        .advance_wal_publication(deadline, CommitProgressMode::Reactor)
+        .unwrap();
+    let pending = engine.wal.pending_batch_bytes();
+    assert_eq!(pending, 0, "one capture took both commits");
+    engine.commit_wal().unwrap();
+    assert_eq!(engine.durable_lsn(), through);
+    for session in [&mut first, &mut second] {
+        engine.bind_query_connection(session.connection_id);
+        engine
+            .finish_pending_transaction(&mut session.transaction, &session.guc)
+            .unwrap();
+    }
+}
+
+#[test]
 fn transaction_publication_queued_failure_preserves_later_durable_work_for_recovery() {
     for mode in [
         crate::config::TransactionMode::Mvcc,

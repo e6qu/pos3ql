@@ -6420,7 +6420,7 @@ mod tests {
         let mut other_database = TestClient::connect_to_database(address, "reactor_other", b"");
         blocked.query("LISTEN reactor_handoff").unwrap();
         other_database.query("LISTEN reactor_handoff").unwrap();
-        let await_dispatch = |pid| {
+        let await_dispatch = |pid: i32| {
             let deadline = crate::test_wait::deadline();
             while super::TEST_HELD_DISPATCH.load(Ordering::Acquire) != -pid {
                 assert!(

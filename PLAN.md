@@ -227,7 +227,9 @@ subscription work, catalog teardown and checkpoint work wait for the
 execution gate. Journal publication captures the synced range and its
 position under one lock before acknowledging responses.
 The reactor uses its own reserved workspace for publication and teardown,
-including the row metadata and statistics receipts indexed by workspace.
+including row metadata, statistics receipts and spill reader scratch.
+While a worker owns a connection, both socket interests are paused.
+On Linux a paused socket leaves the readiness queue until ownership returns.
 
 - [ ] Shared rows, definitions, catalog images, locks, transactions,
   sequences, statistics and caches are protected without a global statement

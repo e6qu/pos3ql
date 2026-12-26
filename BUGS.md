@@ -84,6 +84,9 @@ Crash recovery applies sequence advances carried by COMMIT PREPARED and
 ROLLBACK PREPARED. The worker reload shard found a durable row whose sequence
 value was greater than the recovered counter. The recovery regression advances
 the counter in another transaction and checks the next value after restart.
+The same test advances a counter in another database during resolution. An
+empty-cache startup used to fail if the resolver journaled that advance
+under its own database.
 The driver fixture waits for the server to remove a disconnected client's
 temporary tables.
 The hosted differential fixture uses three workers for the regression

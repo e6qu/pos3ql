@@ -329,12 +329,30 @@ fn cold_recovery_keeps_sequence_advances_journaled_by_prepared_resolution() {
         config.wal_upload_sync = true;
         config.max_prepared_transactions = 1;
         crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+        let other_database;
         {
             let mut budget = test_engine_budget(&config, 1 << 29);
             let mut engine = Engine::new(&config, &mut budget).unwrap();
             let mut resolver = ConfiguredTransactionSession::new(&config, &mut budget);
             let mut writer =
                 ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
+            let mut other_writer =
+                ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(3);
+            resolver.success(
+                &mut engine,
+                "CREATE DATABASE counters TEMPLATE template0",
+                false,
+            );
+            let slot = engine.storage.database_slot("counters", 0).unwrap();
+            other_database = engine.storage.database(slot).oid;
+            let home_database = engine.storage.current_database_oid();
+            engine.select_database(other_database).unwrap();
+            other_writer.success(
+                &mut engine,
+                "CREATE SEQUENCE db_counter START WITH 40",
+                false,
+            );
+            engine.select_database(home_database).unwrap();
             resolver.success(
                 &mut engine,
                 "CREATE SEQUENCE shared_counter; CREATE TABLE items(id bigint)",
@@ -352,6 +370,16 @@ fn cold_recovery_keeps_sequence_advances_journaled_by_prepared_resolution() {
                 "BEGIN; INSERT INTO items VALUES (nextval('shared_counter'))",
                 false,
             );
+            engine.select_database(other_database).unwrap();
+            assert_eq!(
+                data_rows(&other_writer.success(
+                    &mut engine,
+                    "BEGIN; SELECT nextval('db_counter')",
+                    false,
+                )),
+                ["40"]
+            );
+            engine.select_database(home_database).unwrap();
             resolver.success(
                 &mut engine,
                 if commit {
@@ -362,6 +390,8 @@ fn cold_recovery_keeps_sequence_advances_journaled_by_prepared_resolution() {
                 false,
             );
             writer.success(&mut engine, "COMMIT", false);
+            engine.select_database(other_database).unwrap();
+            other_writer.success(&mut engine, "COMMIT", false);
             engine.commit_wal().unwrap();
         }
         std::fs::remove_dir_all(&config.data_dir).unwrap();
@@ -381,6 +411,15 @@ fn cold_recovery_keeps_sequence_advances_journaled_by_prepared_resolution() {
                 } else {
                     vec!["2", "2", "3"]
                 }
+            );
+            recovered.select_database(other_database).unwrap();
+            assert_eq!(
+                data_rows(&reader.success(
+                    &mut recovered,
+                    "SELECT last_value FROM db_counter; SELECT nextval('db_counter')",
+                    false,
+                )),
+                ["40", "41"]
             );
         }
         std::fs::remove_dir_all(&config.data_dir).unwrap();

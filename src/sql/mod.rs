@@ -8506,14 +8506,19 @@ impl Engine {
         // transaction left dirty). Absolute positions, like serial advances, are
         // deliberately non-transactional: a `nextval` in a rolled-back
         // transaction still consumes its number, matching PostgreSQL's gaps.
+        // The WAL batch has one database scope, including these shared advances.
+        let database = self.shared.storage.current_database_oid();
         for i in 0..self.shared.storage.sequence_count() {
             let seq = self.shared.storage.sequence_for(i, txn.txid);
-            let (last, is_called, _, dirty, generation) =
-                self.shared.storage.sequence_value_image_for(i, txn.txid);
-            if !seq.visible_to(txn.txid) || !dirty {
+            if seq.database != database
+                || !seq.visible_to(txn.txid)
+                || seq.persistence == crate::storage::RelationPersistence::Temporary
+            {
                 continue;
             }
-            if seq.persistence == crate::storage::RelationPersistence::Temporary {
+            let (last, is_called, _, dirty, generation) =
+                self.shared.storage.sequence_value_image_for(i, txn.txid);
+            if !dirty {
                 continue;
             }
             let schema = seq.schema;

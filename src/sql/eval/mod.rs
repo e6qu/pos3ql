@@ -13230,6 +13230,13 @@ impl CallSyntax<'static, 'static> {
     }
 }
 
+pub(crate) fn is_backend_request(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("pg_catalog.").unwrap_or(name),
+        "pg_cancel_backend" | "pg_terminate_backend" | "pg_reload_conf"
+    )
+}
+
 fn call<'a>(
     written_name: &str,
     args: &[&'a Expr<'a>],
@@ -13342,10 +13349,8 @@ fn call<'a>(
         // writers. Backend signals use the shared registry and reload is a
         // request to the reactor, so they can be issued beside a running query.
         let sequence = is_sequence_function(name);
-        let control = matches!(
-            name,
-            "pg_cancel_backend" | "pg_terminate_backend" | "pg_reload_conf"
-        );
+        let control =
+            crate::sql::step_gate::in_backend_request_statement() && is_backend_request(name);
         if !(control || sequence && crate::sql::step_gate::in_writer_statement()) {
             crate::sql::step_gate::require_exclusive()?;
         }

@@ -1776,6 +1776,52 @@ fn shared_writer_statement(statement: &Stmt<'_>) -> bool {
     }
 }
 
+/// A shared control call has one scalar result and no work that could
+/// request an exclusive retry after it enqueues the request.
+fn backend_request_statement(statement: &Stmt<'_>) -> bool {
+    let Stmt::Select(select) = statement else {
+        return false;
+    };
+    let [ast::SelectItem::Expr { expression, .. }] = select.items else {
+        return false;
+    };
+    let Expr::Call {
+        name,
+        args,
+        over: None,
+        filter: None,
+        order_by: [],
+        variadic: false,
+        star: false,
+        distinct: false,
+        ..
+    } = expression
+    else {
+        return false;
+    };
+    eval::is_backend_request(name)
+        && args.iter().all(|arg| {
+            matches!(
+                arg,
+                Expr::Int(_) | Expr::Null | Expr::Param(_) | Expr::BoundLiteral { .. }
+            )
+        })
+        && select.from.is_none()
+        && select.where_clause.is_none()
+        && select.with.is_empty()
+        && select.order_by.is_empty()
+        && select.limit.is_none()
+        && select.offset.is_none()
+        && !select.distinct
+        && select.distinct_on.is_empty()
+        && select.group_by.is_empty()
+        && select.grouping_sets.is_empty()
+        && select.having.is_none()
+        && select.windows.is_empty()
+        && select.locking.is_empty()
+        && select.set_body.is_none()
+}
+
 fn statement_writes(statement: &Stmt<'_>) -> bool {
     match statement {
         Stmt::Explain { options, statement } => {
@@ -26023,8 +26069,13 @@ impl Engine {
         if !shared && let Err(error) = step_gate::require_exclusive() {
             return Ok(Err(error));
         }
-        let _writer =
-            (writer && step_gate::in_shared_step()).then(step_gate::WriterStatement::enter);
+        let _writer = if !step_gate::in_shared_step() {
+            None
+        } else if reset_workspace && backend_request_statement(statement) {
+            Some(step_gate::WriterStatement::enter_backend_request())
+        } else {
+            writer.then(step_gate::WriterStatement::enter)
+        };
         if reset_workspace {
             self.dml_scratch.clear();
         }

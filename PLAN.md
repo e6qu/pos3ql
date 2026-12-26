@@ -219,6 +219,9 @@ connection slot. Ordinary authentication can run beside shared SQL steps.
 A login trigger waits for the exclusive gate before it starts and holds the
 startup response until its transaction commits. Plain wire cancellation
 reaches workers even while an exclusive step owns the execution gate.
+Standalone SQL backend requests can run beside shared steps. A query
+that combines one with other expressions keeps the exclusive gate
+before issuing the request.
 A retiring worker finishes its dispatch before parking. Exclusive
 subscription work, catalog teardown and checkpoint work wait for the
 execution gate. Journal publication captures the synced range and its

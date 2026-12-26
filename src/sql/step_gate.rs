@@ -31,7 +31,14 @@ thread_local! {
     /// How many [`CommitLock`] guards the calling thread holds.
     static COMMIT_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// The calling thread runs a [`WriterStatement`].
-    static WRITER: Cell<bool> = const { Cell::new(false) };
+    static WRITER: Cell<SharedEffects> = const { Cell::new(SharedEffects::None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedEffects {
+    None,
+    Rows,
+    BackendRequest,
 }
 
 /// Marks the calling thread's step shared until the guard drops; only
@@ -96,27 +103,32 @@ pub(crate) fn require_writer() -> Result<(), SqlError> {
     }
 }
 
-/// Asserts the calling thread may make a statement effect: it runs
-/// exclusively, or runs a writing statement whose effects belong to its own
-/// transaction (rows it claims, locks it holds, sequence values it took).
+/// Checks that admission reserved the right to record a statement effect.
 #[track_caller]
 pub(crate) fn assert_effect_owner(what: &str) {
     assert!(
-        !in_shared_step() || in_writer_statement(),
+        !in_shared_step() || WRITER.with(Cell::get) != SharedEffects::None,
         "{what} reached a shared read; it must stop for an exclusive step first"
     );
 }
 
-/// Marks a writing statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, a
-/// data-modifying `WITH`, a locking `SELECT`) in a shared step until
-/// dropped. Nested statements keep the outermost mark.
+/// Marks a shared statement permitted to write its rows or issue a single
+/// backend request. Nested statements restore the enclosing permission.
 pub(crate) struct WriterStatement {
-    outer: bool,
+    outer: SharedEffects,
 }
 
 impl WriterStatement {
     pub(crate) fn enter() -> Self {
-        let outer = WRITER.with(|writer| writer.replace(true));
+        Self::with_effects(SharedEffects::Rows)
+    }
+
+    pub(crate) fn enter_backend_request() -> Self {
+        Self::with_effects(SharedEffects::BackendRequest)
+    }
+
+    fn with_effects(effects: SharedEffects) -> Self {
+        let outer = WRITER.with(|writer| writer.replace(effects));
         Self { outer }
     }
 }
@@ -124,7 +136,7 @@ impl WriterStatement {
 impl Drop for WriterStatement {
     fn drop(&mut self) {
         WRITER.with(|writer| writer.set(self.outer));
-        if !self.outer {
+        if self.outer == SharedEffects::None {
             crate::storage::key_claims::release_all();
         }
     }
@@ -132,7 +144,11 @@ impl Drop for WriterStatement {
 
 /// Whether the calling thread runs a writing statement in a shared step.
 pub(crate) fn in_writer_statement() -> bool {
-    WRITER.with(Cell::get)
+    WRITER.with(Cell::get) == SharedEffects::Rows
+}
+
+pub(crate) fn in_backend_request_statement() -> bool {
+    WRITER.with(Cell::get) == SharedEffects::BackendRequest
 }
 
 /// Holds the engine's commit lock on the calling thread until dropped.

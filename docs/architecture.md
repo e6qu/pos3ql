@@ -138,8 +138,11 @@ own startup-reserved query workspace. Subscription apply and session cleanup
 that may undo catalog changes use the exclusive execution gate. When there
 is work waiting for that gate, the reactor can let claimed steps finish
 before the workers take more. Plain wire cancellation requests need neither
-a worker nor a query workspace. An engine wait never reaches a client as an error: it parks the
-statement, and an engine wait reaching the wire's error writer ends the
+a worker nor a query workspace. A `SELECT` that only calls a backend control
+function with literal or parameter arguments can submit the request in a
+shared step. A query combining it with other work takes an exclusive step
+before sending the request. An engine wait never reaches a client as an
+error: it parks the statement, and a wait reaching the wire's error writer ends the
 process. The extended protocol's messages report an engine error through one
 connection method that parks a wait instead (a Parse whose command snapshot
 meets a commit another worker is installing parks until it is installed);

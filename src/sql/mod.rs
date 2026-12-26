@@ -25277,6 +25277,17 @@ impl Engine {
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
+        let invocation = EventTriggerInvocation::Login;
+        if !has_event_trigger(
+            &self.shared.storage,
+            txn,
+            guc,
+            invocation.event(),
+            invocation.tag(),
+        ) {
+            return Ok(());
+        }
+        step_gate::require_exclusive()?;
         let _atomic_reads = self.atomic_block_read_scope();
         self.ensure_txn(txn, TxnMode::Implicit, guc)?;
         let _files = self.enter_work_file_owner()?;
@@ -25306,7 +25317,7 @@ impl Engine {
             );
             self.shared.storage.swap_path(path);
             self.fire_event_triggers(
-                EventTriggerInvocation::Login,
+                invocation,
                 EventTriggerExecution {
                     txn,
                     sqlprep,

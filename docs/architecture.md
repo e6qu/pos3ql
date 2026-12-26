@@ -63,7 +63,9 @@ parked statement that can resume enters a fixed dispatch queue with its
 connection and workspace. One worker owns the connection until it posts
 a completion and wakes the reactor. The reactor can accept connections and
 serve other sockets while a step runs. A connection's successive steps can
-run on different workers.
+run on different workers. A startup can authenticate beside other shared
+steps. A login trigger takes an exclusive step before it starts. The
+connection becomes ready after the trigger transaction commits.
 
 **Shared and exclusive steps.** An execution gate decides which steps run
 side by side. A **shared** step runs beside other shared steps; an

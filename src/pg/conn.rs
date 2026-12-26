@@ -242,6 +242,8 @@ pub enum Phase {
     AwaitSaslInit,
     /// SASL in flight; waiting for SASLResponse (client-final).
     AwaitSaslFinal,
+    /// Authentication finished; login triggers need an exclusive step.
+    AwaitLogin,
     /// Login triggers have run; their commit awaits object storage.
     AwaitLoginCommit,
     /// Normal message flow.
@@ -1448,7 +1450,9 @@ impl Conn {
                 | Phase::AwaitMd5
                 | Phase::AwaitSaslInit
                 | Phase::AwaitSaslFinal => self.process_auth(engine, cancel_key, auth),
-                Phase::AwaitLoginCommit => self.finish_startup(engine, cancel_key),
+                Phase::AwaitLogin | Phase::AwaitLoginCommit => {
+                    self.finish_startup(engine, cancel_key)
+                }
                 Phase::Ready | Phase::SkipToSync => self.process_message(engine),
             };
             match after {
@@ -1535,7 +1539,9 @@ impl Conn {
             }
             resuming = false;
             let step = match self.phase {
-                Phase::AwaitLoginCommit => self.finish_startup(engine, cancel_key),
+                Phase::AwaitLogin | Phase::AwaitLoginCommit => {
+                    self.finish_startup(engine, cancel_key)
+                }
                 _ => self.process_message(engine),
             };
             match step {
@@ -1553,11 +1559,10 @@ impl Conn {
         })
     }
 
-    /// Whether this connection's next step must run alone (see
-    /// `sql::step_gate`). Only a ready client outside replication and
-    /// termination, in no transaction an exclusive step worked in, may share.
+    /// Whether this connection's next step must run alone. Ordinary startup
+    /// can share the gate until it encounters a login trigger.
     pub(crate) fn needs_exclusive_step(&self) -> bool {
-        !matches!(self.phase, Phase::Ready | Phase::SkipToSync)
+        matches!(self.phase, Phase::AwaitLogin | Phase::AwaitLoginCommit)
             || self.replication != ReplicationMode::None
             || self.replication_stream.is_some()
             || self.replication_completion_pending
@@ -1999,6 +2004,9 @@ impl Conn {
             );
             return Step::Close;
         };
+        if engine.select_database(database.oid).is_err() {
+            return Step::Close;
+        }
         if self.authenticated_role.is_none() {
             let Some(login) = self.auth_login else {
                 return Step::Close;
@@ -2060,6 +2068,11 @@ impl Conn {
             )
         };
         if let Err(error) = login_trigger_result {
+            if error.sqlstate.awaits_exclusive_step() {
+                self.phase = Phase::AwaitLogin;
+                self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+                return Step::Parked;
+            }
             if (error.sqlstate == sqlstate::INTERNAL_IO_WAIT
                 || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
                 && (self.txn.staged_commit().is_some() || self.txn.commit_admission().is_some())
@@ -2422,11 +2435,12 @@ impl Conn {
             return Step::Close;
         }
 
-        // A shared step admits query messages and input to a COPY already in
-        // progress. Terminate only ends the connection. The reactor tears it
-        // down between batches.
-        if crate::sql::step_gate::in_shared_step()
-            && !matches!(
+        // A shared step admits ordinary queries and COPY already in progress.
+        // A pipelined first message can follow replication startup in this
+        // dispatch, so check replication even though subsequent dispatches
+        // already acquire the exclusive gate.
+        if crate::sql::step_gate::in_shared_step() {
+            let ordinary_message = matches!(
                 msg_type,
                 wire::FMSG_QUERY
                     | wire::FMSG_TERMINATE
@@ -2437,15 +2451,16 @@ impl Conn {
                     | wire::FMSG_SYNC
                     | wire::FMSG_FLUSH
                     | wire::FMSG_CLOSE
-            )
-            && !(self.copy.is_some()
+            );
+            let copy_message = self.copy.is_some()
                 && matches!(
                     msg_type,
                     wire::FMSG_COPY_DATA | wire::FMSG_COPY_DONE | wire::FMSG_COPY_FAIL
-                ))
-        {
-            self.park(crate::sql::StatementWait::ExclusiveStep, 0);
-            return Step::Parked;
+                );
+            if self.replication != ReplicationMode::None || !(ordinary_message || copy_message) {
+                self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+                return Step::Parked;
+            }
         }
 
         // Statements closed while portals run them keep their bytes.
@@ -11089,15 +11104,30 @@ mod tests {
             startup.extend_from_slice(parameters);
             assert!(connection.recv.append(&startup));
             assert!(matches!(
-                crate::mem::guard::forbid_alloc(|| connection.process_startup(
-                    &mut engine,
-                    CANCEL_KEY,
-                    &auth,
-                    None
-                )),
+                crate::mem::guard::forbid_alloc(|| {
+                    crate::sql::step_gate::run_step(true, || {
+                        connection.process_startup(&mut engine, CANCEL_KEY, &auth, None)
+                    })
+                }),
                 Step::Parked
             ));
             assert!(connection.recv.is_empty());
+            assert_eq!(connection.phase, Phase::AwaitLogin);
+            assert!(connection.needs_exclusive_step());
+            assert!(!connection.txn.is_active());
+            assert!(!has_backend_message(
+                connection.send.readable(),
+                wire::MSG_AUTHENTICATION
+            ));
+            assert_eq!(
+                crate::mem::guard::forbid_alloc(|| {
+                    connection
+                        .retry_parked(&mut engine, CANCEL_KEY, 0, false)
+                        .unwrap()
+                })
+                .after,
+                After::Continue
+            );
             for _ in 0..3 {
                 assert_eq!(connection.phase, Phase::AwaitLoginCommit);
                 assert!(connection.parked && connection.txn.staged_commit().is_some());

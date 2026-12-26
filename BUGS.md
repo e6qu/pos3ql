@@ -44,6 +44,8 @@ ran cannot be reissued by a row retry. Temporary COPY fixtures cover
 Reactor fixtures cover an owned worker dispatch alongside new PostgreSQL
 and HTTP connections, a concurrent commit, database-local notifications,
 wire cancellation of shared and exclusive steps, termination and shutdown.
+The login trigger fixture parks during shared startup and checks that
+exclusive execution runs the trigger once before authentication succeeds.
 The hosted differential fixture uses three workers for the regression
 schedule and the two-session MVCC comparison. Journal publication takes its
 range and durable position together, so a concurrent append cannot be

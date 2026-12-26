@@ -215,10 +215,13 @@ The reactor hands each dispatch its connection and a leased workspace.
 Workers return completions through a fixed queue and wake the reactor.
 While a step runs, the reactor serves other sockets, processes cancellation
 and records notifications, settings reloads and termination in the
-connection slot. Plain wire cancellation reaches workers even while an
-exclusive step owns the execution gate. A retiring worker finishes its
-dispatch before parking. Exclusive subscription work, catalog teardown and checkpoint work wait for
-the execution gate. Journal publication captures the synced range and its
+connection slot. Ordinary authentication can run beside shared SQL steps.
+A login trigger waits for the exclusive gate before it starts and holds the
+startup response until its transaction commits. Plain wire cancellation
+reaches workers even while an exclusive step owns the execution gate.
+A retiring worker finishes its dispatch before parking. Exclusive
+subscription work, catalog teardown and checkpoint work wait for the
+execution gate. Journal publication captures the synced range and its
 position under one lock before acknowledging responses.
 
 - [ ] Shared rows, definitions, catalog images, locks, transactions,

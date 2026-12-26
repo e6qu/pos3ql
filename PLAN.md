@@ -215,8 +215,9 @@ The reactor hands each dispatch its connection and a leased workspace.
 Workers return completions through a fixed queue and wake the reactor.
 While a step runs, the reactor serves other sockets, processes cancellation
 and records notifications, settings reloads and termination in the
-connection slot. A retiring worker finishes its dispatch before parking.
-Exclusive subscription work, catalog teardown and checkpoint work wait for
+connection slot. Plain wire cancellation reaches workers even while an
+exclusive step owns the execution gate. A retiring worker finishes its
+dispatch before parking. Exclusive subscription work, catalog teardown and checkpoint work wait for
 the execution gate. Journal publication captures the synced range and its
 position under one lock before acknowledging responses.
 

@@ -302,6 +302,12 @@ pub(crate) struct CancelRequest {
     key_len: u8,
 }
 
+pub(crate) enum StartupRead {
+    Dispatch,
+    Waiting,
+    Close(Option<CancelRequest>),
+}
+
 impl CancelRequest {
     pub(crate) fn matches(self, pid: i32, server_key: &[u8; 16]) -> bool {
         self.pid == pid
@@ -954,6 +960,51 @@ impl Conn {
 
     pub(crate) fn take_cancel_request(&mut self) -> Option<CancelRequest> {
         self.cancel_request.take()
+    }
+
+    /// Reads the plain startup header on the reactor. A CancelRequest needs
+    /// no workspace or gate and can interrupt an exclusive SQL step. Ordinary
+    /// startup, including TLS negotiation, stays on the worker.
+    pub(crate) fn read_plain_startup(&mut self) -> StartupRead {
+        if self.phase != Phase::Startup || self.tls.is_some() || self.pending_tls.is_some() {
+            return StartupRead::Dispatch;
+        }
+        loop {
+            let header = self.recv.readable();
+            let target = if header.len() < 8 {
+                8
+            } else {
+                let length = i32::from_be_bytes(header[..4].try_into().unwrap());
+                let code = i32::from_be_bytes(header[4..8].try_into().unwrap());
+                if code != wire::REQUEST_CANCEL {
+                    return StartupRead::Dispatch;
+                }
+                if !matches!(length, 16 | 28) || length as usize > self.recv.capacity() {
+                    return StartupRead::Close(None);
+                }
+                if header.len() >= length as usize {
+                    return StartupRead::Close(parse_cancel_request(&header[..length as usize]));
+                }
+                length as usize
+            };
+            let remaining = target - header.len();
+            let write = self.recv.writable();
+            let available = remaining.min(write.len());
+            match self
+                .stream
+                .as_mut()
+                .expect("open startup socket")
+                .read(&mut write[..available])
+            {
+                Ok(0) => return StartupRead::Close(None),
+                Ok(bytes) => self.recv.advance(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return StartupRead::Waiting;
+                }
+                Err(_) => return StartupRead::Close(None),
+            }
+        }
     }
 
     pub(crate) fn cancel_parked(&mut self, engine: &mut Engine) -> bool {

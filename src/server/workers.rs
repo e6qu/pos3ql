@@ -81,6 +81,7 @@ struct Queues<J: Task> {
     ready: Queue<J>,
     completed: Queue<J::Completion>,
     active: usize,
+    reactor_waiting: bool,
     shutdown: bool,
 }
 
@@ -138,6 +139,7 @@ impl<J: Task> SqlWorkers<J> {
                 ready: Queue::new(budget, "sql_dispatches", capacity)?,
                 completed: Queue::new(budget, "sql_completions", capacity)?,
                 active,
+                reactor_waiting: false,
                 shutdown: false,
             }),
             gate: Arc::new(RwLock::new(())),
@@ -221,6 +223,27 @@ impl<J: Task> SqlWorkers<J> {
             .pop()
     }
 
+    /// Once the reactor has exclusive work ready, keep workers from claiming
+    /// another step until the reactor takes its turn. Claimed work still runs.
+    pub(super) fn yield_to_reactor(&self) {
+        self.shared
+            .queues
+            .lock()
+            .expect("worker queues poisoned")
+            .reactor_waiting = true;
+    }
+
+    pub(super) fn resume_dispatches(&self) {
+        let active = {
+            let mut queues = self.shared.queues.lock().expect("worker queues poisoned");
+            if !core::mem::take(&mut queues.reactor_waiting) {
+                return;
+            }
+            queues.active
+        };
+        self.wake(active);
+    }
+
     fn wake(&self, active: usize) {
         for handle in &self.threads[..active] {
             handle.thread().unpark();
@@ -282,7 +305,7 @@ fn work<J: Task>(
             if queues.shutdown {
                 return;
             }
-            if index < queues.active {
+            if index < queues.active && !queues.reactor_waiting {
                 let single = queues.active == 1;
                 queues.ready.pop().map(|task| (task, single))
             } else {

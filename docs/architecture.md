@@ -133,7 +133,10 @@ reactor keeps a bounded mailbox for each occupied connection slot. It can
 signal a running step at interrupt checks and deliver its pending settings,
 termination or notifications once ownership returns. The reactor has its
 own startup-reserved query workspace. Subscription apply and session cleanup
-that may undo catalog changes use the exclusive execution gate. An engine wait never reaches a client as an error: it parks the
+that may undo catalog changes use the exclusive execution gate. When there
+is work waiting for that gate, the reactor can let claimed steps finish
+before the workers take more. Plain wire cancellation requests need neither
+a worker nor a query workspace. An engine wait never reaches a client as an error: it parks the
 statement, and an engine wait reaching the wire's error writer ends the
 process. The extended protocol's messages report an engine error through one
 connection method that parks a wait instead (a Parse whose command snapshot

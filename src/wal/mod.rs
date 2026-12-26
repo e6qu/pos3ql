@@ -3521,19 +3521,6 @@ impl Wal {
         Ok(())
     }
 
-    /// The committed range awaiting immutable publication.
-    pub fn last_committed_batch(&self) -> Option<CommittedBatch> {
-        let journal = self.journal();
-        if journal.batch_first_lsn == 0 {
-            return None;
-        }
-        Some(CommittedBatch {
-            first_lsn: journal.batch_first_lsn,
-            start: journal.batch_start_offset,
-            end: journal.write_offset,
-        })
-    }
-
     /// Bytes of committed-but-not-yet-uploaded WAL accumulated in the current
     /// upload batch (the marker is cleared once its bytes are uploaded). Zero
     /// when nothing awaits upload.
@@ -3674,12 +3661,6 @@ impl Wal {
         journal.dirty = false;
         journal.batch_first_lsn = 0;
         journal.batch_start_offset = 0;
-    }
-
-    /// Clears the current batch marker after its bytes were captured for
-    /// upload, so the next transaction starts a fresh segment.
-    pub fn clear_batch_marker(&self) {
-        self.journal().batch_first_lsn = 0;
     }
 
     fn flush_buffer(&self, journal: &mut Journal) {

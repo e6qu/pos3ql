@@ -1685,15 +1685,13 @@ impl Server {
                     // All upload slots advance together below, including slots
                     // whose connect or request send just became writable.
                 } else if let Some((subscription, sql)) = self.subscription_slot(event.token) {
-                    if publication_ready {
-                        self.queue_subscription_event(
-                            subscription,
-                            sql,
-                            event.readable,
-                            event.writable,
-                        )
-                        .during("queue a subscription event")?;
-                    }
+                    self.queue_subscription_event(
+                        subscription,
+                        sql,
+                        event.readable,
+                        event.writable,
+                    )
+                    .during("queue a subscription event")?;
                 } else if let Some(slot) = self.operations_slot(event.token) {
                     self.dispatch_operations(slot, event.readable, event.writable);
                 } else if !(event.readable && event.eof) {
@@ -1731,56 +1729,14 @@ impl Server {
             }
             let mut had_responses = self.finish_response_batch(publication_error.as_ref());
             let commit_slots = self.engine.commit_slot_releases();
-            if let Some(result) = self.try_reactor_exclusive(|server| {
-                server.with_reactor_workspace(|server| {
-                    server.finish_detached_commits();
-                    server.advance_subscription_commits()
-                })
-            }) {
-                result.during("finish detached and subscription commits")?;
-            }
-            if self.durability_ready
-                && (self.engine.durable_lsn() > before_durable
-                    || self.engine.commit_slot_releases() != commit_slots)
-            {
-                self.wake_io_waiters();
-                self.wake_lock_waiters();
-                had_responses |= self.finish_response_batch(None);
-            }
-            if self.engine.fatal_commit_failure().is_some() {
-                return Err(std::io::Error::from(std::io::ErrorKind::Other))
-                    .during("complete a commit");
-            }
             self.process_backend_signals();
             if self.durability_ready {
                 self.process_committed_side_effects();
-                if let Some(result) = self.try_reactor_exclusive(|server| {
-                    server.with_reactor_workspace(|server| {
-                        server
-                            .process_subscription_events()
-                            .during("advance subscriptions")?;
-                        server.pump_replication_streams();
-                        server
-                            .reconcile_subscriptions()
-                            .during("reconcile subscriptions")?;
-                        for slot in 0..server.subscriptions.len() {
-                            let worker = &server.subscriptions[slot];
-                            if worker.registered
-                                && !worker.apply.awaiting_durability()
-                                && worker.client.has_buffered_frame()
-                            {
-                                server
-                                    .advance_subscription(slot, false, true, false)
-                                    .during("apply a buffered subscription frame")?;
-                            }
-                        }
-                        Ok(())
-                    })
-                }) {
-                    result?;
-                }
             }
-            self.service_connection_mailboxes();
+            if self.durability_ready && self.engine.durable_lsn() > before_durable {
+                self.wake_io_waiters();
+                had_responses |= self.finish_response_batch(None);
+            }
             if RELOAD_REQUESTED.swap(false, Ordering::SeqCst)
                 || self.engine.take_configuration_reload()
             {
@@ -1800,29 +1756,76 @@ impl Server {
             if !self.block_reads_watched {
                 self.engine.enable_async_block_reads();
             }
-            // Active checkpoint and compaction work advances even on an
-            // idle server — a trigger must not wait for the next client
-            // message to finish what it started, and a merge owes its beats
-            // regardless of traffic. Each turn is bounded; writers can wait
-            // for cache space while other connections run. Bucket errors back off.
-            if checkpoint_schedule.should_run(
-                self.engine.maintenance().checkpoint_work_pending() || had_responses,
-                Instant::now(),
-            ) {
-                let cache_generation = self.engine.cache_capacity_generation();
-                let Some(beat) =
-                    self.try_reactor_exclusive(|server| server.engine.checkpoint_beat())
-                else {
-                    self.sync_reactor_io()
-                        .during("register background requests")?;
-                    continue;
-                };
-                self.engine.observe_cache_capacity();
-                checkpoint_schedule.observe(beat, Instant::now(), &mut self.durability_ready);
-                self.durability_ready &= !self.engine.publication_failed();
-                if self.engine.cache_capacity_generation() != cache_generation {
-                    self.wake_lock_waiters();
-                    self.finish_response_batch(publication_error.as_ref());
+            self.advance_reactor_engine_work(&mut checkpoint_schedule, had_responses)
+                .during("advance reactor engine work")?;
+            if self.durability_ready && self.engine.commit_slot_releases() != commit_slots {
+                self.wake_io_waiters();
+                self.finish_response_batch(None);
+            }
+            if self.engine.fatal_commit_failure().is_some() {
+                return Err(std::io::Error::from(std::io::ErrorKind::Other))
+                    .during("complete a commit");
+            }
+            // Maintenance and its awakened queries can open new requests.
+            // Register their final sockets before the next blocking wait.
+            self.sync_reactor_io()
+                .during("register background requests")?;
+        }
+        Ok(())
+    }
+
+    fn advance_reactor_engine_work(
+        &mut self,
+        schedule: &mut CheckpointSchedule,
+        had_responses: bool,
+    ) -> std::io::Result<()> {
+        let now = Instant::now();
+        let checkpoint_ready = {
+            let mut maintenance = self.engine.maintenance();
+            schedule.should_run(maintenance.checkpoint_work_pending(), now)
+                && maintenance.checkpoint_can_progress()
+        };
+        let exclusive_queued = self.slots.iter().any(|slot| {
+            slot.detached_commit
+                || slot.transport_open()
+                    && (slot.close_requested
+                        || slot.terminate
+                        || slot.interrupted.load(Ordering::Acquire) && slot.conn().is_parked())
+        }) || self.durability_ready
+            && (self.buffered_subscription_work()
+                || self.subscriptions.iter().any(|slot| slot.ready != [0; 2])
+                || self
+                    .next_subscription_retry_timeout()
+                    .is_some_and(|delay| delay.is_zero()));
+        let worked = self.try_reactor_exclusive(|server| {
+            server.service_connection_mailboxes();
+            server.with_reactor_workspace(|server| {
+                server.finish_detached_commits();
+                server.advance_subscription_commits()?;
+                if server.durability_ready {
+                    server.process_subscription_events()?;
+                    server.pump_replication_streams();
+                    server.reconcile_subscriptions()?;
+                    for slot in 0..server.subscriptions.len() {
+                        let worker = &server.subscriptions[slot];
+                        if worker.registered
+                            && !worker.apply.awaiting_durability()
+                            && worker.client.has_buffered_frame()
+                        {
+                            server.advance_subscription(slot, false, true, false)?;
+                        }
+                    }
+                }
+                std::io::Result::Ok(())
+            })?;
+            if checkpoint_ready || (had_responses && schedule.should_run(true, now)) {
+                let cache_generation = server.engine.cache_capacity_generation();
+                let beat = server.engine.checkpoint_beat();
+                server.engine.observe_cache_capacity();
+                schedule.observe(beat, now, &mut server.durability_ready);
+                server.durability_ready &= !server.engine.publication_failed();
+                if server.engine.cache_capacity_generation() != cache_generation {
+                    server.wake_lock_waiters();
                 }
                 if matches!(
                     beat,
@@ -1831,16 +1834,20 @@ impl Server {
                         | CheckpointBeat::LocalFailure
                         | CheckpointBeat::StorageFailure
                 ) {
-                    self.wake_io_waiters();
-                    self.finish_response_batch(publication_error.as_ref());
+                    server.wake_io_waiters();
                 }
             }
-            // Maintenance and its awakened queries can open new requests.
-            // Register their final sockets before the next blocking wait.
-            self.sync_reactor_io()
-                .during("register background requests")?;
+            Ok(())
+        });
+        if let Some(result) = worked {
+            self.workers.resume_dispatches();
+            result
+        } else {
+            if exclusive_queued {
+                self.workers.yield_to_reactor();
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     fn sync_reactor_io(&mut self) -> std::io::Result<()> {
@@ -1889,6 +1896,7 @@ impl Server {
             log_io("deregister operations listener", &error);
         }
         self.stopping = true;
+        self.workers.resume_dispatches();
         for slot in self.slots.iter().filter(|slot| slot.running()) {
             slot.interrupted.store(true, Ordering::Release);
         }
@@ -2017,11 +2025,22 @@ impl Server {
         if slot.generation != generation || !slot.transport_open() || slot.close_requested {
             return;
         }
-        if readable && slot.want_read && !publication_ready {
-            self.release(index);
-            return;
-        }
         if readable && slot.want_read && slot.pending_response.is_none() {
+            match self.slots[index].conn_mut().read_plain_startup() {
+                crate::pg::conn::StartupRead::Waiting => return,
+                crate::pg::conn::StartupRead::Close(request) => {
+                    if let Some(request) = request {
+                        self.cancel(request);
+                    }
+                    self.recycle_slot(index);
+                    return;
+                }
+                crate::pg::conn::StartupRead::Dispatch => {}
+            }
+            if !publication_ready {
+                self.release(index);
+                return;
+            }
             if let Some(workspace) = self.query_workspaces.acquire(index) {
                 self.dispatch_query(index, workspace, QueryDispatchKind::Readable);
                 return;
@@ -2147,8 +2166,15 @@ impl Server {
         assert!(slot.conn.replace(conn).is_none());
         self.running_dispatches -= 1;
         self.release_query_workspace(owner, workspace);
-        if response.is_some_and(PendingResponse::closes) || self.slots[owner].close_requested {
+        if self.slots[owner].close_requested {
             self.release(owner);
+        } else if let Some(response) = response.filter(|response| response.closes()) {
+            self.engine.restore_execution_identity(identity);
+            let conn = self.slots[owner].conn_mut();
+            conn.enter_thread();
+            let after = conn.finish_response(response, None);
+            conn.leave_thread();
+            self.complete_dispatch(owner, after);
         } else {
             if let Some(response) = response {
                 self.slots[owner].pending_response = Some(PendingQueryResponse {
@@ -2170,39 +2196,22 @@ impl Server {
     }
 
     fn wake_query_workspace_handoff(&mut self, mut handoff: Option<(usize, QueryWorkspaceId)>) {
-        while let Some((index, _workspace)) = handoff {
+        while let Some((index, workspace)) = handoff {
+            let slot = &self.slots[index];
             if self.stopping
-                || index >= self.slots.len()
-                || !self.slots[index].transport_open()
-                || self.slots[index].close_requested
-                || self.slots[index].terminate
+                || !slot.transport_open()
+                || slot.close_requested
+                || slot.terminate
+                || slot.pending_response.is_some()
+                || !slot.conn().wants_read()
             {
                 handoff = self.query_workspaces.cancel(index);
                 continue;
             }
-            if !self.slots[index].conn().wants_read() {
-                handoff = self.query_workspaces.cancel(index);
-                continue;
-            }
-            let slot = &mut self.slots[index];
-            if slot.want_read {
-                return;
-            }
-            let token = token_for(index as u32, slot.generation);
-            match self
-                .reactor
-                .set_read_interest(slot.conn().stream().as_fd(), token, true)
-            {
-                Ok(()) => {
-                    slot.want_read = true;
-                    return;
-                }
-                Err(error) => {
-                    log_io("resume query workspace waiter", &error);
-                    self.release(index);
-                    return;
-                }
-            }
+            // The original socket event can already be consumed. In particular
+            // an SSLRequest's complete header lives in the connection buffer.
+            self.dispatch_query(index, workspace, QueryDispatchKind::Readable);
+            return;
         }
     }
 
@@ -2452,9 +2461,14 @@ impl Server {
     }
 
     fn next_parked_wait_timeout(&self) -> Option<Duration> {
+        if self.query_workspaces.used() == self.capacity_limits.query_workspace_slots {
+            return None;
+        }
         self.slots
             .iter()
-            .filter(|slot| !slot.close_requested && !slot.terminate)
+            .filter(|slot| {
+                !slot.close_requested && !slot.terminate && slot.pending_response.is_none()
+            })
             .filter_map(|slot| slot.conn.as_ref()?.parked_wait_remaining())
             .min()
     }
@@ -4014,6 +4028,13 @@ impl Server {
         if let Some(database) = self.slots[index].conn().authenticated_database() {
             self.engine.release_database_connection(database);
         }
+        self.recycle_slot(index);
+        self.wake_query_workspace_handoff(workspace_handoff);
+    }
+
+    /// Returns a slot after engine cleanup or a plain startup that never
+    /// entered the engine.
+    fn recycle_slot(&mut self, index: usize) {
         let slot = &mut self.slots[index];
         if let Some(stream) = slot.conn_mut().close() {
             // Deregister while the socket is open: once it closes, its
@@ -4040,7 +4061,6 @@ impl Server {
             .expect("released slot cannot exceed capacity");
         self.operations_metrics.postgres_closed =
             self.operations_metrics.postgres_closed.saturating_add(1);
-        self.wake_query_workspace_handoff(workspace_handoff);
     }
 
     fn finish_detached_commits(&mut self) {
@@ -4320,9 +4340,8 @@ impl Server {
         self.reload_object_store_credentials();
     }
 
-    /// Changes how many SQL workers take steps. It runs between batches, so
-    /// no step is running: a retiring worker has finished its last step and
-    /// parks, and an added worker takes steps from the next batch.
+    /// Changes who may claim the next dispatch. A retiring worker finishes
+    /// the step it already claimed and an added worker can claim queued work.
     fn reload_sql_workers(&mut self) {
         if self.config_file.is_empty() {
             return;
@@ -5926,7 +5945,8 @@ mod tests {
             packet[..4].copy_from_slice(&16_i32.to_be_bytes());
             packet[4..8].copy_from_slice(&80_877_102_i32.to_be_bytes());
             packet[8..].copy_from_slice(&self.backend_key);
-            socket.write_all(&packet).unwrap();
+            socket.write_all(&packet[..8]).unwrap();
+            socket.write_all(&packet[8..]).unwrap();
         }
 
         fn value(&mut self, sql: &str) -> String {
@@ -6391,6 +6411,16 @@ mod tests {
             blocked.notifications,
             [("reactor_handoff".into(), "during dispatch".into())]
         );
+
+        blocked
+            .query("BEGIN; CREATE TEMP TABLE reactor_owned (value int)")
+            .unwrap();
+        let release = hold(&mut blocked, "SELECT 1");
+        let _ = exclusive_worker_steps(operations);
+        blocked.cancel_request(address);
+        assert_eq!(blocked.read_until_ready().unwrap_err().0, "57014");
+        drop(release);
+        blocked.query("ROLLBACK").unwrap();
 
         let release = hold(&mut blocked, "SELECT 1");
         drop(blocked);

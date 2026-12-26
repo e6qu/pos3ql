@@ -1484,8 +1484,15 @@ impl Conn {
                 // Progress on another session's read does not finish this
                 // one's: rerunning it would only count as a restart.
                 crate::sql::StatementWait::ObjectIo => {
-                    retry_waiters
-                        && !engine.connection_awaits_read(self.execution_identity().read_owner())
+                    if let Some(staged) = self.txn.staged_commit() {
+                        // Standby feedback can publish the journal on a
+                        // worker before the reactor samples its position.
+                        staged.lsn <= engine.durable_lsn()
+                    } else {
+                        retry_waiters
+                            && !engine
+                                .connection_awaits_read(self.execution_identity().read_owner())
+                    }
                 }
                 crate::sql::StatementWait::CacheCapacity => {
                     self.parked_generation != engine.cache_capacity_generation()
@@ -12402,6 +12409,44 @@ mod tests {
             ReplicationMode::None,
             "IDENTIFY_SYSTEM"
         ));
+    }
+
+    #[test]
+    fn a_durable_parked_commit_can_retry_without_an_io_notification() {
+        let mut config = Config::default_dev();
+        config.data_dir = std::env::temp_dir()
+            .join(format!("pos3ql-durable-retry-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        config.remove_test_data_dir_on_drop();
+        config.max_connections = 2;
+        config.max_tables = 4;
+        config.row_overlay_slots = 64;
+        let mut budget = crate::sql::test_engine_budget(&config, 1 << 29);
+        let mut engine = Engine::new(&config, &mut budget).unwrap();
+        let mut waiter = Conn::new(&config, &mut budget).unwrap();
+        waiter.txn.stage_commit(
+            engine.durable_lsn() + 1,
+            crate::sql::txn::CommitTarget::Ordinary,
+            crate::sql::txn::CommitBarrier::Journal,
+        );
+        waiter.park(crate::sql::StatementWait::ObjectIo, 0);
+        assert!(!waiter.parked_retry_ready(&engine, 0, true));
+
+        let mut writer = Conn::new(&config, &mut budget).unwrap();
+        writer.id = 1;
+        writer.enter_ready_for_tests(&engine);
+        assert!(writer.recv.append(&frontend(
+            wire::FMSG_QUERY,
+            b"CREATE TABLE journal_progress (id int)\0"
+        )));
+        assert!(matches!(
+            writer.process_message(&mut engine),
+            Step::Continue
+        ));
+        assert!(!has_backend_message(writer.send.readable(), b'E'));
+        engine.commit_wal().unwrap();
+        assert!(waiter.parked_retry_ready(&engine, 0, false));
     }
 
     #[test]

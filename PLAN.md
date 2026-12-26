@@ -230,6 +230,8 @@ The reactor and workers prepare their thread-local diagnostic storage
 before accepting connections.
 A logical replication stream schedules another scan when it passes an
 unpublished transaction. Buffered frames wait for socket write readiness.
+A parked commit compares its journal position to the durable position
+even when standby feedback published it outside the reactor.
 Standalone SQL backend requests can run beside shared steps. A query
 that combines one with other expressions keeps the exclusive gate
 before issuing the request.

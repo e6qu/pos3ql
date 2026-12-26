@@ -1650,6 +1650,15 @@ if [[ "$PG_SUBSCRIBER_AVAILABLE" == true ]]; then
     ok "pos3ql-published orphans, skipped foreign key actions, replica triggers and PL/pgSQL calls match PostgreSQL"
   else
     bad "pos3ql-published replica-role apply comparison"
+    if [[ $(uname -s) == Linux ]] && command -v gdb >/dev/null; then
+      for pid in "$SUB_POS3QL_PID" "$SERVER_PID"; do
+        if server_alive "$pid"; then
+          printf 'Subscription server stack for PID %s\n' "$pid"
+          POS3QL_SERVER_PID="$pid" PYTHONPATH="$EXT" PYTHONDONTWRITEBYTECODE=1 \
+            python3 -c 'from wire_probe import capture_stalled_server; capture_stalled_server()'
+        fi
+      done
+    fi
     postgresql_subscriber_log
     tail -80 "$WORK/subscription-pos3ql.log"
     tail -80 "$WORK/server.log"

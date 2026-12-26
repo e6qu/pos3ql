@@ -206,6 +206,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install native debugger for subscription failure diagnostics
+        run: |
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          sudo apt-get "${apt_sources[@]}" install --yes --no-install-recommends gdb
       - name: Expose PostgreSQL 18 publisher and client adapters
         run: |
           docker run --rm --detach --name pos3ql-subscription-publisher \

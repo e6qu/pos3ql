@@ -75,6 +75,9 @@ the remote server with every queued row and counts the rows it skips.
 Replication keeps scanning after filtered transactions and does not wait
 for an idle keepalive to reach the next committed change. The subscription
 comparison records the first failure if cleanup stalls.
+A parked commit can finish after another worker publishes its journal
+range. The retry checks the durable position even without a new I/O event.
+The hosted subscription comparison captures both servers' stacks on failure.
 The driver fixture waits for the server to remove a disconnected client's
 temporary tables.
 The hosted differential fixture uses three workers for the regression

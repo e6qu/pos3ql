@@ -6500,7 +6500,10 @@ mod tests {
         blocked.cancel_request(address);
         assert_eq!(blocked.read_until_ready().unwrap_err().0, "57014");
         drop(release);
-        assert_eq!(control.value(&format!("SELECT pg_blocking_pids({pid})")), "{}");
+        assert_eq!(
+            control.value(&format!("SELECT pg_blocking_pids({pid})")),
+            "{}"
+        );
         blocked.query("ROLLBACK").unwrap();
         assert_eq!(control.value("SELECT pg_advisory_unlock(82541)"), "t");
 

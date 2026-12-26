@@ -232,6 +232,8 @@ A logical replication stream schedules another scan when it passes an
 unpublished transaction. Buffered frames wait for socket write readiness.
 A parked commit compares its journal position to the durable position
 even when standby feedback published it outside the reactor.
+An I/O event can retry a commit before publication. The commit still
+keeps its response behind the durability barrier.
 Standalone SQL backend requests can run beside shared steps. A query
 that combines one with other expressions keeps the exclusive gate
 before issuing the request.

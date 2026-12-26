@@ -1484,15 +1484,14 @@ impl Conn {
                 // Progress on another session's read does not finish this
                 // one's: rerunning it would only count as a restart.
                 crate::sql::StatementWait::ObjectIo => {
-                    if let Some(staged) = self.txn.staged_commit() {
-                        // Standby feedback can publish the journal on a
-                        // worker before the reactor samples its position.
-                        staged.lsn <= engine.durable_lsn()
-                    } else {
-                        retry_waiters
+                    // Standby feedback can publish the journal on a worker
+                    // before the reactor samples its position.
+                    self.txn
+                        .staged_commit()
+                        .is_some_and(|staged| staged.lsn <= engine.durable_lsn())
+                        || (retry_waiters
                             && !engine
-                                .connection_awaits_read(self.execution_identity().read_owner())
-                    }
+                                .connection_awaits_read(self.execution_identity().read_owner()))
                 }
                 crate::sql::StatementWait::CacheCapacity => {
                     self.parked_generation != engine.cache_capacity_generation()
@@ -12431,7 +12430,8 @@ mod tests {
             crate::sql::txn::CommitBarrier::Journal,
         );
         waiter.park(crate::sql::StatementWait::ObjectIo, 0);
-        assert!(!waiter.parked_retry_ready(&engine, 0, true));
+        assert!(!waiter.parked_retry_ready(&engine, 0, false));
+        assert!(waiter.parked_retry_ready(&engine, 0, true));
 
         let mut writer = Conn::new(&config, &mut budget).unwrap();
         writer.id = 1;

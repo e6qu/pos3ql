@@ -58,6 +58,12 @@ slot count their setup allocates.
 An object-store journal batch keeps the first commit's collection deadline
 when another worker appends to it. The performance smoke test checks PUT
 amplification under synchronized commits.
+A canceled retry removes its advisory and row wait records even when it
+ends before attempting to take the lock again. Session locks and retained
+advisory results keep their own lifetimes.
+A lock release can arrive while a parked worker completion still holds
+its response. The reactor checks the waiter again after that response
+barrier, before waiting for another socket event.
 The hosted differential fixture uses three workers for the regression
 schedule and the two-session MVCC comparison. Journal publication takes its
 range and durable position together, so a concurrent append cannot be

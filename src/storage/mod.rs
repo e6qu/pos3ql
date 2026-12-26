@@ -22300,6 +22300,13 @@ impl Storage {
         transaction_failed: bool,
         backend_xid: Option<u32>,
     ) {
+        {
+            // A retry can end before reaching the lock acquisition that
+            // registered its wait. Retire that wait with the statement.
+            let mut locks = self.lock_state();
+            let LockState { advisory, row, .. } = &mut *locks;
+            advisory.finish_wait(pid, row);
+        }
         let now = crate::sql::datetime::now_micros();
         let mut active = None;
         if let Some(activity) = self

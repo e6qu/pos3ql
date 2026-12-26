@@ -745,12 +745,17 @@ impl AdvisoryLockManager {
         }
     }
 
-    /// Abandons a parked executor attempt without releasing session locks that
-    /// earlier expressions in the statement successfully acquired.
-    pub(crate) fn cancel_statement(&mut self, connection_id: i32, wait_graph: &mut LockManager) {
+    /// Removes the wait records independently of locks and replay state.
+    pub(crate) fn finish_wait(&mut self, connection_id: i32, wait_graph: &mut LockManager) {
         let wait_owner = connection_wait_owner(connection_id);
         self.clear_wait(wait_owner);
         wait_graph.clear_wait(wait_owner);
+    }
+
+    /// Abandons a parked executor attempt without releasing session locks that
+    /// earlier expressions in the statement successfully acquired.
+    pub(crate) fn cancel_statement(&mut self, connection_id: i32, wait_graph: &mut LockManager) {
+        self.finish_wait(connection_id, wait_graph);
         self.clear_replay_actions(connection_id);
         if let Some(state) = self
             .replay_states

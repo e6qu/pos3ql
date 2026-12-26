@@ -1711,13 +1711,8 @@ impl Server {
             }
             self.advance_operations_probes();
             self.collect_query_completions();
-            if publication_ready {
-                if completed_block_read {
-                    self.wake_io_waiters();
-                }
-                // A statement or lock timeout can wake the reactor without
-                // socket readiness or a resource-generation change.
-                self.wake_lock_waiters();
+            if publication_ready && completed_block_read {
+                self.wake_io_waiters();
             }
             if let Err(error) = self.advance_dispatch_publication() {
                 publication_error = Some(error);
@@ -1767,6 +1762,12 @@ impl Server {
             if self.engine.fatal_commit_failure().is_some() {
                 return Err(std::io::Error::from(std::io::ErrorKind::Other))
                     .during("complete a commit");
+            }
+            if self.durability_ready {
+                // A parked completion can become eligible after its response
+                // barrier. Recheck before polling even if no socket or timer
+                // will report the lock release again.
+                self.wake_lock_waiters();
             }
             // Maintenance and its awakened queries can open new requests.
             // Register their final sockets before the next blocking wait.
@@ -6419,12 +6420,7 @@ mod tests {
         let mut other_database = TestClient::connect_to_database(address, "reactor_other", b"");
         blocked.query("LISTEN reactor_handoff").unwrap();
         other_database.query("LISTEN reactor_handoff").unwrap();
-        let hold = |client: &mut TestClient, sql: &str| {
-            let pid = i32::from_be_bytes(client.backend_key[..4].try_into().unwrap());
-            assert_ne!(pid, 0);
-            let release = ReleaseHold;
-            super::TEST_HELD_DISPATCH.store(pid, Ordering::Release);
-            client.send_query(sql);
+        let await_dispatch = |pid| {
             let deadline = crate::test_wait::deadline();
             while super::TEST_HELD_DISPATCH.load(Ordering::Acquire) != -pid {
                 assert!(
@@ -6433,6 +6429,14 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(1));
             }
+        };
+        let hold = |client: &mut TestClient, sql: &str| {
+            let pid = i32::from_be_bytes(client.backend_key[..4].try_into().unwrap());
+            assert_ne!(pid, 0);
+            let release = ReleaseHold;
+            super::TEST_HELD_DISPATCH.store(pid, Ordering::Release);
+            client.send_query(sql);
+            await_dispatch(pid);
             release
         };
 
@@ -6481,6 +6485,25 @@ mod tests {
         blocked.query("ROLLBACK").unwrap();
 
         let pid = i32::from_be_bytes(blocked.backend_key[..4].try_into().unwrap());
+        control
+            .query("SELECT pg_advisory_lock(82541); SELECT pg_advisory_lock(82542)")
+            .unwrap();
+        blocked.query("BEGIN").unwrap();
+        blocked.send_query("SELECT pg_advisory_lock(82541)");
+        await_lock_waiters(&mut control, 1);
+        // Unlocking the other key wakes the wait graph while 82541 stays held.
+        // Cancel before the retried statement reaches its lock acquisition.
+        let release = ReleaseHold;
+        super::TEST_HELD_DISPATCH.store(pid, Ordering::Release);
+        assert_eq!(control.value("SELECT pg_advisory_unlock(82542)"), "t");
+        await_dispatch(pid);
+        blocked.cancel_request(address);
+        assert_eq!(blocked.read_until_ready().unwrap_err().0, "57014");
+        drop(release);
+        assert_eq!(control.value(&format!("SELECT pg_blocking_pids({pid})")), "{}");
+        blocked.query("ROLLBACK").unwrap();
+        assert_eq!(control.value("SELECT pg_advisory_unlock(82541)"), "t");
+
         let release = hold(&mut blocked, "SELECT 1");
         assert_eq!(
             control.value(&format!("SELECT pg_terminate_backend({pid})")),
@@ -10360,7 +10383,9 @@ mod tests {
                                 let waiter = scope.spawn(|| run(&mut session));
                                 await_lock_waiters(&mut TestClient::connect(address), 1);
                                 control.query("ROLLBACK").unwrap();
-                                waiter.join().unwrap()
+                                waiter
+                                    .join()
+                                    .unwrap_or_else(|_| panic!("{context} timed out"))
                             })
                         }
                     };

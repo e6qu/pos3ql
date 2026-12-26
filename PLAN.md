@@ -219,6 +219,9 @@ connection slot. Ordinary authentication can run beside shared SQL steps.
 A login trigger waits for the exclusive gate before it starts and holds the
 startup response until its transaction commits. Plain wire cancellation
 reaches workers even while an exclusive step owns the execution gate.
+Finishing a canceled lock retry clears its wait before returning the error.
+The reactor retries parked work after it releases buffered responses, so
+a lock released in the same turn can wake a newly parked step.
 Standalone SQL backend requests can run beside shared steps. A query
 that combines one with other expressions keeps the exclusive gate
 before issuing the request.

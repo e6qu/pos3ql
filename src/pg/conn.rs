@@ -242,6 +242,8 @@ pub enum Phase {
     AwaitSaslInit,
     /// SASL in flight; waiting for SASLResponse (client-final).
     AwaitSaslFinal,
+    /// Authentication finished; login triggers need an exclusive step.
+    AwaitLogin,
     /// Login triggers have run; their commit awaits object storage.
     AwaitLoginCommit,
     /// Normal message flow.
@@ -300,6 +302,12 @@ pub(crate) struct CancelRequest {
     pid: i32,
     key: [u8; 16],
     key_len: u8,
+}
+
+pub(crate) enum StartupRead {
+    Dispatch,
+    Waiting,
+    Close(Option<CancelRequest>),
 }
 
 impl CancelRequest {
@@ -908,6 +916,10 @@ impl Conn {
         self.authenticated_database
     }
 
+    pub(crate) fn authenticated_database_oid(&self) -> Option<crate::storage::DatabaseOid> {
+        self.auth_database.map(|database| database.oid)
+    }
+
     pub(crate) fn is_terminating(&self) -> bool {
         !matches!(self.termination, TerminationState::Open)
     }
@@ -954,6 +966,51 @@ impl Conn {
 
     pub(crate) fn take_cancel_request(&mut self) -> Option<CancelRequest> {
         self.cancel_request.take()
+    }
+
+    /// Reads the plain startup header on the reactor. A CancelRequest needs
+    /// no workspace or gate and can interrupt an exclusive SQL step. Ordinary
+    /// startup, including TLS negotiation, stays on the worker.
+    pub(crate) fn read_plain_startup(&mut self) -> StartupRead {
+        if self.phase != Phase::Startup || self.tls.is_some() || self.pending_tls.is_some() {
+            return StartupRead::Dispatch;
+        }
+        loop {
+            let header = self.recv.readable();
+            let target = if header.len() < 8 {
+                8
+            } else {
+                let length = i32::from_be_bytes(header[..4].try_into().unwrap());
+                let code = i32::from_be_bytes(header[4..8].try_into().unwrap());
+                if code != wire::REQUEST_CANCEL {
+                    return StartupRead::Dispatch;
+                }
+                if !matches!(length, 16 | 28) || length as usize > self.recv.capacity() {
+                    return StartupRead::Close(None);
+                }
+                if header.len() >= length as usize {
+                    return StartupRead::Close(parse_cancel_request(&header[..length as usize]));
+                }
+                length as usize
+            };
+            let remaining = target - header.len();
+            let write = self.recv.writable();
+            let available = remaining.min(write.len());
+            match self
+                .stream
+                .as_mut()
+                .expect("open startup socket")
+                .read(&mut write[..available])
+            {
+                Ok(0) => return StartupRead::Close(None),
+                Ok(bytes) => self.recv.advance(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return StartupRead::Waiting;
+                }
+                Err(_) => return StartupRead::Close(None),
+            }
+        }
     }
 
     pub(crate) fn cancel_parked(&mut self, engine: &mut Engine) -> bool {
@@ -1089,28 +1146,45 @@ impl Conn {
         // PostgreSQL never interleaves a notification into a result. While
         // a statement is parked, queued output is draining, or a response
         // waits for publication, the frame is held until that output ends.
-        let build = |buffer: &mut FixedBuf| {
-            let mut message = wire::MsgOut::begin(buffer, wire::MSG_NOTIFICATION_RESPONSE);
-            message.i32(pid);
-            message.cstr(channel);
-            message.cstr(payload);
-            message.finish()
-        };
-        if !self.inside_result() && self.held_notifications.is_empty() {
-            let mark = self.send.mark();
-            if build(&mut self.send).is_ok() {
-                return true;
-            }
-            self.send.truncate_to(mark);
+        if !self.inside_result()
+            && self.held_notifications.is_empty()
+            && Self::append_notification_frame(&mut self.send, pid, channel, payload)
+        {
+            return true;
         }
-        let _ = self.held_notifications.writable();
-        let mark = self.held_notifications.mark();
-        if build(&mut self.held_notifications).is_ok() {
+        Self::append_notification_frame(&mut self.held_notifications, pid, channel, payload)
+    }
+
+    pub(crate) fn append_notification_frame(
+        buffer: &mut FixedBuf,
+        pid: i32,
+        channel: &str,
+        payload: &str,
+    ) -> bool {
+        let _ = buffer.writable();
+        let mark = buffer.mark();
+        let mut message = wire::MsgOut::begin(buffer, wire::MSG_NOTIFICATION_RESPONSE);
+        message.i32(pid);
+        message.cstr(channel);
+        message.cstr(payload);
+        if message.finish().is_ok() {
             true
         } else {
-            self.held_notifications.truncate_to(mark);
+            buffer.truncate_to(mark);
             false
         }
+    }
+
+    pub(crate) fn queue_notification_frame(&mut self, frame: &[u8]) -> bool {
+        if !self.inside_result() && self.held_notifications.is_empty() && self.send.append(frame) {
+            return true;
+        }
+        self.held_notifications.append(frame)
+    }
+
+    pub(crate) fn first_notification_frame(bytes: &[u8]) -> &[u8] {
+        let length = 1 + i32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        &bytes[..length]
     }
 
     fn inside_result(&self) -> bool {
@@ -1121,12 +1195,11 @@ impl Conn {
     /// in progress.
     fn release_held_notifications(&mut self) {
         while !self.inside_result() && !self.held_notifications.is_empty() {
-            let bytes = self.held_notifications.readable();
-            let length = 1 + i32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
-            if !self.send.append(&bytes[..length]) {
+            let frame = Self::first_notification_frame(self.held_notifications.readable());
+            if !self.send.append(frame) {
                 break;
             }
-            self.held_notifications.consume(length);
+            self.held_notifications.consume(frame.len());
         }
     }
 
@@ -1134,6 +1207,20 @@ impl Conn {
         self.send.is_empty()
             && self.overflow.is_empty()
             && self.tls.as_ref().is_none_or(|tls| !tls.wants_write())
+    }
+
+    /// A closed socket whose only remaining input is the Terminate frame
+    /// can be cleaned up on the reactor without dispatching SQL.
+    pub(crate) fn peer_sent_only_terminate(&self) -> bool {
+        if self.tls.is_some() || !self.recv.is_empty() {
+            return false;
+        }
+        let mut bytes = [0; 6];
+        match self.stream().peek(&mut bytes) {
+            Ok(0) => true,
+            Ok(5) => bytes[..5] == *b"X\0\0\0\x04",
+            _ => false,
+        }
     }
 
     /// Half-closes only after the complete FatalResponse is on the socket.
@@ -1363,7 +1450,9 @@ impl Conn {
                 | Phase::AwaitMd5
                 | Phase::AwaitSaslInit
                 | Phase::AwaitSaslFinal => self.process_auth(engine, cancel_key, auth),
-                Phase::AwaitLoginCommit => self.finish_startup(engine, cancel_key),
+                Phase::AwaitLogin | Phase::AwaitLoginCommit => {
+                    self.finish_startup(engine, cancel_key)
+                }
                 Phase::Ready | Phase::SkipToSync => self.process_message(engine),
             };
             match after {
@@ -1378,18 +1467,16 @@ impl Conn {
         }
     }
 
-    pub(crate) fn retry_parked(
-        &mut self,
-        engine: &mut Engine,
-        cancel_key: &[u8],
+    pub(crate) fn parked_retry_ready(
+        &self,
+        engine: &Engine,
         generation: u64,
         retry_waiters: bool,
-    ) -> Option<PendingResponse> {
+    ) -> bool {
         if !self.parked {
-            return None;
+            return false;
         }
-        let ready = self
-            .statement_wait_remaining()
+        self.statement_wait_remaining()
             .is_some_and(|remaining| remaining.is_zero())
             || match self.parked_wait {
                 crate::sql::StatementWait::Lock => {
@@ -1398,7 +1485,8 @@ impl Conn {
                 // Progress on another session's read does not finish this
                 // one's: rerunning it would only count as a restart.
                 crate::sql::StatementWait::ObjectIo => {
-                    retry_waiters && !engine.read_owner_awaits_read()
+                    retry_waiters
+                        && !engine.connection_awaits_read(self.execution_identity().read_owner())
                 }
                 crate::sql::StatementWait::CacheCapacity => {
                     self.parked_generation != engine.cache_capacity_generation()
@@ -1415,8 +1503,17 @@ impl Conn {
                 }
                 // The retry is the exclusive step it waited for.
                 crate::sql::StatementWait::ExclusiveStep => true,
-            };
-        if !ready {
+            }
+    }
+
+    pub(crate) fn retry_parked(
+        &mut self,
+        engine: &mut Engine,
+        cancel_key: &[u8],
+        generation: u64,
+        retry_waiters: bool,
+    ) -> Option<PendingResponse> {
+        if !self.parked_retry_ready(engine, generation, retry_waiters) {
             return None;
         }
         // The worker may have served another database while this statement
@@ -1442,7 +1539,9 @@ impl Conn {
             }
             resuming = false;
             let step = match self.phase {
-                Phase::AwaitLoginCommit => self.finish_startup(engine, cancel_key),
+                Phase::AwaitLogin | Phase::AwaitLoginCommit => {
+                    self.finish_startup(engine, cancel_key)
+                }
                 _ => self.process_message(engine),
             };
             match step {
@@ -1460,11 +1559,10 @@ impl Conn {
         })
     }
 
-    /// Whether this connection's next step must run alone (see
-    /// `sql::step_gate`). Only a ready client outside replication and
-    /// termination, in no transaction an exclusive step worked in, may share.
+    /// Whether this connection's next step must run alone. Ordinary startup
+    /// can share the gate until it encounters a login trigger.
     pub(crate) fn needs_exclusive_step(&self) -> bool {
-        !matches!(self.phase, Phase::Ready | Phase::SkipToSync)
+        matches!(self.phase, Phase::AwaitLogin | Phase::AwaitLoginCommit)
             || self.replication != ReplicationMode::None
             || self.replication_stream.is_some()
             || self.replication_completion_pending
@@ -1906,6 +2004,9 @@ impl Conn {
             );
             return Step::Close;
         };
+        if engine.select_database(database.oid).is_err() {
+            return Step::Close;
+        }
         if self.authenticated_role.is_none() {
             let Some(login) = self.auth_login else {
                 return Step::Close;
@@ -1967,6 +2068,11 @@ impl Conn {
             )
         };
         if let Err(error) = login_trigger_result {
+            if error.sqlstate.awaits_exclusive_step() {
+                self.phase = Phase::AwaitLogin;
+                self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+                return Step::Parked;
+            }
             if (error.sqlstate == sqlstate::INTERNAL_IO_WAIT
                 || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
                 && (self.txn.staged_commit().is_some() || self.txn.commit_admission().is_some())
@@ -2329,11 +2435,12 @@ impl Conn {
             return Step::Close;
         }
 
-        // A shared step admits query messages and input to a COPY already in
-        // progress. Terminate only ends the connection. The reactor tears it
-        // down between batches.
-        if crate::sql::step_gate::in_shared_step()
-            && !matches!(
+        // A shared step admits ordinary queries and COPY already in progress.
+        // A pipelined first message can follow replication startup in this
+        // dispatch, so check replication even though subsequent dispatches
+        // already acquire the exclusive gate.
+        if crate::sql::step_gate::in_shared_step() {
+            let ordinary_message = matches!(
                 msg_type,
                 wire::FMSG_QUERY
                     | wire::FMSG_TERMINATE
@@ -2344,15 +2451,16 @@ impl Conn {
                     | wire::FMSG_SYNC
                     | wire::FMSG_FLUSH
                     | wire::FMSG_CLOSE
-            )
-            && !(self.copy.is_some()
+            );
+            let copy_message = self.copy.is_some()
                 && matches!(
                     msg_type,
                     wire::FMSG_COPY_DATA | wire::FMSG_COPY_DONE | wire::FMSG_COPY_FAIL
-                ))
-        {
-            self.park(crate::sql::StatementWait::ExclusiveStep, 0);
-            return Step::Parked;
+                );
+            if self.replication != ReplicationMode::None || !(ordinary_message || copy_message) {
+                self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+                return Step::Parked;
+            }
         }
 
         // Statements closed while portals run them keep their bytes.
@@ -10996,15 +11104,30 @@ mod tests {
             startup.extend_from_slice(parameters);
             assert!(connection.recv.append(&startup));
             assert!(matches!(
-                crate::mem::guard::forbid_alloc(|| connection.process_startup(
-                    &mut engine,
-                    CANCEL_KEY,
-                    &auth,
-                    None
-                )),
+                crate::mem::guard::forbid_alloc(|| {
+                    crate::sql::step_gate::run_step(true, || {
+                        connection.process_startup(&mut engine, CANCEL_KEY, &auth, None)
+                    })
+                }),
                 Step::Parked
             ));
             assert!(connection.recv.is_empty());
+            assert_eq!(connection.phase, Phase::AwaitLogin);
+            assert!(connection.needs_exclusive_step());
+            assert!(!connection.txn.is_active());
+            assert!(!has_backend_message(
+                connection.send.readable(),
+                wire::MSG_AUTHENTICATION
+            ));
+            assert_eq!(
+                crate::mem::guard::forbid_alloc(|| {
+                    connection
+                        .retry_parked(&mut engine, CANCEL_KEY, 0, false)
+                        .unwrap()
+                })
+                .after,
+                After::Continue
+            );
             for _ in 0..3 {
                 assert_eq!(connection.phase, Phase::AwaitLoginCommit);
                 assert!(connection.parked && connection.txn.staged_commit().is_some());

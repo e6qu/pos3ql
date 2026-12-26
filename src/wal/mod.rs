@@ -53,22 +53,22 @@ pub(crate) const RECORD_VERSION: u8 = 39;
 /// Construction is private to the journal, so callers cannot pair an LSN with
 /// offsets from another batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommittedBatch {
+pub(crate) struct CommittedBatch {
     first_lsn: u64,
     start: u64,
     end: u64,
 }
 
 impl CommittedBatch {
-    pub const fn first_lsn(self) -> u64 {
+    pub(crate) const fn first_lsn(self) -> u64 {
         self.first_lsn
     }
 
-    pub const fn byte_len(self) -> usize {
+    pub(crate) const fn byte_len(self) -> usize {
         (self.end - self.start) as usize
     }
 
-    pub const fn start(self) -> u64 {
+    pub(crate) const fn start(self) -> u64 {
         self.start
     }
 }
@@ -3521,19 +3521,6 @@ impl Wal {
         Ok(())
     }
 
-    /// The committed range awaiting immutable publication.
-    pub fn last_committed_batch(&self) -> Option<CommittedBatch> {
-        let journal = self.journal();
-        if journal.batch_first_lsn == 0 {
-            return None;
-        }
-        Some(CommittedBatch {
-            first_lsn: journal.batch_first_lsn,
-            start: journal.batch_start_offset,
-            end: journal.write_offset,
-        })
-    }
-
     /// Bytes of committed-but-not-yet-uploaded WAL accumulated in the current
     /// upload batch (the marker is cleared once its bytes are uploaded). Zero
     /// when nothing awaits upload.
@@ -3642,15 +3629,26 @@ impl Wal {
     /// failure: the in-memory state is already ahead of the journal, and
     /// restart-with-replay is the only consistent way forward.
     pub fn commit(&self) {
+        self.sync_publication(false);
+    }
+
+    /// Sync and optionally take the upload range under the journal lock.
+    /// A concurrent append belongs to a later durable frontier and range.
+    pub(crate) fn sync_publication(&self, take_batch: bool) -> (u64, Option<CommittedBatch>) {
         let mut journal = self.journal();
-        if !journal.dirty {
-            return;
+        if journal.dirty {
+            self.flush_buffer(&mut journal);
+            if !fsync_durable(self.file.as_raw_fd()) {
+                die("pos3ql: WAL fsync failed; aborting for consistency\n");
+            }
+            journal.dirty = false;
         }
-        self.flush_buffer(&mut journal);
-        if !fsync_durable(self.file.as_raw_fd()) {
-            die("pos3ql: WAL fsync failed; aborting for consistency\n");
-        }
-        journal.dirty = false;
+        let batch = (take_batch && journal.batch_first_lsn != 0).then(|| CommittedBatch {
+            first_lsn: core::mem::take(&mut journal.batch_first_lsn),
+            start: journal.batch_start_offset,
+            end: journal.write_offset,
+        });
+        (journal.last_lsn, batch)
     }
 
     /// After a checkpoint made everything up to the current LSN durable in
@@ -3663,12 +3661,6 @@ impl Wal {
         journal.dirty = false;
         journal.batch_first_lsn = 0;
         journal.batch_start_offset = 0;
-    }
-
-    /// Clears the current batch marker after its bytes were captured for
-    /// upload, so the next transaction starts a fresh segment.
-    pub fn clear_batch_marker(&self) {
-        self.journal().batch_first_lsn = 0;
     }
 
     fn flush_buffer(&self, journal: &mut Journal) {

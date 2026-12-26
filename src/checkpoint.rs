@@ -20872,7 +20872,7 @@ mod stored_dependency_tests {
         let reader = crate::storage::SpillReader::new(
             &mut budget,
             3,
-            config.max_sql_workers,
+            config.execution_scratch_slots(),
             Some(checkpointer.block_stack()),
             None,
         )

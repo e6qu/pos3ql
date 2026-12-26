@@ -58,11 +58,14 @@ closes the socket, on any thread.
 
 SQL CPU work runs on **SQL workers**: `max_sql_workers` threads started at
 startup, of which `sql_workers` take work (a reload changes that count; see
-[operations](operations.md#sql-workers)). Each reactor turn hands the
-connection **steps** it queued (a ready protocol message, or a parked
-statement whose wait ended) to the workers as one batch and waits until the
-batch finishes; any active worker takes the next step, so a connection's
-steps may run on different workers.
+[operations](operations.md#sql-workers)). A ready protocol message or
+parked statement that can resume enters a fixed dispatch queue with its
+connection and workspace. One worker owns the connection until it posts
+a completion and wakes the reactor. The reactor can accept connections and
+serve other sockets while a step runs. A connection's successive steps can
+run on different workers. A startup can authenticate beside other shared
+steps. A login trigger takes an exclusive step before it starts. The
+connection becomes ready after the trigger transaction commits.
 
 **Shared and exclusive steps.** An execution gate decides which steps run
 side by side. A **shared** step runs beside other shared steps; an
@@ -128,15 +131,18 @@ Each worker runs a step on its own engine handle. What a step's statements
 leave on the handle for their connection (a parked statement's protocol
 reset, a pending `COPY` or result stream) moves out with the connection when
 the step ends and back into whichever handle runs its next step. The
-reactor's own engine work (subscription apply, logical replication output,
-detached commits, session teardown) runs between batches on a query
-workspace it borrows from the pool and returns, cleared, before the next
-batch; waiters that work wakes run after it returns the workspace. A client
-that sent Terminate and closed its socket is torn down before the other
-events of the reactor turn that saw the close, so a query another session
-sends after a driver's close does not see the closed session's temporary
-tables. An engine wait never reaches a client as an error: it parks the
-statement, and an engine wait reaching the wire's error writer ends the
+reactor keeps a bounded mailbox for each occupied connection slot. It can
+signal a running step at interrupt checks and deliver its pending settings,
+termination or notifications once ownership returns. The reactor has its
+own startup-reserved query workspace. Subscription apply and session cleanup
+that may undo catalog changes use the exclusive execution gate. When there
+is work waiting for that gate, the reactor can let claimed steps finish
+before the workers take more. Plain wire cancellation requests need neither
+a worker nor a query workspace. A `SELECT` that only calls a backend control
+function with literal or parameter arguments can submit the request in a
+shared step. A query combining it with other work takes an exclusive step
+before sending the request. An engine wait never reaches a client as an
+error: it parks the statement, and a wait reaching the wire's error writer ends the
 process. The extended protocol's messages report an engine error through one
 connection method that parks a wait instead (a Parse whose command snapshot
 meets a commit another worker is installing parks until it is installed);
@@ -217,8 +223,8 @@ sees only its own values on any thread. The record shape registry belongs to
 the query workspace a step holds. Scratch that serves one step at a time
 (Storage's spill readers, scan and cursor contexts, value scratch, external
 sort readers, index and comparison arenas, and the genetic join search pool)
-is reserved once per SQL worker at startup (`src/mem/per_worker.rs`); the
-reactor and startup use worker 0's copy, which never overlaps a batch.
+is reserved once per SQL worker and once for the reactor at startup
+(`src/mem/per_worker.rs`).
 
 When a command needs an object that is not cached, it can **yield**: it keeps
 its read requests, data owners and original command deadline, and the worker

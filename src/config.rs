@@ -491,6 +491,14 @@ pub(crate) fn unique_test_dir(label: &str) -> std::path::PathBuf {
 }
 
 impl Config {
+    pub(crate) const fn execution_scratch_slots(&self) -> usize {
+        self.max_sql_workers.saturating_add(1)
+    }
+
+    pub(crate) const fn execution_workspace_slots(&self) -> usize {
+        self.query_workspace_slots.saturating_add(1)
+    }
+
     /// Role catalog slots: `max_roles` (including `postgres`) plus
     /// PostgreSQL's predefined roles, which are always present.
     pub fn role_catalog_slots(&self) -> usize {

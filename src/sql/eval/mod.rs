@@ -13230,6 +13230,13 @@ impl CallSyntax<'static, 'static> {
     }
 }
 
+pub(crate) fn is_backend_request(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("pg_catalog.").unwrap_or(name),
+        "pg_cancel_backend" | "pg_terminate_backend" | "pg_reload_conf"
+    )
+}
+
 fn call<'a>(
     written_name: &str,
     args: &[&'a Expr<'a>],
@@ -13339,9 +13346,12 @@ fn call<'a>(
     if super::ast::is_volatile_function(name) {
         // A sequence reserves or sets its value in one hold of the sequence
         // catalog's lock, so a writing statement takes values beside other
-        // writers; every other volatile call runs exclusively.
+        // writers. Backend signals use the shared registry and reload is a
+        // request to the reactor, so they can be issued beside a running query.
         let sequence = is_sequence_function(name);
-        if !(sequence && crate::sql::step_gate::in_writer_statement()) {
+        let control =
+            crate::sql::step_gate::in_backend_request_statement() && is_backend_request(name);
+        if !(control || sequence && crate::sql::step_gate::in_writer_statement()) {
             crate::sql::step_gate::require_exclusive()?;
         }
         if !sequence {

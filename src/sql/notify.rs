@@ -77,6 +77,7 @@ pub fn payload(text: &str) -> Result<Payload, SqlError> {
 /// full-size inline form is affordable there.
 #[derive(Clone, Copy)]
 pub struct Notification {
+    pub(crate) database: crate::storage::DatabaseOid,
     pub pid: i32,
     pub channel: Channel,
     pub payload: Payload,
@@ -90,6 +91,7 @@ impl Notification {
         // The bytes came from a validated payload, so they fit.
         let _ = core::str::from_utf8(payload_bytes).map(|text| payload.write_str(text));
         Self {
+            database: crate::storage::DatabaseOid::POSTGRES,
             pid,
             channel,
             payload,
@@ -222,6 +224,13 @@ impl NotifyState {
         self.outbox.as_slice()
     }
 
+    pub(crate) fn discard_prefix(&mut self, count: usize) {
+        self.outbox.as_mut_slice().copy_within(count.., 0);
+        for _ in 0..count {
+            self.outbox.pop();
+        }
+    }
+
     pub fn clear_outbox(&mut self) {
         self.outbox.clear();
     }
@@ -315,6 +324,7 @@ mod tests {
         let mut s = state();
         assert!(!s.has_pending());
         s.enqueue(Notification {
+            database: crate::storage::DatabaseOid::POSTGRES,
             pid: 3,
             channel: channel("a"),
             payload: payload("hi").unwrap(),

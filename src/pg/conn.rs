@@ -3539,9 +3539,9 @@ impl Conn {
                         &mut responder,
                         &mut self.copy_transition_scratch,
                         if extended {
-                            crate::sql::CopyFinishMode::Statement
+                            crate::sql::CopyFinishMode::Statement { rows: copy.count }
                         } else {
-                            crate::sql::CopyFinishMode::ImplicitTransaction
+                            crate::sql::CopyFinishMode::ImplicitTransaction { rows: copy.count }
                         },
                         crate::sql::StreamedAttempt::after(ending, lock_timeout_expired),
                     )
@@ -4390,7 +4390,6 @@ impl Conn {
                 // COPY uses CopyData framing, not DataRow/PortalSuspended.
                 // Stream it even when Execute carries a nonzero max_rows.
                 paged = false;
-                self.arena.reset();
             }
             // The statement may prepare or close statements, so it runs from
             // an arena copy.
@@ -6745,8 +6744,8 @@ fn fail_copy(copy: &mut CopyInProgress, context: &mut FixedBuf, error: SqlError)
     copy.failed = Some(error);
 }
 
-/// A row error. With `ON_ERROR ignore`, an input conversion error skips the
-/// row, as `NextCopyFrom`'s soft errors do; every other error fails the copy.
+/// `ON_ERROR ignore` skips a soft failure from an input conversion, as
+/// `NextCopyFrom` does. An exception in a domain expression fails the load.
 fn record_copy_input_error(
     send: &mut FixedBuf,
     copy: &mut CopyInProgress,
@@ -6758,7 +6757,7 @@ fn record_copy_input_error(
         matches!(
             copy.setup.on_error,
             crate::sql::ast::CopyErrorAction::Ignore
-        ),
+        ) && error.sqlstate.can_report_input_failure(),
         conversion,
     ) else {
         fail_copy(copy, context, error);

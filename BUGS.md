@@ -24,6 +24,22 @@ the load, deferred checks across successive loads, and rechecking exclusion
 and unique keys after a concurrent insert or delete finishes. A queued
 check keeps its own read snapshot across a lock wait, even when earlier
 checks of the same constraint run again.
+COPY index fixtures cover expression and partial indexes on a routed leaf,
+sequence replay while an index key waits, and the order of index and input
+errors. Named-type fixtures cover input decoding in the presence of a
+SQL assignment cast, skipped invalid domain values and rollback on a hard
+exception from a domain CHECK.
+COPY trigger fixtures cover inherited and statement callbacks, transition
+rows, and retaining a finished callback while a later callback waits.
+Static and dynamic INSERT sources in the later callback see a concurrent
+commit made during the wait at read committed isolation and keep the
+transaction's snapshot at repeatable read isolation.
+The extended Execute fixture also verifies that a BEFORE statement trigger
+that waits for an exclusive worker reuses sequence values already taken.
+Foreign COPY fixtures check the local-to-remote worker handoff at a
+partition change, a full window and CopyDone. A remote INSERT that already
+ran cannot be reissued by a row retry. Temporary COPY fixtures cover
+`ON COMMIT DELETE ROWS`.
 
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|

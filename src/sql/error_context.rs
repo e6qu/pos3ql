@@ -350,8 +350,8 @@ impl Frame for SqlFunctionValidationFrame<'_> {
 
 /// One COPY FROM input row: `CopyFromErrorCallback`'s context line.
 /// The connection creates one per input row and reads it after an error:
-/// a column still set names the input conversion that failed, the only error
-/// `ON_ERROR ignore` skips.
+/// a column still set names the input conversion that failed. Its soft
+/// failures are the errors `ON_ERROR ignore` skips.
 pub(crate) struct CopyFrame<'a> {
     pub(crate) relation: Cell<StackStr<64>>,
     pub(crate) line: u64,

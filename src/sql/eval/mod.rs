@@ -358,7 +358,7 @@ impl SqlState {
         }
     }
 
-    fn can_report_input_failure(self) -> bool {
+    pub(crate) fn can_report_input_failure(self) -> bool {
         self.1 == ErrorOrigin::Sql
             && (self.category() == *b"22"
                 || self == sqlstate::NOT_NULL_VIOLATION

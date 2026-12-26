@@ -33749,6 +33749,57 @@ struct TriggerQueryExecution<'params, 'session, 'result> {
     seq_session: &'session crate::sql::guc::SeqSession,
 }
 
+fn stage_nested_insert_source<'a>(
+    statement: &Insert<'a>,
+    storage: &Storage,
+    txn: &TxnState,
+    arena: &'a Arena,
+    execution: TriggerQueryExecution<'_, '_, 'a>,
+    scope: Option<&dyn ColumnLookup<'a>>,
+) -> Result<InsertSource<'a>, SqlError> {
+    let Some(select) = statement.select else {
+        return Ok(InsertSource::Statement);
+    };
+    // The source reads the nested INSERT's snapshot. A retry can see earlier
+    // commands of the routine, but cannot select rows it already inserted.
+    let _snapshot = storage.dml_expression_snapshot(txn.command_id());
+    let assignments =
+        prepare_dml_assignment_casts(&Stmt::Insert(*statement), storage, txn.txid, arena, scope)?;
+    let casts = prepare_insert_select_casts(statement, select, storage, txn.txid, arena, scope)?;
+    let mut deferred =
+        deferred_source::defer_source_calls(select, storage, txn.txid, arena, scope)?;
+    let select = match deferred.as_mut() {
+        Some(source) => bind_deferred_window(
+            source,
+            storage,
+            txn.txid,
+            txn.command_id(),
+            execution.seq_session,
+            arena,
+            execution.params,
+            scope,
+        )?,
+        None => select,
+    };
+    let rows = materialize_trigger_insert_source(
+        storage,
+        statement,
+        select,
+        casts,
+        arena,
+        arena,
+        txn.txid,
+        execution,
+        scope,
+        deferred.is_some(),
+    )?;
+    Ok(InsertSource::MaterializedSelect {
+        rows,
+        assignments,
+        deferred,
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "trigger INSERT source and assignment context"
@@ -36113,65 +36164,6 @@ fn execute_nested_write<'a>(
     }
     match statement {
         Stmt::Insert(statement) => {
-            let assignment_casts = prepare_dml_assignment_casts(
-                &Stmt::Insert(*statement),
-                context.storage(),
-                context.txn.txid,
-                context.arena,
-                None,
-            )?;
-            let source_casts = match statement.select {
-                Some(select) => Some(prepare_insert_select_casts(
-                    statement,
-                    select,
-                    context.storage(),
-                    context.txn.txid,
-                    context.arena,
-                    None,
-                )?),
-                None => None,
-            };
-            let mut deferred = match statement.select {
-                Some(select) => deferred_source::defer_source_calls(
-                    select,
-                    context.storage(),
-                    context.txn.txid,
-                    context.arena,
-                    None,
-                )?,
-                None => None,
-            };
-            let materialized = match (statement.select, deferred.as_mut()) {
-                (Some(_), Some(split)) => Some(bind_deferred_window(
-                    split,
-                    context.storage(),
-                    context.txn.txid,
-                    context.txn.command_id(),
-                    context.seq_session(),
-                    context.arena,
-                    arguments,
-                    None,
-                )?),
-                (select, _) => select,
-            };
-            let prepared_select = match materialized {
-                Some(select) => Some(materialize_trigger_insert_source(
-                    context.storage(),
-                    statement,
-                    select,
-                    source_casts.expect("prepared SELECT has a cast plan"),
-                    context.arena,
-                    context.arena,
-                    context.txn.txid,
-                    TriggerQueryExecution {
-                        params: arguments,
-                        seq_session: context.seq_session(),
-                    },
-                    None,
-                    deferred.is_some(),
-                )?),
-                None => None,
-            };
             let arena = context.arena;
             let params = arguments;
             let boundary = context.nested_write_boundary();
@@ -36180,6 +36172,24 @@ fn execute_nested_write<'a>(
             let mut command =
                 enter_write_command(txn, storage, progress.as_deref_mut(), shared_command)?;
             let txn = &mut *command;
+            let source = stage_nested_insert_source(
+                statement,
+                storage,
+                txn,
+                arena,
+                TriggerQueryExecution {
+                    params,
+                    seq_session: services.seq_session,
+                },
+                None,
+            );
+            let source = match source {
+                Ok(source) => source,
+                Err(error) => {
+                    leave_write_command(command, progress);
+                    return Err(error);
+                }
+            };
             let parent_boundary = txn.write_completion_boundary;
             txn.write_completion_boundary =
                 boundary.map(|(mark, retained)| super::txn::WriteCompletionBoundary {
@@ -36206,13 +36216,7 @@ fn execute_nested_write<'a>(
                     None,
                     transition_relations,
                     None,
-                    prepared_select.map_or(InsertSource::Statement, |rows| {
-                        InsertSource::MaterializedSelect {
-                            rows,
-                            assignments: assignment_casts,
-                            deferred,
-                        }
-                    }),
+                    source,
                     progress.as_deref_mut(),
                 )
             });
@@ -44606,62 +44610,6 @@ fn execute_trigger_step_in<'a>(
                     context.arena,
                     Some(&scope),
                 )?;
-                let assignment_casts = prepare_dml_assignment_casts(
-                    &Stmt::Insert(statement),
-                    context.storage(),
-                    context.txn.txid,
-                    context.arena,
-                    Some(&scope),
-                )?;
-                let mut deferred = None;
-                let prepared_select = match statement.select {
-                    Some(select) => {
-                        let casts = prepare_insert_select_casts(
-                            &statement,
-                            select,
-                            context.storage(),
-                            context.txn.txid,
-                            context.arena,
-                            Some(&scope),
-                        )?;
-                        deferred = deferred_source::defer_source_calls(
-                            select,
-                            context.storage(),
-                            context.txn.txid,
-                            context.arena,
-                            Some(&scope),
-                        )?;
-                        let select = match deferred.as_mut() {
-                            Some(split) => bind_deferred_window(
-                                split,
-                                context.storage(),
-                                context.txn.txid,
-                                context.txn.command_id(),
-                                context.seq_session(),
-                                context.arena,
-                                context.params,
-                                Some(&scope),
-                            )?,
-                            None => select,
-                        };
-                        Some(materialize_trigger_insert_source(
-                            context.storage(),
-                            &statement,
-                            select,
-                            casts,
-                            context.arena,
-                            context.arena,
-                            context.txn.txid,
-                            TriggerQueryExecution {
-                                params: context.params,
-                                seq_session: context.seq_session(),
-                            },
-                            Some(&scope),
-                            deferred.is_some(),
-                        )?)
-                    }
-                    None => None,
-                };
                 let conflict_scope = match statement.on_conflict {
                     Some(_) => Some(snapshot_trigger_dml_scope(&scope, context.arena)?),
                     None => None,
@@ -44683,6 +44631,24 @@ fn execute_trigger_step_in<'a>(
                 let mut command =
                     enter_write_command(txn, storage, progress.as_deref_mut(), shared_command)?;
                 let txn = &mut *command;
+                let source = stage_nested_insert_source(
+                    &statement,
+                    storage,
+                    txn,
+                    arena,
+                    TriggerQueryExecution {
+                        params,
+                        seq_session: services.seq_session,
+                    },
+                    Some(&scope),
+                );
+                let source = match source {
+                    Ok(source) => source,
+                    Err(error) => {
+                        leave_write_command(command, progress);
+                        return Err(error);
+                    }
+                };
                 let parent_boundary = txn.write_completion_boundary;
                 txn.write_completion_boundary =
                     boundary.map(|(mark, retained)| super::txn::WriteCompletionBoundary {
@@ -44713,13 +44679,7 @@ fn execute_trigger_step_in<'a>(
                         Some(&scope),
                         transition_relations,
                         conflict_scope,
-                        prepared_select.map_or(InsertSource::Statement, |rows| {
-                            InsertSource::MaterializedSelect {
-                                rows,
-                                assignments: assignment_casts,
-                                deferred,
-                            }
-                        }),
+                        source,
                         progress.as_deref_mut(),
                     )
                 });
@@ -83182,15 +83142,11 @@ pub struct CopySetup {
 }
 
 impl CopySetup {
-    /// A target that can start before knowing which partition a row will use.
+    /// A changed COPY target takes an exclusive step through rollback.
     pub(super) fn can_share(&self, storage: &Storage, txn: &TxnState) -> bool {
-        let Ok(definition) = self
-            .definitions
+        self.definitions
             .definition(storage, self.table_index, txn.txid)
-        else {
-            return false;
-        };
-        copy_target_can_share(storage, self.table_index, definition, txn.txid)
+            .is_ok()
     }
 
     pub(crate) fn retain_snapshot(
@@ -83236,55 +83192,6 @@ impl CopySetup {
         let lease = self.snapshot_lease.lock().unwrap().take();
         drop(lease);
     }
-}
-
-/// COPY rows replay sequences and check for effectful expression calls at
-/// evaluation. These target features still need an exclusive step.
-fn copy_target_can_share(
-    storage: &Storage,
-    table: usize,
-    definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    txid: u32,
-) -> bool {
-    definition.kind == crate::storage::TableKind::Local
-        && definition.persistence == crate::storage::RelationPersistence::Permanent
-        && definition
-            .columns()
-            .iter()
-            .all(|column| column.user_type.is_none())
-        && !storage.has_computed_index_keys(table, txid)
-        && !storage
-            .triggers_for_table(table, txid)
-            .any(|(_, trigger)| trigger.events.contains(TriggerEvents::INSERT))
-}
-
-/// A leaf runs row triggers declared on its ancestors, including when COPY
-/// names the leaf directly.
-fn copy_partition_leaf_can_share(
-    storage: &Storage,
-    target: usize,
-    logical: usize,
-    definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    txid: u32,
-) -> bool {
-    if target != logical && !copy_target_can_share(storage, target, definition, txid) {
-        return false;
-    }
-    let mut attachment = definition.partition.attachment;
-    while let Some(partition) = attachment {
-        let parent = usize::from(partition.parent);
-        if storage
-            .triggers_for_table(parent, txid)
-            .any(|(_, trigger)| {
-                matches!(trigger.level, TriggerLevel::Row)
-                    && trigger.events.contains(TriggerEvents::INSERT)
-            })
-        {
-            return false;
-        }
-        attachment = storage.table_def(parent, txid).partition.attachment;
-    }
-    true
 }
 
 /// COPY FROM either admits every decoded candidate or evaluates the one
@@ -84392,7 +84299,10 @@ pub(crate) fn copy_flush(
     let definition = setup
         .definitions
         .definition(storage, setup.table_index, txn.txid)?;
-    let flushed = setup.batch.lock().unwrap().finish();
+    let mut batch = setup.batch.lock().unwrap();
+    batch.require_flush_worker(!inserted.foreign.is_empty())?;
+    let flushed = batch.finish();
+    drop(batch);
     if let Err(failure) = flushed {
         return Err(failure.raise(definition.name.as_str(), setup.fmt.binary));
     }
@@ -84415,10 +84325,10 @@ pub(crate) fn copy_after_triggers(
     arena: &Arena,
     responder: &mut Responder,
     inserted: &CopyTransitionRows,
+    row_count: Option<u64>,
 ) -> Result<(), SqlError> {
     let shared = std::sync::Arc::clone(&engine.shared);
     let storage = &shared.storage;
-    let _files = setup.restore_snapshot(storage)?;
     let definition = setup
         .definitions
         .definition(storage, setup.table_index, txn.txid)?;
@@ -84443,17 +84353,42 @@ pub(crate) fn copy_after_triggers(
             capture.push_new(&values[..definition.n_columns], arena)?;
         }
     }
+    let rows = TransitionRowSets {
+        inserted: transition_capture.take().map(TransitionCapture::into_rows),
+        updated: None,
+        deleted: None,
+    };
+    let target = setup.table_index.into();
+    let context = engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder);
+    if let Some(rows_loaded) = row_count {
+        // The connection's COPY tag follows statement completion and, for
+        // simple-query autocommit, the transaction's commit.
+        return write_completion::WriteCompletion::Insert {
+            rows: rows_loaded,
+            conflict_update: None,
+        }
+        .finish(
+            context,
+            target,
+            definition,
+            rows,
+            write_completion::CompletionReply::CountOnly,
+            write_completion::RowPhaseEnd::Exhausted,
+        )
+        .map_err(|_| {
+            sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "COPY completion response exceeds the send buffer"
+            )
+        })?;
+    }
     fire_after_triggers_with_rows(
-        engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder),
-        setup.table_index.into(),
+        context,
+        target,
         definition,
         TriggerEvents::INSERT,
         ColumnSet::EMPTY,
-        TransitionRowSets {
-            inserted: transition_capture.take().map(TransitionCapture::into_rows),
-            updated: None,
-            deleted: None,
-        },
+        rows,
     )
 }
 
@@ -84591,6 +84526,9 @@ fn finish_copy_row_window(
         Some(failure) => Err(failure),
         None => {
             let outcome = outcome?;
+            if batch.flushes_after_row(line_bytes) {
+                batch.require_flush_worker(!inserted.foreign.is_empty())?;
+            }
             batch.finish_row(line_bytes).map(|()| outcome)
         }
     };
@@ -84787,7 +84725,9 @@ fn copy_row_in_frame<'a>(
         values[col_index] = match field {
             None => Datum::Null,
             Some(_) if use_default => Datum::Null,
-            Some(text) => coerce(
+            // COPY calls the column's input function rather than an SQL
+            // assignment cast from text.
+            Some(text) => coerce_column_value(
                 Datum::Text(text),
                 col,
                 storage,
@@ -84961,7 +84901,7 @@ fn copy_row_binary_in_frame<'a>(
                     coercion_txid,
                 )),
             )?;
-            coerce(
+            coerce_column_value(
                 decoded,
                 &col,
                 storage,
@@ -85183,19 +85123,6 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
         arena,
         |storage, row_target, physical, values, mapping| {
             let target = row_target.table();
-            // Promote before changing the buffering window or calling the
-            // leaf's code. Earlier input rows stay in this transaction.
-            if crate::sql::step_gate::in_shared_step()
-                && !copy_partition_leaf_can_share(
-                    storage,
-                    target,
-                    logical_table,
-                    physical,
-                    txn.txid,
-                )
-            {
-                crate::sql::step_gate::require_exclusive()?;
-            }
             if txn.replication_apply {
                 storage.require_subscription_target(target, txn.txid)?;
             }
@@ -85203,6 +85130,9 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
             let leaf_batches = copy_buffers_rows(storage, target, txn.txid)
                 && (!foreign || foreign_copy_batches(storage, target, txn.txid)?);
             let mut window = batch.lock().unwrap();
+            if window.flushes_before_route(leaf_batches) {
+                window.require_flush_worker(!inserted.foreign.is_empty())?;
+            }
             let before = window.flushes();
             let routed = window.route(target, leaf_batches);
             let wrote = window.flushes() != before;
@@ -85213,6 +85143,9 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
             };
             if wrote {
                 send_copy_foreign_rows(storage, logical_table, txn.txid, inserted, arena)?;
+            }
+            if foreign && !buffered {
+                crate::sql::step_gate::require_exclusive()?;
             }
             let leaf_checks;
             let checks = if target == logical_table {
@@ -85314,6 +85247,9 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
                 )?;
                 inserted.foreign.push(target, fields)?;
             } else if foreign {
+                // The remote writer may have stored the row before decoding
+                // its reply or evaluating an AFTER trigger condition waits.
+                super::sequence::record_unreplayable_statement_effect(seq_session);
                 let retrieved = crate::sql::foreign::deparse::RemoteReturning {
                     columns: if foreign_insert_has_after_row_trigger(storage, target, txn.txid) {
                         ColumnSet::all(physical.n_columns)

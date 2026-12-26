@@ -87,6 +87,27 @@ impl CopyBatch {
         self.current = None;
     }
 
+    /// A partition without batching first flushes every buffered row.
+    pub(crate) fn flushes_before_route(&self, leaf_batches: bool) -> bool {
+        self.method == CopyInsertMethod::MultiConditional && !leaf_batches && self.tuples > 0
+    }
+
+    /// A finished row would take this window to either of its flush limits.
+    pub(crate) fn flushes_after_row(&self, line_bytes: usize) -> bool {
+        self.current.is_some()
+            && (self.tuples + 1 >= MAX_BUFFERED_TUPLES
+                || self.bytes.saturating_add(line_bytes) >= MAX_BUFFERED_BYTES)
+    }
+
+    /// A flush that would send remote rows must leave the shared worker
+    /// before changing the window. An earlier index error wins over the send.
+    pub(crate) fn require_flush_worker(&self, foreign: bool) -> Result<(), SqlError> {
+        if foreign && self.deferred.is_none() {
+            crate::sql::step_gate::require_exclusive()?;
+        }
+        Ok(())
+    }
+
     /// Routes the row to `leaf`; `leaf_batches` says the leaf has no BEFORE
     /// or INSTEAD OF row trigger and, if it is a foreign table, a
     /// postgres_fdw batch size above one. Returns whether
@@ -98,8 +119,7 @@ impl CopyBatch {
             CopyInsertMethod::Single => false,
             CopyInsertMethod::Multi => true,
             CopyInsertMethod::MultiConditional => {
-                if !leaf_batches
-                    && self.tuples > 0
+                if self.flushes_before_route(leaf_batches)
                     && let Err(failure) = self.flush(Some(leaf))
                 {
                     self.failed = Some(failure);
@@ -164,13 +184,14 @@ impl CopyBatch {
     /// Accounts the finished row; `line_bytes` is its input line without the
     /// end-of-line (zero in binary format). Flushes when the window is full.
     pub(crate) fn finish_row(&mut self, line_bytes: usize) -> Result<(), FlushFailure> {
+        let flush = self.flushes_after_row(line_bytes);
         let Some(leaf) = self.current.take() else {
             return Ok(());
         };
         self.retain_buffer(leaf);
         self.tuples += 1;
         self.bytes = self.bytes.saturating_add(line_bytes);
-        if self.tuples >= MAX_BUFFERED_TUPLES || self.bytes >= MAX_BUFFERED_BYTES {
+        if flush {
             self.flush(Some(leaf))?;
         }
         Ok(())

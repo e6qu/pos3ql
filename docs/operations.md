@@ -64,20 +64,16 @@ Their foreign-key checks and triggers run beside other work too, and so do
 their commits, which take turns only under a short commit lock. Configuration
 changes, `SET ROLE`, `SET SESSION AUTHORIZATION`, snapshot imports and local
 savepoint commands can share the workers too. `COPY FROM STDIN` can share
-workers for ordinary permanent tables and partitions with built-in column
-types, plain indexes and no INSERT triggers. Immediate foreign-key checks
-run when the client finishes sending the rows. They can wait for a parent
-row lock while other clients keep working. Exclusion constraints can wait
-for a concurrent writer and recheck when it finishes. If deferred constraint
-events remain at commit, the commit runs alone. Defaults, generated columns,
-CHECK constraints and WHERE filters
-can run on shared workers. A waiting row reuses the sequence values it
-already took for defaults or identity columns. A COPY row switches to an
-exclusive step before running a routine or a volatile built-in other than a
-sequence call. A load into a table partitioned by date can wait for one
-partition while another client keeps working. If a row reaches a leaf that
-needs exclusive execution, such as a partition with an inherited INSERT
-trigger, the load switches before processing that row.
+workers for local tables and partitions, including temporary and unlogged
+tables. Defaults, named type input, index expressions, filters and local
+INSERT triggers can all run in shared steps. A waiting row reuses sequence
+values it already took. Immediate foreign-key checks and AFTER triggers run
+when the client finishes sending rows. A wait there keeps earlier callbacks
+and rows. Deferred constraint events at commit still need an exclusive
+step. Foreign COPY can decode and queue rows beside other clients and
+switches to an exclusive step before sending the first remote command.
+Callbacks that reach an operation requiring exclusive execution switch at
+that operation.
 DDL, remaining `COPY` paths, two-phase commit, replication commands and
 serializable commits that changed rows run alone. The rest of a block runs
 alone after its first exclusive step

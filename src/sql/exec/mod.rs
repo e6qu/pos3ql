@@ -93826,6 +93826,14 @@ where
             let table_index = row_target.table();
             let logical_definition = definition;
             let definition = physical_definition;
+            // Admit the remote batch before this row can be counted. A
+            // flush that needs an exclusive step would otherwise suspend
+            // after earlier rows have entered the statement's replay record.
+            if definition.kind == crate::storage::TableKind::Foreign
+                && let Err(error) = crate::sql::step_gate::require_exclusive()
+            {
+                return Ok(Err(error));
+            }
             // The partition a row is routed to must allow the update its
             // conflict may make (`ExecInitPartitionInfo`).
             if table_index != logical_table_index

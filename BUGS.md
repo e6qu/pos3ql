@@ -70,6 +70,13 @@ follow the connection that raised them even if a different worker sends the
 commit response. Reusing the slot clears the old session's notices.
 Startup registers the thread-local diagnostic destructors before the first
 dispatch can trigger allocation by the Rust runtime.
+The foreign connection cache fixture checks that a batched INSERT reaches
+the remote server with every queued row and counts the rows it skips.
+Replication keeps scanning after filtered transactions and does not wait
+for an idle keepalive to reach the next committed change. The subscription
+comparison records the first failure if cleanup stalls.
+The driver fixture waits for the server to remove a disconnected client's
+temporary tables.
 The hosted differential fixture uses three workers for the regression
 schedule and the two-session MVCC comparison. Journal publication takes its
 range and durable position together, so a concurrent append cannot be

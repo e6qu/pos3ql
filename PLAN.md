@@ -196,9 +196,11 @@ checks, so a wait keeps completed events and their transition rows. Static
 and dynamic `INSERT ... SELECT` in a callback read under their nested
 command's snapshot. Extended Execute keeps the replay records of a BEFORE
 statement trigger when it switches workers. Local temporary and unlogged
-tables use the same path. A foreign target can decode and queue rows on
+tables use the same path. COPY into a foreign target can decode and queue rows on
 shared workers. It moves to an exclusive step before its
 first remote INSERT or batch flush, preserving the rows already queued.
+SQL INSERT takes the exclusive gate before it counts a row for a foreign
+batch, so a flush cannot suspend after recording rows it has yet to send.
 
 - [ ] Run remote commands and savepoint operations, catalog undo, serializable
   writing commits and two-phase commit beside other steps.
@@ -226,6 +228,8 @@ Queued notices and their context follow the connection across worker
 handoffs, including when a commit holds the statement's response.
 The reactor and workers prepare their thread-local diagnostic storage
 before accepting connections.
+A logical replication stream schedules another scan when it passes an
+unpublished transaction. Buffered frames wait for socket write readiness.
 Standalone SQL backend requests can run beside shared steps. A query
 that combines one with other expressions keeps the exclusive gate
 before issuing the request.

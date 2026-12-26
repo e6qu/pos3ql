@@ -1613,7 +1613,7 @@ impl Server {
                 checkpoint_timeout,
                 self.next_parked_wait_timeout(),
                 maintenance_ready
-                    .then(|| self.next_replication_keepalive_timeout())
+                    .then(|| self.next_replication_poll_timeout())
                     .flatten(),
                 self.next_termination_timeout(),
                 read_timeout,
@@ -2489,11 +2489,11 @@ impl Server {
             .min()
     }
 
-    fn next_replication_keepalive_timeout(&self) -> Option<Duration> {
+    fn next_replication_poll_timeout(&self) -> Option<Duration> {
         self.slots
             .iter()
             .filter(|slot| !slot.close_requested && !slot.terminate)
-            .filter_map(|slot| slot.conn.as_ref()?.replication_keepalive_remaining())
+            .filter_map(|slot| slot.conn.as_ref()?.replication_poll_remaining())
             .min()
     }
 

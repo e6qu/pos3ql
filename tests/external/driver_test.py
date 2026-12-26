@@ -1132,8 +1132,14 @@ except psycopg.errors.InvalidTextRepresentation as error:
 print("prepared literal conversion at Parse ok")
 
 conn.close()
-observer_cur.execute("SELECT count(*) FROM pg_class WHERE relpersistence = 't'")
-assert observer_cur.fetchone() == (0,)
+# Disconnect cleanup runs on the server after the client closes its socket.
+for _ in range(500):
+    observer_cur.execute("SELECT count(*) FROM pg_class WHERE relpersistence = 't'")
+    if observer_cur.fetchone() == (0,):
+        break
+    time.sleep(0.01)
+else:
+    raise AssertionError("temporary tables remained after disconnect cleanup")
 observer.close()
 
 faulthandler.cancel_dump_traceback_later()

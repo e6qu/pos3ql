@@ -346,6 +346,8 @@ struct ReplicationStream {
     /// Connection-local send cursor. Reconnect starts again at `cursor_lsn`,
     /// while a live stream must not re-emit an already queued transaction.
     scan_lsn: u64,
+    /// The send cursor advanced and may have another committed transaction.
+    scan_more: bool,
     last_sent_lsn: u64,
     last_message_at: Instant,
     reply_requested: bool,
@@ -1389,13 +1391,14 @@ impl Conn {
         }
         if flushed.is_ok() && self.transport_output_empty() && self.replication_completion_pending {
             self.replication_completion_pending = false;
+            self.enter_thread();
             let mut responder = output(&mut self.send, &mut self.overflow);
-            if responder
+            let completed = responder
                 .command_complete("COPY 0")
                 .and_then(|()| responder.command_complete("START_REPLICATION"))
-                .and_then(|()| responder.ready_for_query(self.txn.status_byte()))
-                .is_err()
-            {
+                .and_then(|()| responder.ready_for_query(self.txn.status_byte()));
+            self.leave_thread();
+            if completed.is_err() {
                 return After::Close;
             }
             // Leave the completion queued for the next writable edge. This
@@ -3141,7 +3144,7 @@ impl Conn {
     /// buffer leaves the durable cursor unchanged, so reconnect/retry cannot
     /// skip a transaction.
     pub(crate) fn pump_replication(&mut self, engine: &mut Engine) -> After {
-        if !self.send.is_empty() {
+        if !self.transport_output_empty() {
             return After::Continue;
         }
         let Some(stream) = self.replication_stream.as_mut() else {
@@ -3164,6 +3167,7 @@ impl Conn {
         ) {
             Ok(Some((lsn, emitted))) => {
                 stream.scan_lsn = lsn;
+                stream.scan_more = true;
                 if emitted {
                     stream.last_sent_lsn = lsn;
                     stream.last_message_at = now;
@@ -3176,6 +3180,7 @@ impl Conn {
                 After::Continue
             }
             Ok(None) => {
+                stream.scan_more = false;
                 if !stream.reply_requested
                     && now.duration_since(stream.last_message_at) < REPLICATION_KEEPALIVE_INTERVAL
                 {
@@ -3234,12 +3239,14 @@ impl Conn {
         }
     }
 
-    /// The next time an idle CopyBoth stream must be serviced. This gives the
-    /// reactor an explicit wakeup edge instead of making replication liveness
-    /// depend on unrelated socket traffic.
-    pub(crate) fn replication_keepalive_remaining(&self) -> Option<Duration> {
+    /// A filtered transaction schedules the next scan even if no socket
+    /// event will arrive. Buffered output waits for socket write readiness.
+    pub(crate) fn replication_poll_remaining(&self) -> Option<Duration> {
         let stream = self.replication_stream.as_ref()?;
-        if !self.send.is_empty() || stream.reply_requested {
+        if !self.transport_output_empty() {
+            return None;
+        }
+        if stream.scan_more || stream.reply_requested {
             return Some(Duration::ZERO);
         }
         Some(
@@ -5695,6 +5702,7 @@ impl Conn {
                         options,
                         cursor_lsn,
                         scan_lsn: cursor_lsn.max(requested_lsn),
+                        scan_more: true,
                         last_sent_lsn: cursor_lsn.max(requested_lsn),
                         last_message_at: Instant::now(),
                         reply_requested: false,
@@ -12394,6 +12402,87 @@ mod tests {
             ReplicationMode::None,
             "IDENTIFY_SYSTEM"
         ));
+    }
+
+    #[test]
+    fn logical_replication_polls_again_after_a_filtered_transaction() {
+        fn query(conn: &mut Conn, engine: &mut Engine, sql: &[u8]) {
+            conn.send.clear();
+            assert!(conn.recv.append(&frontend(wire::FMSG_QUERY, sql)));
+            assert!(matches!(conn.process_message(engine), Step::Continue));
+            assert!(
+                !has_backend_message(conn.send.readable(), b'E'),
+                "{:?}",
+                String::from_utf8_lossy(conn.send.readable())
+            );
+        }
+
+        let mut config = Config::default_dev();
+        config.data_dir = std::env::temp_dir()
+            .join(format!(
+                "pos3ql-replication-filtered-{}",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        config.remove_test_data_dir_on_drop();
+        config.max_connections = 2;
+        config.max_tables = 4;
+        config.row_overlay_slots = 64;
+        let mut budget = crate::sql::test_engine_budget(&config, 1 << 29);
+        let mut engine = Engine::new(&config, &mut budget).unwrap();
+        let mut writer = Conn::new(&config, &mut budget).unwrap();
+        writer.id = 1;
+        writer.enter_ready_for_tests(&engine);
+        let mut sender = Conn::new(&config, &mut budget).unwrap();
+        sender.id = 2;
+        sender.enter_ready_for_tests(&engine);
+        sender.replication = ReplicationMode::Logical;
+        query(
+            &mut writer,
+            &mut engine,
+            b"CREATE TABLE published (id int PRIMARY KEY); \
+              CREATE TABLE filtered (id int PRIMARY KEY); \
+              CREATE PUBLICATION updates FOR TABLE published\0",
+        );
+        query(
+            &mut sender,
+            &mut engine,
+            b"CREATE_REPLICATION_SLOT changes LOGICAL pgoutput\0",
+        );
+        query(
+            &mut writer,
+            &mut engine,
+            b"INSERT INTO filtered VALUES (1)\0",
+        );
+        query(
+            &mut writer,
+            &mut engine,
+            b"INSERT INTO published VALUES (2)\0",
+        );
+        query(
+            &mut sender,
+            &mut engine,
+            b"START_REPLICATION SLOT changes LOGICAL 0/0 \
+              (proto_version '1', publication_names 'updates')\0",
+        );
+        assert!(has_backend_message(sender.send.readable(), b'W'));
+        assert_eq!(sender.replication_poll_remaining(), None);
+        sender.send.clear();
+
+        assert_eq!(sender.pump_replication(&mut engine), After::Continue);
+        assert!(sender.send.is_empty());
+        assert_eq!(sender.replication_poll_remaining(), Some(Duration::ZERO));
+        for _ in 0..3 {
+            assert_eq!(sender.pump_replication(&mut engine), After::Continue);
+            if !sender.send.is_empty() {
+                break;
+            }
+            assert_eq!(sender.replication_poll_remaining(), Some(Duration::ZERO));
+        }
+        assert!(has_backend_message(sender.send.readable(), b'd'));
+        assert_eq!(sender.replication_poll_remaining(), None);
+        sender.stop_replication(&mut engine);
     }
 
     #[test]

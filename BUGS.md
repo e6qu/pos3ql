@@ -68,6 +68,8 @@ The forced-spill corpus checks the index rename notice from
 `ALTER TABLE ADD CONSTRAINT USING INDEX`. Pending notices and their context
 follow the connection that raised them even if a different worker sends the
 commit response. Reusing the slot clears the old session's notices.
+Startup registers the thread-local diagnostic destructors before the first
+dispatch can trigger allocation by the Rust runtime.
 The hosted differential fixture uses three workers for the regression
 schedule and the two-session MVCC comparison. Journal publication takes its
 range and durable position together, so a concurrent append cannot be

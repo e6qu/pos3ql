@@ -40,15 +40,15 @@ pub(crate) struct ThreadState {
     write_orders: exec::ThreadCarry,
 }
 
-/// Process resources every SQL thread installs once at startup instead of
-/// receiving them with the engine: the engine's error text pool.
+/// Prepares per-thread storage and installs the engine's error text pool
+/// before SQL workers begin serving connections.
 #[derive(Clone)]
 pub(crate) struct ThreadInstall {
     error_text: Option<std::sync::Arc<crate::mem::lease_pool::LeasePool>>,
 }
 
 impl ThreadInstall {
-    /// The resources installed on the calling thread, which built the engine.
+    /// Captures the error text pool on the thread that built the engine.
     pub(crate) fn capture() -> Self {
         Self {
             error_text: error_text::current_pool(),
@@ -57,6 +57,7 @@ impl ThreadInstall {
 
     /// Installs the resources on the calling SQL worker. Startup only.
     pub(crate) fn install(self) {
+        eval::prepare_thread_carry();
         if let Some(pool) = self.error_text {
             error_text::install(pool);
         }
@@ -147,6 +148,7 @@ mod tests {
     #[test]
     fn carried_state_follows_the_engine_to_another_thread() {
         let (state, expected) = std::thread::spawn(|| {
+            eval::prepare_thread_carry();
             crate::sql::set_execution_connection_id(41);
             query::protect_statement_effects();
             query::protect_unreplayable_effect();
@@ -162,6 +164,7 @@ mod tests {
         .unwrap();
         assert_ne!(expected.1, 0);
         let seen = std::thread::spawn(move || {
+            eval::prepare_thread_carry();
             let before = query::statement_effect_epoch();
             crate::mem::guard::forbid_alloc(|| state.enter());
             (
@@ -181,12 +184,14 @@ mod tests {
 
     #[test]
     fn evaluation_messages_follow_the_connection_and_clear_on_reuse() {
+        eval::prepare_thread_carry();
         let mut budget = Budget::new(2 * eval::message_budget_bytes());
         let first = ThreadState::new(&mut budget).unwrap();
         let second = ThreadState::new(&mut budget).unwrap();
         assert_eq!(budget.remaining(), 0);
 
         let (first, second) = std::thread::spawn(move || {
+            eval::prepare_thread_carry();
             forbid_alloc(|| {
                 first.enter();
                 let frame = error_context::CopyFrame::new(7, false);

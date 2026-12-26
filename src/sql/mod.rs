@@ -5914,6 +5914,7 @@ impl Engine {
             ));
         }
 
+        eval::prepare_thread_carry();
         crate::sql::tzif::init_catalog().map_err(EngineSetupError::ZoneDatabase)?;
         budget.draw(
             exec::record_shape_pool_bytes(config.max_composites),

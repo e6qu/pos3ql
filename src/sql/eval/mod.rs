@@ -174,6 +174,14 @@ impl ThreadCarry {
     }
 }
 
+/// Registers thread-local destructors before serving connections. Rust may
+/// allocate outside the global allocator when a thread first accesses them.
+pub(crate) fn prepare_thread_carry() {
+    CONNECTION_MESSAGES.with(|_| ());
+    PENDING_DIAGNOSTIC.with(|_| ());
+    DEFERRED_FOLD_ERROR.with(|_| ());
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry {
         diagnostic: PENDING_DIAGNOSTIC.with(|slot| slot.borrow_mut().take()),

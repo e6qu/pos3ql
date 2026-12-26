@@ -143,25 +143,62 @@ std::thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
-/// This thread's pending error diagnostic and deferred folding error, which moves with the engine between SQL threads
-/// (see `crate::sql::thread_carry`).
-pub(crate) struct ThreadCarry(Option<Diagnostic>, Option<SqlError>);
+/// Pending errors and queued messages move with the connection between SQL threads.
+#[derive(Default)]
+pub(crate) struct ThreadCarry {
+    diagnostic: Option<Diagnostic>,
+    fold_error: Option<SqlError>,
+    messages: Option<Box<EvalMessages>>,
+}
 
-/// The values a thread that never ran SQL holds: a new connection's.
-pub(crate) fn fresh_thread_carry() -> ThreadCarry {
-    ThreadCarry(None, None)
+impl ThreadCarry {
+    pub(crate) fn new(
+        budget: &mut crate::mem::budget::Budget,
+    ) -> Result<Self, crate::mem::budget::BudgetError> {
+        budget.draw(message_budget_bytes(), "connection evaluation messages")?;
+        Ok(Self {
+            messages: Some(Box::new(EvalMessages::new())),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.diagnostic = None;
+        self.fold_error = None;
+        if let Some(messages) = &mut self.messages {
+            messages.clear_queue();
+            messages.sequence.set(0);
+            messages.converted.get_mut().len = 0;
+            messages.folded.get_mut().len = 0;
+        }
+    }
 }
 
 pub(crate) fn take_thread_carry() -> ThreadCarry {
-    ThreadCarry(
-        PENDING_DIAGNOSTIC.with(|slot| slot.borrow_mut().take()),
-        DEFERRED_FOLD_ERROR.with(|slot| slot.borrow_mut().take()),
-    )
+    ThreadCarry {
+        diagnostic: PENDING_DIAGNOSTIC.with(|slot| slot.borrow_mut().take()),
+        fold_error: DEFERRED_FOLD_ERROR.with(|slot| slot.borrow_mut().take()),
+        messages: CONNECTION_MESSAGES.with(|slot| slot.borrow_mut().take()),
+    }
 }
 
-pub(crate) fn put_thread_carry(ThreadCarry(diagnostic, fold_error): ThreadCarry) {
+pub(crate) fn put_thread_carry(
+    ThreadCarry {
+        diagnostic,
+        fold_error,
+        messages,
+    }: ThreadCarry,
+) {
     PENDING_DIAGNOSTIC.with(|slot| *slot.borrow_mut() = diagnostic);
     DEFERRED_FOLD_ERROR.with(|slot| *slot.borrow_mut() = fold_error);
+    CONNECTION_MESSAGES.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(
+            slot.is_none(),
+            "this thread already holds a connection's messages"
+        );
+        *slot = messages;
+    });
 }
 
 pub fn stash_diagnostic(detail: Option<DiagnosticText>, hint: Option<DiagnosticText>) {
@@ -606,7 +643,7 @@ pub struct EvalMessage {
     /// The query a routine runs whose literal raised the message, with the
     /// one-based position of the literal in it (`QUERY:` and its caret).
     internal: Option<(TextRange, usize)>,
-    /// The order the thread queued the message in.
+    /// The order the connection queued the message in.
     sequence: u64,
 }
 
@@ -629,8 +666,8 @@ pub fn with_eval_message_context<R>(
     message: &EvalMessage,
     report: impl FnOnce(EvalMessageContext<'_>) -> R,
 ) -> R {
-    EVAL_MESSAGE_CONTEXT.with(|text| {
-        let text = text.borrow();
+    with_eval_messages(|messages| {
+        let text = messages.context.borrow();
         let slice = |range: TextRange| text.as_str().get(range.start..range.end).unwrap_or("");
         report(EvalMessageContext {
             context: slice(message.context),
@@ -647,9 +684,63 @@ struct PendingEvalMessages {
     len: usize,
 }
 
+struct EvalMessages {
+    pending: core::cell::RefCell<PendingEvalMessages>,
+    /// Context and internal query text, kept until the queue empties.
+    context: core::cell::RefCell<StackStr<MAX_EVAL_MESSAGE_CONTEXT_BYTES>>,
+    sequence: core::cell::Cell<u64>,
+    converted: core::cell::RefCell<ConvertedLiterals>,
+    folded: core::cell::RefCell<FoldedNoticeSources>,
+}
+
+impl EvalMessages {
+    const fn new() -> Self {
+        Self {
+            pending: core::cell::RefCell::new(PendingEvalMessages {
+                messages: [None; MAX_PENDING_EVAL_MESSAGES],
+                head: 0,
+                len: 0,
+            }),
+            context: core::cell::RefCell::new(StackStr::new()),
+            sequence: core::cell::Cell::new(0),
+            converted: core::cell::RefCell::new(ConvertedLiterals {
+                literals: [(0, 0, 0); MAX_CONVERTED_LITERALS],
+                len: 0,
+            }),
+            folded: core::cell::RefCell::new(FoldedNoticeSources {
+                nodes: [0; MAX_FOLDED_NOTICE_SOURCES],
+                len: 0,
+            }),
+        }
+    }
+
+    fn clear_queue(&self) {
+        let mut pending = self.pending.borrow_mut();
+        pending.messages = [None; MAX_PENDING_EVAL_MESSAGES];
+        pending.head = 0;
+        pending.len = 0;
+        self.context.borrow_mut().clear();
+    }
+}
+
+pub(crate) const fn message_budget_bytes() -> usize {
+    core::mem::size_of::<EvalMessages>()
+}
+
 std::thread_local! {
+    static CONNECTION_MESSAGES: core::cell::RefCell<Option<Box<EvalMessages>>> =
+        const { core::cell::RefCell::new(None) };
+    // Embedded evaluation runs inline without a reactor connection.
+    static STANDALONE_MESSAGES: EvalMessages = const { EvalMessages::new() };
     static INPUT_SUBJECT: core::cell::Cell<Option<(*const u8, usize)>> =
         const { core::cell::Cell::new(None) };
+}
+
+fn with_eval_messages<T>(run: impl FnOnce(&EvalMessages) -> T) -> T {
+    CONNECTION_MESSAGES.with(|slot| match slot.borrow().as_deref() {
+        Some(messages) => run(messages),
+        None => STANDALONE_MESSAGES.with(run),
+    })
 }
 
 /// Runs `convert`, the input function of the statement's literal `subject`,
@@ -671,7 +762,7 @@ pub(crate) fn with_input_subject<T>(
         }
     }
     let messages = eval_message_mark();
-    let first = MESSAGE_SEQUENCE.with(core::cell::Cell::get);
+    let first = with_eval_messages(|messages| messages.sequence.get());
     let value = {
         let _restore = Restore(
             INPUT_SUBJECT.with(|active| active.replace(Some((subject.as_ptr(), subject.len())))),
@@ -690,8 +781,8 @@ pub(crate) fn with_input_subject<T>(
         return Ok(value);
     }
     let key = (subject.as_ptr().addr(), subject.len());
-    let converted_before = CONVERTED_LITERALS.with(|converted| {
-        let converted = converted.borrow();
+    let converted_before = with_eval_messages(|messages| {
+        let converted = messages.converted.borrow();
         converted.literals[..converted.len]
             .iter()
             .any(|&(address, length, _)| (address, length) == key)
@@ -700,8 +791,8 @@ pub(crate) fn with_input_subject<T>(
         truncate_eval_messages(messages);
         return Ok(value);
     }
-    CONVERTED_LITERALS.with(|converted| {
-        let mut converted = converted.borrow_mut();
+    with_eval_messages(|messages| {
+        let mut converted = messages.converted.borrow_mut();
         let len = converted.len;
         if len == MAX_CONVERTED_LITERALS {
             return Err(sql_err!(
@@ -725,20 +816,6 @@ struct ConvertedLiterals {
     /// first message its conversion raised, in conversion order.
     literals: [(usize, usize, u64); MAX_CONVERTED_LITERALS],
     len: usize,
-}
-
-std::thread_local! {
-    /// The literals of this statement whose conversion raised messages that
-    /// still stand. The statement's parsed text outlives its conversions.
-    static CONVERTED_LITERALS: core::cell::RefCell<ConvertedLiterals> =
-        const {
-            core::cell::RefCell::new(ConvertedLiterals {
-                literals: [(0, 0, 0); MAX_CONVERTED_LITERALS],
-                len: 0,
-            })
-        };
-    /// The sequence number of the next queued evaluation message.
-    static MESSAGE_SEQUENCE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
 /// The most stored definitions holding quoted literals (view queries,
@@ -814,32 +891,29 @@ pub fn clear_stored_definitions() {
 /// The number of tracked converted literals, for an attempt that restarts
 /// and raises its notices again.
 pub fn converted_literal_mark() -> usize {
-    CONVERTED_LITERALS.with(|converted| converted.borrow().len)
+    with_eval_messages(|messages| messages.converted.borrow().len)
 }
 
 /// Forgets literals tracked after `mark`, whose notices the attempt withdrew.
 pub fn truncate_converted_literals(mark: usize) {
-    CONVERTED_LITERALS.with(|converted| {
-        let mut converted = converted.borrow_mut();
+    with_eval_messages(|messages| {
+        let mut converted = messages.converted.borrow_mut();
         converted.len = converted.len.min(mark);
     });
 }
 
 /// Forgets literals whose messages, from sequence number `first` on, were
 /// withdrawn unsent.
-fn withdraw_converted_literals(first: u64) {
-    CONVERTED_LITERALS.with(|converted| {
-        let mut converted = converted.borrow_mut();
-        let mut kept = 0;
-        for index in 0..converted.len {
-            let entry = converted.literals[index];
-            if entry.2 < first {
-                converted.literals[kept] = entry;
-                kept += 1;
-            }
+fn withdraw_converted_literals(converted: &mut ConvertedLiterals, first: u64) {
+    let mut kept = 0;
+    for index in 0..converted.len {
+        let entry = converted.literals[index];
+        if entry.2 < first {
+            converted.literals[kept] = entry;
+            kept += 1;
         }
-        converted.len = kept;
-    });
+    }
+    converted.len = kept;
 }
 
 fn input_subject_position() -> Option<crate::sql::error_position::NoticePosition> {
@@ -849,21 +923,6 @@ fn input_subject_position() -> Option<crate::sql::error_position::NoticePosition
     let subject =
         unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(start, length)) };
     crate::sql::error_position::notice_position(subject)
-}
-
-std::thread_local! {
-    static PENDING_EVAL_MESSAGES: core::cell::RefCell<PendingEvalMessages> =
-        const {
-            core::cell::RefCell::new(PendingEvalMessages {
-                messages: [None; MAX_PENDING_EVAL_MESSAGES],
-                head: 0,
-                len: 0,
-            })
-        };
-    /// The context and internal query text of the queued messages, appended
-    /// in queue order and cleared once the queue empties.
-    static EVAL_MESSAGE_CONTEXT: core::cell::RefCell<StackStr<MAX_EVAL_MESSAGE_CONTEXT_BYTES>> =
-        const { core::cell::RefCell::new(StackStr::new()) };
 }
 
 /// Queues a client message raised by builtin evaluation.
@@ -900,8 +959,8 @@ fn queue_eval_message(
             MAX_EVAL_MESSAGE_BYTES
         ));
     }
-    PENDING_EVAL_MESSAGES.with(|pending| {
-        let mut pending = pending.borrow_mut();
+    with_eval_messages(|messages| {
+        let mut pending = messages.pending.borrow_mut();
         if pending.len == MAX_PENDING_EVAL_MESSAGES {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -917,9 +976,10 @@ fn queue_eval_message(
             Some(crate::sql::error_position::NoticePosition::Internal(at)) => (None, Some(at)),
             None => (None, None),
         };
-        let (context, internal) = record_message_context(internal_position)?;
+        let (context, internal) =
+            record_message_context(&mut messages.context.borrow_mut(), internal_position)?;
         let at = (pending.head + pending.len) % MAX_PENDING_EVAL_MESSAGES;
-        let sequence = MESSAGE_SEQUENCE.with(|next| next.replace(next.get() + 1));
+        let sequence = messages.sequence.replace(messages.sequence.get() + 1);
         pending.messages[at] = Some(EvalMessage {
             level,
             sqlstate: SqlState::from(sqlstate),
@@ -938,45 +998,43 @@ fn queue_eval_message(
 /// Appends the active frames' context, and the internal query that claims
 /// `internal_position`, to the queued messages' context text.
 fn record_message_context(
+    text: &mut StackStr<MAX_EVAL_MESSAGE_CONTEXT_BYTES>,
     internal_position: Option<usize>,
 ) -> Result<(TextRange, Option<(TextRange, usize)>), SqlError> {
-    EVAL_MESSAGE_CONTEXT.with(|text| {
-        let mut text = text.borrow_mut();
-        let start = text.len();
-        let written = crate::sql::error_context::write_live(&mut *text, internal_position);
-        let context = TextRange {
-            start,
-            end: text.len(),
-        };
-        let mut internal = None;
-        if let Ok(Some((query, at))) = written {
-            let query_start = text.len();
-            let _ = core::fmt::Write::write_str(&mut *text, query);
-            internal = Some((
-                TextRange {
-                    start: query_start,
-                    end: text.len(),
-                },
-                at,
-            ));
-        }
-        if written.is_err() || text.is_truncated() {
-            text.truncate(start);
-            return Err(sql_err!(
-                sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "notices and warnings raised before the next output message exceed {} bytes of context",
-                MAX_EVAL_MESSAGE_CONTEXT_BYTES
-            ));
-        }
-        Ok((context, internal))
-    })
+    let start = text.len();
+    let written = crate::sql::error_context::write_live(text, internal_position);
+    let context = TextRange {
+        start,
+        end: text.len(),
+    };
+    let mut internal = None;
+    if let Ok(Some((query, at))) = written {
+        let query_start = text.len();
+        let _ = core::fmt::Write::write_str(text, query);
+        internal = Some((
+            TextRange {
+                start: query_start,
+                end: text.len(),
+            },
+            at,
+        ));
+    }
+    if written.is_err() || text.is_truncated() {
+        text.truncate(start);
+        return Err(sql_err!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "notices and warnings raised before the next output message exceed {} bytes of context",
+            MAX_EVAL_MESSAGE_CONTEXT_BYTES
+        ));
+    }
+    Ok((context, internal))
 }
 
 /// The oldest queued evaluation message, left queued until
 /// [`pop_eval_message`] confirms it was sent.
 pub fn peek_eval_message() -> Option<EvalMessage> {
-    PENDING_EVAL_MESSAGES.with(|pending| {
-        let pending = pending.borrow();
+    with_eval_messages(|messages| {
+        let pending = messages.pending.borrow();
         if pending.len == 0 {
             None
         } else {
@@ -986,15 +1044,15 @@ pub fn peek_eval_message() -> Option<EvalMessage> {
 }
 
 pub fn pop_eval_message() {
-    PENDING_EVAL_MESSAGES.with(|pending| {
-        let mut pending = pending.borrow_mut();
+    with_eval_messages(|messages| {
+        let mut pending = messages.pending.borrow_mut();
         if pending.len > 0 {
             let head = pending.head;
             pending.messages[head] = None;
             pending.head = (head + 1) % MAX_PENDING_EVAL_MESSAGES;
             pending.len -= 1;
             if pending.len == 0 {
-                EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().clear());
+                messages.context.borrow_mut().clear();
             }
         }
     });
@@ -1002,14 +1060,14 @@ pub fn pop_eval_message() {
 
 /// The number of queued evaluation messages, for [`truncate_eval_messages`].
 pub fn eval_message_mark() -> usize {
-    PENDING_EVAL_MESSAGES.with(|pending| pending.borrow().len)
+    with_eval_messages(|messages| messages.pending.borrow().len)
 }
 
 /// Drops the messages queued after `mark`, from an evaluation whose result
 /// is discarded and recomputed.
 pub fn truncate_eval_messages(mark: usize) {
-    PENDING_EVAL_MESSAGES.with(|pending| {
-        let mut pending = pending.borrow_mut();
+    with_eval_messages(|messages| {
+        let mut pending = messages.pending.borrow_mut();
         let mut first_dropped = None;
         while pending.len > mark {
             pending.len -= 1;
@@ -1017,8 +1075,11 @@ pub fn truncate_eval_messages(mark: usize) {
             first_dropped = pending.messages[at].take();
         }
         if let Some(message) = first_dropped {
-            EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().truncate(message.context.start));
-            withdraw_converted_literals(message.sequence);
+            messages
+                .context
+                .borrow_mut()
+                .truncate(message.context.start);
+            withdraw_converted_literals(&mut messages.converted.borrow_mut(), message.sequence);
         }
     });
 }
@@ -1086,15 +1147,9 @@ pub fn take_deferred_fold_error() -> Option<SqlError> {
     DEFERRED_FOLD_ERROR.with(|deferred| deferred.borrow_mut().take())
 }
 
-/// Discards messages another session's evaluation left on this worker.
+/// Discards queued messages before a fresh statement attempt.
 pub fn clear_eval_messages() {
-    PENDING_EVAL_MESSAGES.with(|pending| {
-        let mut pending = pending.borrow_mut();
-        pending.messages = [None; MAX_PENDING_EVAL_MESSAGES];
-        pending.head = 0;
-        pending.len = 0;
-    });
-    EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().clear());
+    with_eval_messages(EvalMessages::clear_queue);
 }
 
 /// The most constant expressions whose folding raised notices one statement
@@ -1102,35 +1157,23 @@ pub fn clear_eval_messages() {
 pub const MAX_FOLDED_NOTICE_SOURCES: usize = 256;
 
 struct FoldedNoticeSources {
+    /// Parsed expression addresses used to keep only the first folding's
+    /// notices when an execution path plans the same query level again.
     nodes: [usize; MAX_FOLDED_NOTICE_SOURCES],
     len: usize,
-}
-
-std::thread_local! {
-    /// The written expressions whose folding raised notices in this
-    /// statement. Execution paths that plan the same query level fold it
-    /// again; PostgreSQL plans it once, so only the first folding's notices
-    /// are kept. The statement's parsed nodes outlive every path planning it.
-    static FOLDED_NOTICE_SOURCES: core::cell::RefCell<FoldedNoticeSources> =
-        const {
-            core::cell::RefCell::new(FoldedNoticeSources {
-                nodes: [0; MAX_FOLDED_NOTICE_SOURCES],
-                len: 0,
-            })
-        };
 }
 
 /// The number of tracked folded expressions, for an attempt that restarts
 /// and raises its notices again.
 pub fn folded_notice_mark() -> usize {
-    FOLDED_NOTICE_SOURCES.with(|sources| sources.borrow().len)
+    with_eval_messages(|messages| messages.folded.borrow().len)
 }
 
 /// Forgets folded expressions tracked after `mark`, whose notices
 /// [`truncate_eval_messages`] withdrew.
 pub fn truncate_folded_notices(mark: usize) {
-    FOLDED_NOTICE_SOURCES.with(|sources| {
-        let mut sources = sources.borrow_mut();
+    with_eval_messages(|messages| {
+        let mut sources = messages.folded.borrow_mut();
         sources.len = sources.len.min(mark);
     });
 }
@@ -1161,8 +1204,8 @@ fn fold_once<T>(
     if eval_message_mark() == messages {
         return Ok(value);
     }
-    FOLDED_NOTICE_SOURCES.with(|sources| {
-        let mut sources = sources.borrow_mut();
+    with_eval_messages(|state| {
+        let mut sources = state.folded.borrow_mut();
         let len = sources.len;
         if sources.nodes[..len].contains(&node) {
             truncate_eval_messages(messages);

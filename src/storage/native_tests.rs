@@ -4118,7 +4118,7 @@ fn catalog_object_pools_follow_their_independent_startup_capacities() {
     );
     assert_eq!(role_catalog.settings.len(), 21);
     drop(role_catalog);
-    assert_eq!(storage.role_graph_scratch.len(), 2);
+    assert_eq!(storage.role_graph_scratch.len(), 3);
     assert!(storage.role_graph_scratch.iter().all(|scratch| {
         scratch
             .lock()
@@ -4129,12 +4129,10 @@ fn catalog_object_pools_follow_their_independent_startup_capacities() {
     storage.role_graph_scratch[0]
         .lock()
         .expect("role graph scratch lock poisoned")[3] = true;
-    assert!(
-        !storage.role_graph_scratch[1]
-            .lock()
-            .expect("role graph scratch lock poisoned")[3]
-    );
-    assert_eq!(storage.foreign_statement_contexts.len(), 2);
+    for scratch in &storage.role_graph_scratch[1..] {
+        assert!(!scratch.lock().expect("role graph scratch lock poisoned")[3]);
+    }
+    assert_eq!(storage.foreign_statement_contexts.len(), 3);
     assert!(storage.foreign_statement_contexts.iter().all(|context| {
         context
             .lock()
@@ -4154,12 +4152,14 @@ fn catalog_object_pools_follow_their_independent_startup_capacities() {
             .push(crate::util::StackStr::from_str("one"))
             .unwrap();
     }
-    let other_context = storage.foreign_statement_contexts[1]
-        .lock()
-        .expect("foreign statement context lock poisoned");
-    assert_eq!(other_context.transaction_id, 0);
-    assert!(!other_context.serializable);
-    assert!(other_context.savepoints.is_empty());
+    for context in &storage.foreign_statement_contexts[1..] {
+        let context = context
+            .lock()
+            .expect("foreign statement context lock poisoned");
+        assert_eq!(context.transaction_id, 0);
+        assert!(!context.serializable);
+        assert!(context.savepoints.is_empty());
+    }
     assert_eq!(
         storage
             .temporary_transactions

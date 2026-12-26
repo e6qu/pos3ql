@@ -2333,6 +2333,7 @@ impl Config {
             self.conn_send_buffer_bytes.saturating_mul(2),
             crate::pg::conn::HELD_NOTIFICATION_BYTES,
             crate::pg::conn::COPY_ERROR_CONTEXT_BYTES,
+            crate::sql::eval::message_budget_bytes(),
             crate::sql::cursor::ResultStreams::budget_bytes(self),
             self.sql_arena_bytes,
             crate::sql::exec::CopyTransitionRows::budget_bytes(self),
@@ -4164,6 +4165,7 @@ sql_arena_bytes = 4096
         let per_connection = 970
             + crate::pg::conn::HELD_NOTIFICATION_BYTES
             + crate::pg::conn::COPY_ERROR_CONTEXT_BYTES
+            + crate::sql::eval::message_budget_bytes()
             + crate::sql::cursor::ResultStreams::budget_bytes(&c)
             + crate::sql::prep::SqlPreparedPool::budget_bytes(&c)
             + copy_transition

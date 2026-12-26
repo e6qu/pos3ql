@@ -64,6 +64,10 @@ advisory results keep their own lifetimes.
 A lock release can arrive while a parked worker completion still holds
 its response. The reactor checks the waiter again after that response
 barrier, before waiting for another socket event.
+The forced-spill corpus checks the index rename notice from
+`ALTER TABLE ADD CONSTRAINT USING INDEX`. Pending notices and their context
+follow the connection that raised them even if a different worker sends the
+commit response. Reusing the slot clears the old session's notices.
 The hosted differential fixture uses three workers for the regression
 schedule and the two-session MVCC comparison. Journal publication takes its
 range and durable position together, so a concurrent append cannot be

@@ -617,7 +617,7 @@ impl Conn {
             });
         }
         Ok(Self {
-            thread_state: Some(crate::sql::thread_carry::ThreadState::fresh()),
+            thread_state: Some(crate::sql::thread_carry::ThreadState::new(budget)?),
             stream: None,
             recv: FixedBuf::new(budget, "conn_recv", config.conn_recv_buffer_bytes)?,
             send: FixedBuf::new(budget, "conn_send", config.conn_send_buffer_bytes)?,
@@ -693,12 +693,6 @@ impl Conn {
         })
     }
 
-    /// Binds this slot to a fresh socket, resetting all protocol state.
-    /// Takes over a client socket. Like PostgreSQL, the connection sends
-    /// every protocol message without Nagle delay: a small response written
-    /// behind an unacknowledged one would otherwise wait for the client's
-    /// delayed acknowledgement. A socket that cannot be configured is not
-    /// served.
     /// Installs this connection's SQL thread-locals on the calling thread,
     /// which now works for it until [`Self::leave_thread`].
     pub(crate) fn enter_thread(&mut self) {
@@ -717,14 +711,16 @@ impl Conn {
         self.thread_state = Some(crate::sql::thread_carry::ThreadState::leave());
     }
 
+    /// Binds this slot to a fresh socket, resetting all protocol state.
+    /// Like PostgreSQL, the connection disables Nagle's algorithm so small
+    /// responses do not wait for the client's delayed acknowledgement.
     pub fn open(&mut self, stream: TcpStream, id: i32) -> std::io::Result<()> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
-        assert!(
-            self.thread_state.is_some(),
-            "a thread is working for a closed connection"
-        );
-        self.thread_state = Some(crate::sql::thread_carry::ThreadState::fresh());
+        self.thread_state
+            .as_mut()
+            .expect("a thread is working for a closed connection")
+            .reset();
 
         self.stream = Some(stream);
         self.recv.clear();

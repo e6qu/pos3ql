@@ -11,8 +11,8 @@
 //! cancellation, termination, replication). Each connection owns one
 //! [`ThreadState`]: whichever thread works for the connection enters it
 //! first and leaves it back afterwards, so the connection sees only its own
-//! values, never another connection's. Moving copies fixed-size values; it
-//! never allocates.
+//! values. Moving copies fixed-size values and transfers ownership of
+//! the startup reservation for pending messages. It never allocates.
 //!
 //! The engine's error text pool is installed on every SQL thread at startup
 //! instead ([`ThreadInstall`]), and the record shape registry belongs to
@@ -20,6 +20,7 @@
 //! restores within one call are not carried: no scope spans a handoff,
 //! which happens only between steps.
 
+use crate::mem::budget::{Budget, BudgetError};
 use crate::sql::{error_position, error_text, eval, exec, guc, query};
 
 /// The carried values while no thread holds them.
@@ -70,8 +71,18 @@ impl ThreadInstall {
 unsafe impl Send for ThreadState {}
 
 impl ThreadState {
-    /// A new connection's values: what a thread that never ran SQL holds.
-    pub(crate) fn fresh() -> Self {
+    pub(crate) fn new(budget: &mut Budget) -> Result<Self, BudgetError> {
+        Ok(Self::fresh(eval::ThreadCarry::new(budget)?))
+    }
+
+    /// Reinitializes a reused connection slot without replacing its budget.
+    pub(crate) fn reset(&mut self) {
+        let mut diagnostics = core::mem::take(&mut self.diagnostics);
+        diagnostics.reset();
+        *self = Self::fresh(diagnostics);
+    }
+
+    fn fresh(diagnostics: eval::ThreadCarry) -> Self {
         Self {
             execution: crate::sql::fresh_thread_carry(),
             storage: crate::storage::fresh_thread_carry(),
@@ -79,7 +90,7 @@ impl ThreadState {
             timezone: crate::sql::timezone::fresh_thread_carry(),
             field_order: crate::sql::datetime_input::fresh_thread_carry(),
             clocks: crate::sql::datetime::fresh_thread_carry(),
-            diagnostics: eval::fresh_thread_carry(),
+            diagnostics,
             error_position: error_position::fresh_thread_carry(),
             plpgsql: guc::fresh_thread_carry(),
             uuid: eval::funcs::uuid::fresh_thread_carry(),
@@ -130,7 +141,8 @@ impl ThreadState {
 #[cfg(all(test, not(feature = "sql-fixture-suite")))]
 mod tests {
     use super::ThreadState;
-    use crate::sql::query;
+    use crate::mem::{budget::Budget, guard::forbid_alloc};
+    use crate::sql::{error_context, eval, query};
 
     #[test]
     fn carried_state_follows_the_engine_to_another_thread() {
@@ -165,5 +177,55 @@ mod tests {
         .unwrap();
         assert_eq!(seen.0, 0, "a fresh thread starts with its own values");
         assert_eq!(seen.1, expected);
+    }
+
+    #[test]
+    fn evaluation_messages_follow_the_connection_and_clear_on_reuse() {
+        let mut budget = Budget::new(2 * eval::message_budget_bytes());
+        let first = ThreadState::new(&mut budget).unwrap();
+        let second = ThreadState::new(&mut budget).unwrap();
+        assert_eq!(budget.remaining(), 0);
+
+        let (first, second) = std::thread::spawn(move || {
+            forbid_alloc(|| {
+                first.enter();
+                let frame = error_context::CopyFrame::new(7, false);
+                frame
+                    .relation
+                    .set(crate::util::StackStr::from_str("sample"));
+                error_context::with_frame(&frame, || {
+                    eval::raise_eval_message(
+                        eval::EvalMessageLevel::Notice,
+                        "00000",
+                        format_args!("queued by first connection"),
+                    )
+                    .unwrap();
+                });
+                let first = ThreadState::leave();
+                second.enter();
+                assert!(eval::peek_eval_message().is_none());
+                (first, ThreadState::leave())
+            })
+        })
+        .join()
+        .unwrap();
+
+        let (first, second) = forbid_alloc(|| {
+            first.enter();
+            let message = eval::peek_eval_message().unwrap();
+            assert_eq!(message.message.as_str(), "queued by first connection");
+            eval::with_eval_message_context(&message, |context| {
+                assert_eq!(context.context, "COPY sample, line 7");
+            });
+            let mut first = ThreadState::leave();
+            first.reset();
+            first.enter();
+            assert!(eval::peek_eval_message().is_none());
+            let first = ThreadState::leave();
+            second.enter();
+            assert!(eval::peek_eval_message().is_none());
+            (first, ThreadState::leave())
+        });
+        drop((first, second));
     }
 }

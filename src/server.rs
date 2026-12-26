@@ -6495,11 +6495,17 @@ mod tests {
         // Cancel before the retried statement reaches its lock acquisition.
         let release = ReleaseHold;
         super::TEST_HELD_DISPATCH.store(pid, Ordering::Release);
-        assert_eq!(control.value("SELECT pg_advisory_unlock(82542)"), "t");
+        // The retry may already own the gate. Read the unlock reply after
+        // sending cancellation.
+        control.send_query("SELECT pg_advisory_unlock(82542)");
         await_dispatch(pid);
         blocked.cancel_request(address);
         assert_eq!(blocked.read_until_ready().unwrap_err().0, "57014");
         drop(release);
+        assert_eq!(
+            control.read_until_ready().unwrap(),
+            [vec![Some(String::from("t"))]]
+        );
         assert_eq!(
             control.value(&format!("SELECT pg_blocking_pids({pid})")),
             "{}"

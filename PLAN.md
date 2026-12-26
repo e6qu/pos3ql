@@ -222,6 +222,8 @@ reaches workers even while an exclusive step owns the execution gate.
 Finishing a canceled lock retry clears its wait before returning the error.
 The reactor retries parked work after it releases buffered responses, so
 a lock released in the same turn can wake a newly parked step.
+Queued notices and their context follow the connection across worker
+handoffs, including when a commit holds the statement's response.
 Standalone SQL backend requests can run beside shared steps. A query
 that combines one with other expressions keeps the exclusive gate
 before issuing the request.

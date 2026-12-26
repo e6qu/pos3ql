@@ -518,7 +518,9 @@ mod tests {
         let mut reactor = reactor(4);
         let (peer, watched) = pair();
         reactor.register_read(watched.as_fd(), 9).unwrap();
-        reactor.set_read_interest(watched.as_fd(), 9, false).unwrap();
+        reactor
+            .set_read_interest(watched.as_fd(), 9, false)
+            .unwrap();
         drop(peer);
         assert!(reactor.wait(Some(Duration::ZERO)).unwrap().is_empty());
         reactor.set_read_interest(watched.as_fd(), 9, true).unwrap();

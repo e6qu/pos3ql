@@ -53,22 +53,22 @@ pub(crate) const RECORD_VERSION: u8 = 39;
 /// Construction is private to the journal, so callers cannot pair an LSN with
 /// offsets from another batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommittedBatch {
+pub(crate) struct CommittedBatch {
     first_lsn: u64,
     start: u64,
     end: u64,
 }
 
 impl CommittedBatch {
-    pub const fn first_lsn(self) -> u64 {
+    pub(crate) const fn first_lsn(self) -> u64 {
         self.first_lsn
     }
 
-    pub const fn byte_len(self) -> usize {
+    pub(crate) const fn byte_len(self) -> usize {
         (self.end - self.start) as usize
     }
 
-    pub const fn start(self) -> u64 {
+    pub(crate) const fn start(self) -> u64 {
         self.start
     }
 }

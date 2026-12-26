@@ -42,8 +42,9 @@ ran cannot be reissued by a row retry. Temporary COPY fixtures cover
 `ON COMMIT DELETE ROWS`.
 
 Reactor fixtures cover an owned worker dispatch alongside new PostgreSQL
-and HTTP connections, a concurrent commit, queued notifications and
-wire cancellation of shared and exclusive steps. Journal publication takes its range and durable position
+and HTTP connections, a concurrent commit, database-local notifications,
+wire cancellation of shared and exclusive steps, termination and shutdown.
+Journal publication takes its range and durable position
 together, so a concurrent append cannot be acknowledged by an earlier sync.
 
 | ID | Status | Found | Description | Reproducer | Blocker |

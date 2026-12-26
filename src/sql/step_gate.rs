@@ -154,6 +154,22 @@ impl<'lock> CommitLock<'lock> {
         COMMIT_DEPTH.with(|held| held.set(depth + 1));
         Self { _guard: guard }
     }
+
+    pub(crate) fn try_enter(lock: &'lock crate::mem::mutex::Mutex<()>) -> Option<Self> {
+        crate::storage::key_claims::release_all();
+        let depth = COMMIT_DEPTH.with(Cell::get);
+        let guard = if depth == 0 {
+            match lock.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("commit lock poisoned"),
+            }
+        } else {
+            None
+        };
+        COMMIT_DEPTH.with(|held| held.set(depth + 1));
+        Some(Self { _guard: guard })
+    }
 }
 
 impl Drop for CommitLock<'_> {

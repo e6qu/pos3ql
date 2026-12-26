@@ -263,6 +263,7 @@ struct Slot {
     generation: u32,
     pid: i32,
     database: Option<u16>,
+    database_oid: Option<crate::storage::DatabaseOid>,
     io_generation: u64,
     want_read: bool,
     want_write: bool,
@@ -1238,6 +1239,7 @@ impl Server {
                     generation: 0,
                     pid: 0,
                     database: None,
+                    database_oid: None,
                     io_generation: 0,
                     want_read: false,
                     want_write: false,
@@ -1781,7 +1783,7 @@ impl Server {
     ) -> std::io::Result<()> {
         let now = Instant::now();
         let checkpoint_ready = {
-            let mut maintenance = self.engine.maintenance();
+            let maintenance = self.engine.maintenance();
             schedule.should_run(maintenance.checkpoint_work_pending(), now)
                 && maintenance.checkpoint_can_progress()
         };
@@ -1870,10 +1872,11 @@ impl Server {
                     .advance_wal_publication(now, CommitProgressMode::Reactor)?;
                 self.engine.promote_ready_commits()
             });
-            if let Err(error) = result
-                && !error.sqlstate.awaits_exclusive_step()
-            {
-                return Err(error);
+            if let Err(error) = result {
+                if !error.sqlstate.awaits_exclusive_step() {
+                    return Err(error);
+                }
+                self.workers.yield_to_reactor();
             }
         }
         Ok(())
@@ -2163,6 +2166,7 @@ impl Server {
         let slot = &mut self.slots[owner];
         assert_eq!(slot.generation, generation);
         slot.database = conn.authenticated_database();
+        slot.database_oid = conn.authenticated_database_oid();
         assert!(slot.conn.replace(conn).is_none());
         self.running_dispatches -= 1;
         self.release_query_workspace(owner, workspace);
@@ -3867,12 +3871,13 @@ impl Server {
 
     fn deliver_notifications(&mut self) {
         // Discard just the prefix seen here. A worker can append during fanout.
-        let count = self.engine.notification_count();
+        let count = self.engine.visible_notification_count();
         for notification_index in 0..count {
             let notification = self.engine.notification(notification_index);
             for index in 0..self.slots.len() {
                 let slot = &mut self.slots[index];
                 if slot.pid == 0
+                    || slot.database_oid != Some(notification.database)
                     || slot.close_requested
                     || slot.terminate
                     || !self
@@ -4049,6 +4054,7 @@ impl Server {
         slot.want_write = false;
         slot.pid = 0;
         slot.database = None;
+        slot.database_oid = None;
         slot.reload_settings = false;
         slot.terminate = false;
         slot.close_requested = false;
@@ -5829,6 +5835,14 @@ mod tests {
         /// Connects with `parameters` (NUL-terminated name and value pairs)
         /// added to the startup packet.
         fn connect_with(address: std::net::SocketAddr, parameters: &[u8]) -> Self {
+            Self::connect_to_database(address, "postgres", parameters)
+        }
+
+        fn connect_to_database(
+            address: std::net::SocketAddr,
+            database: &str,
+            parameters: &[u8],
+        ) -> Self {
             use std::io::Write;
             let mut stream = TcpStream::connect(address).unwrap();
             stream
@@ -5836,7 +5850,9 @@ mod tests {
                 .unwrap();
             let mut body = Vec::new();
             body.extend_from_slice(&196_608u32.to_be_bytes());
-            body.extend_from_slice(b"user\0postgres\0database\0postgres\0");
+            body.extend_from_slice(b"user\0postgres\0database\0");
+            body.extend_from_slice(database.as_bytes());
+            body.push(0);
             body.extend_from_slice(parameters);
             body.push(0);
             let mut startup = ((body.len() + 4) as u32).to_be_bytes().to_vec();
@@ -6065,6 +6081,9 @@ mod tests {
     fn fetch_metrics(address: std::net::SocketAddr) -> String {
         use std::io::Write;
         let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(crate::test_wait::hang()))
+            .unwrap();
         stream
             .write_all(b"GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n")
             .unwrap();
@@ -6299,7 +6318,7 @@ mod tests {
     /// on, an in-process HTTP object server serves the bucket.
     fn start_four_worker_server(
         test: &str,
-        configure: fn(&mut crate::config::Config),
+        configure: impl FnOnce(&mut crate::config::Config) + Send + 'static,
     ) -> (TestServer, std::net::SocketAddr, std::net::SocketAddr) {
         let name = format!("pos3ql-{test}-{}", std::process::id());
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -6364,16 +6383,34 @@ mod tests {
                 super::TEST_HELD_DISPATCH.store(0, Ordering::Release);
             }
         }
-        let (_server, address, operations) = start_four_worker_server("reactor-handoff", |_| {});
+        let config_path = std::env::temp_dir().join(format!(
+            "pos3ql-reactor-handoff-{}.conf",
+            std::process::id(),
+        ));
+        let worker_config = config_path.to_str().unwrap().to_owned();
+        let write_workers = |count| {
+            std::fs::write(
+                &config_path,
+                format!("max_sql_workers = 4\nsql_workers = {count}\n"),
+            )
+            .unwrap();
+        };
+        write_workers(4);
+        let (server, address, operations) = start_four_worker_server("reactor-handoff", |config| {
+            config.config_file = worker_config;
+        });
         let mut blocked = TestClient::connect(address);
         let mut control = TestClient::connect(address);
         control
             .query("CREATE TABLE reactor_audit (value int)")
             .unwrap();
+        control.query("CREATE DATABASE reactor_other").unwrap();
+        let mut other_database = TestClient::connect_to_database(address, "reactor_other", b"");
         blocked.query("LISTEN reactor_handoff").unwrap();
-        let pid = i32::from_be_bytes(blocked.backend_key[..4].try_into().unwrap());
-        assert_ne!(pid, 0);
+        other_database.query("LISTEN reactor_handoff").unwrap();
         let hold = |client: &mut TestClient, sql: &str| {
+            let pid = i32::from_be_bytes(client.backend_key[..4].try_into().unwrap());
+            assert_ne!(pid, 0);
             let release = ReleaseHold;
             super::TEST_HELD_DISPATCH.store(pid, Ordering::Release);
             client.send_query(sql);
@@ -6389,8 +6426,6 @@ mod tests {
         };
 
         let release = hold(&mut blocked, "INSERT INTO reactor_audit VALUES (1)");
-        // New PostgreSQL and HTTP connections make progress while the first
-        // connection belongs to a worker that has yet to finish its step.
         let mut newcomer = TestClient::connect(address);
         assert_eq!(newcomer.value("SELECT 42"), "42");
         let _ = exclusive_worker_steps(operations);
@@ -6404,29 +6439,62 @@ mod tests {
         assert_eq!(blocked.read_until_ready().unwrap_err().0, "57014");
         drop(release);
 
-        // A notification stays behind the command response. The connection
-        // and its worker lease can both be used again afterwards.
         assert_eq!(blocked.value("SELECT count(*) FROM reactor_audit"), "1");
         assert_eq!(
             blocked.notifications,
             [("reactor_handoff".into(), "during dispatch".into())]
         );
+        assert_eq!(
+            other_database.value("SELECT current_database()"),
+            "reactor_other"
+        );
+        assert!(other_database.notifications.is_empty());
 
         blocked
             .query("BEGIN; CREATE TEMP TABLE reactor_owned (value int)")
             .unwrap();
         let release = hold(&mut blocked, "SELECT 1");
-        let _ = exclusive_worker_steps(operations);
+        write_workers(3);
+        super::on_reload_signal(libc::SIGHUP);
+        let deadline = crate::test_wait::deadline();
+        while metric(&fetch_metrics(operations), "pos3ql_sql_workers") != 3.0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reload waited for the exclusive worker"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         blocked.cancel_request(address);
         assert_eq!(blocked.read_until_ready().unwrap_err().0, "57014");
         drop(release);
         blocked.query("ROLLBACK").unwrap();
 
+        let pid = i32::from_be_bytes(blocked.backend_key[..4].try_into().unwrap());
         let release = hold(&mut blocked, "SELECT 1");
+        assert_eq!(
+            control.value(&format!("SELECT pg_terminate_backend({pid})")),
+            "t"
+        );
+        loop {
+            let (kind, payload) = blocked.message();
+            if kind == b'E' {
+                assert_eq!(TestClient::error_fields(&payload).0, "57P01");
+                break;
+            }
+        }
+        drop(release);
         drop(blocked);
         assert_eq!(control.value("SELECT sum(value) FROM reactor_audit"), "2");
-        drop(release);
+
+        let release = hold(&mut newcomer, "SELECT 1");
+        drop(newcomer);
         assert_eq!(control.value("SELECT 43"), "43");
+        drop(release);
+
+        let release = hold(&mut control, "SELECT 1");
+        drop(server);
+        drop(release);
+        let _ = std::fs::remove_file(config_path);
     }
 
     /// Waits until `count` sessions wait on a lock, as `pg_stat_activity`

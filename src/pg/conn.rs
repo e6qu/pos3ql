@@ -914,6 +914,10 @@ impl Conn {
         self.authenticated_database
     }
 
+    pub(crate) fn authenticated_database_oid(&self) -> Option<crate::storage::DatabaseOid> {
+        self.auth_database.map(|database| database.oid)
+    }
+
     pub(crate) fn is_terminating(&self) -> bool {
         !matches!(self.termination, TerminationState::Open)
     }

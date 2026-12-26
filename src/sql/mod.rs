@@ -9834,6 +9834,12 @@ impl Engine {
     }
 
     pub(crate) fn promote_ready_commits(&mut self) -> Result<(), SqlError> {
+        let shared = std::sync::Arc::clone(&self.shared);
+        let Some(_commit) = step_gate::CommitLock::try_enter(&shared.commit_lock) else {
+            // The installing step will wake the reactor when it sends its
+            // completion. It still owns the visibility frontier.
+            return Ok(());
+        };
         loop {
             let durable = self.durable_lsn();
             let ready = self
@@ -11526,7 +11532,9 @@ impl Engine {
             self.shared.storage.apply_backend_listen(op);
         }
         for i in 0..txn.pending_notify_count() {
-            self.notify().enqueue(txn.pending_notification(i))?;
+            let mut notification = txn.pending_notification(i);
+            notification.database = self.shared.storage.current_database_oid();
+            self.notify().enqueue(notification)?;
         }
         Ok(())
     }
@@ -14258,6 +14266,16 @@ impl Engine {
     /// How many committed notifications await delivery.
     pub fn notification_count(&mut self) -> usize {
         self.notify().outbox().len()
+    }
+
+    /// Counts a complete prefix after its committing backends publish their
+    /// state. Notifications appended during fanout stay in the outbox.
+    pub(crate) fn visible_notification_count(&mut self) -> usize {
+        let shared = std::sync::Arc::clone(&self.shared);
+        let Some(_commit) = step_gate::CommitLock::try_enter(&shared.commit_lock) else {
+            return 0;
+        };
+        self.notification_count()
     }
 
     /// The committed notification awaiting delivery at `index`.

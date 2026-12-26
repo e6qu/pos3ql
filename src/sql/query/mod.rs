@@ -1170,10 +1170,40 @@ pub(crate) fn consume_expired_timeout(now: i64) -> bool {
 /// into a successful partial result when a small outer scan owns a huge inner
 /// nested loop.
 pub fn check_timeout() -> Result<(), SqlError> {
+    if CANCEL_FLAG.with(|flag| {
+        // The flag is borrowed for the synchronous worker step.
+        flag.get().is_some_and(|flag| {
+            unsafe { flag.as_ref() }.swap(false, core::sync::atomic::Ordering::AcqRel)
+        })
+    }) {
+        return Err(sql_err!(
+            sqlstate::QUERY_CANCELED,
+            "canceling statement due to user request"
+        ));
+    }
     if statement_deadline() == 0 {
         return Ok(());
     }
     check_timeout_at(super::datetime::now_micros())
+}
+
+type CancelFlag = core::sync::atomic::AtomicBool;
+
+thread_local! {
+    static CANCEL_FLAG: core::cell::Cell<Option<core::ptr::NonNull<CancelFlag>>> =
+        const { core::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_cancel_flag<T>(flag: &CancelFlag, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<core::ptr::NonNull<CancelFlag>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CANCEL_FLAG.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore =
+        Restore(CANCEL_FLAG.with(|active| active.replace(Some(core::ptr::NonNull::from(flag)))));
+    run()
 }
 
 pub(super) fn check_timeout_at(now: i64) -> Result<(), SqlError> {

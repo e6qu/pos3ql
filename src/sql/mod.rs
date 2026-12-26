@@ -620,7 +620,7 @@ struct QueryWorkspacePool {
 
 impl QueryWorkspacePool {
     fn budget_bytes(config: &Config) -> usize {
-        config.query_workspace_slots.saturating_mul(
+        config.execution_workspace_slots().saturating_mul(
             config
                 .work_arena_bytes
                 .saturating_add(config.catalog_image_bytes)
@@ -636,8 +636,12 @@ impl QueryWorkspacePool {
         row_work: &std::sync::Arc<crate::mem::lease_pool::LeasePool>,
     ) -> Result<Self, BudgetError> {
         reset_execution_query_workspace();
-        let mut slots = FixedVec::new(budget, "query_workspaces", config.query_workspace_slots)?;
-        for _ in 0..config.query_workspace_slots {
+        let mut slots = FixedVec::new(
+            budget,
+            "query_workspaces",
+            config.execution_workspace_slots(),
+        )?;
+        for _ in 0..config.execution_workspace_slots() {
             slots
                 .push(Some((
                     QueryWorkspace {
@@ -1762,6 +1766,9 @@ fn shared_writer_statement(statement: &Stmt<'_>) -> bool {
         | Stmt::Update(_)
         | Stmt::Delete(_)
         | Stmt::Merge(_)
+        | Stmt::Listen(_)
+        | Stmt::Unlisten(_)
+        | Stmt::Notify { .. }
         | Stmt::With { .. } => true,
         Stmt::Copy(copy) => !copy.to,
         Stmt::Select(_) | Stmt::SetQuery(_) => !shared_read_statement(statement),
@@ -4546,11 +4553,18 @@ impl Engine {
     /// Whether the bound connection waits on an object read still in flight
     /// and holds no completed one, so running its statement again now would
     /// only wait again.
+    #[cfg(test)]
     pub(crate) fn read_owner_awaits_read(&self) -> bool {
         match (&self.block_reads, self.read_owner) {
             (Some(reads), Some(owner)) => reads.owner_awaits_read(owner),
             _ => false,
         }
+    }
+
+    pub(crate) fn connection_awaits_read(&self, owner: crate::store::ReadOwner) -> bool {
+        self.block_reads
+            .as_ref()
+            .is_some_and(|reads| reads.owner_awaits_read(owner))
     }
 
     pub(crate) fn operational_snapshot(&mut self) -> OperationalSnapshot {
@@ -5816,13 +5830,13 @@ impl Engine {
                 crate::storage::SpillReader::budget_bytes(
                     true,
                     config.max_spill_generations_per_table,
-                    config.max_sql_workers,
+                    config.execution_scratch_slots(),
                 )
             } else if config.temporary_spill_bytes != 0 {
                 crate::storage::SpillReader::budget_bytes(
                     false,
                     config.max_spill_generations_per_table,
-                    config.max_sql_workers,
+                    config.execution_scratch_slots(),
                 )
             } else {
                 0
@@ -5907,7 +5921,7 @@ impl Engine {
             let reader = crate::storage::SpillReader::new(
                 budget,
                 config.max_spill_generations_per_table,
-                config.max_sql_workers,
+                config.execution_scratch_slots(),
                 ckpt.as_ref().map(Checkpointer::block_stack),
                 temporary_spiller
                     .as_ref()
@@ -9819,7 +9833,7 @@ impl Engine {
         result
     }
 
-    fn promote_ready_commits(&mut self) -> Result<(), SqlError> {
+    pub(crate) fn promote_ready_commits(&mut self) -> Result<(), SqlError> {
         loop {
             let durable = self.durable_lsn();
             let ready = self
@@ -11779,13 +11793,11 @@ impl Engine {
         if let Some(checkpointer) = self.publisher().ckpt.as_mut() {
             checkpointer.advance_background_io(now);
         }
-        self.shared.wal.commit();
         if !self.wal_upload() {
             // The local journal is the durable copy; no batch awaits
             // publication, so the reactor must not schedule a retry for it.
-            self.shared.wal.clear_batch_marker();
-            self.durable_lsn
-                .store(self.shared.wal.last_lsn(), Ordering::Release);
+            let (through_lsn, _) = self.shared.wal.sync_publication(true);
+            self.durable_lsn.fetch_max(through_lsn, Ordering::Release);
             return Ok(true);
         }
         if let Some(pending) = &mut self.publisher().inflight_publication {
@@ -11794,13 +11806,6 @@ impl Engine {
             }
             pending.retry_at = None;
         } else {
-            let Some(batch) = self.shared.wal.last_committed_batch() else {
-                return Ok(true);
-            };
-            if batch.byte_len() == 0 {
-                self.shared.wal.clear_batch_marker();
-                return Ok(true);
-            }
             // Reactor publication yields while credentials drain. An inline
             // boundary must finish its accepted journal range before returning
             // to the reactor that installs credentials. Every request keeps the
@@ -11814,12 +11819,17 @@ impl Engine {
             {
                 return Ok(false);
             }
+            let (through_lsn, Some(batch)) = self.shared.wal.sync_publication(true) else {
+                return Ok(true);
+            };
+            if batch.byte_len() == 0 {
+                return Ok(true);
+            }
             self.publisher().inflight_publication = Some(InflightPublication {
                 batch,
-                through_lsn: self.shared.wal.last_lsn(),
+                through_lsn,
                 retry_at: None,
             });
-            self.shared.wal.clear_batch_marker();
         }
         let result = {
             let mut maintenance = self.maintenance();
@@ -14262,6 +14272,10 @@ impl Engine {
 
     /// Discards the delivered notifications (the server calls this after fanning
     /// the outbox out to every listener).
+    pub(crate) fn discard_delivered_notifications(&mut self, count: usize) {
+        self.notify().discard_prefix(count);
+    }
+
     pub fn clear_notifications(&mut self) {
         self.notify().clear_outbox();
     }

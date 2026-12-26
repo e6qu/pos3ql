@@ -222,6 +222,13 @@ impl NotifyState {
         self.outbox.as_slice()
     }
 
+    pub(crate) fn discard_prefix(&mut self, count: usize) {
+        self.outbox.as_mut_slice().copy_within(count.., 0);
+        for _ in 0..count {
+            self.outbox.pop();
+        }
+    }
+
     pub fn clear_outbox(&mut self) {
         self.outbox.clear();
     }

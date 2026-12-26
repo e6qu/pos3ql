@@ -3642,15 +3642,26 @@ impl Wal {
     /// failure: the in-memory state is already ahead of the journal, and
     /// restart-with-replay is the only consistent way forward.
     pub fn commit(&self) {
+        self.sync_publication(false);
+    }
+
+    /// Sync and optionally take the upload range under the journal lock.
+    /// A concurrent append belongs to a later durable frontier and range.
+    pub(crate) fn sync_publication(&self, take_batch: bool) -> (u64, Option<CommittedBatch>) {
         let mut journal = self.journal();
-        if !journal.dirty {
-            return;
+        if journal.dirty {
+            self.flush_buffer(&mut journal);
+            if !fsync_durable(self.file.as_raw_fd()) {
+                die("pos3ql: WAL fsync failed; aborting for consistency\n");
+            }
+            journal.dirty = false;
         }
-        self.flush_buffer(&mut journal);
-        if !fsync_durable(self.file.as_raw_fd()) {
-            die("pos3ql: WAL fsync failed; aborting for consistency\n");
-        }
-        journal.dirty = false;
+        let batch = (take_batch && journal.batch_first_lsn != 0).then(|| CommittedBatch {
+            first_lsn: core::mem::take(&mut journal.batch_first_lsn),
+            start: journal.batch_start_offset,
+            end: journal.write_offset,
+        });
+        (journal.last_lsn, batch)
     }
 
     /// After a checkpoint made everything up to the current LSN durable in

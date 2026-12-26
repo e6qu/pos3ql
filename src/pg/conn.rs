@@ -1089,28 +1089,45 @@ impl Conn {
         // PostgreSQL never interleaves a notification into a result. While
         // a statement is parked, queued output is draining, or a response
         // waits for publication, the frame is held until that output ends.
-        let build = |buffer: &mut FixedBuf| {
-            let mut message = wire::MsgOut::begin(buffer, wire::MSG_NOTIFICATION_RESPONSE);
-            message.i32(pid);
-            message.cstr(channel);
-            message.cstr(payload);
-            message.finish()
-        };
-        if !self.inside_result() && self.held_notifications.is_empty() {
-            let mark = self.send.mark();
-            if build(&mut self.send).is_ok() {
-                return true;
-            }
-            self.send.truncate_to(mark);
+        if !self.inside_result()
+            && self.held_notifications.is_empty()
+            && Self::append_notification_frame(&mut self.send, pid, channel, payload)
+        {
+            return true;
         }
-        let _ = self.held_notifications.writable();
-        let mark = self.held_notifications.mark();
-        if build(&mut self.held_notifications).is_ok() {
+        Self::append_notification_frame(&mut self.held_notifications, pid, channel, payload)
+    }
+
+    pub(crate) fn append_notification_frame(
+        buffer: &mut FixedBuf,
+        pid: i32,
+        channel: &str,
+        payload: &str,
+    ) -> bool {
+        let _ = buffer.writable();
+        let mark = buffer.mark();
+        let mut message = wire::MsgOut::begin(buffer, wire::MSG_NOTIFICATION_RESPONSE);
+        message.i32(pid);
+        message.cstr(channel);
+        message.cstr(payload);
+        if message.finish().is_ok() {
             true
         } else {
-            self.held_notifications.truncate_to(mark);
+            buffer.truncate_to(mark);
             false
         }
+    }
+
+    pub(crate) fn queue_notification_frame(&mut self, frame: &[u8]) -> bool {
+        if !self.inside_result() && self.held_notifications.is_empty() && self.send.append(frame) {
+            return true;
+        }
+        self.held_notifications.append(frame)
+    }
+
+    pub(crate) fn first_notification_frame(bytes: &[u8]) -> &[u8] {
+        let length = 1 + i32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        &bytes[..length]
     }
 
     fn inside_result(&self) -> bool {
@@ -1121,12 +1138,11 @@ impl Conn {
     /// in progress.
     fn release_held_notifications(&mut self) {
         while !self.inside_result() && !self.held_notifications.is_empty() {
-            let bytes = self.held_notifications.readable();
-            let length = 1 + i32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
-            if !self.send.append(&bytes[..length]) {
+            let frame = Self::first_notification_frame(self.held_notifications.readable());
+            if !self.send.append(frame) {
                 break;
             }
-            self.held_notifications.consume(length);
+            self.held_notifications.consume(frame.len());
         }
     }
 
@@ -1134,6 +1150,20 @@ impl Conn {
         self.send.is_empty()
             && self.overflow.is_empty()
             && self.tls.as_ref().is_none_or(|tls| !tls.wants_write())
+    }
+
+    /// A closed socket whose only remaining input is the Terminate frame
+    /// can be cleaned up on the reactor without dispatching SQL.
+    pub(crate) fn peer_sent_only_terminate(&self) -> bool {
+        if self.tls.is_some() || !self.recv.is_empty() {
+            return false;
+        }
+        let mut bytes = [0; 6];
+        match self.stream().peek(&mut bytes) {
+            Ok(0) => true,
+            Ok(5) => bytes[..5] == *b"X\0\0\0\x04",
+            _ => false,
+        }
     }
 
     /// Half-closes only after the complete FatalResponse is on the socket.
@@ -1378,18 +1408,16 @@ impl Conn {
         }
     }
 
-    pub(crate) fn retry_parked(
-        &mut self,
-        engine: &mut Engine,
-        cancel_key: &[u8],
+    pub(crate) fn parked_retry_ready(
+        &self,
+        engine: &Engine,
         generation: u64,
         retry_waiters: bool,
-    ) -> Option<PendingResponse> {
+    ) -> bool {
         if !self.parked {
-            return None;
+            return false;
         }
-        let ready = self
-            .statement_wait_remaining()
+        self.statement_wait_remaining()
             .is_some_and(|remaining| remaining.is_zero())
             || match self.parked_wait {
                 crate::sql::StatementWait::Lock => {
@@ -1398,7 +1426,8 @@ impl Conn {
                 // Progress on another session's read does not finish this
                 // one's: rerunning it would only count as a restart.
                 crate::sql::StatementWait::ObjectIo => {
-                    retry_waiters && !engine.read_owner_awaits_read()
+                    retry_waiters
+                        && !engine.connection_awaits_read(self.execution_identity().read_owner())
                 }
                 crate::sql::StatementWait::CacheCapacity => {
                     self.parked_generation != engine.cache_capacity_generation()
@@ -1415,8 +1444,17 @@ impl Conn {
                 }
                 // The retry is the exclusive step it waited for.
                 crate::sql::StatementWait::ExclusiveStep => true,
-            };
-        if !ready {
+            }
+    }
+
+    pub(crate) fn retry_parked(
+        &mut self,
+        engine: &mut Engine,
+        cancel_key: &[u8],
+        generation: u64,
+        retry_waiters: bool,
+    ) -> Option<PendingResponse> {
+        if !self.parked_retry_ready(engine, generation, retry_waiters) {
             return None;
         }
         // The worker may have served another database while this statement

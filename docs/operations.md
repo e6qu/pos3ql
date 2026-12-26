@@ -83,6 +83,12 @@ are the same as running alone: a read that reaches `random()` reruns alone
 before the call, and a write whose trigger calls one resumes alone where it
 stopped.
 
+The reactor can accept new connections and serve other clients while a SQL
+worker runs a step. Worker reloads change who takes the next dispatch.
+A worker removed by a reload first finishes the step it already took.
+The server reserves one query workspace for reactor work in addition to
+the client workspaces set by `query_workspace_slots`.
+
 `SET LOCAL ROLE` and `SET LOCAL SESSION AUTHORIZATION` expire at
 transaction end. Used alone in autocommit, they warn and expire at the end of
 the statement. To use an exported snapshot across separate query messages,

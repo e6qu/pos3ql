@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::io::reactor::Reactor;
 use crate::mem::budget::{Budget, BudgetError};
 use crate::mem::fixed_vec::FixedVec;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::pg::auth::{AuthMode, SCRAM_ITERATIONS, ScramServer};
@@ -132,10 +133,31 @@ fn signal_pipe() -> std::io::Result<&'static SignalPipe> {
     Ok(SIGNAL_PIPE.get_or_init(|| pipe))
 }
 
-/// Discards wake-up bytes; the signal flags carry the requests.
+fn wake_reactor(fd: std::os::fd::RawFd) {
+    let byte = [0u8];
+    loop {
+        if unsafe { libc::write(fd, byte.as_ptr().cast(), 1) } >= 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            // A full pipe already has a wakeup pending.
+            return;
+        }
+    }
+}
+
+/// Discards wake-up bytes. Flags and completion queues carry the requests.
 fn drain_signal_pipe(read: BorrowedFd<'_>) {
     let mut buffer = [0u8; 64];
-    while unsafe { libc::read(read.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+    loop {
+        let n = unsafe { libc::read(read.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+        if n == 0
+            || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
+        {
+            break;
+        }
+    }
 }
 
 /// Signals and the self-pipe above are process-wide, so a process runs one
@@ -188,20 +210,15 @@ pub struct Server {
     slots: FixedVec<Slot>,
     free: FixedVec<u32>,
     query_workspaces: QueryWorkspaceLeases,
-    query_dispatches: QueryDispatchQueue,
-    /// The dispatches of the batch the workers run, and what each returned.
-    batch: FixedVec<QueryDispatch>,
-    batch_outcomes: FixedVec<Option<QueryDispatchCompletion>>,
-    workers: workers::SqlWorkers,
-    /// One engine handle per SQL worker; worker `i` runs its steps on
-    /// `worker_engines[i]`.
-    worker_engines: FixedVec<Engine>,
+    workers: workers::SqlWorkers<QueryDispatch>,
+    running_dispatches: usize,
+    io_generation: u64,
+    reactor_exclusive: bool,
+    stopping: bool,
+    reactor_workspace_id: QueryWorkspaceId,
     /// Whether the reactor engine holds a borrowed query workspace
     /// ([`Server::with_reactor_workspace`]).
     reactor_workspace: bool,
-    /// Waiter wake-ups requested while the reactor held a borrowed
-    /// workspace; they run once it is back in the pool.
-    reactor_wakes: ReactorWakes,
     engine: Engine,
     /// Random key sent in BackendKeyData (16 bytes; protocol 3.0 gets the
     /// first 4). A matching CancelRequest interrupts a parked statement.
@@ -209,9 +226,6 @@ pub struct Server {
     next_conn_id: i32,
     /// Pre-rendered "too many connections" ErrorResponse for refusals.
     refusal: ([u8; 128], usize),
-    auth: AuthContext,
-    /// Server-side TLS configuration, built at startup when `tls_on`.
-    tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
     /// Read end of the shutdown self-pipe.
     shutdown_read: BorrowedFd<'static>,
     /// Fixed durable-block GET slots and background request slots. Each
@@ -244,34 +258,67 @@ pub struct Server {
 }
 
 struct Slot {
-    conn: Conn,
+    /// Moved into a worker dispatch, then returned in its completion.
+    conn: Option<Box<Conn>>,
     generation: u32,
+    pid: i32,
+    database: Option<u16>,
+    io_generation: u64,
     want_read: bool,
     want_write: bool,
-    query_dispatch_pending: bool,
     pending_response: Option<PendingQueryResponse>,
     detached_commit: bool,
+    reload_settings: bool,
+    terminate: bool,
+    close_requested: bool,
+    interrupted: Arc<AtomicBool>,
+    notifications: crate::mem::buffer::FixedBuf,
 }
 
-/// Engine work returned to the reactor with the exact lease and session
-/// identity that produced it.
+impl Slot {
+    fn conn(&self) -> &Conn {
+        self.conn.as_deref().expect("reactor owns the connection")
+    }
+
+    fn conn_mut(&mut self) -> &mut Conn {
+        self.conn
+            .as_deref_mut()
+            .expect("reactor owns the connection")
+    }
+
+    fn running(&self) -> bool {
+        self.conn.is_none()
+    }
+
+    fn transport_open(&self) -> bool {
+        self.conn.as_ref().is_some_and(|conn| conn.is_open())
+    }
+}
+
 struct QueryDispatchCompletion {
-    owner: usize,
-    generation: u32,
-    workspace: QueryWorkspaceId,
+    dispatch: QueryDispatch,
     identity: ExecutionIdentity,
     required_lsn: Option<u64>,
-    response: PendingResponse,
+    response: Option<PendingResponse>,
     cancel_request: Option<CancelRequest>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QueryDispatch {
     owner: usize,
     generation: u32,
     workspace: QueryWorkspaceId,
     kind: QueryDispatchKind,
+    conn: ConnectionDispatchOwner,
+    interrupted: Arc<AtomicBool>,
 }
+
+struct ConnectionDispatchOwner(Box<Conn>);
+
+// SAFETY: the box and all retained cursors and arenas have one owner. A
+// dispatch takes the box from the reactor slot and returns it only after
+// leaving the connection's thread-local scopes and releasing its workspace.
+// The retained cursor arenas' Rc copies stay inside that connection.
+unsafe impl Send for ConnectionDispatchOwner {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueryDispatchKind {
@@ -282,152 +329,95 @@ enum QueryDispatchKind {
     },
 }
 
-/// The strongest waiter wake-up requested inside a borrowed-workspace
-/// scope: an I/O wake also retries lock waiters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReactorWakes {
-    None,
-    Lock,
-    Io,
+struct WorkerServices {
+    cancel_key: [u8; 16],
+    auth: AuthContext,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
 }
 
-impl ReactorWakes {
-    const fn with(self, retry_io_waiters: bool) -> Self {
-        if retry_io_waiters || matches!(self, Self::Io) {
-            Self::Io
-        } else {
-            Self::Lock
-        }
-    }
+struct WorkerContext {
+    services: Arc<WorkerServices>,
+    engine: Engine,
 }
 
-/// One batch of dispatches lent to the SQL workers while the reactor waits.
-///
-/// The reactor does not touch a worker's engine handle or a dispatched
-/// connection until [`workers::SqlWorkers::run_batch`] returns. Each worker
-/// runs its steps on its own handle and each batch item is a distinct
-/// connection, so a step has its handle and its connection to itself. The
-/// step runs with its connection's SQL thread-locals
-/// ([`Conn::enter_thread`]).
-struct DispatchStep<'a> {
-    engines: *mut Engine,
-    slots: *mut Slot,
-    dispatches: *const QueryDispatch,
-    outcomes: *mut Option<QueryDispatchCompletion>,
-    cancel_key: &'a [u8; 16],
-    auth: &'a AuthContext,
-    tls_config: Option<&'a std::sync::Arc<rustls::ServerConfig>>,
-}
+// SAFETY: each engine handle is created with no workspace and handed to one
+// worker before use. EngineShared's publisher, storage and workspace pool
+// use the same synchronization as worker-owned handles in normal steps.
+unsafe impl Send for WorkerContext {}
 
-// Each item is run once, by one worker on that worker's own engine handle.
-unsafe impl Sync for DispatchStep<'_> {}
+#[cfg(all(test, not(feature = "sql-fixture-suite")))]
+static TEST_HELD_DISPATCH: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-impl workers::BatchStep for DispatchStep<'_> {
-    fn exclusive(&self, index: usize) -> bool {
-        // Only the worker that claimed this item reads its connection.
-        let dispatch = unsafe { *self.dispatches.add(index) };
-        unsafe { &(*self.slots.add(dispatch.owner)).conn }.needs_exclusive_step()
+impl workers::Task for QueryDispatch {
+    type Context = WorkerContext;
+    type Completion = QueryDispatchCompletion;
+
+    fn exclusive(&self) -> bool {
+        self.conn.0.needs_exclusive_step()
     }
 
-    fn run(&self, worker: usize, index: usize) {
-        // The batch holds distinct connections, and a worker runs one step
-        // at a time on its own handle.
-        let dispatch = unsafe { *self.dispatches.add(index) };
-        let engine = unsafe { &mut *self.engines.add(worker) };
-        let conn = unsafe { &mut (*self.slots.add(dispatch.owner)).conn };
+    fn run(mut self, context: &mut WorkerContext) -> QueryDispatchCompletion {
+        let WorkerContext { services, engine } = context;
+        let conn = &mut self.conn.0;
         let exclusive = !crate::sql::step_gate::in_shared_step();
         if exclusive {
             conn.note_exclusive_step();
         }
         conn.enter_thread();
-        engine.select_query_workspace(dispatch.workspace);
+        engine.select_query_workspace(self.workspace);
         engine.resume_carry(core::mem::take(&mut conn.engine_carry));
         engine.bind_query_connection(conn.id());
         crate::wal::begin_thread_commits();
         crate::sql::lock::begin_step(engine.lock_generation());
-        let response = match dispatch.kind {
-            QueryDispatchKind::Readable => {
-                Some(conn.on_readable(engine, self.cancel_key, self.auth, self.tls_config))
+        #[cfg(all(test, not(feature = "sql-fixture-suite")))]
+        if TEST_HELD_DISPATCH
+            .compare_exchange(conn.id(), -conn.id(), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            while TEST_HELD_DISPATCH.load(Ordering::Acquire) == -conn.id()
+                && !self.interrupted.load(Ordering::Acquire)
+            {
+                std::thread::park_timeout(Duration::from_millis(1));
             }
+        }
+        let response = crate::sql::query::with_cancel_flag(&self.interrupted, || match self.kind {
+            QueryDispatchKind::Readable => Some(conn.on_readable(
+                engine,
+                &services.cancel_key,
+                &services.auth,
+                services.tls_config.as_ref(),
+            )),
             QueryDispatchKind::Retry {
                 lock_generation,
                 retry_io_waiters,
-            } => conn.retry_parked(engine, self.cancel_key, lock_generation, retry_io_waiters),
-        };
-        let outcome = response.map(|response| QueryDispatchCompletion {
-            owner: dispatch.owner,
-            generation: dispatch.generation,
-            workspace: dispatch.workspace,
-            identity: engine.execution_identity(),
-            // The response waits for this step's own last commit to become
-            // durable; commits of steps beside it are theirs to wait for.
-            required_lsn: crate::wal::thread_commit_lsn().or_else(|| {
-                conn.txn
-                    .staged_commit()
-                    .filter(|staged| staged.barrier == crate::sql::txn::CommitBarrier::Journal)
-                    .map(|staged| staged.lsn)
-            }),
-            response,
-            cancel_request: conn.take_cancel_request(),
+            } => conn.retry_parked(
+                engine,
+                &services.cancel_key,
+                lock_generation,
+                retry_io_waiters,
+            ),
         });
+        let required_lsn = crate::wal::thread_commit_lsn().or_else(|| {
+            conn.txn
+                .staged_commit()
+                .filter(|staged| staged.barrier == crate::sql::txn::CommitBarrier::Journal)
+                .map(|staged| staged.lsn)
+        });
+        let cancel_request = conn.take_cancel_request();
+        let identity = engine.execution_identity();
         if exclusive {
             conn.note_exclusive_step();
         }
         crate::sql::lock::end_step();
         conn.leave_thread();
         conn.engine_carry = engine.finish_step();
-        unsafe { *self.outcomes.add(index) = outcome };
-    }
-}
-
-/// Startup-bounded FIFO between reactor readiness and engine execution.
-struct QueryDispatchQueue {
-    slots: FixedVec<Option<QueryDispatch>>,
-    head: usize,
-    len: usize,
-}
-
-impl QueryDispatchQueue {
-    fn new(budget: &mut Budget, capacity: usize) -> Result<Self, BudgetError> {
-        let mut slots = FixedVec::new(budget, "query_dispatch_queue", capacity)?;
-        for _ in 0..capacity {
-            slots.push(None).expect("sized to query_workspace_slots");
+        QueryDispatchCompletion {
+            dispatch: self,
+            identity,
+            required_lsn,
+            response,
+            cancel_request,
         }
-        Ok(Self {
-            slots,
-            head: 0,
-            len: 0,
-        })
-    }
-
-    const fn budget_bytes(capacity: usize) -> usize {
-        capacity.saturating_mul(core::mem::size_of::<Option<QueryDispatch>>())
-    }
-
-    fn push(&mut self, dispatch: QueryDispatch) {
-        assert!(
-            self.len < self.slots.len(),
-            "query dispatch queue exhausted despite exclusive workspace leases"
-        );
-        let tail = (self.head + self.len) % self.slots.len();
-        assert!(self.slots[tail].replace(dispatch).is_none());
-        self.len += 1;
-    }
-
-    fn pop(&mut self) -> Option<QueryDispatch> {
-        if self.len == 0 {
-            return None;
-        }
-        let dispatch = self.slots[self.head]
-            .take()
-            .expect("occupied query dispatch queue slot");
-        self.head = (self.head + 1) % self.slots.len();
-        self.len -= 1;
-        Some(dispatch)
-    }
-
-    fn len(&self) -> usize {
-        self.len
     }
 }
 
@@ -441,7 +431,7 @@ struct PendingQueryResponse {
 
 /// Exclusive ownership of the engine's startup-reserved query workspaces.
 /// The waiting roster is bounded by the connection-slot count and preserves
-/// arrival order when dispatch workers eventually outlive a reactor turn.
+/// arrival order while dispatches run independently of reactor turns.
 struct QueryWorkspaceLeases {
     owners: FixedVec<Option<usize>>,
     waiters: FixedVec<usize>,
@@ -552,6 +542,10 @@ impl QueryWorkspaceLeases {
         self.owners.iter().filter(|owner| owner.is_some()).count()
     }
 
+    fn waiting_for(&self, owner: usize) -> bool {
+        self.waiters.contains(&owner)
+    }
+
     fn waiting(&self) -> usize {
         self.waiters.len()
     }
@@ -620,6 +614,7 @@ struct SubscriptionWorker {
     /// Whether `sql`'s socket is registered on the reactor.
     sql_registered: bool,
     sql_want_write: bool,
+    ready: [u8; 2],
     /// The client runs DROP SUBSCRIPTION's publisher slot drop.
     slot_drop: bool,
     /// The worker of this free slot runs a CREATE SUBSCRIPTION step.
@@ -1093,18 +1088,20 @@ impl Server {
             Reactor::budget_bytes(events),
             128,
             connections.saturating_mul(
-                core::mem::size_of::<Slot>().saturating_add(core::mem::size_of::<u32>()),
+                size_of::<Slot>()
+                    .saturating_add(size_of::<u32>())
+                    .saturating_add(size_of::<Conn>())
+                    .saturating_add(size_of::<AtomicBool>())
+                    .saturating_add(crate::pg::conn::HELD_NOTIFICATION_BYTES),
             ),
             QueryWorkspaceLeases::budget_bytes(config.query_workspace_slots, connections),
-            QueryDispatchQueue::budget_bytes(config.query_workspace_slots),
-            config.query_workspace_slots.saturating_mul(
-                core::mem::size_of::<QueryDispatch>()
-                    .saturating_add(core::mem::size_of::<Option<QueryDispatchCompletion>>()),
+            workers::SqlWorkers::<QueryDispatch>::budget_bytes(
+                config.max_sql_workers,
+                config.query_workspace_slots,
             ),
-            workers::SqlWorkers::budget_bytes(config.max_sql_workers),
             config
                 .max_sql_workers
-                .saturating_mul(core::mem::size_of::<Engine>()),
+                .saturating_mul(size_of::<WorkerContext>()),
             operations_connections.saturating_mul(
                 core::mem::size_of::<OperationsSlot>()
                     .saturating_add(core::mem::size_of::<u32>())
@@ -1216,36 +1213,8 @@ impl Server {
         let mut free = FixedVec::new(budget, "conn_free_list", max_conns)?;
         let query_workspaces =
             QueryWorkspaceLeases::new(budget, config.query_workspace_slots, max_conns)?;
-        let query_dispatches = QueryDispatchQueue::new(budget, config.query_workspace_slots)?;
-        let batch = FixedVec::new(budget, "query_dispatch_batch", config.query_workspace_slots)?;
-        let mut batch_outcomes = FixedVec::new(
-            budget,
-            "query_dispatch_outcomes",
-            config.query_workspace_slots,
-        )?;
-        for _ in 0..config.query_workspace_slots {
-            batch_outcomes
-                .push(None)
-                .expect("sized to query_workspace_slots");
-        }
         let mut engine = Engine::new(config, budget)?;
-        // The reactor selects no query workspace: each step selects the one
-        // its connection leased, on its worker's handle.
         engine.release_query_workspace();
-        let mut worker_engines =
-            FixedVec::new(budget, "sql_worker_engines", config.max_sql_workers)?;
-        for _ in 0..config.max_sql_workers {
-            worker_engines
-                .push(engine.handle())
-                .expect("sized to max_sql_workers");
-        }
-        let workers = workers::SqlWorkers::start(
-            budget,
-            config.max_sql_workers,
-            config.sql_workers,
-            crate::sql::exec::QUERY_STACK_BYTES,
-            &crate::sql::thread_carry::ThreadInstall::capture(),
-        )?;
         let mut subscriptions =
             FixedVec::new(budget, "subscription_workers", config.max_subscriptions)?;
         let mut operations_slots =
@@ -1257,16 +1226,32 @@ impl Server {
                 .map_err(|error| {
                     ServerSetupError::Io("subscription TLS", std::io::Error::other(error))
                 })?;
+        budget.draw_array(
+            max_conns,
+            size_of::<Conn>() + size_of::<AtomicBool>(),
+            "connection_dispatch_owners",
+        )?;
         for i in (0..max_conns as u32).rev() {
             slots
                 .push(Slot {
-                    conn: Conn::new(config, budget)?,
+                    conn: Some(Box::new(Conn::new(config, budget)?)),
                     generation: 0,
+                    pid: 0,
+                    database: None,
+                    io_generation: 0,
                     want_read: false,
                     want_write: false,
-                    query_dispatch_pending: false,
                     pending_response: None,
                     detached_commit: false,
+                    reload_settings: false,
+                    terminate: false,
+                    close_requested: false,
+                    interrupted: Arc::new(AtomicBool::new(false)),
+                    notifications: crate::mem::buffer::FixedBuf::new(
+                        budget,
+                        "connection_notification_mailbox",
+                        crate::pg::conn::HELD_NOTIFICATION_BYTES,
+                    )?,
                 })
                 .expect("sized to max_conns");
             free.push(i).expect("sized to max_conns");
@@ -1333,6 +1318,7 @@ impl Server {
                     retry_at: None,
                     sql_registered: false,
                     sql_want_write: false,
+                    ready: [0; 2],
                     slot_drop: false,
                     connect: None,
                     detached_commit: false,
@@ -1462,12 +1448,34 @@ impl Server {
 
         if let Some(spill) = engine.trigger_event_spill() {
             for slot in slots.iter_mut() {
-                slot.conn.attach_trigger_event_spill(spill.clone());
+                slot.conn_mut().attach_trigger_event_spill(spill.clone());
             }
             for worker in subscriptions.iter_mut() {
                 worker.apply.attach_trigger_event_spill(spill.clone());
             }
         }
+        budget.draw_array(
+            config.max_sql_workers,
+            size_of::<WorkerContext>(),
+            "sql_worker_contexts",
+        )?;
+        let services = Arc::new(WorkerServices {
+            cancel_key,
+            auth,
+            tls_config,
+        });
+        let workers = workers::SqlWorkers::start(
+            budget,
+            config.max_sql_workers,
+            config.sql_workers,
+            config.query_workspace_slots,
+            crate::sql::exec::QUERY_STACK_BYTES,
+            Some(pipe.write.as_raw_fd()),
+            |_| WorkerContext {
+                services: Arc::clone(&services),
+                engine: engine.handle(),
+            },
+        )?;
         let memory_reserved_bytes = budget.total();
         Ok(Self {
             _claim: claim,
@@ -1476,19 +1484,17 @@ impl Server {
             slots,
             free,
             query_workspaces,
-            query_dispatches,
-            batch,
-            batch_outcomes,
             workers,
-            worker_engines,
+            running_dispatches: 0,
+            io_generation: 0,
+            reactor_exclusive: false,
+            stopping: false,
+            reactor_workspace_id: QueryWorkspaceId::from_index(config.query_workspace_slots),
             reactor_workspace: false,
-            reactor_wakes: ReactorWakes::None,
             engine,
             cancel_key,
             next_conn_id: 1,
             refusal,
-            auth,
-            tls_config,
             shutdown_read: pipe.read.as_fd(),
             block_read_slots,
             background_io_slots,
@@ -1570,6 +1576,12 @@ impl Server {
             })
             .during("publish the startup journal")?;
         self.engine.enable_async_durability();
+        let result = self.run_loop();
+        self.shutdown();
+        result
+    }
+
+    fn run_loop(&mut self) -> Result<(), RunError> {
         let mut checkpoint_schedule = CheckpointSchedule::default();
         while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             // Local cleanup runs while downloads wait. Once only object I/O
@@ -1586,21 +1598,30 @@ impl Server {
                     maintenance.next_publication_deadline(),
                 )
             };
-            let checkpoint_timeout =
-                checkpoint_schedule.timeout(work_pending, can_progress, Instant::now());
+            let gate = self.workers.gate();
+            let maintenance_ready = gate.try_write().is_ok();
+            let checkpoint_timeout = checkpoint_schedule.timeout(
+                work_pending,
+                can_progress && maintenance_ready,
+                Instant::now(),
+            );
             let read_timeout = read_deadline
                 .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
             let timeout = [
                 checkpoint_timeout,
                 self.next_parked_wait_timeout(),
-                self.next_replication_keepalive_timeout(),
+                maintenance_ready
+                    .then(|| self.next_replication_keepalive_timeout())
+                    .flatten(),
                 self.next_termination_timeout(),
                 read_timeout,
                 probe_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
-                self.buffered_subscription_work().then_some(Duration::ZERO),
+                (maintenance_ready && self.buffered_subscription_work()).then_some(Duration::ZERO),
                 // A failed subscription connection retries without needing
                 // another socket event.
-                self.next_subscription_retry_timeout(),
+                maintenance_ready
+                    .then(|| self.next_subscription_retry_timeout())
+                    .flatten(),
                 // A reload must not need another socket event.
                 RELOAD_REQUESTED
                     .load(Ordering::SeqCst)
@@ -1614,13 +1635,14 @@ impl Server {
             .flatten()
             .min();
             let n = self.reactor.poll(timeout).during("poll the reactor")?;
+            // Drain the pipe before collecting. A completion posted afterwards
+            // leaves another wakeup even if it missed this collection.
+            drain_signal_pipe(self.shutdown_read);
+            self.collect_query_completions();
+            self.service_connection_mailboxes();
             let before_durable = self.engine.durable_lsn();
-            let mut publication_error = self
-                .engine
-                .advance_wal_publication(Instant::now(), crate::sql::CommitProgressMode::Reactor)
-                .err();
+            let mut publication_error = self.advance_dispatch_publication().err();
             if self.engine.fatal_commit_failure().is_some() {
-                self.shutdown();
                 return Err(std::io::Error::from(std::io::ErrorKind::Other))
                     .during("publish commits");
             }
@@ -1629,26 +1651,27 @@ impl Server {
             let capacity = self.engine.read_capacity_generation();
             let mut completed_block_read = capacity != self.read_capacity_generation;
             self.read_capacity_generation = capacity;
-            // A client whose peer closed (a driver's close: Terminate, then
-            // the socket) runs its last step and is torn down before this
-            // turn's other events: a query another session sent after that
-            // close must not see the session's temporary objects or locks.
-            let mut closed_clients = false;
+            // Admit orderly closing sockets before other client events.
             for i in 0..n {
                 let event = self.reactor.event(i);
                 if event.readable && event.eof && self.client_token(event.token) {
-                    self.dispatch(event.token, true, event.writable, publication_ready);
-                    closed_clients = true;
+                    let index = (event.token & 0xffff_ffff) as usize;
+                    let generation = (event.token >> 32) as u32;
+                    if self.slots.get(index).is_some_and(|slot| {
+                        slot.generation == generation
+                            && slot.transport_open()
+                            && slot.conn().peer_sent_only_terminate()
+                    }) {
+                        self.release(index);
+                    } else {
+                        self.dispatch(event.token, true, event.writable, publication_ready);
+                    }
                 }
-            }
-            if closed_clients {
-                self.drain_query_dispatches();
             }
             for i in 0..n {
                 let event = self.reactor.event(i);
                 if event.token == SHUTDOWN_TOKEN {
-                    // The flag is already set.
-                    drain_signal_pipe(self.shutdown_read);
+                    // Wake flags and worker completions were collected above.
                 } else if event.token == LISTENER_TOKEN {
                     self.accept_pending();
                 } else if event.token == OPERATIONS_LISTENER_TOKEN {
@@ -1663,15 +1686,13 @@ impl Server {
                     // whose connect or request send just became writable.
                 } else if let Some((subscription, sql)) = self.subscription_slot(event.token) {
                     if publication_ready {
-                        self.with_reactor_workspace(|server| {
-                            server.advance_subscription(
-                                subscription,
-                                sql,
-                                event.readable,
-                                event.writable,
-                            )
-                        })
-                        .during("advance a subscription")?;
+                        self.queue_subscription_event(
+                            subscription,
+                            sql,
+                            event.readable,
+                            event.writable,
+                        )
+                        .during("queue a subscription event")?;
                     }
                 } else if let Some(slot) = self.operations_slot(event.token) {
                     self.dispatch_operations(slot, event.readable, event.writable);
@@ -1689,7 +1710,7 @@ impl Server {
                 probe.advance(Instant::now());
             }
             self.advance_operations_probes();
-            self.drain_query_dispatches();
+            self.collect_query_completions();
             if publication_ready {
                 if completed_block_read {
                     self.wake_io_waiters();
@@ -1698,10 +1719,7 @@ impl Server {
                 // socket readiness or a resource-generation change.
                 self.wake_lock_waiters();
             }
-            if let Err(error) = self
-                .engine
-                .advance_wal_publication(Instant::now(), crate::sql::CommitProgressMode::Reactor)
-            {
+            if let Err(error) = self.advance_dispatch_publication() {
                 publication_error = Some(error);
             }
             self.durability_ready = !self.engine.publication_failed();
@@ -1713,11 +1731,14 @@ impl Server {
             }
             let mut had_responses = self.finish_response_batch(publication_error.as_ref());
             let commit_slots = self.engine.commit_slot_releases();
-            self.with_reactor_workspace(|server| {
-                server.finish_detached_commits();
-                server.advance_subscription_commits()
-            })
-            .during("finish detached and subscription commits")?;
+            if let Some(result) = self.try_reactor_exclusive(|server| {
+                server.with_reactor_workspace(|server| {
+                    server.finish_detached_commits();
+                    server.advance_subscription_commits()
+                })
+            }) {
+                result.during("finish detached and subscription commits")?;
+            }
             if self.durability_ready
                 && (self.engine.durable_lsn() > before_durable
                     || self.engine.commit_slot_releases() != commit_slots)
@@ -1727,31 +1748,39 @@ impl Server {
                 had_responses |= self.finish_response_batch(None);
             }
             if self.engine.fatal_commit_failure().is_some() {
-                self.shutdown();
                 return Err(std::io::Error::from(std::io::ErrorKind::Other))
                     .during("complete a commit");
             }
+            self.process_backend_signals();
             if self.durability_ready {
                 self.process_committed_side_effects();
-                self.with_reactor_workspace(|server| {
-                    server.pump_replication_streams();
-                    server
-                        .reconcile_subscriptions()
-                        .during("reconcile subscriptions")?;
-                    for slot in 0..server.subscriptions.len() {
-                        let worker = &server.subscriptions[slot];
-                        if worker.registered
-                            && !worker.apply.awaiting_durability()
-                            && worker.client.has_buffered_frame()
-                        {
-                            server
-                                .advance_subscription(slot, false, true, false)
-                                .during("apply a buffered subscription frame")?;
+                if let Some(result) = self.try_reactor_exclusive(|server| {
+                    server.with_reactor_workspace(|server| {
+                        server
+                            .process_subscription_events()
+                            .during("advance subscriptions")?;
+                        server.pump_replication_streams();
+                        server
+                            .reconcile_subscriptions()
+                            .during("reconcile subscriptions")?;
+                        for slot in 0..server.subscriptions.len() {
+                            let worker = &server.subscriptions[slot];
+                            if worker.registered
+                                && !worker.apply.awaiting_durability()
+                                && worker.client.has_buffered_frame()
+                            {
+                                server
+                                    .advance_subscription(slot, false, true, false)
+                                    .during("apply a buffered subscription frame")?;
+                            }
                         }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    })
+                }) {
+                    result?;
+                }
             }
+            self.service_connection_mailboxes();
             if RELOAD_REQUESTED.swap(false, Ordering::SeqCst)
                 || self.engine.take_configuration_reload()
             {
@@ -1781,7 +1810,13 @@ impl Server {
                 Instant::now(),
             ) {
                 let cache_generation = self.engine.cache_capacity_generation();
-                let beat = self.engine.checkpoint_beat();
+                let Some(beat) =
+                    self.try_reactor_exclusive(|server| server.engine.checkpoint_beat())
+                else {
+                    self.sync_reactor_io()
+                        .during("register background requests")?;
+                    continue;
+                };
                 self.engine.observe_cache_capacity();
                 checkpoint_schedule.observe(beat, Instant::now(), &mut self.durability_ready);
                 self.durability_ready &= !self.engine.publication_failed();
@@ -1802,14 +1837,38 @@ impl Server {
             }
             // Maintenance and its awakened queries can open new requests.
             // Register their final sockets before the next blocking wait.
-            self.sync_block_read_interest()
-                .during("register block reads")?;
-            self.sync_background_io_interest()
+            self.sync_reactor_io()
                 .during("register background requests")?;
-            self.sync_writer_probe_interest()
-                .during("register the writer probe")?;
         }
-        self.shutdown();
+        Ok(())
+    }
+
+    fn sync_reactor_io(&mut self) -> std::io::Result<()> {
+        self.sync_block_read_interest()?;
+        self.sync_background_io_interest()?;
+        self.sync_writer_probe_interest()
+    }
+
+    fn advance_dispatch_publication(&mut self) -> Result<(), crate::sql::eval::SqlError> {
+        use crate::sql::CommitProgressMode;
+        let gate = self.workers.gate();
+        let now = Instant::now();
+        if let Ok(_exclusive) = gate.try_write() {
+            self.engine
+                .advance_wal_publication(now, CommitProgressMode::Reactor)?;
+            self.engine.promote_ready_commits()?;
+        } else if let Ok(_shared) = gate.try_read() {
+            let result = crate::sql::step_gate::run_step(true, || {
+                self.engine
+                    .advance_wal_publication(now, CommitProgressMode::Reactor)?;
+                self.engine.promote_ready_commits()
+            });
+            if let Err(error) = result
+                && !error.sqlstate.awaits_exclusive_step()
+            {
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -1829,13 +1888,31 @@ impl Server {
         {
             log_io("deregister operations listener", &error);
         }
+        self.stopping = true;
+        for slot in self.slots.iter().filter(|slot| slot.running()) {
+            slot.interrupted.store(true, Ordering::Release);
+        }
+        while self.running_dispatches != 0 {
+            drain_signal_pipe(self.shutdown_read);
+            self.collect_query_completions();
+            if self.running_dispatches != 0 {
+                let mut pipe = libc::pollfd {
+                    fd: self.shutdown_read.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // The only remaining engine owners are already-dispatched workers.
+                unsafe { libc::poll(&mut pipe, 1, -1) };
+            }
+        }
+        self.reactor_exclusive = true;
         for index in 0..self.operations_slots.len() {
             if self.operations_slots[index].stream.is_some() {
                 self.release_operations(index);
             }
         }
         for i in 0..self.slots.len() {
-            if self.slots[i].conn.is_open() {
+            if self.slots[i].transport_open() {
                 self.release(i);
             }
         }
@@ -1910,20 +1987,22 @@ impl Server {
         let slot = &mut self.slots[index as usize];
         let id = self.next_conn_id;
         self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
-        if let Err(e) = slot.conn.open(stream, id) {
+        if let Err(e) = slot.conn_mut().open(stream, id) {
             log_io("configure connection socket", &e);
             self.free.push(index).expect("slot was just taken");
             return;
         }
+        slot.pid = id;
         slot.want_read = true;
         slot.want_write = false;
         let token = token_for(index, slot.generation);
         if let Err(e) = self
             .reactor
-            .register_read(slot.conn.stream().as_fd(), token)
+            .register_read(slot.conn().stream().as_fd(), token)
         {
             log_io("register connection", &e);
-            slot.conn.close();
+            slot.conn_mut().close();
+            slot.pid = 0;
             slot.generation = slot.generation.wrapping_add(1);
             self.free.push(index).expect("slot was just taken");
         }
@@ -1932,79 +2011,44 @@ impl Server {
     fn dispatch(&mut self, token: u64, readable: bool, writable: bool, publication_ready: bool) {
         let index = (token & 0xffff_ffff) as usize;
         let generation = (token >> 32) as u32;
-        if index >= self.slots.len() {
+        let Some(slot) = self.slots.get(index) else {
+            return;
+        };
+        if slot.generation != generation || !slot.transport_open() || slot.close_requested {
             return;
         }
-        let slot = &self.slots[index];
-        if slot.generation != generation || !slot.conn.is_open() {
-            // Stale event for a slot that was already recycled.
+        if readable && slot.want_read && !publication_ready {
+            self.release(index);
             return;
         }
-        if slot.query_dispatch_pending {
-            return;
-        }
-        if readable && !slot.want_read {
-            // Read interest was removed when this slot entered the dispatch
-            // queue or workspace wait roster. Ignore an already-returned event.
-            return;
-        }
-        if readable && !publication_ready {
-            // Match the per-connection barrier's prior behavior: no command
-            // is allowed to run behind an unpublished local commit.
-            self.complete_dispatch(index, After::Close);
-            return;
-        }
-        if readable {
-            let workspace = match self.query_workspaces.acquire(index) {
-                Some(workspace) => workspace,
-                None if self.query_dispatches.len() != 0 => {
-                    // Drain the queued scheduler chunk, but leave every response
-                    // buffered for the one end-of-turn publication barrier.
-                    self.drain_query_dispatches();
-                    let Some(workspace) = self.query_workspaces.acquire(index) else {
-                        self.park_for_query_workspace(index);
-                        return;
-                    };
-                    workspace
-                }
-                None => {
-                    self.park_for_query_workspace(index);
-                    return;
-                }
-            };
-            if !self.suspend_query_read(index, "queue query dispatch") {
+        if readable && slot.want_read && slot.pending_response.is_none() {
+            if let Some(workspace) = self.query_workspaces.acquire(index) {
+                self.dispatch_query(index, workspace, QueryDispatchKind::Readable);
                 return;
             }
-            self.enqueue_query_dispatch(QueryDispatch {
-                owner: index,
-                generation,
-                workspace,
-                kind: QueryDispatchKind::Readable,
-            });
-            return;
+            if self.slots[index].want_read {
+                self.suspend_query_read(index, "park for query workspace");
+            }
         }
-        let slot = &mut self.slots[index];
-        let after = if writable {
-            slot.conn.on_writable()
-        } else {
-            After::Continue
-        };
-        self.complete_dispatch(index, after);
-    }
-
-    fn park_for_query_workspace(&mut self, index: usize) {
-        let _ = self.suspend_query_read(index, "park for query workspace");
+        if writable && self.slots[index].transport_open() {
+            let after = self.slots[index].conn_mut().on_writable();
+            if after == After::Close {
+                self.release(index);
+            } else {
+                self.sync_write_interest(index);
+            }
+        }
     }
 
     fn suspend_query_read(&mut self, index: usize, context: &'static str) -> bool {
         let slot = &mut self.slots[index];
         if !slot.want_read {
-            return false;
+            return true;
         }
         let token = token_for(index as u32, slot.generation);
         match self
             .reactor
-            .set_read_interest(slot.conn.stream().as_fd(), token, false)
+            .set_read_interest(slot.conn().stream().as_fd(), token, false)
         {
             Ok(()) => {
                 slot.want_read = false;
@@ -2018,86 +2062,60 @@ impl Server {
         }
     }
 
-    fn enqueue_query_dispatch(&mut self, dispatch: QueryDispatch) {
-        let slot = &mut self.slots[dispatch.owner];
-        assert_eq!(slot.generation, dispatch.generation);
-        assert!(!slot.query_dispatch_pending);
-        slot.query_dispatch_pending = true;
-        self.query_dispatches.push(dispatch);
+    fn dispatch_query(
+        &mut self,
+        index: usize,
+        workspace: QueryWorkspaceId,
+        kind: QueryDispatchKind,
+    ) {
+        if !self.suspend_query_read(index, "queue query dispatch") {
+            return;
+        }
+        let slot = &mut self.slots[index];
+        if slot.want_write {
+            let token = token_for(index as u32, slot.generation);
+            if let Err(error) =
+                self.reactor
+                    .set_write_interest(slot.conn().stream().as_fd(), token, false)
+            {
+                log_io("suspend query writes", &error);
+                self.release(index);
+                return;
+            }
+            slot.want_write = false;
+        }
+        slot.interrupted.store(false, Ordering::Release);
+        slot.io_generation = self.io_generation;
+        let conn = slot.conn.take().expect("dispatch owns the connection");
+        self.running_dispatches += 1;
+        self.workers.dispatch(QueryDispatch {
+            owner: index,
+            generation: slot.generation,
+            workspace,
+            kind,
+            conn: ConnectionDispatchOwner(conn),
+            interrupted: Arc::clone(&slot.interrupted),
+        });
     }
 
-    /// Runs reactor-side engine work (subscription apply, logical
-    /// replication output, detached commits, session teardown) on a
-    /// borrowed query workspace. The reactor runs only between batches,
-    /// when every worker handle has returned its workspace to the pool and
-    /// no workspace holds statement state, so the reactor takes one, then
-    /// returns it cleared before any batch runs again. A batch needs that
-    /// workspace, so waiters the work wakes ([`Server::wake_waiters`]) run
-    /// after it is returned.
+    /// Reactor SQL has its own startup-reserved workspace and scratch.
     fn with_reactor_workspace<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R {
         if self.reactor_workspace {
             return work(self);
         }
-        let workspace = QueryWorkspaceId::from_index(0);
+        let workspace = self.reactor_workspace_id;
         self.engine.select_query_workspace_as_current(workspace);
         self.reactor_workspace = true;
         let result = work(self);
         self.reactor_workspace = false;
         self.engine.release_query_workspace();
         self.engine.release_query_workspace_rows(workspace);
-        match core::mem::replace(&mut self.reactor_wakes, ReactorWakes::None) {
-            ReactorWakes::None => {}
-            ReactorWakes::Lock => self.wake_lock_waiters(),
-            ReactorWakes::Io => self.wake_io_waiters(),
-        }
         result
     }
 
-    /// Runs every queued dispatch on the SQL workers and waits for them,
-    /// then completes each in queue order.
-    fn drain_query_dispatches(&mut self) {
-        assert!(
-            !self.reactor_workspace,
-            "the reactor returns its borrowed workspace before a batch runs"
-        );
-        loop {
-            self.batch.clear();
-            while let Some(dispatch) = self.query_dispatches.pop() {
-                assert!(dispatch.owner < self.slots.len());
-                assert_eq!(
-                    self.slots[dispatch.owner].generation, dispatch.generation,
-                    "queued query dispatch cannot outlive its connection generation"
-                );
-                assert!(self.slots[dispatch.owner].conn.is_open());
-                assert!(self.slots[dispatch.owner].query_dispatch_pending);
-                self.batch
-                    .push(dispatch)
-                    .expect("one dispatch per leased query workspace");
-            }
-            let count = self.batch.len();
-            if count == 0 {
-                return;
-            }
-            let step = DispatchStep {
-                engines: self.worker_engines.as_mut_slice().as_mut_ptr(),
-                slots: self.slots.as_mut_slice().as_mut_ptr(),
-                dispatches: self.batch.as_slice().as_ptr(),
-                outcomes: self.batch_outcomes.as_mut_slice().as_mut_ptr(),
-                cancel_key: &self.cancel_key,
-                auth: &self.auth,
-                tls_config: self.tls_config.as_ref(),
-            };
-            self.workers.run_batch(&step, count);
-            for index in 0..count {
-                let dispatch = self.batch[index];
-                match self.batch_outcomes[index].take() {
-                    Some(completion) => self.complete_query_execution(completion),
-                    None => {
-                        self.slots[dispatch.owner].query_dispatch_pending = false;
-                        self.release_query_workspace(dispatch.owner, dispatch.workspace);
-                    }
-                }
-            }
+    fn collect_query_completions(&mut self) {
+        while let Some(completion) = self.workers.completed() {
+            self.complete_query_execution(completion);
         }
     }
 
@@ -2107,51 +2125,62 @@ impl Server {
         self.wake_query_workspace_handoff(handoff);
     }
 
-    /// Accepts one completed engine dispatch. The workspace becomes reusable
-    /// here, while the response retains only the session identity required by
-    /// later publication and transport completion.
     fn complete_query_execution(&mut self, completion: QueryDispatchCompletion) {
-        assert!(self.slots[completion.owner].query_dispatch_pending);
-        self.slots[completion.owner].query_dispatch_pending = false;
-        self.release_query_workspace(completion.owner, completion.workspace);
-        if self.slots[completion.owner].generation != completion.generation
-            || !self.slots[completion.owner].conn.is_open()
-        {
-            return;
-        }
-        let after = if completion.response.closes() {
-            // Session teardown is visible immediately: a later event in this
-            // reactor turn must not observe temporary objects or locks owned
-            // by a client that already sent Terminate/EOF.
-            self.engine.restore_execution_identity(completion.identity);
-            let conn = &mut self.slots[completion.owner].conn;
-            conn.enter_thread();
-            let after = conn.finish_response(completion.response, None);
-            conn.leave_thread();
-            Some(after)
+        let QueryDispatchCompletion {
+            dispatch,
+            identity,
+            required_lsn,
+            response,
+            cancel_request,
+        } = completion;
+        let QueryDispatch {
+            owner,
+            generation,
+            workspace,
+            conn: ConnectionDispatchOwner(conn),
+            interrupted,
+            ..
+        } = dispatch;
+        let slot = &mut self.slots[owner];
+        assert_eq!(slot.generation, generation);
+        slot.database = conn.authenticated_database();
+        assert!(slot.conn.replace(conn).is_none());
+        self.running_dispatches -= 1;
+        self.release_query_workspace(owner, workspace);
+        if response.is_some_and(PendingResponse::closes) || self.slots[owner].close_requested {
+            self.release(owner);
         } else {
-            self.slots[completion.owner].pending_response = Some(PendingQueryResponse {
-                required_lsn: completion.required_lsn,
-                response: completion.response,
-                identity: completion.identity,
-            });
-            None
-        };
-        if let Some(request) = completion.cancel_request {
-            self.cancel(request);
+            if let Some(response) = response {
+                self.slots[owner].pending_response = Some(PendingQueryResponse {
+                    required_lsn,
+                    response,
+                    identity,
+                });
+            }
+            drop(interrupted);
+            self.apply_slot_settings(owner);
+            self.deliver_slot_notifications(owner);
+            if self.slots[owner].pending_response.is_none() && self.slots[owner].transport_open() {
+                self.sync_write_interest(owner);
+            }
         }
-        if let Some(after) = after {
-            self.complete_dispatch(completion.owner, after);
+        if let Some(request) = cancel_request {
+            self.cancel(request);
         }
     }
 
     fn wake_query_workspace_handoff(&mut self, mut handoff: Option<(usize, QueryWorkspaceId)>) {
         while let Some((index, _workspace)) = handoff {
-            if index >= self.slots.len() || !self.slots[index].conn.is_open() {
+            if self.stopping
+                || index >= self.slots.len()
+                || !self.slots[index].transport_open()
+                || self.slots[index].close_requested
+                || self.slots[index].terminate
+            {
                 handoff = self.query_workspaces.cancel(index);
                 continue;
             }
-            if !self.slots[index].conn.wants_read() {
+            if !self.slots[index].conn().wants_read() {
                 handoff = self.query_workspaces.cancel(index);
                 continue;
             }
@@ -2162,7 +2191,7 @@ impl Server {
             let token = token_for(index as u32, slot.generation);
             match self
                 .reactor
-                .set_read_interest(slot.conn.stream().as_fd(), token, true)
+                .set_read_interest(slot.conn().stream().as_fd(), token, true)
             {
                 Ok(()) => {
                     slot.want_read = true;
@@ -2186,6 +2215,9 @@ impl Server {
     ) -> bool {
         let mut released = false;
         for index in 0..self.slots.len() {
+            if self.slots[index].close_requested || self.slots[index].terminate {
+                continue;
+            }
             let Some(pending) = &self.slots[index].pending_response else {
                 continue;
             };
@@ -2205,7 +2237,7 @@ impl Server {
                 .required_lsn
                 .filter(|lsn| *lsn > self.engine.durable_lsn())
                 .and(publication_error);
-            let conn = &mut self.slots[index].conn;
+            let conn = self.slots[index].conn_mut();
             conn.enter_thread();
             let after = conn.finish_response(pending.response, error);
             conn.leave_thread();
@@ -2216,19 +2248,23 @@ impl Server {
     }
 
     fn complete_dispatch(&mut self, index: usize, after: After) {
-        if !self.slots[index].conn.owns_pending_object_reads() {
+        if !self.slots[index].conn().owns_pending_object_reads() {
             self.engine
-                .cancel_read_owner(self.slots[index].conn.execution_identity().read_owner());
+                .cancel_read_owner(self.slots[index].conn().execution_identity().read_owner());
         }
         match after {
             After::Close => self.release(index),
             After::Continue => {
                 let slot = &mut self.slots[index];
-                let read_desired = slot.conn.wants_read();
+                let read_desired = slot.conn().wants_read()
+                    && slot.pending_response.is_none()
+                    && !slot.close_requested
+                    && !slot.terminate
+                    && !self.query_workspaces.waiting_for(index);
                 if read_desired != slot.want_read {
                     let token = token_for(index as u32, slot.generation);
                     match self.reactor.set_read_interest(
-                        slot.conn.stream().as_fd(),
+                        slot.conn().stream().as_fd(),
                         token,
                         read_desired,
                     ) {
@@ -2240,11 +2276,11 @@ impl Server {
                         }
                     }
                 }
-                let desired = slot.conn.wants_write();
+                let desired = slot.conn().wants_write();
                 if desired != slot.want_write {
                     let token = token_for(index as u32, slot.generation);
                     match self.reactor.set_write_interest(
-                        slot.conn.stream().as_fd(),
+                        slot.conn().stream().as_fd(),
                         token,
                         desired,
                     ) {
@@ -2260,24 +2296,29 @@ impl Server {
     }
 
     fn process_committed_side_effects(&mut self) {
-        self.process_backend_signals();
         self.terminate_dropped_database_connections();
         if self.engine.take_system_settings_reload() {
-            for slot in self.slots.iter_mut() {
-                if slot.conn.is_open() {
-                    slot.conn.enter_thread();
-                    self.engine
-                        .apply_system_settings(&slot.conn.guc)
-                        .expect("stored system settings were validated before publication");
-                    slot.conn.leave_thread();
+            for index in 0..self.slots.len() {
+                if self.slots[index].pid != 0 {
+                    self.slots[index].reload_settings = true;
+                    self.apply_slot_settings(index);
                 }
             }
         }
-
-        // A NOTIFY committed by the message just processed leaves notifications
-        // in the engine outbox; fan them out to every listening connection.
         if self.engine.has_notifications() {
             self.deliver_notifications();
+        }
+    }
+
+    fn apply_slot_settings(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        if slot.transport_open() && core::mem::take(&mut slot.reload_settings) {
+            let conn = slot.conn_mut();
+            conn.enter_thread();
+            self.engine
+                .apply_system_settings(&conn.guc)
+                .expect("stored system settings were validated before publication");
+            conn.leave_thread();
         }
     }
 
@@ -2287,55 +2328,65 @@ impl Server {
                 continue;
             }
             for index in 0..self.slots.len() {
-                if !self.slots[index].conn.is_open()
-                    || self.slots[index].conn.is_terminating()
-                    || self.slots[index].conn.authenticated_database()
-                        != u16::try_from(database).ok()
-                {
-                    continue;
-                }
-                if self.terminate_by_administrator(index) {
-                    self.sync_write_interest(index);
-                } else {
-                    self.release(index);
+                let slot = &self.slots[index];
+                if slot.pid != 0 && slot.database == u16::try_from(database).ok() {
+                    self.request_termination(index);
                 }
             }
         }
     }
 
     fn cancel(&mut self, request: CancelRequest) {
-        let Some(index) = self
+        if let Some(index) = self
             .slots
             .iter()
-            .position(|slot| request.matches(slot.conn.id(), &self.cancel_key))
-        else {
-            return;
-        };
-        if self.cancel_parked(index) {
-            self.sync_write_interest(index);
+            .position(|slot| slot.pid != 0 && request.matches(slot.pid, &self.cancel_key))
+        {
+            self.request_cancel(index);
         }
     }
 
-    /// Cancels connection `index`'s parked statement, with its own
-    /// identity and SQL thread-locals.
-    fn cancel_parked(&mut self, index: usize) -> bool {
-        self.engine
-            .restore_execution_identity(self.slots[index].conn.execution_identity());
-        let conn = &mut self.slots[index].conn;
-        conn.enter_thread();
-        let cancelled = conn.cancel_parked(&mut self.engine);
-        conn.leave_thread();
-        cancelled
+    fn request_cancel(&mut self, index: usize) {
+        self.slots[index].interrupted.store(true, Ordering::Release);
+        self.apply_parked_cancel(index);
     }
 
-    /// Terminates connection `index` for an administrator, with its own SQL
-    /// thread-locals; `false` means the connection must be released.
-    fn terminate_by_administrator(&mut self, index: usize) -> bool {
-        let conn = &mut self.slots[index].conn;
-        conn.enter_thread();
-        let kept = terminate_connection_by_administrator(&mut self.engine, conn);
-        conn.leave_thread();
-        kept
+    fn apply_parked_cancel(&mut self, index: usize) {
+        let slot = &self.slots[index];
+        if !slot.transport_open()
+            || slot.pending_response.is_some()
+            || !slot.interrupted.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if !slot.conn().is_parked() {
+            slot.interrupted.store(false, Ordering::Release);
+            return;
+        }
+        self.try_reactor_exclusive(|server| {
+            server.slots[index]
+                .interrupted
+                .store(false, Ordering::Release);
+            server
+                .engine
+                .restore_execution_identity(server.slots[index].conn().execution_identity());
+            let conn = server.slots[index].conn_mut();
+            conn.enter_thread();
+            let cancelled = conn.cancel_parked(&mut server.engine);
+            conn.leave_thread();
+            if cancelled {
+                server.sync_write_interest(index);
+            }
+        });
+    }
+
+    fn request_termination(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        if slot.transport_open() && slot.conn().is_terminating() {
+            return;
+        }
+        slot.terminate = true;
+        slot.interrupted.store(true, Ordering::Release);
     }
 
     fn process_backend_signals(&mut self) {
@@ -2344,49 +2395,90 @@ impl Server {
                 crate::storage::BackendSignal::Cancel(pid) => (pid, false),
                 crate::storage::BackendSignal::Terminate(pid) => (pid, true),
             };
-            let Some(index) = self
-                .slots
-                .iter()
-                .position(|slot| slot.conn.is_open() && slot.conn.id() == pid)
-            else {
+            let Some(index) = self.slots.iter().position(|slot| slot.pid == pid) else {
                 continue;
             };
             if terminate {
-                if self.terminate_by_administrator(index) {
-                    self.sync_write_interest(index);
-                } else {
-                    self.release(index);
-                }
-            } else if self.cancel_parked(index) {
-                self.sync_write_interest(index);
+                self.request_termination(index);
+            } else {
+                self.request_cancel(index);
             }
         }
+    }
+
+    fn service_connection_mailboxes(&mut self) {
+        for index in 0..self.slots.len() {
+            if !self.slots[index].transport_open() {
+                continue;
+            }
+            if self.slots[index].close_requested {
+                self.release(index);
+            } else if self.slots[index].terminate {
+                self.try_reactor_exclusive(|server| {
+                    let slot = &mut server.slots[index];
+                    slot.terminate = false;
+                    slot.pending_response = None;
+                    slot.interrupted.store(false, Ordering::Release);
+                    let conn = slot.conn_mut();
+                    conn.enter_thread();
+                    let kept = terminate_connection_by_administrator(&mut server.engine, conn);
+                    conn.leave_thread();
+                    if kept {
+                        server.sync_write_interest(index);
+                    } else {
+                        server.release(index);
+                    }
+                });
+            } else {
+                self.apply_parked_cancel(index);
+            }
+        }
+    }
+
+    fn try_reactor_exclusive<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.reactor_exclusive {
+            return Some(run(self));
+        }
+        let gate = self.workers.gate();
+        let _guard = match gate.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("execution gate poisoned"),
+        };
+        self.reactor_exclusive = true;
+        let result = run(self);
+        self.reactor_exclusive = false;
+        Some(result)
     }
 
     fn next_parked_wait_timeout(&self) -> Option<Duration> {
         self.slots
             .iter()
-            .filter_map(|slot| slot.conn.parked_wait_remaining())
+            .filter(|slot| !slot.close_requested && !slot.terminate)
+            .filter_map(|slot| slot.conn.as_ref()?.parked_wait_remaining())
             .min()
     }
 
     fn next_replication_keepalive_timeout(&self) -> Option<Duration> {
         self.slots
             .iter()
-            .filter_map(|slot| slot.conn.replication_keepalive_remaining())
+            .filter(|slot| !slot.close_requested && !slot.terminate)
+            .filter_map(|slot| slot.conn.as_ref()?.replication_keepalive_remaining())
             .min()
     }
 
     fn next_termination_timeout(&self) -> Option<Duration> {
         self.slots
             .iter()
-            .filter_map(|slot| slot.conn.termination_remaining())
+            .filter(|slot| !slot.close_requested && !slot.terminate)
+            .filter_map(|slot| slot.conn.as_ref()?.termination_remaining())
             .min()
     }
 
     fn close_expired_terminations(&mut self) {
         for index in 0..self.slots.len() {
-            if self.slots[index].conn.is_open() && self.slots[index].conn.termination_expired() {
+            if self.slots[index].transport_open() && self.slots[index].conn().termination_expired()
+            {
                 self.release(index);
             }
         }
@@ -2514,6 +2606,7 @@ impl Server {
         worker.connect = None;
         worker.want_write = false;
         worker.sql_want_write = false;
+        worker.ready = [0; 2];
     }
 
     /// Binds exactly the fixed worker matching each committed enabled catalog
@@ -2686,6 +2779,67 @@ impl Server {
                             worker.client.unbind();
                             worker.retry_at = Some(now + Duration::from_secs(1));
                         }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Subscription SQL keeps its exclusive engine boundary. Remember socket
+    /// readiness and mask the descriptor until that work can acquire the gate.
+    fn queue_subscription_event(
+        &mut self,
+        slot: usize,
+        sql: bool,
+        readable: bool,
+        writable: bool,
+    ) -> std::io::Result<()> {
+        let worker = &mut self.subscriptions[slot];
+        let index = usize::from(sql);
+        let token = Self::subscription_token(slot, sql);
+        let (client, registered, want_write) = if sql {
+            (
+                &worker.sql,
+                worker.sql_registered,
+                &mut worker.sql_want_write,
+            )
+        } else {
+            (&worker.client, worker.registered, &mut worker.want_write)
+        };
+        if !registered {
+            return Ok(());
+        }
+        let prior = worker.ready[index];
+        worker.ready[index] |= u8::from(readable) | (u8::from(writable) << 1);
+        if prior == 0 && worker.ready[index] != 0 {
+            self.reactor
+                .set_read_interest(client.as_fd(), token, false)?;
+            self.reactor
+                .set_write_interest(client.as_fd(), token, false)?;
+            *want_write = false;
+        }
+        Ok(())
+    }
+
+    fn process_subscription_events(&mut self) -> std::io::Result<()> {
+        for slot in 0..self.subscriptions.len() {
+            for sql in [false, true] {
+                let ready = core::mem::take(&mut self.subscriptions[slot].ready[usize::from(sql)]);
+                if ready != 0 {
+                    self.advance_subscription(slot, sql, ready & 1 != 0, ready & 2 != 0)?;
+                    if sql {
+                        let worker = &self.subscriptions[slot];
+                        if worker.sql_registered {
+                            self.reactor.set_read_interest(
+                                worker.sql.as_fd(),
+                                Self::subscription_token(slot, true),
+                                true,
+                            )?;
+                        }
+                        self.sync_subscription_sql_interest(slot)?;
+                    } else {
+                        self.sync_subscription_interest(slot)?;
                     }
                 }
             }
@@ -3661,96 +3815,95 @@ impl Server {
     }
 
     fn wake_waiters(&mut self, retry_io_waiters: bool) {
-        if self.reactor_workspace {
-            // Waking runs a batch, which needs the borrowed workspace back.
-            self.reactor_wakes = self.reactor_wakes.with(retry_io_waiters);
+        if self.stopping {
             return;
         }
-        // A finished statement can release the cache space a waiter needs.
+        if retry_io_waiters {
+            self.io_generation = self.io_generation.wrapping_add(1);
+        }
         self.engine.observe_cache_capacity();
-        // A retry can itself abort a deadlock victim and release locks. Loop
-        // until one complete pass observes a stable generation so every newly
-        // unblocked connection is considered in the same reactor turn.
-        for _ in 0..=self.slots.len() {
-            let generation = self.engine.lock_generation();
-            let read_generation = self.engine.read_capacity_generation();
-            let commit_slots = self.engine.commit_slot_releases();
-            for index in 0..self.slots.len() {
-                // Only a parked statement has a retry to run; leasing a
-                // workspace for any other connection would hand a worker a
-                // step with nothing to do, and could take a workspace
-                // waiter's place in line.
-                if !self.slots[index].conn.is_open()
-                    || self.slots[index].pending_response.is_some()
-                    || self.slots[index].query_dispatch_pending
-                    || !self.slots[index].conn.is_parked()
-                {
-                    continue;
-                }
-                let workspace = match self.query_workspaces.try_acquire(index) {
-                    Some(workspace) => workspace,
-                    None if self.query_dispatches.len() != 0 => {
-                        self.drain_query_dispatches();
-                        let Some(workspace) = self.query_workspaces.try_acquire(index) else {
-                            continue;
-                        };
-                        workspace
-                    }
-                    None => continue,
-                };
-                self.enqueue_query_dispatch(QueryDispatch {
-                    owner: index,
-                    generation: self.slots[index].generation,
-                    workspace,
-                    kind: QueryDispatchKind::Retry {
-                        lock_generation: generation,
-                        retry_io_waiters,
-                    },
-                });
-            }
-            self.drain_query_dispatches();
-            if self.engine.lock_generation() == generation
-                && self.engine.read_capacity_generation() == read_generation
-                && self.engine.commit_slot_releases() == commit_slots
+        let generation = self.engine.lock_generation();
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            let retry_io_waiters = slot.io_generation != self.io_generation;
+            if !slot.transport_open()
+                || slot.pending_response.is_some()
+                || slot.close_requested
+                || slot.terminate
+                || slot.interrupted.load(Ordering::Acquire)
+                || !slot
+                    .conn()
+                    .parked_retry_ready(&self.engine, generation, retry_io_waiters)
             {
-                break;
+                continue;
             }
+            let Some(workspace) = self.query_workspaces.try_acquire(index) else {
+                continue;
+            };
+            self.dispatch_query(
+                index,
+                workspace,
+                QueryDispatchKind::Retry {
+                    lock_generation: generation,
+                    retry_io_waiters,
+                },
+            );
         }
     }
 
-    /// Delivers every queued notification to the connections listening on its
-    /// channel, then clears the outbox. A listener inside a result holds the
-    /// frame until that result ends; one whose held frames exceed their fixed
-    /// buffer is closed rather than sent a truncated stream.
     fn deliver_notifications(&mut self) {
-        for n_index in 0..self.engine.notification_count() {
-            // `Notification` is `Copy`, so lift it out and drop the engine
-            // borrow before touching the slots.
-            let notification = self.engine.notification(n_index);
+        // Discard just the prefix seen here. A worker can append during fanout.
+        let count = self.engine.notification_count();
+        for notification_index in 0..count {
+            let notification = self.engine.notification(notification_index);
             for index in 0..self.slots.len() {
-                if !self.slots[index].conn.is_open() {
-                    continue;
-                }
-                let conn_id = self.slots[index].conn.id();
-                if !self
-                    .engine
-                    .is_listening(conn_id, notification.channel.as_str())
+                let slot = &mut self.slots[index];
+                if slot.pid == 0
+                    || slot.close_requested
+                    || slot.terminate
+                    || !self
+                        .engine
+                        .is_listening(slot.pid, notification.channel.as_str())
                 {
                     continue;
                 }
-                let delivered = self.slots[index].conn.queue_notification(
+                if !Conn::append_notification_frame(
+                    &mut slot.notifications,
                     notification.pid,
                     notification.channel.as_str(),
                     notification.payload.as_str(),
-                );
-                if delivered {
-                    self.sync_write_interest(index);
-                } else {
+                ) {
                     self.release(index);
+                } else {
+                    self.deliver_slot_notifications(index);
                 }
             }
         }
-        self.engine.clear_notifications();
+        self.engine.discard_delivered_notifications(count);
+    }
+
+    fn deliver_slot_notifications(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        if !slot.transport_open()
+            || slot.close_requested
+            || slot.terminate
+            || slot.notifications.is_empty()
+        {
+            return;
+        }
+        let conn = slot
+            .conn
+            .as_deref_mut()
+            .expect("reactor owns the connection");
+        while !slot.notifications.is_empty() {
+            let frame = Conn::first_notification_frame(slot.notifications.readable());
+            if !conn.queue_notification_frame(frame) {
+                self.release(index);
+                return;
+            }
+            slot.notifications.consume(frame.len());
+        }
+        self.sync_write_interest(index);
     }
 
     /// Reconciles a slot's registered write interest with whether it now has
@@ -3758,15 +3911,19 @@ impl Server {
     /// band).
     fn sync_write_interest(&mut self, index: usize) {
         let slot = &mut self.slots[index];
-        if !slot.conn.is_open() {
+        if !slot.transport_open() {
             return;
         }
-        let read_desired = slot.conn.wants_read();
+        let read_desired = slot.conn().wants_read()
+            && slot.pending_response.is_none()
+            && !slot.close_requested
+            && !slot.terminate
+            && !self.query_workspaces.waiting_for(index);
         if read_desired != slot.want_read {
             let token = token_for(index as u32, slot.generation);
             match self
                 .reactor
-                .set_read_interest(slot.conn.stream().as_fd(), token, read_desired)
+                .set_read_interest(slot.conn().stream().as_fd(), token, read_desired)
             {
                 Ok(()) => slot.want_read = read_desired,
                 Err(e) => {
@@ -3776,12 +3933,12 @@ impl Server {
                 }
             }
         }
-        let desired = slot.conn.wants_write();
+        let desired = slot.conn().wants_write();
         if desired != slot.want_write {
             let token = token_for(index as u32, slot.generation);
             match self
                 .reactor
-                .set_write_interest(slot.conn.stream().as_fd(), token, desired)
+                .set_write_interest(slot.conn().stream().as_fd(), token, desired)
             {
                 Ok(()) => slot.want_write = desired,
                 Err(e) => {
@@ -3793,14 +3950,37 @@ impl Server {
     }
 
     fn release(&mut self, index: usize) {
-        let owner = self.slots[index].conn.execution_identity().read_owner();
+        let slot = &mut self.slots[index];
+        slot.close_requested = true;
+        if slot.running() {
+            slot.interrupted.store(true, Ordering::Release);
+            return;
+        }
+        if self
+            .try_reactor_exclusive(|server| server.release_owned(index))
+            .is_none()
+        {
+            let slot = &mut self.slots[index];
+            if slot.transport_open() && (slot.want_read || slot.want_write) {
+                let token = token_for(index as u32, slot.generation);
+                let fd = slot.conn().stream().as_fd();
+                let _ = self.reactor.set_read_interest(fd, token, false);
+                let _ = self.reactor.set_write_interest(fd, token, false);
+                slot.want_read = false;
+                slot.want_write = false;
+            }
+        }
+    }
+
+    fn release_owned(&mut self, index: usize) {
+        assert!(self.reactor_exclusive);
+        let owner = self.slots[index].conn().execution_identity().read_owner();
         self.engine.cancel_read_owner(owner);
         self.engine.forget_statement_reads(owner);
-        if self.slots[index].conn.txn.staged_commit().is_some() {
-            assert!(!self.slots[index].query_dispatch_pending);
+        if self.slots[index].conn().txn.staged_commit().is_some() {
             let handoff = self.query_workspaces.cancel(index);
             let slot = &mut self.slots[index];
-            if let Some(stream) = slot.conn.close() {
+            if let Some(stream) = slot.conn_mut().close() {
                 if let Err(error) = self.reactor.deregister(stream.as_fd()) {
                     log_io("deregister connection", &error);
                 }
@@ -3810,37 +3990,32 @@ impl Server {
             slot.want_write = false;
             slot.pending_response = None;
             slot.detached_commit = true;
+            slot.pid = 0;
             self.wake_query_workspace_handoff(handoff);
             return;
         }
         // Every transport exit reaches this choke point. Roll back here so an
         // I/O-interest failure, notification overflow, or replication close
         // cannot strand transaction state or locks.
-        assert!(
-            !self.slots[index].query_dispatch_pending,
-            "connection release must wait for its queued query dispatch"
-        );
         self.engine
-            .restore_execution_identity(self.slots[index].conn.execution_identity());
+            .restore_execution_identity(self.slots[index].conn().execution_identity());
         let workspace_handoff = self.query_workspaces.cancel(index);
         self.with_reactor_workspace(|server| {
-            let slot = &mut server.slots[index];
-            slot.conn.enter_thread();
-            server
-                .engine
-                .rollback_txn(&mut slot.conn.txn, &slot.conn.guc);
-            slot.conn.stop_replication(&mut server.engine);
-            slot.conn.leave_thread();
+            let conn = server.slots[index].conn_mut();
+            conn.enter_thread();
+            server.engine.rollback_txn(&mut conn.txn, &conn.guc);
+            conn.stop_replication(&mut server.engine);
+            conn.leave_thread();
         });
-        self.engine.drop_connection(self.slots[index].conn.id());
-        if let Some(role) = self.slots[index].conn.authenticated_role() {
+        self.engine.drop_connection(self.slots[index].conn().id());
+        if let Some(role) = self.slots[index].conn().authenticated_role() {
             self.engine.release_role_connection(role);
         }
-        if let Some(database) = self.slots[index].conn.authenticated_database() {
+        if let Some(database) = self.slots[index].conn().authenticated_database() {
             self.engine.release_database_connection(database);
         }
         let slot = &mut self.slots[index];
-        if let Some(stream) = slot.conn.close() {
+        if let Some(stream) = slot.conn_mut().close() {
             // Deregister while the socket is open: once it closes, its
             // number may name another owner's file.
             if let Err(error) = self.reactor.deregister(stream.as_fd()) {
@@ -3851,7 +4026,13 @@ impl Server {
         slot.generation = slot.generation.wrapping_add(1);
         slot.want_read = false;
         slot.want_write = false;
-        slot.query_dispatch_pending = false;
+        slot.pid = 0;
+        slot.database = None;
+        slot.reload_settings = false;
+        slot.terminate = false;
+        slot.close_requested = false;
+        slot.interrupted.store(false, Ordering::Release);
+        slot.notifications.clear();
         slot.pending_response = None;
         slot.detached_commit = false;
         self.free
@@ -3867,14 +4048,14 @@ impl Server {
             if !self.slots[index].detached_commit {
                 continue;
             }
-            let identity = self.slots[index].conn.execution_identity();
+            let identity = self.slots[index].conn().execution_identity();
             self.engine.restore_execution_identity(identity);
-            let slot = &mut self.slots[index];
-            slot.conn.enter_thread();
+            let conn = self.slots[index].conn_mut();
+            conn.enter_thread();
             let finished = self
                 .engine
-                .finish_pending_transaction(&mut slot.conn.txn, &slot.conn.guc);
-            slot.conn.leave_thread();
+                .finish_pending_transaction(&mut conn.txn, &conn.guc);
+            conn.leave_thread();
             match finished {
                 Ok(()) => self.release(index),
                 Err(error) if error.sqlstate == crate::sql::eval::sqlstate::INTERNAL_IO_WAIT => {}
@@ -3891,10 +4072,10 @@ impl Server {
 
     fn pump_replication_streams(&mut self) {
         for index in 0..self.slots.len() {
-            if !self.slots[index].conn.is_open() {
+            if !self.slots[index].transport_open() {
                 continue;
             }
-            let conn = &mut self.slots[index].conn;
+            let conn = self.slots[index].conn_mut();
             conn.enter_thread();
             let after = conn.pump_replication(&mut self.engine);
             conn.leave_thread();
@@ -5062,9 +5243,9 @@ mod tests {
 
     use super::{
         HttpRequestError, OPERATIONS_REQUEST_BYTES, OPERATIONS_RESPONSE_BYTES, OperationsEndpoint,
-        OperationsSlot, QueryDispatch, QueryDispatchKind, QueryDispatchQueue, QueryWorkspaceLeases,
-        Server, SubscriptionBinding, SubscriptionBootstrapStage, SubscriptionBootstrapWork,
-        bind_listener, parse_operations_request,
+        OperationsSlot, QueryDispatch, QueryWorkspaceLeases, Server, SubscriptionBinding,
+        SubscriptionBootstrapStage, SubscriptionBootstrapWork, bind_listener,
+        parse_operations_request,
     };
 
     #[test]
@@ -5613,6 +5794,8 @@ mod tests {
     /// A minimal simple-query protocol client for server tests.
     struct TestClient {
         stream: TcpStream,
+        backend_key: [u8; 8],
+        notifications: Vec<(String, String)>,
         /// The messages of every notice and warning received, in order.
         notices: Vec<String>,
     }
@@ -5642,6 +5825,8 @@ mod tests {
             stream.write_all(&startup).unwrap();
             let mut client = Self {
                 stream,
+                backend_key: [0; 8],
+                notifications: Vec::new(),
                 notices: Vec::new(),
             };
             client.read_until_ready().unwrap();
@@ -5698,6 +5883,14 @@ mod tests {
                         rows.push(row);
                     }
                     b'E' => error = Some(Self::error_fields(&payload)),
+                    b'K' => self.backend_key.copy_from_slice(&payload),
+                    b'A' => {
+                        let mut fields = payload[4..].split(|byte| *byte == 0);
+                        self.notifications.push((
+                            String::from_utf8_lossy(fields.next().unwrap()).into_owned(),
+                            String::from_utf8_lossy(fields.next().unwrap()).into_owned(),
+                        ));
+                    }
                     b'N' => {
                         let message = payload
                             .split(|byte| *byte == 0)
@@ -5712,14 +5905,28 @@ mod tests {
             }
         }
 
-        fn query(&mut self, sql: &str) -> Result<QueryRows, (String, String)> {
+        fn send_query(&mut self, sql: &str) {
             use std::io::Write;
             let mut message = vec![b'Q'];
             message.extend_from_slice(&((sql.len() + 5) as u32).to_be_bytes());
             message.extend_from_slice(sql.as_bytes());
             message.push(0);
             self.stream.write_all(&message).unwrap();
+        }
+
+        fn query(&mut self, sql: &str) -> Result<QueryRows, (String, String)> {
+            self.send_query(sql);
             self.read_until_ready()
+        }
+
+        fn cancel_request(&self, address: std::net::SocketAddr) {
+            use std::io::Write;
+            let mut socket = TcpStream::connect(address).unwrap();
+            let mut packet = [0; 16];
+            packet[..4].copy_from_slice(&16_i32.to_be_bytes());
+            packet[4..8].copy_from_slice(&80_877_102_i32.to_be_bytes());
+            packet[8..].copy_from_slice(&self.backend_key);
+            socket.write_all(&packet).unwrap();
         }
 
         fn value(&mut self, sql: &str) -> String {
@@ -6124,6 +6331,72 @@ mod tests {
             .unwrap();
         let (address, operations) = receiver.recv().unwrap();
         (TestServer(Some(server)), address, operations)
+    }
+
+    #[test]
+    fn reactor_serves_clients_and_cancels_an_owned_dispatch() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        struct ReleaseHold;
+        impl Drop for ReleaseHold {
+            fn drop(&mut self) {
+                super::TEST_HELD_DISPATCH.store(0, Ordering::Release);
+            }
+        }
+        let (_server, address, operations) = start_four_worker_server("reactor-handoff", |_| {});
+        let mut blocked = TestClient::connect(address);
+        let mut control = TestClient::connect(address);
+        control
+            .query("CREATE TABLE reactor_audit (value int)")
+            .unwrap();
+        blocked.query("LISTEN reactor_handoff").unwrap();
+        let pid = i32::from_be_bytes(blocked.backend_key[..4].try_into().unwrap());
+        assert_ne!(pid, 0);
+        let hold = |client: &mut TestClient, sql: &str| {
+            let release = ReleaseHold;
+            super::TEST_HELD_DISPATCH.store(pid, Ordering::Release);
+            client.send_query(sql);
+            let deadline = crate::test_wait::deadline();
+            while super::TEST_HELD_DISPATCH.load(Ordering::Acquire) != -pid {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker did not take the dispatch"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            release
+        };
+
+        let release = hold(&mut blocked, "INSERT INTO reactor_audit VALUES (1)");
+        // New PostgreSQL and HTTP connections make progress while the first
+        // connection belongs to a worker that has yet to finish its step.
+        let mut newcomer = TestClient::connect(address);
+        assert_eq!(newcomer.value("SELECT 42"), "42");
+        let _ = exclusive_worker_steps(operations);
+        newcomer
+            .query("INSERT INTO reactor_audit VALUES (2)")
+            .unwrap();
+        newcomer
+            .query("NOTIFY reactor_handoff, 'during dispatch'")
+            .unwrap();
+        blocked.cancel_request(address);
+        assert_eq!(blocked.read_until_ready().unwrap_err().0, "57014");
+        drop(release);
+
+        // A notification stays behind the command response. The connection
+        // and its worker lease can both be used again afterwards.
+        assert_eq!(blocked.value("SELECT count(*) FROM reactor_audit"), "1");
+        assert_eq!(
+            blocked.notifications,
+            [("reactor_handoff".into(), "during dispatch".into())]
+        );
+
+        let release = hold(&mut blocked, "SELECT 1");
+        drop(blocked);
+        assert_eq!(control.value("SELECT sum(value) FROM reactor_audit"), "2");
+        drop(release);
+        assert_eq!(control.value("SELECT 43"), "43");
     }
 
     /// Waits until `count` sessions wait on a lock, as `pg_stat_activity`
@@ -10594,47 +10867,8 @@ mod tests {
             Server::budget_bytes(&larger) - Server::budget_bytes(&smaller),
             4 * (core::mem::size_of::<Option<usize>>()
                 + core::mem::size_of::<Option<QueryDispatch>>()
-                + core::mem::size_of::<QueryDispatch>()
                 + core::mem::size_of::<Option<super::QueryDispatchCompletion>>())
         );
-    }
-
-    #[test]
-    fn query_dispatch_queue_is_bounded_allocation_free_and_fifo() {
-        let bytes = QueryDispatchQueue::budget_bytes(3);
-        let mut budget = crate::mem::budget::Budget::new(bytes);
-        let mut queue = QueryDispatchQueue::new(&mut budget, 3).unwrap();
-        assert_eq!(budget.remaining(), 0);
-
-        let dispatch = |owner, generation, workspace, kind| QueryDispatch {
-            owner,
-            generation,
-            workspace: crate::sql::QueryWorkspaceId::from_index(workspace),
-            kind,
-        };
-        let first = dispatch(1, 11, 0, QueryDispatchKind::Readable);
-        let second = dispatch(
-            2,
-            12,
-            1,
-            QueryDispatchKind::Retry {
-                lock_generation: 7,
-                retry_io_waiters: false,
-            },
-        );
-        let third = dispatch(3, 13, 2, QueryDispatchKind::Readable);
-        let wrapped = dispatch(4, 14, 0, QueryDispatchKind::Readable);
-        crate::mem::guard::forbid_alloc(|| {
-            queue.push(first);
-            queue.push(second);
-            queue.push(third);
-            assert_eq!(queue.pop(), Some(first));
-            queue.push(wrapped);
-            assert_eq!(queue.pop(), Some(second));
-            assert_eq!(queue.pop(), Some(third));
-            assert_eq!(queue.pop(), Some(wrapped));
-            assert_eq!(queue.pop(), None);
-        });
     }
 
     #[test]

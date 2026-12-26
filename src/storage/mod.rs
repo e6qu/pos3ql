@@ -24505,7 +24505,7 @@ impl Storage {
 
     pub fn extra_budget_bytes(config: &Config) -> usize {
         [
-            config.max_sql_workers.saturating_mul(
+            config.execution_scratch_slots().saturating_mul(
                 INDEX_ARENA_BYTES + COMPARISON_ARENA_BYTES + 2 * size_of::<Mutex<Arena>>(),
             ),
             CatalogHistory::budget_bytes(
@@ -24520,7 +24520,7 @@ impl Storage {
             (config.max_connections as usize).saturating_mul(size_of::<ExportedSnapshot>()),
             statement_snapshot_capacity(config).saturating_mul(size_of::<StatementSnapshot>()),
             config
-                .query_workspace_slots
+                .execution_workspace_slots()
                 .saturating_mul(foreign_statement_context_workspace_bytes(config)),
             2usize.saturating_mul(config.collation_scratch_bytes),
             table_slot_capacity(config).saturating_mul(size_of::<Table>()),
@@ -24693,7 +24693,7 @@ impl Storage {
             config
                 .max_role_settings
                 .saturating_mul(size_of::<RoleSetting>()),
-            config.query_workspace_slots.saturating_mul(
+            config.execution_workspace_slots().saturating_mul(
                 size_of::<Mutex<FixedVec<bool>>>().saturating_add(
                     config
                         .role_catalog_slots()
@@ -24799,7 +24799,7 @@ impl Storage {
             ValueIndexPool::budget_bytes(config.max_value_indexes, config.value_index_rows),
             crate::sql::query::index_paths::joins::JoinSearchPool::budget_bytes(
                 config.max_join_relations,
-                config.max_sql_workers,
+                config.execution_scratch_slots(),
             ),
         ]
         .into_iter()
@@ -24879,7 +24879,7 @@ impl Storage {
         let join_search = crate::sql::query::index_paths::joins::JoinSearchPool::new(
             budget,
             config.max_join_relations,
-            config.max_sql_workers,
+            config.execution_scratch_slots(),
         )?;
         // Long error text raised on this thread, the one running SQL.
         crate::sql::error_text::install(crate::mem::lease_pool::LeasePool::new(
@@ -25416,9 +25416,9 @@ impl Storage {
         let mut role_graph_scratch = FixedVec::new(
             budget,
             "role_graph_workspaces",
-            config.query_workspace_slots,
+            config.execution_workspace_slots(),
         )?;
-        for _ in 0..config.query_workspace_slots {
+        for _ in 0..config.execution_workspace_slots() {
             let mut scratch =
                 FixedVec::new(budget, "role_graph_scratch", config.role_catalog_slots())?;
             for _ in 0..config.role_catalog_slots() {
@@ -25431,9 +25431,9 @@ impl Storage {
         let mut foreign_statement_contexts = FixedVec::new(
             budget,
             "foreign_statement_contexts",
-            config.query_workspace_slots,
+            config.execution_workspace_slots(),
         )?;
-        for _ in 0..config.query_workspace_slots {
+        for _ in 0..config.execution_workspace_slots() {
             foreign_statement_contexts
                 .push(Mutex::new(ForeignStatementContext {
                     transaction_id: 0,
@@ -25578,7 +25578,7 @@ impl Storage {
         let index_arena = crate::mem::per_worker::PerWorker::new(
             budget,
             "index expression arenas",
-            config.max_sql_workers,
+            config.execution_scratch_slots(),
             |budget| {
                 Arena::new(budget, "index expression evaluation", INDEX_ARENA_BYTES).map(Mutex::new)
             },
@@ -25586,7 +25586,7 @@ impl Storage {
         let comparison_arena = crate::mem::per_worker::PerWorker::new(
             budget,
             "named composite comparison arenas",
-            config.max_sql_workers,
+            config.execution_scratch_slots(),
             |budget| {
                 Arena::new(budget, "named composite comparison", COMPARISON_ARENA_BYTES)
                     .map(Mutex::new)

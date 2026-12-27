@@ -13,6 +13,49 @@ const CHANGE: &str = "BEGIN; SELECT pg_current_xact_id(); \
     CREATE INDEX publication_order_amount ON publication_orders(amount)";
 
 #[test]
+fn rollback_wakes_a_relation_wait_registered_after_snapshot_release() {
+    let config = test_config("rollback-lock-release");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
+    let mut reader = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
+    writer.success(&mut engine, "CREATE TABLE rollback_gate (id int)", true);
+    writer.success(
+        &mut engine,
+        "BEGIN; LOCK TABLE rollback_gate IN ACCESS EXCLUSIVE MODE",
+        true,
+    );
+    reader.success(&mut engine, "BEGIN", true);
+    engine.test_publisher().publication_observer = Some((
+        |engine, point, reader| {
+            assert_eq!(point, PublicationPoint::RollbackRestored);
+            let table = engine
+                .storage
+                .find_table("public", "rollback_gate")
+                .unwrap();
+            assert_eq!(
+                engine
+                    .storage
+                    .lock_table(reader, table, ast::TableLockMode::AccessShare, false)
+                    .unwrap_err()
+                    .sqlstate,
+                sqlstate::INTERNAL_LOCK_WAIT
+            );
+            Ok(())
+        },
+        reader.transaction.txid,
+    ));
+    writer.success(&mut engine, "ROLLBACK", true);
+    engine.test_publisher().publication_observer = None;
+    assert_eq!(
+        engine.statement_wait_generation(StatementWait::Lock, reader.connection_id),
+        0,
+        "rollback must remove the wait edge for the holder's backend"
+    );
+    reader.success(&mut engine, "SELECT id FROM rollback_gate; COMMIT", true);
+}
+
+#[test]
 fn transaction_publication_rows_definitions_indexes_and_comments_match_postgresql() {
     for mode in [
         crate::config::TransactionMode::Mvcc,

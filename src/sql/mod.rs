@@ -9863,10 +9863,10 @@ impl Engine {
             debug_assert_eq!(publication.lsn, staged.lsn);
             if !matches!(staged.target, txn::CommitTarget::Prepare { .. }) {
                 for (transaction, committed) in publication.transactions() {
+                    release_transaction_locks(&self.shared.storage, transaction);
                     self.shared
                         .storage
                         .finish_transaction_identity(transaction, committed);
-                    release_transaction_locks(&self.shared.storage, transaction);
                 }
             }
             installation
@@ -35191,6 +35191,7 @@ enum TransactionIdentityRelease {
 }
 
 fn release_transaction_locks(storage: &Storage, transaction: u32) {
+    // Keep the transaction-to-backend mapping until its wait edges are gone.
     storage.release_serializable(transaction);
     storage.release_object_locks(transaction);
     storage.release_row_locks(transaction);
@@ -35218,8 +35219,8 @@ fn finish_transaction_cleanup(
     storage.clear_temporary_transaction(txn.txid);
     storage.finish_cumulative_transaction(txn.txid, committed);
     if matches!(release, TransactionIdentityRelease::Immediate) {
-        storage.finish_transaction_identity(txn.txid, committed);
         release_transaction_locks(storage, txn.txid);
+        storage.finish_transaction_identity(txn.txid, committed);
     }
     txn.clear();
 }

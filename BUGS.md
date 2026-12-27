@@ -64,6 +64,9 @@ advisory results keep their own lifetimes.
 A lock release can arrive while a parked worker completion still holds
 its response. The reactor checks the waiter again after that response
 barrier, before waiting for another socket event.
+Transaction cleanup releases locks before removing their backend identity.
+The rollback fixture registers a second waiter after snapshot cleanup and
+verifies that the final lock release removes its wait edge.
 The forced-spill corpus checks the index rename notice from
 `ALTER TABLE ADD CONSTRAINT USING INDEX`. Pending notices and their context
 follow the connection that raised them even if a different worker sends the
@@ -88,7 +91,8 @@ The same test advances a counter in another database during resolution. An
 empty-cache startup used to fail if the resolver journaled that advance
 under its own database.
 The driver fixture waits for the server to remove a disconnected client's
-temporary tables.
+temporary tables. The server fixture waits for the server's socket close
+before querying another session, and covers both Terminate and bare EOF.
 The hosted differential fixture uses three workers for the regression
 schedule and the two-session MVCC comparison. Journal publication takes its
 range and durable position together, so a concurrent append cannot be

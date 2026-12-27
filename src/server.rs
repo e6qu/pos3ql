@@ -10670,13 +10670,11 @@ mod tests {
         }
     }
 
-    /// A session's temporary relations end with its connection: a query
-    /// another session sends after a client sent Terminate and closed its
-    /// socket finds none of them, even when both reach the server in one
-    /// reactor turn.
+    /// Once the server closes a session, another session sees none of its
+    /// temporary relations. Exercise both Terminate and a bare disconnect.
     #[test]
     fn closed_sessions_leave_no_temporary_relations() {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let (server, address, _operations) = start_four_worker_server("temp-close", |_| {});
         let mut observer = TestClient::connect(address);
         let count = "SELECT count(*) FROM pg_class WHERE relpersistence = 't'";
@@ -10689,9 +10687,13 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(observer.value(count), "3", "round {round}");
-            // As a driver's close: Terminate, then the socket closes without
-            // waiting for the server.
-            session.stream.write_all(b"X\0\0\0\x04").unwrap();
+            if round % 2 == 0 {
+                session.stream.write_all(b"X\0\0\0\x04").unwrap();
+            }
+            session.stream.shutdown(std::net::Shutdown::Write).unwrap();
+            // The server drops the socket after removing temporary relations.
+            // A client FIN alone does not order queries on another connection.
+            assert_eq!(session.stream.read(&mut [0]).unwrap(), 0, "round {round}");
             drop(session);
             let rows = observer.extended(count).unwrap();
             assert_eq!(rows, [[Some("0".to_owned())]], "round {round}");

@@ -224,6 +224,8 @@ reaches workers even while an exclusive step owns the execution gate.
 Finishing a canceled lock retry clears its wait before returning the error.
 The reactor retries parked work after it releases buffered responses, so
 a lock released in the same turn can wake a newly parked step.
+Final lock release uses the transaction's live backend identity to wake
+waiters that registered during commit or rollback.
 Queued notices and their context follow the connection across worker
 handoffs, including when a commit holds the statement's response.
 The reactor and workers prepare their thread-local diagnostic storage
@@ -250,6 +252,9 @@ The reactor uses its own reserved workspace for publication and teardown,
 including row metadata, statistics receipts and spill reader scratch.
 While a worker owns a connection, both socket interests are paused.
 On Linux a paused socket leaves the readiness queue until ownership returns.
+For an idle session, the server removes temporary relations before closing
+its socket. The disconnect test observes that close before querying their
+removal.
 
 - [ ] Shared rows, definitions, catalog images, locks, transactions,
   sequences, statistics and caches are protected without a global statement

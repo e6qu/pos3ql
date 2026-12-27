@@ -93,6 +93,8 @@ under its own database.
 The driver fixture waits for the server to remove a disconnected client's
 temporary tables. The server fixture waits for the server's socket close
 before querying another session, and covers both Terminate and bare EOF.
+The Terminate path consumes the frame before closing. A loopback probe
+observed a TCP reset when the reactor closed with that frame unread.
 The hosted differential fixture uses three workers for the regression
 schedule and the two-session MVCC comparison. Journal publication takes its
 range and durable position together, so a concurrent append cannot be

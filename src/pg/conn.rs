@@ -1207,16 +1207,20 @@ impl Conn {
             && self.tls.as_ref().is_none_or(|tls| !tls.wants_write())
     }
 
-    /// A closed socket whose only remaining input is the Terminate frame
-    /// can be cleaned up on the reactor without dispatching SQL.
-    pub(crate) fn peer_sent_only_terminate(&self) -> bool {
+    /// Once the peer has sent EOF, consume its sole Terminate frame if present.
+    /// The reactor can then close the connection without dispatching SQL.
+    pub(crate) fn consume_peer_close(&self) -> bool {
         if self.tls.is_some() || !self.recv.is_empty() {
             return false;
         }
+        let mut stream = self.stream();
         let mut bytes = [0; 6];
-        match self.stream().peek(&mut bytes) {
+        match stream.peek(&mut bytes) {
             Ok(0) => true,
-            Ok(5) => bytes[..5] == *b"X\0\0\0\x04",
+            Ok(5) if bytes[..5] == *b"X\0\0\0\x04" => {
+                // Closing with the Terminate frame unread can reset the peer.
+                stream.read_exact(&mut bytes[..5]).is_ok()
+            }
             _ => false,
         }
     }

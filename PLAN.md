@@ -253,8 +253,8 @@ including row metadata, statistics receipts and spill reader scratch.
 While a worker owns a connection, both socket interests are paused.
 On Linux a paused socket leaves the readiness queue until ownership returns.
 For an idle session, the server removes temporary relations before closing
-its socket. The disconnect test observes that close before querying their
-removal.
+its socket. The reactor drains a final Terminate frame before closing the
+socket, and the disconnect test observes EOF before querying their removal.
 
 - [ ] Shared rows, definitions, catalog images, locks, transactions,
   sequences, statistics and caches are protected without a global statement

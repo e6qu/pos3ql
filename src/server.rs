@@ -1662,7 +1662,7 @@ impl Server {
                     if self.slots.get(index).is_some_and(|slot| {
                         slot.generation == generation
                             && slot.transport_open()
-                            && slot.conn().peer_sent_only_terminate()
+                            && slot.conn().consume_peer_close()
                     }) {
                         self.release(index);
                     } else {

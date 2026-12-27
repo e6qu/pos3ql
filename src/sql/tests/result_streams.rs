@@ -559,9 +559,8 @@ fn drive_until(
             After::Continue
         );
         engine.bind_query_connection(conn.id());
-        let generation = engine.lock_generation();
         if let Some(pending) =
-            crate::mem::guard::forbid_alloc(|| conn.retry_parked(engine, KEY, generation, true))
+            crate::mem::guard::forbid_alloc(|| conn.retry_parked(engine, KEY, true))
         {
             assert_eq!(conn.finish_response(pending, None), After::Continue);
         }
@@ -1743,10 +1742,9 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             After::Continue
         );
         engine.bind_query_connection(conn.id());
-        let generation = engine.lock_generation();
-        if let Some(pending) = crate::mem::guard::forbid_alloc(|| {
-            conn.retry_parked(&mut engine, KEY, generation, true)
-        }) {
+        if let Some(pending) =
+            crate::mem::guard::forbid_alloc(|| conn.retry_parked(&mut engine, KEY, true))
+        {
             assert_eq!(conn.finish_response(pending, None), After::Continue);
         }
         std::thread::yield_now();

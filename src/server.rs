@@ -324,10 +324,7 @@ unsafe impl Send for ConnectionDispatchOwner {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueryDispatchKind {
     Readable,
-    Retry {
-        lock_generation: u64,
-        retry_io_waiters: bool,
-    },
+    Retry { retry_io_waiters: bool },
 }
 
 struct WorkerServices {
@@ -388,15 +385,9 @@ impl workers::Task for QueryDispatch {
                 &services.auth,
                 services.tls_config.as_ref(),
             )),
-            QueryDispatchKind::Retry {
-                lock_generation,
-                retry_io_waiters,
-            } => conn.retry_parked(
-                engine,
-                &services.cancel_key,
-                lock_generation,
-                retry_io_waiters,
-            ),
+            QueryDispatchKind::Retry { retry_io_waiters } => {
+                conn.retry_parked(engine, &services.cancel_key, retry_io_waiters)
+            }
         });
         let required_lsn = crate::wal::thread_commit_lsn().or_else(|| {
             conn.txn
@@ -3852,7 +3843,6 @@ impl Server {
             self.io_generation = self.io_generation.wrapping_add(1);
         }
         self.engine.observe_cache_capacity();
-        let generation = self.engine.lock_generation();
         for index in 0..self.slots.len() {
             let slot = &self.slots[index];
             let retry_io_waiters = slot.io_generation != self.io_generation;
@@ -3863,7 +3853,7 @@ impl Server {
                 || slot.interrupted.load(Ordering::Acquire)
                 || !slot
                     .conn()
-                    .parked_retry_ready(&self.engine, generation, retry_io_waiters)
+                    .parked_retry_ready(&self.engine, retry_io_waiters)
             {
                 continue;
             }
@@ -3873,10 +3863,7 @@ impl Server {
             self.dispatch_query(
                 index,
                 workspace,
-                QueryDispatchKind::Retry {
-                    lock_generation: generation,
-                    retry_io_waiters,
-                },
+                QueryDispatchKind::Retry { retry_io_waiters },
             );
         }
     }

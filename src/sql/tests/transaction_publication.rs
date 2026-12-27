@@ -54,9 +54,8 @@ fn rollback_wakes_a_relation_wait_registered_after_snapshot_release() {
     crate::mem::guard::forbid_alloc(|| engine.rollback_txn(&mut writer.transaction, &writer.guc));
     engine.test_publisher().publication_observer = None;
     assert_ne!(engine.lock_generation(), generation);
-    assert_eq!(
-        engine.statement_wait_generation(StatementWait::Lock, reader.connection_id),
-        0,
+    assert!(
+        engine.lock_wait_ready(reader.connection_id),
         "rollback must remove the wait edge for the holder's backend"
     );
     reader.success(&mut engine, "SELECT id FROM rollback_gate; COMMIT", true);
@@ -318,10 +317,7 @@ fn transaction_admission_fast_path_yields_before_effects_and_resumes_once() {
         }
     );
     assert!(reader.send.readable().is_empty());
-    assert_eq!(
-        engine.statement_wait_generation(StatementWait::Lock, reader.connection_id),
-        engine.lock_generation()
-    );
+    assert!(!engine.lock_wait_ready(reader.connection_id));
     assert_eq!(reader.transaction.command_id(), command + 1);
     assert!(reader.transaction.suspended_statement_context().is_some());
     assert_eq!(query::statement_deadline(), 0);
@@ -333,9 +329,8 @@ fn transaction_admission_fast_path_yields_before_effects_and_resumes_once() {
         0
     );
     installing.complete();
-    assert_eq!(
-        engine.statement_wait_generation(StatementWait::Lock, reader.connection_id),
-        0,
+    assert!(
+        engine.lock_wait_ready(reader.connection_id),
         "release before reactor parking must force an immediate retry"
     );
     assert_eq!(

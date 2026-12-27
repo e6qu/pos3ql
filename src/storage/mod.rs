@@ -58998,10 +58998,10 @@ impl Storage {
         self.lock_state().row.generation()
     }
 
-    pub(crate) fn lock_wait_generation(&self, connection: i32) -> u64 {
+    pub(crate) fn lock_wait_ready(&self, connection: i32) -> bool {
         self.lock_state()
             .row
-            .wait_generation(crate::sql::lock::connection_wait_owner(connection))
+            .wait_ready(crate::sql::lock::connection_wait_owner(connection))
     }
 
     pub(crate) fn begin_serializable(&self, txid: u32) -> Result<(), SqlError> {
@@ -59115,7 +59115,7 @@ impl Storage {
                 crate::sql::lock::connection_wait_owner(connection)
             }
         };
-        self.lock_state().row.wait_for(waiter, blocker)
+        self.lock_state().row.wait_for_observed(waiter, blocker)
     }
 
     pub(crate) fn wake_transaction_waiters(&self, transaction: u32) {
@@ -59126,7 +59126,7 @@ impl Storage {
     pub(crate) fn wait_for_transaction(&self, waiter: u32, blocker: u32) -> Result<(), SqlError> {
         let waiter = self.transaction_wait_owner(waiter);
         let blocker = self.transaction_wait_owner(blocker);
-        self.lock_state().row.wait_for(waiter, blocker)
+        self.lock_state().row.wait_for_observed(waiter, blocker)
     }
 
     fn catalog_ddl_wait_error(&self, waiter: u32, blocker: u32, name: &str) -> SqlError {

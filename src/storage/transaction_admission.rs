@@ -86,7 +86,7 @@ impl TransactionInstallation {
             .lock()
             .expect("lock state lock poisoned")
             .row
-            .publication_finished(self.owner);
+            .resource_released(self.owner);
         drop(snapshots);
     }
 }
@@ -107,7 +107,7 @@ impl Drop for TransactionInstallation {
             .lock()
             .expect("lock state lock poisoned")
             .row
-            .publication_finished(self.owner);
+            .resource_released(self.owner);
         drop(snapshots);
     }
 }
@@ -393,21 +393,27 @@ mod tests {
             let (storage, _) = fixture(TransactionMode::Mvcc);
             crate::mem::guard::forbid_alloc(|| {
                 let installing = storage.begin_transaction_installation(8, 9).unwrap();
+                let reader = storage.transaction_wait_owner(99);
                 assert_eq!(
                     storage.statement_snapshot_lsn(99).unwrap_err().sqlstate,
                     sqlstate::INTERNAL_LOCK_WAIT
                 );
+                assert!(!storage.lock_state().row.wait_ready(reader));
                 storage.end_transaction_snapshots(8, crate::storage::SnapshotCleanup::Schedule);
-                let generation = storage.lock_generation();
+                assert!(storage.lock_state().row.wait_ready(reader));
+                assert_eq!(
+                    storage.statement_snapshot_lsn(99).unwrap_err().sqlstate,
+                    sqlstate::INTERNAL_LOCK_WAIT
+                );
+                assert!(!storage.lock_state().row.wait_ready(reader));
                 if success {
                     installing.complete();
                 } else {
                     drop(installing);
                 }
-                assert_ne!(
-                    storage.lock_generation(),
-                    generation,
-                    "a parked reader missed final publication after its wait edge was removed"
+                assert!(
+                    storage.lock_state().row.wait_ready(reader),
+                    "final publication must release a wait registered after snapshot cleanup"
                 );
                 if success {
                     assert_eq!(storage.statement_snapshot_lsn(99).unwrap(), 9);

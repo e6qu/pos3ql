@@ -11374,11 +11374,11 @@ fn prepare_rechecks_waiters_without_detaching_session_advisory_holders() {
             }
         });
         assert!(wait_start.is_some());
-        assert_ne!(storage.lock_wait_generation(42), 0);
-        assert_ne!(storage.lock_wait_generation(43), 0);
+        assert!(!storage.lock_wait_ready(42));
+        assert!(!storage.lock_wait_ready(43));
         storage.prepare_transaction_locks(holder);
-        assert_eq!(storage.lock_wait_generation(42), 0);
-        assert_eq!(storage.lock_wait_generation(43), 0);
+        assert!(storage.lock_wait_ready(42));
+        assert!(storage.lock_wait_ready(43));
         crate::sql::set_execution_connection_id(42);
         assert_eq!(
             storage
@@ -11392,7 +11392,7 @@ fn prepare_rechecks_waiters_without_detaching_session_advisory_holders() {
                 .sqlstate,
             sqlstate::INTERNAL_LOCK_WAIT
         );
-        assert_ne!(storage.lock_wait_generation(42), 0);
+        assert!(!storage.lock_wait_ready(42));
         assert_eq!(storage.blocking_backend_pid_count(42), 0);
         crate::sql::set_execution_connection_id(43);
         assert_eq!(

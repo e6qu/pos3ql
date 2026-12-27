@@ -14224,15 +14224,21 @@ impl Engine {
         self.advance_cache_capacity_generation();
     }
 
-    pub(crate) fn statement_wait_generation(&self, wait: StatementWait, connection: i32) -> u64 {
+    pub(crate) fn statement_wait_generation(&self, wait: StatementWait) -> u64 {
         match wait {
-            StatementWait::Lock => self.shared.storage.lock_wait_generation(connection),
-            StatementWait::ObjectIo => self.lock_generation(),
             StatementWait::CacheCapacity => self.cache_capacity_generation(),
-            StatementWait::ClientOutput | StatementWait::Timer | StatementWait::ExclusiveStep => 0,
             StatementWait::ReplicationSlot => self.shared.storage.replication_slot_releases(),
             StatementWait::CommitSlot => self.commit_slot_releases(),
+            StatementWait::Lock
+            | StatementWait::ObjectIo
+            | StatementWait::ClientOutput
+            | StatementWait::Timer
+            | StatementWait::ExclusiveStep => 0,
         }
+    }
+
+    pub(crate) fn lock_wait_ready(&self, connection: i32) -> bool {
+        self.shared.storage.lock_wait_ready(connection)
     }
 
     fn wait_for_cache_capacity(

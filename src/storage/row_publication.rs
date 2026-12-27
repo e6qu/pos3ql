@@ -801,17 +801,22 @@ impl Storage {
         if undo.source.table != table || undo.source.origin != self.catalog_sources.origin() {
             return;
         }
-        let (definition, mut versions, mut rows) = super::row_ownership::acquire(|| {
-            Ok((
-                self.tables[table].definition.try_read_for_batch()?,
-                self.row_versions.try_write_for_batch()?,
-                self.tables[table].rows.try_write_for_batch()?,
-            ))
-        });
-        if !undo.source.matches(self, table, definition.identity) {
-            return;
+        let restored = {
+            let (definition, mut versions, mut rows) = super::row_ownership::acquire(|| {
+                Ok((
+                    self.tables[table].definition.try_read_for_batch()?,
+                    self.row_versions.try_write_for_batch()?,
+                    self.tables[table].rows.try_write_for_batch()?,
+                ))
+            });
+            undo.source.matches(self, table, definition.identity)
+                && Self::restore_pending_locked(&mut versions, &mut rows, table, rowid, txid, undo)
+        };
+        if restored {
+            // A key check can wait for this image even while the transaction
+            // still owns the row lock after a statement or savepoint rewind.
+            self.wake_transaction_waiters(txid);
         }
-        Self::restore_pending_locked(&mut versions, &mut rows, table, rowid, txid, undo);
     }
 
     fn restore_pending_locked(
@@ -821,16 +826,16 @@ impl Storage {
         rowid: u64,
         txid: u32,
         undo: PendingWriteUndo,
-    ) {
+    ) -> bool {
         let Some(state) = rows.get_mut(&rowid) else {
-            return;
+            return false;
         };
         let Some(slot) = state.pending.tail else {
-            return;
+            return false;
         };
         let head = &versions.pending_row_versions[slot];
         if head.identity != undo.identity || head.change.txid != txid {
-            return;
+            return false;
         }
         pop_pending_version(versions, &mut state.pending);
         // The older image is the row's newest again; a key registered after
@@ -847,6 +852,7 @@ impl Storage {
         {
             rows.remove(&rowid);
         }
+        true
     }
 
     #[cfg(test)]
@@ -953,6 +959,53 @@ mod tests {
             .create_table(make_def("publication", &[("id", ColType::Int4, false)]))
             .unwrap();
         (storage, table)
+    }
+
+    #[test]
+    fn pending_row_rewind_wakes_waiters_while_the_writer_keeps_its_lock() {
+        use crate::sql::ast::{LockStrength, LockWait};
+        use crate::sql::lock::LockDecision;
+
+        let (storage, table) = fixture(&test_config());
+        crate::mem::guard::forbid_alloc(|| {
+            crate::sql::set_execution_connection_id(11);
+            let writer = storage.start_transaction_identity().unwrap();
+            crate::sql::set_execution_connection_id(22);
+            let reader = storage.start_transaction_identity().unwrap();
+            let image = storage.heap.append_row_image(&[Datum::Int4(1)]).unwrap();
+            let undo = storage
+                .write_pending_image(
+                    storage.select_table_definition(table, writer).0,
+                    1,
+                    1,
+                    Some(image),
+                    RowWriteStatistics::Tracked,
+                )
+                .unwrap();
+            assert_eq!(
+                storage
+                    .acquire_row_lock(table, 1, writer, LockStrength::Update, LockWait::Wait)
+                    .unwrap(),
+                LockDecision::Acquired
+            );
+            storage.wait_for_transaction(reader, writer).unwrap();
+            assert!(!storage.lock_wait_ready(22));
+            storage.restore_pending(table, 1, writer, undo);
+            assert!(storage.lock_wait_ready(22));
+            assert_eq!(
+                storage
+                    .acquire_row_lock(table, 1, reader, LockStrength::Update, LockWait::Wait)
+                    .unwrap(),
+                LockDecision::Waiting
+            );
+            storage.restore_pending(table, 1, writer, undo);
+            assert!(!storage.lock_wait_ready(22));
+            storage.release_row_locks(writer);
+            assert!(storage.lock_wait_ready(22));
+            storage.finish_transaction_identity(writer, false);
+            storage.finish_transaction_identity(reader, false);
+            crate::sql::set_execution_connection_id(0);
+        });
     }
 
     fn relocation_scratch() -> FixedVec<HeapRelocationEntry> {

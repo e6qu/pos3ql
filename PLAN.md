@@ -226,6 +226,10 @@ The reactor retries parked work after it releases buffered responses, so
 a lock released in the same turn can wake a newly parked step.
 Final lock release uses the transaction's live backend identity to wake
 waiters that registered during commit or rollback.
+The reactor retries a lock wait when its dependency is removed or its
+timeout expires. A release racing an earlier blocker observation requests
+a fresh observation. Rewinding a tentative row wakes its waiters even
+when the transaction keeps the row lock.
 The multi-worker writer fixture checks which backend blocks each statement
 and starts checking for a response after the blocker resolves.
 Queued notices and their context follow the connection across worker

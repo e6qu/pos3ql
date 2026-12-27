@@ -181,9 +181,12 @@ Writers beside each other stay correct at their own choke points:
   '{1}'::positive_ids[]`) waits while its statement binds its checked
   inputs, before the call runs, so the binding runs again from its start
   on resume and reuses the sequence values it took.
-- **Lock waits** report the lock generation their step began with, so a
-  waiter whose blocker finished while it was registering is retried rather
-  than left waiting.
+- **Lock waits** register the backend and its blocker in the fixed wait
+  graph. A release removes the affected edges, so unrelated transactions
+  can finish while the statement stays parked. A step that checked a
+  blocker under a separate guard uses the release generation to detect
+  a race before registering the edge. Removing a pending row image can
+  wake a waiter even while the writer keeps the row lock.
 
 A transaction whose every step was shared changed only rows it owns. It
 commits or rolls back in its shared step under the engine's **commit

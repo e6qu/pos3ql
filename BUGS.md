@@ -67,6 +67,10 @@ barrier, before waiting for another socket event.
 Transaction cleanup releases locks before removing their backend identity.
 The rollback fixture registers a second waiter after snapshot cleanup and
 verifies that the final lock release removes its wait edge.
+Lock retries follow the wait edge recorded for each backend. A regression
+keeps a lock waiter parked across an unrelated commit. The registration
+fixture covers a release before wait registration, and the row rewind
+fixture covers a pending image removed while its writer keeps the row lock.
 The writer fixture checks the wait edge with `pg_blocking_pids` inside one
 read committed observer transaction, avoiding a publication wakeup on
 each sample. The socket read's hang detector covers progress after the

@@ -71,6 +71,8 @@ Lock retries follow the wait edge recorded for each backend. A regression
 keeps a lock waiter parked across an unrelated commit. The registration
 fixture covers a release before wait registration, and the row rewind
 fixture covers a pending image removed while its writer keeps the row lock.
+Concurrent index and partition detach waits register before snapshot or
+transaction cleanup can retire their blocker.
 The writer fixture checks the wait edge with `pg_blocking_pids` inside one
 read committed observer transaction, avoiding a publication wakeup on
 each sample. The socket read's hang detector covers progress after the

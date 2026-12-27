@@ -18160,6 +18160,15 @@ struct ActiveTransactionIdentity {
     assigned: bool,
 }
 
+impl ActiveTransactionIdentity {
+    fn wait_owner(self) -> crate::sql::lock::WaitOwner {
+        self.connection_id.map_or_else(
+            || crate::sql::lock::prepared_wait_owner(self.transaction_id),
+            crate::sql::lock::connection_wait_owner,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RecentTransactionStatus {
     transaction_id: u64,
@@ -18177,6 +18186,16 @@ impl TransactionIdentityState {
     /// PostgreSQL reserves identities 0-2 (invalid, bootstrap, frozen), which
     /// always read as committed; ordinary transactions start at 3.
     const FIRST_NORMAL: u64 = 3;
+
+    fn wait_owner(&self, transaction_id: u32) -> crate::sql::lock::WaitOwner {
+        self.active
+            .iter()
+            .find(|identity| identity.transaction_id == transaction_id)
+            .map_or_else(
+                || crate::sql::lock::prepared_wait_owner(transaction_id),
+                |identity| identity.wait_owner(),
+            )
+    }
 
     fn next(&self) -> Result<u32, SqlError> {
         self.latest
@@ -56611,14 +56630,17 @@ impl Storage {
         holders: &[u32],
         next: &mut usize,
     ) -> Result<(), SqlError> {
+        let identities = self.transaction_identity_state();
+        let waiter = identities.wait_owner(transaction);
         while let Some(&holder) = holders.get(*next) {
-            if self
-                .transaction_identity_state()
+            if let Some(blocker) = identities
                 .active
                 .iter()
-                .any(|identity| identity.transaction_id == holder)
+                .find(|identity| identity.transaction_id == holder)
             {
-                self.wait_for_transaction(transaction, holder)?;
+                self.lock_state()
+                    .row
+                    .wait_for(waiter, blocker.wait_owner())?;
                 return Err(sql_err!(
                     sqlstate::INTERNAL_LOCK_WAIT,
                     "concurrent index command is waiting for an earlier transaction"
@@ -57898,13 +57920,7 @@ impl Storage {
     }
 
     fn transaction_wait_owner(&self, transaction_id: u32) -> crate::sql::lock::WaitOwner {
-        self.transaction_identity_state()
-            .active
-            .iter()
-            .find(|identity| identity.transaction_id == transaction_id)
-            .and_then(|identity| identity.connection_id)
-            .map(crate::sql::lock::connection_wait_owner)
-            .unwrap_or_else(|| crate::sql::lock::prepared_wait_owner(transaction_id))
+        self.transaction_identity_state().wait_owner(transaction_id)
     }
 
     pub(crate) fn prepare_transaction_locks(&self, transaction_id: u32) {
@@ -57939,7 +57955,7 @@ impl Storage {
         // Incoming edges identify a backend, not an individual held resource.
         // Its session locks stay with that backend after PREPARE; wake waiters
         // to resolve the holder again before detaching transaction locks.
-        locks.row.resource_released(prior_owner);
+        locks.row.observed_resource_released(prior_owner);
         locks.row.rebind_wait_owner(prior_owner, prepared_owner);
         locks
             .advisory
@@ -58025,16 +58041,20 @@ impl Storage {
 
     pub(crate) fn finish_transaction_identity(&self, transaction_id: u32, committed: bool) {
         let mut identities = self.transaction_identity_state();
-        let assigned = identities
+        let Some(index) = identities
             .active
             .iter()
             .position(|identity| identity.transaction_id == transaction_id)
-            .map(|index| identities.active.swap_remove(index).assigned)
-            .unwrap_or(false);
-        if !assigned {
+        else {
             return;
+        };
+        let identity = identities.active.swap_remove(index);
+        if identity.assigned {
+            Self::record_transaction_status(&mut identities, u64::from(transaction_id), committed);
         }
-        Self::record_transaction_status(&mut identities, u64::from(transaction_id), committed);
+        self.lock_state()
+            .row
+            .observed_resource_released(identity.wait_owner());
     }
 
     fn record_transaction_status(
@@ -59068,6 +59088,15 @@ impl Storage {
         let own_wait_owner = self.transaction_wait_owner(txid);
         let snapshots = self.snapshot_state();
         let locks = self.lock_state();
+        Self::select_schema_lock_blocker(txid, own_wait_owner, &snapshots, &locks)
+    }
+
+    fn select_schema_lock_blocker(
+        txid: u32,
+        own_wait_owner: crate::sql::lock::WaitOwner,
+        snapshots: &SnapshotState,
+        locks: &LockState,
+    ) -> Option<SchemaLockBlocker> {
         snapshots
             .active
             .iter()
@@ -59103,29 +59132,37 @@ impl Storage {
             })
     }
 
-    pub(crate) fn wait_for_schema_lock(
-        &self,
-        waiter: u32,
-        blocker: SchemaLockBlocker,
-    ) -> Result<(), SqlError> {
-        let waiter = self.transaction_wait_owner(waiter);
+    pub(crate) fn wait_for_schema_lock(&self, transaction: u32) -> Result<bool, SqlError> {
+        let identities = self.transaction_identity_state();
+        let waiter = identities.wait_owner(transaction);
+        let snapshots = self.snapshot_state();
+        let mut locks = self.lock_state();
+        let Some(blocker) =
+            Self::select_schema_lock_blocker(transaction, waiter, &snapshots, &locks)
+        else {
+            return Ok(false);
+        };
         let blocker = match blocker {
-            SchemaLockBlocker::Transaction(transaction) => self.transaction_wait_owner(transaction),
+            SchemaLockBlocker::Transaction(transaction) => identities.wait_owner(transaction),
             SchemaLockBlocker::Connection(connection) => {
                 crate::sql::lock::connection_wait_owner(connection)
             }
         };
-        self.lock_state().row.wait_for_observed(waiter, blocker)
+        locks.row.wait_for(waiter, blocker)?;
+        Ok(true)
     }
 
     pub(crate) fn wake_transaction_waiters(&self, transaction: u32) {
-        let owner = self.transaction_wait_owner(transaction);
-        self.lock_state().row.resource_released(owner);
+        let identities = self.transaction_identity_state();
+        self.lock_state()
+            .row
+            .observed_resource_released(identities.wait_owner(transaction));
     }
 
     pub(crate) fn wait_for_transaction(&self, waiter: u32, blocker: u32) -> Result<(), SqlError> {
-        let waiter = self.transaction_wait_owner(waiter);
-        let blocker = self.transaction_wait_owner(blocker);
+        let identities = self.transaction_identity_state();
+        let waiter = identities.wait_owner(waiter);
+        let blocker = identities.wait_owner(blocker);
         self.lock_state().row.wait_for_observed(waiter, blocker)
     }
 

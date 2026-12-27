@@ -265,9 +265,21 @@ impl LockManager {
         }
     }
 
-    /// Advance even when no edge exists yet. A step can have observed this
-    /// blocker and still be on its way to the lock registry.
     pub(crate) fn resource_released(&mut self, owner: WaitOwner) {
+        if self.retire_waits(owner) {
+            self.advance_generation();
+        }
+    }
+
+    /// A step can have observed this blocker under another guard and still
+    /// be on its way to the lock registry.
+    pub(crate) fn observed_resource_released(&mut self, owner: WaitOwner) {
+        self.retire_waits(owner);
+        self.advance_generation();
+    }
+
+    fn retire_waits(&mut self, owner: WaitOwner) -> bool {
+        let before = self.waits.len();
         let mut index = 0usize;
         while index < self.waits.len() {
             if self.waits[index].blocker == owner {
@@ -276,7 +288,7 @@ impl LockManager {
                 index += 1;
             }
         }
-        self.advance_generation();
+        self.waits.len() != before
     }
 
     pub(crate) fn blocker_pids(&self, waiter_pid: i32, output: &mut [i32]) -> usize {
@@ -1696,7 +1708,7 @@ mod tests {
         crate::mem::guard::forbid_alloc(|| {
             graph.wait_for(reader, writer).unwrap();
             assert!(!graph.wait_ready(reader));
-            graph.resource_released(unrelated);
+            graph.observed_resource_released(unrelated);
             assert!(!graph.wait_ready(reader));
             graph.resource_released(writer);
             assert!(graph.wait_ready(reader));
@@ -1712,7 +1724,7 @@ mod tests {
         crate::mem::guard::forbid_alloc(|| {
             graph.generation = u64::MAX;
             let before_observation = graph.generation();
-            graph.resource_released(writer);
+            graph.observed_resource_released(writer);
             assert_eq!(graph.generation(), 1);
             begin_step(before_observation);
             graph.wait_for_observed(reader, writer).unwrap();
@@ -1721,7 +1733,7 @@ mod tests {
             assert_eq!(graph.blocker_pid_count(22), 0);
 
             begin_step(graph.generation());
-            graph.resource_released(reader);
+            graph.observed_resource_released(reader);
             graph.wait_for_observed(reader, writer).unwrap();
             end_step();
             assert!(!graph.wait_ready(reader));

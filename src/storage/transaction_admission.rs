@@ -428,6 +428,34 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_index_wait_ends_when_the_snapshot_holder_retires() {
+        let (storage, _) = fixture(TransactionMode::Mvcc);
+        crate::mem::guard::forbid_alloc(|| {
+            crate::sql::set_execution_connection_id(11);
+            let holder = storage.start_transaction_identity().unwrap();
+            crate::sql::set_execution_connection_id(22);
+            let waiter = storage.start_transaction_identity().unwrap();
+            let mut next = 0;
+            assert_eq!(
+                storage
+                    .wait_for_index_holders(waiter, &[holder], &mut next)
+                    .unwrap_err()
+                    .sqlstate,
+                sqlstate::INTERNAL_LOCK_WAIT
+            );
+            assert!(!storage.lock_wait_ready(22));
+            storage.finish_transaction_identity(holder, false);
+            assert!(storage.lock_wait_ready(22));
+            storage
+                .wait_for_index_holders(waiter, &[holder], &mut next)
+                .unwrap();
+            assert_eq!(next, 1);
+            storage.finish_transaction_identity(waiter, false);
+            crate::sql::set_execution_connection_id(0);
+        });
+    }
+
+    #[test]
     fn transaction_admission_rejects_empty_and_overlapping_owners_without_changes() {
         let (storage, _) = fixture(TransactionMode::Mvcc);
         crate::mem::guard::forbid_alloc(|| {

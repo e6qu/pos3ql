@@ -230,6 +230,8 @@ The reactor retries a lock wait when its dependency is removed or its
 timeout expires. A release racing an earlier blocker observation requests
 a fresh observation. Rewinding a tentative row wakes its waiters even
 when the transaction keeps the row lock.
+Partition detach and concurrent index build register blockers while
+holding the snapshot or transaction guard that establishes the wait.
 The multi-worker writer fixture checks which backend blocks each statement
 and starts checking for a response after the blocker resolves.
 Queued notices and their context follow the connection across worker

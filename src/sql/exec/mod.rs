@@ -106970,14 +106970,15 @@ fn alter_partition_attachment(
                 crate::sql::ast::PartitionDetachMode::Finalize,
                 crate::storage::PartitionAttachmentState::DetachPending,
             ) => {
-                if let Some(blocker) = storage.schema_lock_blocker(txn.txid) {
-                    if let Err(error) = storage.wait_for_schema_lock(txn.txid, blocker) {
-                        return sql_fail(error);
+                match storage.wait_for_schema_lock(txn.txid) {
+                    Ok(true) => {
+                        return sql_fail(sql_err!(
+                            sqlstate::INTERNAL_LOCK_WAIT,
+                            "partition detach is waiting for concurrent transactions"
+                        ));
                     }
-                    return sql_fail(sql_err!(
-                        sqlstate::INTERNAL_LOCK_WAIT,
-                        "partition detach is waiting for concurrent transactions"
-                    ));
+                    Ok(false) => {}
+                    Err(error) => return sql_fail(error),
                 }
                 finish_detach(&mut new_def, true);
             }

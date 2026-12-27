@@ -67,6 +67,10 @@ barrier, before waiting for another socket event.
 Transaction cleanup releases locks before removing their backend identity.
 The rollback fixture registers a second waiter after snapshot cleanup and
 verifies that the final lock release removes its wait edge.
+The writer fixture checks the wait edge with `pg_blocking_pids` inside one
+read committed observer transaction, avoiding a publication wakeup on
+each sample. The socket read's hang detector covers progress after the
+blocker resolves.
 The forced-spill corpus checks the index rename notice from
 `ALTER TABLE ADD CONSTRAINT USING INDEX`. Pending notices and their context
 follow the connection that raised them even if a different worker sends the

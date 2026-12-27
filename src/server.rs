@@ -5977,6 +5977,10 @@ mod tests {
             socket.write_all(&packet[8..]).unwrap();
         }
 
+        fn backend_pid(&self) -> i32 {
+            i32::from_be_bytes(self.backend_key[..4].try_into().unwrap())
+        }
+
         fn value(&mut self, sql: &str) -> String {
             let rows = self
                 .query(sql)
@@ -6431,7 +6435,7 @@ mod tests {
             }
         };
         let hold = |client: &mut TestClient, sql: &str| {
-            let pid = i32::from_be_bytes(client.backend_key[..4].try_into().unwrap());
+            let pid = client.backend_pid();
             assert_ne!(pid, 0);
             let release = ReleaseHold;
             super::TEST_HELD_DISPATCH.store(pid, Ordering::Release);
@@ -6484,7 +6488,7 @@ mod tests {
         drop(release);
         blocked.query("ROLLBACK").unwrap();
 
-        let pid = i32::from_be_bytes(blocked.backend_key[..4].try_into().unwrap());
+        let pid = blocked.backend_pid();
         control
             .query("SELECT pg_advisory_lock(82541); SELECT pg_advisory_lock(82542)")
             .unwrap();
@@ -6554,6 +6558,25 @@ mod tests {
         panic!("{count} sessions never waited on a lock");
     }
 
+    fn await_blocker(control: &mut TestClient, waiter: &TestClient, blocker: &TestClient) {
+        let waiter = waiter.backend_pid();
+        let blocker = blocker.backend_pid();
+        let query = format!("SELECT pg_blocking_pids({waiter})");
+        let expected = format!("{{{blocker}}}");
+        let deadline = crate::test_wait::deadline();
+        loop {
+            let actual = control.value(&query);
+            if actual == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "backend {waiter} never waited for backend {blocker}; last blockers {actual}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// Writers on several SQL workers keep PostgreSQL 18's results: a
     /// second inserter of a key waits for the first and then fails with
     /// 23505, an update waits behind `FOR UPDATE` and re-checks the new row
@@ -6597,19 +6620,22 @@ mod tests {
         let mut first = TestClient::connect(address);
         let mut second = TestClient::connect(address);
 
+        // Keep polling in a single transaction to avoid publication wakeups.
+        // Each read committed query still sees the writers' latest commits.
+        control
+            .query("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .unwrap();
+
         // A second inserter of an uncommitted key waits, then fails once
         // the first commits.
         first.query("BEGIN").unwrap();
         first.query("INSERT INTO keys VALUES (1)").unwrap();
-        let waiter = std::thread::spawn(move || {
-            let outcome = second.query("INSERT INTO keys VALUES (1)");
-            (second, outcome)
-        });
-        await_lock_waiters(&mut control, 1);
+        // Start the socket read's hang detector once the blocker resolves.
+        second.send_query("INSERT INTO keys VALUES (1)");
+        await_blocker(&mut control, &second, &first);
         first.query("COMMIT").unwrap();
-        let (mut second, outcome) = waiter.join().unwrap();
         assert_eq!(
-            outcome.unwrap_err(),
+            second.read_until_ready().unwrap_err(),
             (
                 "23505".to_owned(),
                 "duplicate key value violates unique constraint \"keys_pkey\"".to_owned()
@@ -6618,14 +6644,10 @@ mod tests {
         // When the first rolls back instead, the waiter's insert succeeds.
         first.query("BEGIN").unwrap();
         first.query("INSERT INTO keys VALUES (2)").unwrap();
-        let waiter = std::thread::spawn(move || {
-            let outcome = second.query("INSERT INTO keys VALUES (2)");
-            (second, outcome)
-        });
-        await_lock_waiters(&mut control, 1);
+        second.send_query("INSERT INTO keys VALUES (2)");
+        await_blocker(&mut control, &second, &first);
         first.query("ROLLBACK").unwrap();
-        let (mut second, outcome) = waiter.join().unwrap();
-        outcome.unwrap();
+        second.read_until_ready().unwrap();
 
         // An update waits behind FOR UPDATE and, in READ COMMITTED, applies
         // to the row version the lock holder committed.
@@ -6633,17 +6655,13 @@ mod tests {
         first
             .query("SELECT v FROM accounts WHERE id = 1 FOR UPDATE")
             .unwrap();
-        let waiter = std::thread::spawn(move || {
-            let outcome = second.query("UPDATE accounts SET v = v + 1 WHERE id = 1");
-            (second, outcome)
-        });
-        await_lock_waiters(&mut control, 1);
+        second.send_query("UPDATE accounts SET v = v + 1 WHERE id = 1");
+        await_blocker(&mut control, &second, &first);
         first
             .query("UPDATE accounts SET v = 10 WHERE id = 1")
             .unwrap();
         first.query("COMMIT").unwrap();
-        let (mut second, outcome) = waiter.join().unwrap();
-        outcome.unwrap();
+        second.read_until_ready().unwrap();
         assert_eq!(control.value("SELECT v FROM accounts WHERE id = 1"), "11");
 
         // REPEATABLE READ cannot update a row changed after its snapshot.
@@ -6675,29 +6693,22 @@ mod tests {
         second
             .query("UPDATE accounts SET v = v + 1 WHERE id = 4")
             .unwrap();
-        let crossing = std::thread::spawn(move || {
-            let outcome = first.query("UPDATE accounts SET v = v + 1 WHERE id = 4");
-            (first, outcome)
-        });
-        await_lock_waiters(&mut control, 1);
+        first.send_query("UPDATE accounts SET v = v + 1 WHERE id = 4");
+        await_blocker(&mut control, &first, &second);
         let other = second.query("UPDATE accounts SET v = v + 1 WHERE id = 3");
-        let mut first = match other {
+        match other {
             Err((state, _)) => {
                 assert_eq!(state, "40P01");
                 second.query("ROLLBACK").unwrap();
-                let (mut first, outcome) = crossing.join().unwrap();
-                outcome.unwrap();
+                first.read_until_ready().unwrap();
                 first.query("COMMIT").unwrap();
-                first
             }
             Ok(_) => {
-                let (mut first, outcome) = crossing.join().unwrap();
-                assert_eq!(outcome.unwrap_err().0, "40P01");
+                assert_eq!(first.read_until_ready().unwrap_err().0, "40P01");
                 first.query("ROLLBACK").unwrap();
                 second.query("COMMIT").unwrap();
-                first
             }
-        };
+        }
         // The survivor changed both rows once; the victim changed neither.
         assert_eq!(
             control.value(
@@ -6711,25 +6722,21 @@ mod tests {
         // child commits, and succeeds once it rolls back.
         let parent_delete = |control: &mut TestClient,
                              first: &mut TestClient,
-                             second: TestClient,
+                             second: &mut TestClient,
                              account: u32,
                              commit: bool| {
             first.query("BEGIN").unwrap();
             first
                 .query(&format!("INSERT INTO ledger VALUES (0, {account})"))
                 .unwrap();
-            let waiter = std::thread::spawn(move || {
-                let mut second = second;
-                let outcome = second.query(&format!("DELETE FROM accounts WHERE id = {account}"));
-                (second, outcome)
-            });
-            await_lock_waiters(control, 1);
+            second.send_query(&format!("DELETE FROM accounts WHERE id = {account}"));
+            await_blocker(control, second, first);
             first
                 .query(if commit { "COMMIT" } else { "ROLLBACK" })
                 .unwrap();
-            waiter.join().unwrap()
+            second.read_until_ready()
         };
-        let (second, outcome) = parent_delete(&mut control, &mut first, second, 9, true);
+        let outcome = parent_delete(&mut control, &mut first, &mut second, 9, true);
         assert_eq!(
             outcome.unwrap_err(),
             (
@@ -6739,13 +6746,12 @@ mod tests {
                     .to_owned()
             )
         );
-        let (second, outcome) = parent_delete(&mut control, &mut first, second, 10, false);
-        outcome.unwrap();
+        parent_delete(&mut control, &mut first, &mut second, 10, false).unwrap();
         // A child insert waits for the parent's uncommitted delete, then
         // fails with 23503 once it commits, and succeeds once it rolls back.
         let child_insert = |control: &mut TestClient,
                             first: &mut TestClient,
-                            second: TestClient,
+                            second: &mut TestClient,
                             account: u32,
                             commit: bool| {
             first.query("BEGIN").unwrap();
@@ -6755,18 +6761,14 @@ mod tests {
             first
                 .query(&format!("DELETE FROM accounts WHERE id = {account}"))
                 .unwrap();
-            let waiter = std::thread::spawn(move || {
-                let mut second = second;
-                let outcome = second.query(&format!("INSERT INTO ledger VALUES (0, {account})"));
-                (second, outcome)
-            });
-            await_lock_waiters(control, 1);
+            second.send_query(&format!("INSERT INTO ledger VALUES (0, {account})"));
+            await_blocker(control, second, first);
             first
                 .query(if commit { "COMMIT" } else { "ROLLBACK" })
                 .unwrap();
-            waiter.join().unwrap()
+            second.read_until_ready()
         };
-        let (second, outcome) = child_insert(&mut control, &mut first, second, 9, true);
+        let outcome = child_insert(&mut control, &mut first, &mut second, 9, true);
         assert_eq!(
             outcome.unwrap_err(),
             (
@@ -6776,8 +6778,7 @@ mod tests {
                     .to_owned()
             )
         );
-        let (second, outcome) = child_insert(&mut control, &mut first, second, 11, false);
-        outcome.unwrap();
+        child_insert(&mut control, &mut first, &mut second, 11, false).unwrap();
         assert_eq!(
             control.value(
                 "SELECT (SELECT string_agg(id::text, ',') FROM accounts WHERE id > 8) || ' ' || \
@@ -6785,6 +6786,7 @@ mod tests {
             ),
             "11 11"
         );
+        control.query("COMMIT").unwrap();
         drop((first, second));
 
         // Concurrent increments of one row and of separate rows, in

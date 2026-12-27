@@ -6885,6 +6885,8 @@ fn query_workspaces_are_startup_bounded_and_isolated() {
     let mut budget = Budget::new(QueryWorkspacePool::budget_bytes(&config));
     let pool = QueryWorkspacePool::new(&config, &mut budget, &shared).unwrap();
     assert_eq!(budget.remaining(), 0);
+    assert_eq!(pool.len(), 4);
+    assert_eq!(pool.for_connection(3), QueryWorkspaceId::from_index(0));
 
     // A handle holds one workspace at a time; selecting another returns the
     // held one to the pool, as `Engine::select_query_workspace` does.

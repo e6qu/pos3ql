@@ -1,123 +1,131 @@
-//! SQL CPU workers: the threads that run statement steps.
-//!
-//! `max_sql_workers` threads start before the allocator freezes, each with
-//! the fixed query stack. The reactor hands them one batch of queued
-//! connection steps at a time and waits for the batch to finish, so no step
-//! runs while the reactor touches the engine or a connection. Steps pass the
-//! execution gate: shared steps run together, an exclusive step runs alone
-//! (see `crate::sql::step_gate`). With one active worker every step is
-//! exclusive, since nothing could run beside it.
-//!
-//! `sql_workers` (1 to `max_sql_workers`) says how many workers take steps.
-//! The count changes only between batches, so a worker retiring from the
-//! active range has already finished its step; it parks until it is active
-//! again. Waiting and waking use the threads' own parkers, which the standard
-//! library creates when it starts a thread, so neither allocates.
+//! Startup-bounded SQL dispatch and completion queues.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
-use std::thread::{JoinHandle, Thread};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::os::fd::RawFd;
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::mem::budget::Budget;
+use crate::mem::budget::{Budget, BudgetError};
 use crate::mem::fixed_vec::FixedVec;
 use crate::mem::mutex::Mutex;
 
-/// One step of a batch, run on a worker with the execution gate held.
-pub(super) trait BatchStep: Sync {
-    /// Whether item `index` must run alone. The worker that claimed the item
-    /// asks once, before it passes the gate.
-    fn exclusive(&self, index: usize) -> bool;
+pub(super) trait Task: Send + 'static {
+    type Context: Send + 'static;
+    type Completion: Send + 'static;
 
-    /// Runs item `index`. Each index of a batch runs exactly once.
-    fn run(&self, worker: usize, index: usize);
+    fn exclusive(&self) -> bool;
+    fn run(self, context: &mut Self::Context) -> Self::Completion;
 }
 
 const PARKED: u8 = 0;
 const SEEKING: u8 = 1;
 const RUNNING: u8 = 2;
 
-/// What `/metrics` reports for one worker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WorkerSample {
     pub(super) busy_nanoseconds: u64,
     pub(super) steps: u64,
-    /// Steps that ran beside other steps.
     pub(super) shared_steps: u64,
     pub(super) parked: bool,
 }
 
 struct Worker {
-    thread: OnceLock<Thread>,
     state: AtomicU8,
     busy_nanoseconds: AtomicU64,
     steps: AtomicU64,
     shared_steps: AtomicU64,
 }
 
-/// A batch's items, published to the workers while the reactor waits.
-struct Batch {
-    /// Erased borrow of the reactor's step, valid while `remaining` is not
-    /// zero: the reactor does not return from [`SqlWorkers::run_batch`]
-    /// until every item finished.
-    step: Option<*const (dyn BatchStep + 'static)>,
-    next: usize,
+struct Queue<T> {
+    slots: FixedVec<Option<T>>,
+    head: usize,
     len: usize,
-    /// The thread waiting for the batch.
-    waiter: Option<Thread>,
 }
 
-// The pointer is only dereferenced while the reactor waits on the batch.
-unsafe impl Send for Batch {}
+impl<T> Queue<T> {
+    fn new(budget: &mut Budget, what: &'static str, capacity: usize) -> Result<Self, BudgetError> {
+        let mut slots = FixedVec::new(budget, what, capacity)?;
+        for _ in 0..capacity {
+            slots.push(None).expect("sized to the workspace count");
+        }
+        Ok(Self {
+            slots,
+            head: 0,
+            len: 0,
+        })
+    }
 
-struct Shared {
+    fn push(&mut self, value: T) {
+        assert!(
+            self.len < self.slots.len(),
+            "one dispatch per leased workspace"
+        );
+        let tail = (self.head + self.len) % self.slots.len();
+        self.slots[tail] = Some(value);
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let value = self.slots[self.head].take().expect("occupied queue slot");
+        self.head = (self.head + 1) % self.slots.len();
+        self.len -= 1;
+        Some(value)
+    }
+}
+
+struct Queues<J: Task> {
+    ready: Queue<J>,
+    completed: Queue<J::Completion>,
+    active: usize,
+    reactor_waiting: bool,
+    shutdown: bool,
+}
+
+struct Shared<J: Task> {
     workers: FixedVec<Worker>,
-    /// `sql_workers`: workers with a lower index take steps.
-    active: AtomicUsize,
-    batch: Mutex<Batch>,
-    remaining: AtomicUsize,
-    /// Admits steps to the engine: shared steps read together, an exclusive
-    /// step writes alone. A step takes the gate before it starts and keeps
-    /// it to its end, so it never waits for the gate while it holds an
-    /// engine lock, and the gate cannot deadlock.
-    gate: std::sync::RwLock<()>,
+    queues: Mutex<Queues<J>>,
+    gate: Arc<RwLock<()>>,
+    wake_fd: Option<RawFd>,
     started: AtomicUsize,
-    shutdown: AtomicBool,
 }
 
-/// The worker threads and the batches the reactor gives them.
-pub(super) struct SqlWorkers {
-    shared: &'static Shared,
-    threads: FixedVec<Option<JoinHandle<()>>>,
+pub(super) struct SqlWorkers<J: Task> {
+    shared: Arc<Shared<J>>,
+    threads: FixedVec<JoinHandle<()>>,
 }
 
-impl SqlWorkers {
-    pub(super) const fn budget_bytes(max_sql_workers: usize) -> usize {
-        max_sql_workers.saturating_mul(
-            core::mem::size_of::<Worker>()
-                .saturating_add(core::mem::size_of::<Option<JoinHandle<()>>>()),
+impl<J: Task> SqlWorkers<J> {
+    pub(super) const fn queue_bytes(capacity: usize) -> usize {
+        capacity.saturating_mul(
+            size_of::<Option<J>>().saturating_add(size_of::<Option<J::Completion>>()),
         )
     }
 
-    /// Starts `max_sql_workers` threads, `active` of them taking steps.
-    /// Returns once every thread runs. Call before freezing the allocator:
-    /// starting threads allocates their handles. Each worker first installs
-    /// `install`, the engine's process resources; the rest of the engine's
-    /// thread-local state moves to whichever thread runs a step.
+    pub(super) const fn budget_bytes(max: usize, capacity: usize) -> usize {
+        max.saturating_mul(size_of::<Worker>() + size_of::<JoinHandle<()>>())
+            .saturating_add(Self::queue_bytes(capacity))
+    }
+
     pub(super) fn start(
         budget: &mut Budget,
-        max_sql_workers: usize,
+        max: usize,
         active: usize,
+        capacity: usize,
         stack_bytes: usize,
-        install: &crate::sql::thread_carry::ThreadInstall,
+        wake_fd: Option<RawFd>,
+        mut context: impl FnMut(usize) -> J::Context,
     ) -> Result<Self, super::ServerSetupError> {
-        assert!((1..=max_sql_workers).contains(&active));
-        let mut workers = FixedVec::new(budget, "sql_workers", max_sql_workers)?;
-        let threads = FixedVec::new(budget, "sql_worker_threads", max_sql_workers)?;
-        for _ in 0..max_sql_workers {
+        assert!((1..=max).contains(&active));
+        let install = crate::sql::thread_carry::ThreadInstall::capture();
+        let mut workers = FixedVec::new(budget, "sql_workers", max)?;
+        let threads = FixedVec::new(budget, "sql_worker_threads", max)?;
+        for _ in 0..max {
             workers
                 .push(Worker {
-                    thread: OnceLock::new(),
                     state: AtomicU8::new(SEEKING),
                     busy_nanoseconds: AtomicU64::new(0),
                     steps: AtomicU64::new(0),
@@ -125,45 +133,38 @@ impl SqlWorkers {
                 })
                 .expect("sized to max_sql_workers");
         }
-        // Startup memory: the workers share this for the process lifetime.
-        let shared: &'static Shared = Box::leak(Box::new(Shared {
+        let shared = Arc::new(Shared {
             workers,
-            active: AtomicUsize::new(active),
-            batch: Mutex::new(Batch {
-                step: None,
-                next: 0,
-                len: 0,
-                waiter: Some(std::thread::current()),
+            queues: Mutex::new(Queues {
+                ready: Queue::new(budget, "sql_dispatches", capacity)?,
+                completed: Queue::new(budget, "sql_completions", capacity)?,
+                active,
+                reactor_waiting: false,
+                shutdown: false,
             }),
-            remaining: AtomicUsize::new(0),
-            gate: std::sync::RwLock::new(()),
+            gate: Arc::new(RwLock::new(())),
+            wake_fd,
             started: AtomicUsize::new(0),
-            shutdown: AtomicBool::new(false),
-        }));
+        });
         let mut pool = Self { shared, threads };
-        for index in 0..max_sql_workers {
+        for index in 0..max {
+            let shared = Arc::clone(&pool.shared);
             let install = install.clone();
+            let context = context(index);
+            let starter = std::thread::current();
             let handle = std::thread::Builder::new()
                 .name(format!("pos3ql-sql-{index}"))
                 .stack_size(stack_bytes)
                 .spawn(move || {
                     install.install();
-                    work(shared, index)
+                    work(shared, index, context, starter);
                 })
                 .map_err(|error| super::ServerSetupError::Io("start SQL worker", error))?;
-            let _ = shared.workers[index].thread.set(handle.thread().clone());
-            pool.threads
-                .push(Some(handle))
-                .expect("sized to max_sql_workers");
+            pool.threads.push(handle).expect("sized to max_sql_workers");
         }
-        while shared.started.load(Ordering::Acquire) != max_sql_workers {
+        while pool.shared.started.load(Ordering::Acquire) != max {
             std::thread::park();
         }
-        shared
-            .batch
-            .lock()
-            .expect("worker batch lock poisoned")
-            .waiter = None;
         Ok(pool)
     }
 
@@ -172,18 +173,22 @@ impl SqlWorkers {
     }
 
     pub(super) fn active(&self) -> usize {
-        self.shared.active.load(Ordering::Acquire)
+        self.shared
+            .queues
+            .lock()
+            .expect("worker queues poisoned")
+            .active
     }
 
-    /// Changes how many workers take steps. Runs between batches, so every
-    /// retiring worker is idle; added workers wake for the next batch.
+    /// Retiring workers finish their current dispatch and take no new work.
     pub(super) fn set_active(&self, active: usize) {
         assert!((1..=self.max()).contains(&active));
-        assert_eq!(self.shared.remaining.load(Ordering::Acquire), 0);
-        let previous = self.shared.active.swap(active, Ordering::AcqRel);
-        for index in previous..active {
-            self.unpark(index);
-        }
+        self.shared
+            .queues
+            .lock()
+            .expect("worker queues poisoned")
+            .active = active;
+        self.wake(active);
     }
 
     pub(super) fn sample(&self, index: usize) -> WorkerSample {
@@ -196,62 +201,71 @@ impl SqlWorkers {
         }
     }
 
-    /// Runs items `0..len` of `step` on the active workers and returns when
-    /// all have finished. The reactor thread waits meanwhile.
-    pub(super) fn run_batch(&self, step: &(dyn BatchStep + '_), len: usize) {
-        if len == 0 {
-            return;
-        }
-        let shared = self.shared;
-        assert_eq!(shared.remaining.load(Ordering::Acquire), 0);
-        shared.remaining.store(len, Ordering::Release);
-        // Lifetime erasure: this call outlives every use of the pointer.
-        let erased: *const (dyn BatchStep + '_) = step;
-        let erased: *const (dyn BatchStep + 'static) = unsafe { core::mem::transmute(erased) };
-        {
-            let mut batch = shared.batch.lock().expect("worker batch lock poisoned");
-            assert!(batch.step.is_none());
-            *batch = Batch {
-                step: Some(erased),
-                next: 0,
-                len,
-                waiter: Some(std::thread::current()),
-            };
-        }
-        for index in 0..self.active().min(len) {
-            self.unpark(index);
-        }
-        while shared.remaining.load(Ordering::Acquire) != 0 {
-            std::thread::park();
-        }
-        let mut batch = shared.batch.lock().expect("worker batch lock poisoned");
-        assert_eq!(batch.next, batch.len);
-        batch.step = None;
-        batch.waiter = None;
+    pub(super) fn gate(&self) -> Arc<RwLock<()>> {
+        Arc::clone(&self.shared.gate)
     }
 
-    fn unpark(&self, index: usize) {
-        if let Some(thread) = self.shared.workers[index].thread.get() {
-            thread.unpark();
-        }
+    pub(super) fn dispatch(&self, task: J) {
+        let active = {
+            let mut queues = self.shared.queues.lock().expect("worker queues poisoned");
+            queues.ready.push(task);
+            queues.active
+        };
+        self.wake(active);
     }
-}
 
-impl Drop for SqlWorkers {
-    fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
-        for index in 0..self.max() {
-            self.unpark(index);
-        }
-        for handle in self.threads.as_mut_slice() {
-            if let Some(handle) = handle.take() {
-                let _ = handle.join();
+    pub(super) fn completed(&self) -> Option<J::Completion> {
+        self.shared
+            .queues
+            .lock()
+            .expect("worker queues poisoned")
+            .completed
+            .pop()
+    }
+
+    /// Once the reactor has exclusive work ready, keep workers from claiming
+    /// another step until the reactor takes its turn. Claimed work still runs.
+    pub(super) fn yield_to_reactor(&self) {
+        self.shared
+            .queues
+            .lock()
+            .expect("worker queues poisoned")
+            .reactor_waiting = true;
+    }
+
+    pub(super) fn resume_dispatches(&self) {
+        let active = {
+            let mut queues = self.shared.queues.lock().expect("worker queues poisoned");
+            if !core::mem::take(&mut queues.reactor_waiting) {
+                return;
             }
+            queues.active
+        };
+        self.wake(active);
+    }
+
+    fn wake(&self, active: usize) {
+        for handle in &self.threads[..active] {
+            handle.thread().unpark();
         }
     }
 }
 
-/// Aborts the process when a step panics: the reactor waiting for the batch
+impl<J: Task> Drop for SqlWorkers<J> {
+    fn drop(&mut self) {
+        self.shared
+            .queues
+            .lock()
+            .expect("worker queues poisoned")
+            .shutdown = true;
+        self.wake(self.threads.len());
+        while let Some(handle) = self.threads.pop() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Aborts the process when a step panics: the reactor waiting for the completion
 /// could otherwise never learn that the step ended. Release builds abort on
 /// panic already; this gives test builds the same outcome. The message goes
 /// straight to standard error, because a test harness captures the panic
@@ -273,37 +287,32 @@ fn abort_after_step_panic(payload: &(dyn core::any::Any + Send)) -> ! {
     std::process::abort();
 }
 
-fn work(shared: &'static Shared, index: usize) {
-    crate::mem::per_worker::enter_worker(index);
-    let starter = shared
-        .batch
-        .lock()
-        .expect("worker batch lock poisoned")
-        .waiter
-        .clone()
-        .expect("the starting thread waits for every worker");
+fn work<J: Task>(
+    shared: Arc<Shared<J>>,
+    index: usize,
+    mut context: J::Context,
+    starter: std::thread::Thread,
+) {
+    // The reactor and embedded execution use scratch index zero.
+    crate::mem::per_worker::enter_worker(index + 1);
     shared.started.fetch_add(1, Ordering::AcqRel);
     starter.unpark();
     drop(starter);
     let worker = &shared.workers[index];
     loop {
-        if shared.shutdown.load(Ordering::Acquire) {
-            return;
-        }
-        let claimed = if index < shared.active.load(Ordering::Acquire) {
-            let mut batch = shared.batch.lock().expect("worker batch lock poisoned");
-            match (batch.step, batch.waiter.clone()) {
-                (Some(step), Some(waiter)) if batch.next < batch.len => {
-                    let item = batch.next;
-                    batch.next += 1;
-                    Some((step, item, waiter))
-                }
-                _ => None,
+        let claimed = {
+            let mut queues = shared.queues.lock().expect("worker queues poisoned");
+            if queues.shutdown {
+                return;
             }
-        } else {
-            None
+            if index < queues.active && !queues.reactor_waiting {
+                let single = queues.active == 1;
+                queues.ready.pop().map(|task| (task, single))
+            } else {
+                None
+            }
         };
-        let Some((step, item, waiter)) = claimed else {
+        let Some((task, single)) = claimed else {
             worker.state.store(PARKED, Ordering::Release);
             std::thread::park();
             worker.state.store(SEEKING, Ordering::Release);
@@ -312,36 +321,33 @@ fn work(shared: &'static Shared, index: usize) {
         worker.state.store(RUNNING, Ordering::Release);
         let started = Instant::now();
         let outcome = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            // The reactor waits in `run_batch` until `remaining` reaches zero,
-            // so the step outlives every use here.
-            let exclusive =
-                shared.active.load(Ordering::Acquire) == 1 || unsafe { (*step).exclusive(item) };
-            let run = || {
-                crate::sql::step_gate::run_step(!exclusive, || unsafe {
-                    (*step).run(index, item);
-                })
-            };
+            let exclusive = single || task.exclusive();
+            let run = || crate::sql::step_gate::run_step(!exclusive, || task.run(&mut context));
             if exclusive {
                 let _gate = shared.gate.write().expect("execution gate poisoned");
-                run();
+                run()
             } else {
                 let _gate = shared.gate.read().expect("execution gate poisoned");
-                run();
+                let completion = run();
                 worker.shared_steps.fetch_add(1, Ordering::Relaxed);
+                completion
             }
         }));
-        if let Err(payload) = outcome {
-            abort_after_step_panic(&*payload);
-        }
-
+        let completion = outcome.unwrap_or_else(|payload| abort_after_step_panic(&*payload));
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         worker
             .busy_nanoseconds
             .fetch_add(elapsed, Ordering::Relaxed);
         worker.steps.fetch_add(1, Ordering::Relaxed);
         worker.state.store(SEEKING, Ordering::Release);
-        if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            waiter.unpark();
+        shared
+            .queues
+            .lock()
+            .expect("worker queues poisoned")
+            .completed
+            .push(completion);
+        if let Some(fd) = shared.wake_fd {
+            super::wake_reactor(fd);
         }
     }
 }
@@ -350,8 +356,9 @@ fn work(shared: &'static Shared, index: usize) {
 mod tests {
     use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-    use super::{BatchStep, SqlWorkers};
+    use super::{Queue, SqlWorkers, Task};
     use crate::mem::budget::Budget;
+    use std::sync::Arc;
 
     std::thread_local! {
         static MARK: u8 = const { 0 };
@@ -392,46 +399,87 @@ mod tests {
         }
     }
 
-    impl BatchStep for Counting {
-        fn exclusive(&self, index: usize) -> bool {
-            index >= self.shared
+    struct CountTask(Arc<Counting>, usize);
+
+    impl Task for CountTask {
+        type Context = ();
+        type Completion = usize;
+
+        fn exclusive(&self) -> bool {
+            self.1 >= self.0.shared
         }
 
-        fn run(&self, _worker: usize, index: usize) {
-            let exclusive = index >= self.shared;
+        fn run(self, _: &mut ()) -> usize {
+            let Self(step, index) = self;
+            let exclusive = index >= step.shared;
             if exclusive == crate::sql::step_gate::in_shared_step() {
-                self.shared_flag_wrong.fetch_add(1, Ordering::Relaxed);
+                step.shared_flag_wrong.fetch_add(1, Ordering::Relaxed);
             }
-            if self.inside.fetch_add(1, Ordering::AcqRel) != 0 {
-                self.overlapped.fetch_add(1, Ordering::Relaxed);
+            if step.inside.fetch_add(1, Ordering::AcqRel) != 0 {
+                step.overlapped.fetch_add(1, Ordering::Relaxed);
             }
-            self.runs[index].fetch_add(1, Ordering::Relaxed);
-            self.threads[index].store(thread_mark(), Ordering::Relaxed);
-            // Linger so concurrent items can meet.
+            step.runs[index].fetch_add(1, Ordering::Relaxed);
+            step.threads[index].store(thread_mark(), Ordering::Relaxed);
             for _ in 0..50 {
                 std::thread::yield_now();
             }
-            if exclusive && self.inside.load(Ordering::Acquire) != 1 {
-                self.exclusive_overlapped.fetch_add(1, Ordering::Relaxed);
+            if exclusive && step.inside.load(Ordering::Acquire) != 1 {
+                step.exclusive_overlapped.fetch_add(1, Ordering::Relaxed);
             }
-            self.inside.fetch_sub(1, Ordering::AcqRel);
+            step.inside.fetch_sub(1, Ordering::AcqRel);
+            index
         }
     }
 
-    fn start(max: usize, active: usize) -> (SqlWorkers, Budget) {
-        let mut budget = Budget::new(SqlWorkers::budget_bytes(max));
-        let install = crate::sql::thread_carry::ThreadInstall::capture();
-        let workers = SqlWorkers::start(&mut budget, max, active, 1 << 20, &install).unwrap();
+    fn start(max: usize, active: usize) -> (SqlWorkers<CountTask>, Budget) {
+        let mut budget = Budget::new(SqlWorkers::<CountTask>::budget_bytes(max, 64));
+        let workers =
+            SqlWorkers::start(&mut budget, max, active, 64, 1 << 20, None, |_| ()).unwrap();
         assert_eq!(budget.remaining(), 0, "worker memory is charged exactly");
         (workers, budget)
     }
 
+    fn run_steps(workers: &SqlWorkers<CountTask>, step: &Arc<Counting>, count: usize) {
+        for index in 0..count {
+            workers.dispatch(CountTask(Arc::clone(step), index));
+        }
+        let mut seen = [false; 64];
+        for _ in 0..count {
+            let completed = loop {
+                if let Some(index) = workers.completed() {
+                    break index;
+                }
+                std::thread::yield_now();
+            };
+            assert!(!core::mem::replace(&mut seen[completed], true));
+        }
+        assert!(seen[..count].iter().all(|seen| *seen));
+    }
+
     #[test]
-    fn batches_run_every_item_once_one_at_a_time_without_allocating() {
+    fn bounded_queues_reuse_slots_in_fifo_order() {
+        let mut budget = Budget::new(3 * size_of::<Option<u32>>());
+        let mut queue = Queue::new(&mut budget, "test queue", 3).unwrap();
+        assert_eq!(budget.remaining(), 0);
+        crate::mem::guard::forbid_alloc(|| {
+            for value in 1..=3 {
+                queue.push(value);
+            }
+            assert_eq!(queue.pop(), Some(1));
+            queue.push(4);
+            for value in 2..=4 {
+                assert_eq!(queue.pop(), Some(value));
+            }
+            assert_eq!(queue.pop(), None);
+        });
+    }
+
+    #[test]
+    fn dispatches_run_once_one_at_a_time_without_allocating() {
         let (workers, _budget) = start(4, 4);
-        let step = Counting::new();
+        let step = Arc::new(Counting::new());
         for _ in 0..50 {
-            crate::mem::guard::forbid_alloc(|| workers.run_batch(&step, 64));
+            crate::mem::guard::forbid_alloc(|| run_steps(&workers, &step, 64));
         }
         for runs in &step.runs {
             assert_eq!(runs.load(Ordering::Relaxed), 50);
@@ -454,10 +502,10 @@ mod tests {
     fn retired_workers_take_no_steps_and_added_workers_do() {
         let (workers, _budget) = start(3, 3);
         workers.set_active(1);
-        let step = Counting::new();
+        let step = Arc::new(Counting::new());
         let before: [u64; 3] = core::array::from_fn(|index| workers.sample(index).steps);
         for _ in 0..20 {
-            workers.run_batch(&step, 8);
+            run_steps(&workers, &step, 8);
         }
         assert_eq!(workers.sample(0).steps - before[0], 160);
         assert_eq!(workers.sample(1).steps, before[1]);
@@ -468,7 +516,7 @@ mod tests {
         workers.set_active(3);
         assert_eq!(workers.active(), 3);
         for _ in 0..200 {
-            workers.run_batch(&step, 8);
+            run_steps(&workers, &step, 8);
         }
         let total: u64 = (0..3).map(|index| workers.sample(index).steps).sum();
         assert_eq!(total, before.iter().sum::<u64>() + 160 + 1600);
@@ -481,9 +529,9 @@ mod tests {
     #[test]
     fn shared_steps_run_together_and_exclusive_steps_alone() {
         let (workers, _budget) = start(4, 4);
-        let step = Counting::with_shared(48);
+        let step = Arc::new(Counting::with_shared(48));
         for _ in 0..40 {
-            crate::mem::guard::forbid_alloc(|| workers.run_batch(&step, 64));
+            crate::mem::guard::forbid_alloc(|| run_steps(&workers, &step, 64));
         }
         for runs in &step.runs {
             assert_eq!(runs.load(Ordering::Relaxed), 40);
@@ -501,8 +549,8 @@ mod tests {
     #[test]
     fn one_active_worker_runs_every_step_exclusively() {
         let (workers, _budget) = start(2, 1);
-        let step = Counting::with_shared(8);
-        workers.run_batch(&step, 8);
+        let step = Arc::new(Counting::with_shared(8));
+        run_steps(&workers, &step, 8);
         assert_eq!(workers.sample(0).shared_steps, 0);
         assert_eq!(step.overlapped.load(Ordering::Relaxed), 0);
         // Every item ran exclusively, though it asked to share.
@@ -512,8 +560,8 @@ mod tests {
     #[test]
     fn dropping_the_pool_stops_and_joins_every_worker() {
         let (workers, _budget) = start(2, 1);
-        let step = Counting::new();
-        workers.run_batch(&step, 3);
+        let step = Arc::new(Counting::new());
+        run_steps(&workers, &step, 3);
         drop(workers);
         let runs: u32 = step.runs[..3]
             .iter()

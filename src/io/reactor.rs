@@ -514,6 +514,27 @@ mod tests {
     }
 
     #[test]
+    fn disabled_socket_stays_quiet_even_when_its_peer_closes() {
+        let mut reactor = reactor(4);
+        let (peer, watched) = pair();
+        reactor.register_read(watched.as_fd(), 9).unwrap();
+        reactor
+            .set_read_interest(watched.as_fd(), 9, false)
+            .unwrap();
+        drop(peer);
+        assert!(reactor.wait(Some(Duration::ZERO)).unwrap().is_empty());
+        reactor.set_read_interest(watched.as_fd(), 9, true).unwrap();
+        assert!(
+            reactor
+                .wait(Some(Duration::from_secs(1)))
+                .unwrap()
+                .iter()
+                .any(|event| event.token == 9 && event.readable && event.eof)
+        );
+        reactor.deregister(watched.as_fd()).unwrap();
+    }
+
+    #[test]
     fn write_interest_preserves_disabled_read_interest() {
         let mut reactor = reactor(4);
         let (mut peer, watched) = pair();

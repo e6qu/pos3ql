@@ -41,6 +41,69 @@ partition change, a full window and CopyDone. A remote INSERT that already
 ran cannot be reissued by a row retry. Temporary COPY fixtures cover
 `ON COMMIT DELETE ROWS`.
 
+Reactor fixtures cover an owned worker dispatch alongside new PostgreSQL
+and HTTP connections, a concurrent commit, database-local notifications,
+wire cancellation of shared and exclusive steps, termination and shutdown.
+The login trigger fixture parks during shared startup and checks that
+exclusive execution runs the trigger once before authentication succeeds.
+Backend request admission covers literal and parameter arguments. A compound
+query takes the exclusive gate before it can issue a request and then
+encounter an expression that would make it run again.
+Embedded execution stays within the client workspace range. Statistics
+receipts and row metadata reserve entries for the reactor's workspace too.
+The readiness queue fixture checks that a paused socket stays quiet when
+its peer closes and reports the close when reading resumes.
+Checkpoint maintenance fixtures budget spill reader scratch with the same
+slot count their setup allocates.
+An object-store journal batch keeps the first commit's collection deadline
+when another worker appends to it. The performance smoke test checks PUT
+amplification under synchronized commits.
+A canceled retry removes its advisory and row wait records even when it
+ends before attempting to take the lock again. Session locks and retained
+advisory results keep their own lifetimes.
+A lock release can arrive while a parked worker completion still holds
+its response. The reactor checks the waiter again after that response
+barrier, before waiting for another socket event.
+Transaction cleanup releases locks before removing their backend identity.
+The rollback fixture registers a second waiter after snapshot cleanup and
+verifies that the final lock release removes its wait edge.
+The writer fixture checks the wait edge with `pg_blocking_pids` inside one
+read committed observer transaction, avoiding a publication wakeup on
+each sample. The socket read's hang detector covers progress after the
+blocker resolves.
+The forced-spill corpus checks the index rename notice from
+`ALTER TABLE ADD CONSTRAINT USING INDEX`. Pending notices and their context
+follow the connection that raised them even if a different worker sends the
+commit response. Reusing the slot clears the old session's notices.
+Startup registers the thread-local diagnostic destructors before the first
+dispatch can trigger allocation by the Rust runtime.
+The foreign connection cache fixture checks that a batched INSERT reaches
+the remote server with every queued row and counts the rows it skips.
+Replication keeps scanning after filtered transactions and does not wait
+for an idle keepalive to reach the next committed change. The subscription
+comparison records the first failure if cleanup stalls.
+A parked commit can finish after another worker publishes its journal
+range. The retry checks the durable position even without a new I/O event.
+Login and prepared-transaction tests also exercise an I/O retry before
+publication and verify that it cannot acknowledge the commit early.
+The hosted subscription comparison captures both servers' stacks on failure.
+Crash recovery applies sequence advances carried by COMMIT PREPARED and
+ROLLBACK PREPARED. The worker reload shard found a durable row whose sequence
+value was greater than the recovered counter. The recovery regression advances
+the counter in another transaction and checks the next value after restart.
+The same test advances a counter in another database during resolution. An
+empty-cache startup used to fail if the resolver journaled that advance
+under its own database.
+The driver fixture waits for the server to remove a disconnected client's
+temporary tables. The server fixture waits for the server's socket close
+before querying another session, and covers both Terminate and bare EOF.
+The Terminate path consumes the frame before closing. A loopback probe
+observed a TCP reset when the reactor closed with that frame unread.
+The hosted differential fixture uses three workers for the regression
+schedule and the two-session MVCC comparison. Journal publication takes its
+range and durable position together, so a concurrent append cannot be
+acknowledged by an earlier sync.
+
 | ID | Status | Found | Description | Reproducer | Blocker |
 |----|--------|-------|-------------|------------|---------|
 | B-351 | open | 2026-11-16 | A connection string naming its server by host name fails where libpq resolves the name: a subscription with `22023` (`subscription connection string requires a numeric host address`), a postgres_fdw server with `HV000` (`invalid foreign PostgreSQL endpoint: NonNumericHost`). | `CREATE SUBSCRIPTION s CONNECTION 'host=localhost port=5432 user=postgres dbname=postgres sslmode=disable' PUBLICATION p` | Intractable within the runtime rules (re-measured 2026-11-22). libpq resolves names with `getaddrinfo`, which allocates with libc `malloc`, outside the Rust allocator through which pos3ql budgets its one isolated component (rustls): no in-process thread can bound or account for it. Measured with `malloc_zone_statistics` on macOS 15.6.1 arm64, the first `getaddrinfo("localhost")` keeps 21,264 bytes of heap after `freeaddrinfo`, the first DNS lookup (`example.com`) 78,224 bytes, both caches whose size follows resolver state and responses. A resolver in a child process with a fixed address-space limit would isolate it on Linux (`RLIMIT_AS`), but macOS rejects lowering `RLIMIT_DATA` or `RLIMIT_AS` (`setrlimit` fails with `EINVAL`, and a 2 GiB allocation succeeds), so no fixed budget can be enforced on a supported native target. A fixed-memory resolver reading `/etc/hosts` and querying DNS itself would not resolve as libpq does (nsswitch modules and search domains on Linux, mDNSResponder on macOS). |

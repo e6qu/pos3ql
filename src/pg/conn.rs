@@ -242,6 +242,8 @@ pub enum Phase {
     AwaitSaslInit,
     /// SASL in flight; waiting for SASLResponse (client-final).
     AwaitSaslFinal,
+    /// Authentication finished; login triggers need an exclusive step.
+    AwaitLogin,
     /// Login triggers have run; their commit awaits object storage.
     AwaitLoginCommit,
     /// Normal message flow.
@@ -302,6 +304,12 @@ pub(crate) struct CancelRequest {
     key_len: u8,
 }
 
+pub(crate) enum StartupRead {
+    Dispatch,
+    Waiting,
+    Close(Option<CancelRequest>),
+}
+
 impl CancelRequest {
     pub(crate) fn matches(self, pid: i32, server_key: &[u8; 16]) -> bool {
         self.pid == pid
@@ -338,6 +346,8 @@ struct ReplicationStream {
     /// Connection-local send cursor. Reconnect starts again at `cursor_lsn`,
     /// while a live stream must not re-emit an already queued transaction.
     scan_lsn: u64,
+    /// The send cursor advanced and may have another committed transaction.
+    scan_more: bool,
     last_sent_lsn: u64,
     last_message_at: Instant,
     reply_requested: bool,
@@ -609,7 +619,7 @@ impl Conn {
             });
         }
         Ok(Self {
-            thread_state: Some(crate::sql::thread_carry::ThreadState::fresh()),
+            thread_state: Some(crate::sql::thread_carry::ThreadState::new(budget)?),
             stream: None,
             recv: FixedBuf::new(budget, "conn_recv", config.conn_recv_buffer_bytes)?,
             send: FixedBuf::new(budget, "conn_send", config.conn_send_buffer_bytes)?,
@@ -685,12 +695,6 @@ impl Conn {
         })
     }
 
-    /// Binds this slot to a fresh socket, resetting all protocol state.
-    /// Takes over a client socket. Like PostgreSQL, the connection sends
-    /// every protocol message without Nagle delay: a small response written
-    /// behind an unacknowledged one would otherwise wait for the client's
-    /// delayed acknowledgement. A socket that cannot be configured is not
-    /// served.
     /// Installs this connection's SQL thread-locals on the calling thread,
     /// which now works for it until [`Self::leave_thread`].
     pub(crate) fn enter_thread(&mut self) {
@@ -709,14 +713,16 @@ impl Conn {
         self.thread_state = Some(crate::sql::thread_carry::ThreadState::leave());
     }
 
+    /// Binds this slot to a fresh socket, resetting all protocol state.
+    /// Like PostgreSQL, the connection disables Nagle's algorithm so small
+    /// responses do not wait for the client's delayed acknowledgement.
     pub fn open(&mut self, stream: TcpStream, id: i32) -> std::io::Result<()> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
-        assert!(
-            self.thread_state.is_some(),
-            "a thread is working for a closed connection"
-        );
-        self.thread_state = Some(crate::sql::thread_carry::ThreadState::fresh());
+        self.thread_state
+            .as_mut()
+            .expect("a thread is working for a closed connection")
+            .reset();
 
         self.stream = Some(stream);
         self.recv.clear();
@@ -908,6 +914,10 @@ impl Conn {
         self.authenticated_database
     }
 
+    pub(crate) fn authenticated_database_oid(&self) -> Option<crate::storage::DatabaseOid> {
+        self.auth_database.map(|database| database.oid)
+    }
+
     pub(crate) fn is_terminating(&self) -> bool {
         !matches!(self.termination, TerminationState::Open)
     }
@@ -954,6 +964,51 @@ impl Conn {
 
     pub(crate) fn take_cancel_request(&mut self) -> Option<CancelRequest> {
         self.cancel_request.take()
+    }
+
+    /// Reads the plain startup header on the reactor. A CancelRequest needs
+    /// no workspace or gate and can interrupt an exclusive SQL step. Ordinary
+    /// startup, including TLS negotiation, stays on the worker.
+    pub(crate) fn read_plain_startup(&mut self) -> StartupRead {
+        if self.phase != Phase::Startup || self.tls.is_some() || self.pending_tls.is_some() {
+            return StartupRead::Dispatch;
+        }
+        loop {
+            let header = self.recv.readable();
+            let target = if header.len() < 8 {
+                8
+            } else {
+                let length = i32::from_be_bytes(header[..4].try_into().unwrap());
+                let code = i32::from_be_bytes(header[4..8].try_into().unwrap());
+                if code != wire::REQUEST_CANCEL {
+                    return StartupRead::Dispatch;
+                }
+                if !matches!(length, 16 | 28) || length as usize > self.recv.capacity() {
+                    return StartupRead::Close(None);
+                }
+                if header.len() >= length as usize {
+                    return StartupRead::Close(parse_cancel_request(&header[..length as usize]));
+                }
+                length as usize
+            };
+            let remaining = target - header.len();
+            let write = self.recv.writable();
+            let available = remaining.min(write.len());
+            match self
+                .stream
+                .as_mut()
+                .expect("open startup socket")
+                .read(&mut write[..available])
+            {
+                Ok(0) => return StartupRead::Close(None),
+                Ok(bytes) => self.recv.advance(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return StartupRead::Waiting;
+                }
+                Err(_) => return StartupRead::Close(None),
+            }
+        }
     }
 
     pub(crate) fn cancel_parked(&mut self, engine: &mut Engine) -> bool {
@@ -1089,28 +1144,45 @@ impl Conn {
         // PostgreSQL never interleaves a notification into a result. While
         // a statement is parked, queued output is draining, or a response
         // waits for publication, the frame is held until that output ends.
-        let build = |buffer: &mut FixedBuf| {
-            let mut message = wire::MsgOut::begin(buffer, wire::MSG_NOTIFICATION_RESPONSE);
-            message.i32(pid);
-            message.cstr(channel);
-            message.cstr(payload);
-            message.finish()
-        };
-        if !self.inside_result() && self.held_notifications.is_empty() {
-            let mark = self.send.mark();
-            if build(&mut self.send).is_ok() {
-                return true;
-            }
-            self.send.truncate_to(mark);
+        if !self.inside_result()
+            && self.held_notifications.is_empty()
+            && Self::append_notification_frame(&mut self.send, pid, channel, payload)
+        {
+            return true;
         }
-        let _ = self.held_notifications.writable();
-        let mark = self.held_notifications.mark();
-        if build(&mut self.held_notifications).is_ok() {
+        Self::append_notification_frame(&mut self.held_notifications, pid, channel, payload)
+    }
+
+    pub(crate) fn append_notification_frame(
+        buffer: &mut FixedBuf,
+        pid: i32,
+        channel: &str,
+        payload: &str,
+    ) -> bool {
+        let _ = buffer.writable();
+        let mark = buffer.mark();
+        let mut message = wire::MsgOut::begin(buffer, wire::MSG_NOTIFICATION_RESPONSE);
+        message.i32(pid);
+        message.cstr(channel);
+        message.cstr(payload);
+        if message.finish().is_ok() {
             true
         } else {
-            self.held_notifications.truncate_to(mark);
+            buffer.truncate_to(mark);
             false
         }
+    }
+
+    pub(crate) fn queue_notification_frame(&mut self, frame: &[u8]) -> bool {
+        if !self.inside_result() && self.held_notifications.is_empty() && self.send.append(frame) {
+            return true;
+        }
+        self.held_notifications.append(frame)
+    }
+
+    pub(crate) fn first_notification_frame(bytes: &[u8]) -> &[u8] {
+        let length = 1 + i32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        &bytes[..length]
     }
 
     fn inside_result(&self) -> bool {
@@ -1121,12 +1193,11 @@ impl Conn {
     /// in progress.
     fn release_held_notifications(&mut self) {
         while !self.inside_result() && !self.held_notifications.is_empty() {
-            let bytes = self.held_notifications.readable();
-            let length = 1 + i32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
-            if !self.send.append(&bytes[..length]) {
+            let frame = Self::first_notification_frame(self.held_notifications.readable());
+            if !self.send.append(frame) {
                 break;
             }
-            self.held_notifications.consume(length);
+            self.held_notifications.consume(frame.len());
         }
     }
 
@@ -1134,6 +1205,24 @@ impl Conn {
         self.send.is_empty()
             && self.overflow.is_empty()
             && self.tls.as_ref().is_none_or(|tls| !tls.wants_write())
+    }
+
+    /// Once the peer has sent EOF, consume its sole Terminate frame if present.
+    /// The reactor can then close the connection without dispatching SQL.
+    pub(crate) fn consume_peer_close(&self) -> bool {
+        if self.tls.is_some() || !self.recv.is_empty() {
+            return false;
+        }
+        let mut stream = self.stream();
+        let mut bytes = [0; 6];
+        match stream.peek(&mut bytes) {
+            Ok(0) => true,
+            Ok(5) if bytes[..5] == *b"X\0\0\0\x04" => {
+                // Closing with the Terminate frame unread can reset the peer.
+                stream.read_exact(&mut bytes[..5]).is_ok()
+            }
+            _ => false,
+        }
     }
 
     /// Half-closes only after the complete FatalResponse is on the socket.
@@ -1306,13 +1395,14 @@ impl Conn {
         }
         if flushed.is_ok() && self.transport_output_empty() && self.replication_completion_pending {
             self.replication_completion_pending = false;
+            self.enter_thread();
             let mut responder = output(&mut self.send, &mut self.overflow);
-            if responder
+            let completed = responder
                 .command_complete("COPY 0")
                 .and_then(|()| responder.command_complete("START_REPLICATION"))
-                .and_then(|()| responder.ready_for_query(self.txn.status_byte()))
-                .is_err()
-            {
+                .and_then(|()| responder.ready_for_query(self.txn.status_byte()));
+            self.leave_thread();
+            if completed.is_err() {
                 return After::Close;
             }
             // Leave the completion queued for the next writable edge. This
@@ -1363,7 +1453,9 @@ impl Conn {
                 | Phase::AwaitMd5
                 | Phase::AwaitSaslInit
                 | Phase::AwaitSaslFinal => self.process_auth(engine, cancel_key, auth),
-                Phase::AwaitLoginCommit => self.finish_startup(engine, cancel_key),
+                Phase::AwaitLogin | Phase::AwaitLoginCommit => {
+                    self.finish_startup(engine, cancel_key)
+                }
                 Phase::Ready | Phase::SkipToSync => self.process_message(engine),
             };
             match after {
@@ -1378,18 +1470,16 @@ impl Conn {
         }
     }
 
-    pub(crate) fn retry_parked(
-        &mut self,
-        engine: &mut Engine,
-        cancel_key: &[u8],
+    pub(crate) fn parked_retry_ready(
+        &self,
+        engine: &Engine,
         generation: u64,
         retry_waiters: bool,
-    ) -> Option<PendingResponse> {
+    ) -> bool {
         if !self.parked {
-            return None;
+            return false;
         }
-        let ready = self
-            .statement_wait_remaining()
+        self.statement_wait_remaining()
             .is_some_and(|remaining| remaining.is_zero())
             || match self.parked_wait {
                 crate::sql::StatementWait::Lock => {
@@ -1398,7 +1488,14 @@ impl Conn {
                 // Progress on another session's read does not finish this
                 // one's: rerunning it would only count as a restart.
                 crate::sql::StatementWait::ObjectIo => {
-                    retry_waiters && !engine.read_owner_awaits_read()
+                    // Standby feedback can publish the journal on a worker
+                    // before the reactor samples its position.
+                    self.txn
+                        .staged_commit()
+                        .is_some_and(|staged| staged.lsn <= engine.durable_lsn())
+                        || (retry_waiters
+                            && !engine
+                                .connection_awaits_read(self.execution_identity().read_owner()))
                 }
                 crate::sql::StatementWait::CacheCapacity => {
                     self.parked_generation != engine.cache_capacity_generation()
@@ -1415,8 +1512,17 @@ impl Conn {
                 }
                 // The retry is the exclusive step it waited for.
                 crate::sql::StatementWait::ExclusiveStep => true,
-            };
-        if !ready {
+            }
+    }
+
+    pub(crate) fn retry_parked(
+        &mut self,
+        engine: &mut Engine,
+        cancel_key: &[u8],
+        generation: u64,
+        retry_waiters: bool,
+    ) -> Option<PendingResponse> {
+        if !self.parked_retry_ready(engine, generation, retry_waiters) {
             return None;
         }
         // The worker may have served another database while this statement
@@ -1442,7 +1548,9 @@ impl Conn {
             }
             resuming = false;
             let step = match self.phase {
-                Phase::AwaitLoginCommit => self.finish_startup(engine, cancel_key),
+                Phase::AwaitLogin | Phase::AwaitLoginCommit => {
+                    self.finish_startup(engine, cancel_key)
+                }
                 _ => self.process_message(engine),
             };
             match step {
@@ -1460,11 +1568,10 @@ impl Conn {
         })
     }
 
-    /// Whether this connection's next step must run alone (see
-    /// `sql::step_gate`). Only a ready client outside replication and
-    /// termination, in no transaction an exclusive step worked in, may share.
+    /// Whether this connection's next step must run alone. Ordinary startup
+    /// can share the gate until it encounters a login trigger.
     pub(crate) fn needs_exclusive_step(&self) -> bool {
-        !matches!(self.phase, Phase::Ready | Phase::SkipToSync)
+        matches!(self.phase, Phase::AwaitLogin | Phase::AwaitLoginCommit)
             || self.replication != ReplicationMode::None
             || self.replication_stream.is_some()
             || self.replication_completion_pending
@@ -1906,6 +2013,9 @@ impl Conn {
             );
             return Step::Close;
         };
+        if engine.select_database(database.oid).is_err() {
+            return Step::Close;
+        }
         if self.authenticated_role.is_none() {
             let Some(login) = self.auth_login else {
                 return Step::Close;
@@ -1967,6 +2077,11 @@ impl Conn {
             )
         };
         if let Err(error) = login_trigger_result {
+            if error.sqlstate.awaits_exclusive_step() {
+                self.phase = Phase::AwaitLogin;
+                self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+                return Step::Parked;
+            }
             if (error.sqlstate == sqlstate::INTERNAL_IO_WAIT
                 || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
                 && (self.txn.staged_commit().is_some() || self.txn.commit_admission().is_some())
@@ -2329,11 +2444,12 @@ impl Conn {
             return Step::Close;
         }
 
-        // A shared step admits query messages and input to a COPY already in
-        // progress. Terminate only ends the connection. The reactor tears it
-        // down between batches.
-        if crate::sql::step_gate::in_shared_step()
-            && !matches!(
+        // A shared step admits ordinary queries and COPY already in progress.
+        // A pipelined first message can follow replication startup in this
+        // dispatch, so check replication even though subsequent dispatches
+        // already acquire the exclusive gate.
+        if crate::sql::step_gate::in_shared_step() {
+            let ordinary_message = matches!(
                 msg_type,
                 wire::FMSG_QUERY
                     | wire::FMSG_TERMINATE
@@ -2344,15 +2460,16 @@ impl Conn {
                     | wire::FMSG_SYNC
                     | wire::FMSG_FLUSH
                     | wire::FMSG_CLOSE
-            )
-            && !(self.copy.is_some()
+            );
+            let copy_message = self.copy.is_some()
                 && matches!(
                     msg_type,
                     wire::FMSG_COPY_DATA | wire::FMSG_COPY_DONE | wire::FMSG_COPY_FAIL
-                ))
-        {
-            self.park(crate::sql::StatementWait::ExclusiveStep, 0);
-            return Step::Parked;
+                );
+            if self.replication != ReplicationMode::None || !(ordinary_message || copy_message) {
+                self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+                return Step::Parked;
+            }
         }
 
         // Statements closed while portals run them keep their bytes.
@@ -3037,7 +3154,7 @@ impl Conn {
     /// buffer leaves the durable cursor unchanged, so reconnect/retry cannot
     /// skip a transaction.
     pub(crate) fn pump_replication(&mut self, engine: &mut Engine) -> After {
-        if !self.send.is_empty() {
+        if !self.transport_output_empty() {
             return After::Continue;
         }
         let Some(stream) = self.replication_stream.as_mut() else {
@@ -3060,6 +3177,7 @@ impl Conn {
         ) {
             Ok(Some((lsn, emitted))) => {
                 stream.scan_lsn = lsn;
+                stream.scan_more = true;
                 if emitted {
                     stream.last_sent_lsn = lsn;
                     stream.last_message_at = now;
@@ -3072,6 +3190,7 @@ impl Conn {
                 After::Continue
             }
             Ok(None) => {
+                stream.scan_more = false;
                 if !stream.reply_requested
                     && now.duration_since(stream.last_message_at) < REPLICATION_KEEPALIVE_INTERVAL
                 {
@@ -3130,12 +3249,14 @@ impl Conn {
         }
     }
 
-    /// The next time an idle CopyBoth stream must be serviced. This gives the
-    /// reactor an explicit wakeup edge instead of making replication liveness
-    /// depend on unrelated socket traffic.
-    pub(crate) fn replication_keepalive_remaining(&self) -> Option<Duration> {
+    /// A filtered transaction schedules the next scan even if no socket
+    /// event will arrive. Buffered output waits for socket write readiness.
+    pub(crate) fn replication_poll_remaining(&self) -> Option<Duration> {
         let stream = self.replication_stream.as_ref()?;
-        if !self.send.is_empty() || stream.reply_requested {
+        if !self.transport_output_empty() {
+            return None;
+        }
+        if stream.scan_more || stream.reply_requested {
             return Some(Duration::ZERO);
         }
         Some(
@@ -5591,6 +5712,7 @@ impl Conn {
                         options,
                         cursor_lsn,
                         scan_lsn: cursor_lsn.max(requested_lsn),
+                        scan_more: true,
                         last_sent_lsn: cursor_lsn.max(requested_lsn),
                         last_message_at: Instant::now(),
                         reply_requested: false,
@@ -10996,15 +11118,30 @@ mod tests {
             startup.extend_from_slice(parameters);
             assert!(connection.recv.append(&startup));
             assert!(matches!(
-                crate::mem::guard::forbid_alloc(|| connection.process_startup(
-                    &mut engine,
-                    CANCEL_KEY,
-                    &auth,
-                    None
-                )),
+                crate::mem::guard::forbid_alloc(|| {
+                    crate::sql::step_gate::run_step(true, || {
+                        connection.process_startup(&mut engine, CANCEL_KEY, &auth, None)
+                    })
+                }),
                 Step::Parked
             ));
             assert!(connection.recv.is_empty());
+            assert_eq!(connection.phase, Phase::AwaitLogin);
+            assert!(connection.needs_exclusive_step());
+            assert!(!connection.txn.is_active());
+            assert!(!has_backend_message(
+                connection.send.readable(),
+                wire::MSG_AUTHENTICATION
+            ));
+            assert_eq!(
+                crate::mem::guard::forbid_alloc(|| {
+                    connection
+                        .retry_parked(&mut engine, CANCEL_KEY, 0, false)
+                        .unwrap()
+                })
+                .after,
+                After::Continue
+            );
             for _ in 0..3 {
                 assert_eq!(connection.phase, Phase::AwaitLoginCommit);
                 assert!(connection.parked && connection.txn.staged_commit().is_some());
@@ -12275,6 +12412,126 @@ mod tests {
             ReplicationMode::None,
             "IDENTIFY_SYSTEM"
         ));
+    }
+
+    #[test]
+    fn a_durable_parked_commit_can_retry_without_an_io_notification() {
+        let mut config = Config::default_dev();
+        config.data_dir = std::env::temp_dir()
+            .join(format!("pos3ql-durable-retry-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        config.remove_test_data_dir_on_drop();
+        config.max_connections = 2;
+        config.max_tables = 4;
+        config.row_overlay_slots = 64;
+        let mut budget = crate::sql::test_engine_budget(&config, 1 << 29);
+        let mut engine = Engine::new(&config, &mut budget).unwrap();
+        let mut waiter = Conn::new(&config, &mut budget).unwrap();
+        waiter.txn.stage_commit(
+            engine.durable_lsn() + 1,
+            crate::sql::txn::CommitTarget::Ordinary,
+            crate::sql::txn::CommitBarrier::Journal,
+        );
+        waiter.park(crate::sql::StatementWait::ObjectIo, 0);
+        assert!(!waiter.parked_retry_ready(&engine, 0, false));
+        assert!(waiter.parked_retry_ready(&engine, 0, true));
+
+        let mut writer = Conn::new(&config, &mut budget).unwrap();
+        writer.id = 1;
+        writer.enter_ready_for_tests(&engine);
+        assert!(writer.recv.append(&frontend(
+            wire::FMSG_QUERY,
+            b"CREATE TABLE journal_progress (id int)\0"
+        )));
+        assert!(matches!(
+            writer.process_message(&mut engine),
+            Step::Continue
+        ));
+        assert!(!has_backend_message(writer.send.readable(), b'E'));
+        engine.commit_wal().unwrap();
+        assert!(waiter.parked_retry_ready(&engine, 0, false));
+    }
+
+    #[test]
+    fn logical_replication_polls_again_after_a_filtered_transaction() {
+        fn query(conn: &mut Conn, engine: &mut Engine, sql: &[u8]) {
+            conn.send.clear();
+            assert!(conn.recv.append(&frontend(wire::FMSG_QUERY, sql)));
+            assert!(matches!(conn.process_message(engine), Step::Continue));
+            assert!(
+                !has_backend_message(conn.send.readable(), b'E'),
+                "{:?}",
+                String::from_utf8_lossy(conn.send.readable())
+            );
+        }
+
+        let mut config = Config::default_dev();
+        config.data_dir = std::env::temp_dir()
+            .join(format!(
+                "pos3ql-replication-filtered-{}",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        config.remove_test_data_dir_on_drop();
+        config.max_connections = 2;
+        config.max_tables = 4;
+        config.row_overlay_slots = 64;
+        let mut budget = crate::sql::test_engine_budget(&config, 1 << 29);
+        let mut engine = Engine::new(&config, &mut budget).unwrap();
+        let mut writer = Conn::new(&config, &mut budget).unwrap();
+        writer.id = 1;
+        writer.enter_ready_for_tests(&engine);
+        let mut sender = Conn::new(&config, &mut budget).unwrap();
+        sender.id = 2;
+        sender.enter_ready_for_tests(&engine);
+        sender.replication = ReplicationMode::Logical;
+        query(
+            &mut writer,
+            &mut engine,
+            b"CREATE TABLE published (id int PRIMARY KEY); \
+              CREATE TABLE filtered (id int PRIMARY KEY); \
+              CREATE PUBLICATION updates FOR TABLE published\0",
+        );
+        query(
+            &mut sender,
+            &mut engine,
+            b"CREATE_REPLICATION_SLOT changes LOGICAL pgoutput\0",
+        );
+        query(
+            &mut writer,
+            &mut engine,
+            b"INSERT INTO filtered VALUES (1)\0",
+        );
+        query(
+            &mut writer,
+            &mut engine,
+            b"INSERT INTO published VALUES (2)\0",
+        );
+        query(
+            &mut sender,
+            &mut engine,
+            b"START_REPLICATION SLOT changes LOGICAL 0/0 \
+              (proto_version '1', publication_names 'updates')\0",
+        );
+        assert!(has_backend_message(sender.send.readable(), b'W'));
+        assert_eq!(sender.replication_poll_remaining(), None);
+        sender.send.clear();
+
+        assert_eq!(sender.pump_replication(&mut engine), After::Continue);
+        assert!(sender.send.is_empty());
+        assert_eq!(sender.replication_poll_remaining(), Some(Duration::ZERO));
+        for _ in 0..3 {
+            assert_eq!(sender.pump_replication(&mut engine), After::Continue);
+            if !sender.send.is_empty() {
+                break;
+            }
+            assert_eq!(sender.replication_poll_remaining(), Some(Duration::ZERO));
+        }
+        assert!(has_backend_message(sender.send.readable(), b'd'));
+        assert_eq!(sender.replication_poll_remaining(), None);
+        sender.stop_replication(&mut engine);
     }
 
     #[test]

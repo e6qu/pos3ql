@@ -620,7 +620,7 @@ struct QueryWorkspacePool {
 
 impl QueryWorkspacePool {
     fn budget_bytes(config: &Config) -> usize {
-        config.query_workspace_slots.saturating_mul(
+        config.execution_workspace_slots().saturating_mul(
             config
                 .work_arena_bytes
                 .saturating_add(config.catalog_image_bytes)
@@ -636,8 +636,12 @@ impl QueryWorkspacePool {
         row_work: &std::sync::Arc<crate::mem::lease_pool::LeasePool>,
     ) -> Result<Self, BudgetError> {
         reset_execution_query_workspace();
-        let mut slots = FixedVec::new(budget, "query_workspaces", config.query_workspace_slots)?;
-        for _ in 0..config.query_workspace_slots {
+        let mut slots = FixedVec::new(
+            budget,
+            "query_workspaces",
+            config.execution_workspace_slots(),
+        )?;
+        for _ in 0..config.execution_workspace_slots() {
             slots
                 .push(Some((
                     QueryWorkspace {
@@ -689,7 +693,9 @@ impl QueryWorkspacePool {
 
     fn for_connection(&self, connection: i32) -> QueryWorkspaceId {
         let connection = usize::try_from(connection).unwrap_or(0);
-        QueryWorkspaceId(connection % self.len())
+        // Embedded statements use the same client range as server dispatches.
+        // The last workspace is reserved for the reactor.
+        QueryWorkspaceId(connection % (self.len() - 1))
     }
 
     fn take(&self, workspace: QueryWorkspaceId) -> (QueryWorkspace, exec::DmlScratch) {
@@ -1286,6 +1292,8 @@ pub(crate) struct Publisher {
     checkpoint_failure: Option<(u64, SqlError)>,
     cache_capacity_failure: Option<(u64, SqlError)>,
     inflight_publication: Option<InflightPublication>,
+    commit_batch_window: std::time::Duration,
+    commit_batch_at: Option<std::time::Instant>,
     unpromoted_commits: usize,
     transaction_publication: commit::PublicationState,
     #[cfg(test)]
@@ -1762,11 +1770,60 @@ fn shared_writer_statement(statement: &Stmt<'_>) -> bool {
         | Stmt::Update(_)
         | Stmt::Delete(_)
         | Stmt::Merge(_)
+        | Stmt::Listen(_)
+        | Stmt::Unlisten(_)
+        | Stmt::Notify { .. }
         | Stmt::With { .. } => true,
         Stmt::Copy(copy) => !copy.to,
         Stmt::Select(_) | Stmt::SetQuery(_) => !shared_read_statement(statement),
         _ => false,
     }
+}
+
+/// A shared control call has one scalar result and no work that could
+/// request an exclusive retry after it enqueues the request.
+fn backend_request_statement(statement: &Stmt<'_>) -> bool {
+    let Stmt::Select(select) = statement else {
+        return false;
+    };
+    let [ast::SelectItem::Expr { expression, .. }] = select.items else {
+        return false;
+    };
+    let Expr::Call {
+        name,
+        args,
+        over: None,
+        filter: None,
+        order_by: [],
+        variadic: false,
+        star: false,
+        distinct: false,
+        ..
+    } = expression
+    else {
+        return false;
+    };
+    eval::is_backend_request(name)
+        && args.iter().all(|arg| {
+            matches!(
+                arg,
+                Expr::Int(_) | Expr::Null | Expr::Param(_) | Expr::BoundLiteral { .. }
+            )
+        })
+        && select.from.is_none()
+        && select.where_clause.is_none()
+        && select.with.is_empty()
+        && select.order_by.is_empty()
+        && select.limit.is_none()
+        && select.offset.is_none()
+        && !select.distinct
+        && select.distinct_on.is_empty()
+        && select.group_by.is_empty()
+        && select.grouping_sets.is_empty()
+        && select.having.is_none()
+        && select.windows.is_empty()
+        && select.locking.is_empty()
+        && select.set_body.is_none()
 }
 
 fn statement_writes(statement: &Stmt<'_>) -> bool {
@@ -4546,11 +4603,18 @@ impl Engine {
     /// Whether the bound connection waits on an object read still in flight
     /// and holds no completed one, so running its statement again now would
     /// only wait again.
+    #[cfg(test)]
     pub(crate) fn read_owner_awaits_read(&self) -> bool {
         match (&self.block_reads, self.read_owner) {
             (Some(reads), Some(owner)) => reads.owner_awaits_read(owner),
             _ => false,
         }
+    }
+
+    pub(crate) fn connection_awaits_read(&self, owner: crate::store::ReadOwner) -> bool {
+        self.block_reads
+            .as_ref()
+            .is_some_and(|reads| reads.owner_awaits_read(owner))
     }
 
     pub(crate) fn operational_snapshot(&mut self) -> OperationalSnapshot {
@@ -5816,13 +5880,13 @@ impl Engine {
                 crate::storage::SpillReader::budget_bytes(
                     true,
                     config.max_spill_generations_per_table,
-                    config.max_sql_workers,
+                    config.execution_scratch_slots(),
                 )
             } else if config.temporary_spill_bytes != 0 {
                 crate::storage::SpillReader::budget_bytes(
                     false,
                     config.max_spill_generations_per_table,
-                    config.max_sql_workers,
+                    config.execution_scratch_slots(),
                 )
             } else {
                 0
@@ -5850,6 +5914,7 @@ impl Engine {
             ));
         }
 
+        eval::prepare_thread_carry();
         crate::sql::tzif::init_catalog().map_err(EngineSetupError::ZoneDatabase)?;
         budget.draw(
             exec::record_shape_pool_bytes(config.max_composites),
@@ -5907,7 +5972,7 @@ impl Engine {
             let reader = crate::storage::SpillReader::new(
                 budget,
                 config.max_spill_generations_per_table,
-                config.max_sql_workers,
+                config.execution_scratch_slots(),
                 ckpt.as_ref().map(Checkpointer::block_stack),
                 temporary_spiller
                     .as_ref()
@@ -6141,6 +6206,8 @@ impl Engine {
             checkpoint_failure: None,
             cache_capacity_failure: None,
             inflight_publication: None,
+            commit_batch_window: std::time::Duration::ZERO,
+            commit_batch_at: None,
             unpromoted_commits: 0,
             transaction_publication: commit::PublicationState::Idle,
             #[cfg(test)]
@@ -8439,14 +8506,19 @@ impl Engine {
         // transaction left dirty). Absolute positions, like serial advances, are
         // deliberately non-transactional: a `nextval` in a rolled-back
         // transaction still consumes its number, matching PostgreSQL's gaps.
+        // The WAL batch has one database scope, including these shared advances.
+        let database = self.shared.storage.current_database_oid();
         for i in 0..self.shared.storage.sequence_count() {
             let seq = self.shared.storage.sequence_for(i, txn.txid);
-            let (last, is_called, _, dirty, generation) =
-                self.shared.storage.sequence_value_image_for(i, txn.txid);
-            if !seq.visible_to(txn.txid) || !dirty {
+            if seq.database != database
+                || !seq.visible_to(txn.txid)
+                || seq.persistence == crate::storage::RelationPersistence::Temporary
+            {
                 continue;
             }
-            if seq.persistence == crate::storage::RelationPersistence::Temporary {
+            let (last, is_called, _, dirty, generation) =
+                self.shared.storage.sequence_value_image_for(i, txn.txid);
+            if !dirty {
                 continue;
             }
             let schema = seq.schema;
@@ -9791,10 +9863,10 @@ impl Engine {
             debug_assert_eq!(publication.lsn, staged.lsn);
             if !matches!(staged.target, txn::CommitTarget::Prepare { .. }) {
                 for (transaction, committed) in publication.transactions() {
+                    release_transaction_locks(&self.shared.storage, transaction);
                     self.shared
                         .storage
                         .finish_transaction_identity(transaction, committed);
-                    release_transaction_locks(&self.shared.storage, transaction);
                 }
             }
             installation
@@ -9819,7 +9891,13 @@ impl Engine {
         result
     }
 
-    fn promote_ready_commits(&mut self) -> Result<(), SqlError> {
+    pub(crate) fn promote_ready_commits(&mut self) -> Result<(), SqlError> {
+        let shared = std::sync::Arc::clone(&self.shared);
+        let Some(_commit) = step_gate::CommitLock::try_enter(&shared.commit_lock) else {
+            // The installing step will wake the reactor when it sends its
+            // completion. It still owns the visibility frontier.
+            return Ok(());
+        };
         loop {
             let durable = self.durable_lsn();
             let ready = self
@@ -11512,7 +11590,9 @@ impl Engine {
             self.shared.storage.apply_backend_listen(op);
         }
         for i in 0..txn.pending_notify_count() {
-            self.notify().enqueue(txn.pending_notification(i))?;
+            let mut notification = txn.pending_notification(i);
+            notification.database = self.shared.storage.current_database_oid();
+            self.notify().enqueue(notification)?;
         }
         Ok(())
     }
@@ -11763,6 +11843,10 @@ impl Engine {
         self.set_commit_progress(CommitProgressMode::Reactor);
     }
 
+    pub(crate) fn set_commit_batch_window(&mut self, window: std::time::Duration) {
+        self.publisher().commit_batch_window = window;
+    }
+
     #[cfg(test)]
     pub(crate) fn journal_lsn(&self) -> u64 {
         self.shared.wal.last_lsn()
@@ -11779,13 +11863,11 @@ impl Engine {
         if let Some(checkpointer) = self.publisher().ckpt.as_mut() {
             checkpointer.advance_background_io(now);
         }
-        self.shared.wal.commit();
         if !self.wal_upload() {
             // The local journal is the durable copy; no batch awaits
             // publication, so the reactor must not schedule a retry for it.
-            self.shared.wal.clear_batch_marker();
-            self.durable_lsn
-                .store(self.shared.wal.last_lsn(), Ordering::Release);
+            let (through_lsn, _) = self.shared.wal.sync_publication(true);
+            self.durable_lsn.fetch_max(through_lsn, Ordering::Release);
             return Ok(true);
         }
         if let Some(pending) = &mut self.publisher().inflight_publication {
@@ -11794,32 +11876,40 @@ impl Engine {
             }
             pending.retry_at = None;
         } else {
-            let Some(batch) = self.shared.wal.last_committed_batch() else {
+            {
+                let mut maintenance = self.maintenance();
+                let publisher = &mut *maintenance.publisher;
+                if progress == CommitProgressMode::Reactor {
+                    if publisher
+                        .ckpt
+                        .as_ref()
+                        .is_some_and(Checkpointer::credential_install_pending)
+                    {
+                        return Ok(false);
+                    }
+                    let window = publisher.commit_batch_window;
+                    if !window.is_zero()
+                        && maintenance.shared.wal.pending_batch_bytes() != 0
+                        && now < *publisher.commit_batch_at.get_or_insert(now + window)
+                    {
+                        return Ok(false);
+                    }
+                }
+                // Inline publication drains immediately. Reactor publication
+                // starts a fresh window only after it has claimed this range.
+                publisher.commit_batch_at = None;
+            }
+            let (through_lsn, Some(batch)) = self.shared.wal.sync_publication(true) else {
                 return Ok(true);
             };
             if batch.byte_len() == 0 {
-                self.shared.wal.clear_batch_marker();
                 return Ok(true);
-            }
-            // Reactor publication yields while credentials drain. An inline
-            // boundary must finish its accepted journal range before returning
-            // to the reactor that installs credentials. Every request keeps the
-            // installed credentials until its owner completes.
-            if progress == CommitProgressMode::Reactor
-                && self
-                    .publisher()
-                    .ckpt
-                    .as_ref()
-                    .is_some_and(Checkpointer::credential_install_pending)
-            {
-                return Ok(false);
             }
             self.publisher().inflight_publication = Some(InflightPublication {
                 batch,
-                through_lsn: self.shared.wal.last_lsn(),
+                through_lsn,
                 retry_at: None,
             });
-            self.shared.wal.clear_batch_marker();
         }
         let result = {
             let mut maintenance = self.maintenance();
@@ -14250,6 +14340,16 @@ impl Engine {
         self.notify().outbox().len()
     }
 
+    /// Counts a complete prefix after its committing backends publish their
+    /// state. Notifications appended during fanout stay in the outbox.
+    pub(crate) fn visible_notification_count(&mut self) -> usize {
+        let shared = std::sync::Arc::clone(&self.shared);
+        let Some(_commit) = step_gate::CommitLock::try_enter(&shared.commit_lock) else {
+            return 0;
+        };
+        self.notification_count()
+    }
+
     /// The committed notification awaiting delivery at `index`.
     pub fn notification(&mut self, index: usize) -> notify::Notification {
         self.notify().outbox()[index]
@@ -14262,6 +14362,10 @@ impl Engine {
 
     /// Discards the delivered notifications (the server calls this after fanning
     /// the outbox out to every listener).
+    pub(crate) fn discard_delivered_notifications(&mut self, count: usize) {
+        self.notify().discard_prefix(count);
+    }
+
     pub fn clear_notifications(&mut self) {
         self.notify().clear_outbox();
     }
@@ -25245,6 +25349,17 @@ impl Engine {
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
+        let invocation = EventTriggerInvocation::Login;
+        if !has_event_trigger(
+            &self.shared.storage,
+            txn,
+            guc,
+            invocation.event(),
+            invocation.tag(),
+        ) {
+            return Ok(());
+        }
+        step_gate::require_exclusive()?;
         let _atomic_reads = self.atomic_block_read_scope();
         self.ensure_txn(txn, TxnMode::Implicit, guc)?;
         let _files = self.enter_work_file_owner()?;
@@ -25274,7 +25389,7 @@ impl Engine {
             );
             self.shared.storage.swap_path(path);
             self.fire_event_triggers(
-                EventTriggerInvocation::Login,
+                invocation,
                 EventTriggerExecution {
                     txn,
                     sqlprep,
@@ -25980,8 +26095,13 @@ impl Engine {
         if !shared && let Err(error) = step_gate::require_exclusive() {
             return Ok(Err(error));
         }
-        let _writer =
-            (writer && step_gate::in_shared_step()).then(step_gate::WriterStatement::enter);
+        let _writer = if !step_gate::in_shared_step() {
+            None
+        } else if reset_workspace && backend_request_statement(statement) {
+            Some(step_gate::WriterStatement::enter_backend_request())
+        } else {
+            writer.then(step_gate::WriterStatement::enter)
+        };
         if reset_workspace {
             self.dml_scratch.clear();
         }
@@ -33382,7 +33502,11 @@ impl Maintenance<'_> {
                         .ckpt
                         .as_ref()
                         .is_some_and(Checkpointer::credential_install_pending))
-                .then(std::time::Instant::now)
+                .then(|| {
+                    self.publisher
+                        .commit_batch_at
+                        .unwrap_or_else(std::time::Instant::now)
+                })
             });
         [
             journal,
@@ -35067,6 +35191,7 @@ enum TransactionIdentityRelease {
 }
 
 fn release_transaction_locks(storage: &Storage, transaction: u32) {
+    // Keep the transaction-to-backend mapping until its wait edges are gone.
     storage.release_serializable(transaction);
     storage.release_object_locks(transaction);
     storage.release_row_locks(transaction);
@@ -35094,8 +35219,8 @@ fn finish_transaction_cleanup(
     storage.clear_temporary_transaction(txn.txid);
     storage.finish_cumulative_transaction(txn.txid, committed);
     if matches!(release, TransactionIdentityRelease::Immediate) {
-        storage.finish_transaction_identity(txn.txid, committed);
         release_transaction_locks(storage, txn.txid);
+        storage.finish_transaction_identity(txn.txid, committed);
     }
     txn.clear();
 }
@@ -36174,11 +36299,14 @@ fn replay_transaction_batches(
                         apply_committed_batch(storage, &records, Some(*lsn), arena)?;
                     }
                     prepared.release(slot);
-                    storage.set_lsn(*lsn);
-                } else {
-                    if *lsn > apply_floor {
-                        apply_committed_batch(storage, &batch, None, arena)?;
+                    if *lsn <= apply_floor {
+                        storage.set_lsn(*lsn);
                     }
+                }
+                // A resolution also carries the resolver's records, such
+                // as a sequence advance from another active transaction.
+                if *lsn > apply_floor {
+                    apply_committed_batch(storage, &batch, None, arena)?;
                 }
             }
             _ => unreachable!("terminal marker was matched above"),

@@ -20861,18 +20861,20 @@ mod stored_dependency_tests {
             .unwrap()
             .to_owned();
         config.remove_test_data_dir_on_drop();
+        let spill_generations = 3;
+        let scratch_slots = config.execution_scratch_slots();
         let mut budget = Budget::new(
             config.memtable_bytes
                 + Storage::extra_budget_bytes(&config)
                 + Checkpointer::budget_bytes(&config)
-                + crate::storage::SpillReader::budget_bytes(true, 3, 1),
+                + crate::storage::SpillReader::budget_bytes(true, spill_generations, scratch_slots),
         );
         let checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
         let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
         let reader = crate::storage::SpillReader::new(
             &mut budget,
-            3,
-            config.max_sql_workers,
+            spill_generations,
+            scratch_slots,
             Some(checkpointer.block_stack()),
             None,
         )

@@ -196,9 +196,11 @@ checks, so a wait keeps completed events and their transition rows. Static
 and dynamic `INSERT ... SELECT` in a callback read under their nested
 command's snapshot. Extended Execute keeps the replay records of a BEFORE
 statement trigger when it switches workers. Local temporary and unlogged
-tables use the same path. A foreign target can decode and queue rows on
+tables use the same path. COPY into a foreign target can decode and queue rows on
 shared workers. It moves to an exclusive step before its
 first remote INSERT or batch flush, preserving the rows already queued.
+SQL INSERT takes the exclusive gate before it counts a row for a foreign
+batch, so a flush cannot suspend after recording rows it has yet to send.
 
 - [ ] Run remote commands and savepoint operations, catalog undo, serializable
   writing commits and two-phase commit beside other steps.
@@ -211,9 +213,51 @@ first remote INSERT or batch flush, preserving the rows already queued.
     against that recording.
   - `PREPARE TRANSACTION`, `COMMIT PREPARED` and `ROLLBACK PREPARED` stage
     lock images and resolve another transaction's state.
-- [ ] Let the reactor serve sockets while steps run, instead of waiting for
-  each batch; cancellation, settings changes, termination and notifications
-  for a running connection then wait in a per-connection mailbox.
+The reactor hands each dispatch its connection and a leased workspace.
+Workers return completions through a fixed queue and wake the reactor.
+While a step runs, the reactor serves other sockets, processes cancellation
+and records notifications, settings reloads and termination in the
+connection slot. Ordinary authentication can run beside shared SQL steps.
+A login trigger waits for the exclusive gate before it starts and holds the
+startup response until its transaction commits. Plain wire cancellation
+reaches workers even while an exclusive step owns the execution gate.
+Finishing a canceled lock retry clears its wait before returning the error.
+The reactor retries parked work after it releases buffered responses, so
+a lock released in the same turn can wake a newly parked step.
+Final lock release uses the transaction's live backend identity to wake
+waiters that registered during commit or rollback.
+The multi-worker writer fixture checks which backend blocks each statement
+and starts checking for a response after the blocker resolves.
+Queued notices and their context follow the connection across worker
+handoffs, including when a commit holds the statement's response.
+The reactor and workers prepare their thread-local diagnostic storage
+before accepting connections.
+A logical replication stream schedules another scan when it passes an
+unpublished transaction. Buffered frames wait for socket write readiness.
+A parked commit compares its journal position to the durable position
+even when standby feedback published it outside the reactor.
+An I/O event can retry a commit before publication. The commit still
+keeps its response behind the durability barrier.
+Recovery applies the records in a prepared transaction's resolution batch
+as well as the resolved transaction. A concurrent sequence advance
+journaled with the decision survives an empty-cache restart. A batch
+captures dirty sequence values only from its own database.
+Standalone SQL backend requests can run beside shared steps. A query
+that combines one with other expressions keeps the exclusive gate
+before issuing the request.
+A retiring worker finishes its dispatch before parking. Exclusive
+subscription work, catalog teardown and checkpoint work wait for the
+execution gate. Journal publication captures the synced range and its
+position under one lock before acknowledging responses. A two-millisecond
+window groups concurrent object-store commits without holding the reactor.
+The reactor uses its own reserved workspace for publication and teardown,
+including row metadata, statistics receipts and spill reader scratch.
+While a worker owns a connection, both socket interests are paused.
+On Linux a paused socket leaves the readiness queue until ownership returns.
+For an idle session, the server removes temporary relations before closing
+its socket. The reactor drains a final Terminate frame before closing the
+socket, and the disconnect test observes EOF before querying their removal.
+
 - [ ] Shared rows, definitions, catalog images, locks, transactions,
   sequences, statistics and caches are protected without a global statement
   lock; the single publisher keeps durable commit order.
@@ -222,8 +266,9 @@ first remote INSERT or batch flush, preserving the rows already queued.
 - [ ] Overload returns explicit errors.
 - [ ] Run every correctness gate (differential corpora, drivers,
   regression schedule, MVCC comparison, empty-cache recovery) with
-  several workers. `run.sh`, `differential.sh` and `ci_drivers.sh` start
-  multiple workers. Other stand-alone harnesses still start one.
+  several workers. `ci_diff.sh` runs the PostgreSQL regression schedule
+  and MVCC comparison with three workers. `run.sh`, `differential.sh`
+  and `ci_drivers.sh` also start multiple workers.
 
 CI reloads `sql_workers` under mixed traffic in both transaction modes with a
 5 ms object-store delay. It checks ordered cursor rows, sequence values and

@@ -491,6 +491,14 @@ pub(crate) fn unique_test_dir(label: &str) -> std::path::PathBuf {
 }
 
 impl Config {
+    pub(crate) const fn execution_scratch_slots(&self) -> usize {
+        self.max_sql_workers.saturating_add(1)
+    }
+
+    pub(crate) const fn execution_workspace_slots(&self) -> usize {
+        self.query_workspace_slots.saturating_add(1)
+    }
+
     /// Role catalog slots: `max_roles` (including `postgres`) plus
     /// PostgreSQL's predefined roles, which are always present.
     pub fn role_catalog_slots(&self) -> usize {
@@ -2325,6 +2333,7 @@ impl Config {
             self.conn_send_buffer_bytes.saturating_mul(2),
             crate::pg::conn::HELD_NOTIFICATION_BYTES,
             crate::pg::conn::COPY_ERROR_CONTEXT_BYTES,
+            crate::sql::eval::message_budget_bytes(),
             crate::sql::cursor::ResultStreams::budget_bytes(self),
             self.sql_arena_bytes,
             crate::sql::exec::CopyTransitionRows::budget_bytes(self),
@@ -4156,6 +4165,7 @@ sql_arena_bytes = 4096
         let per_connection = 970
             + crate::pg::conn::HELD_NOTIFICATION_BYTES
             + crate::pg::conn::COPY_ERROR_CONTEXT_BYTES
+            + crate::sql::eval::message_budget_bytes()
             + crate::sql::cursor::ResultStreams::budget_bytes(&c)
             + crate::sql::prep::SqlPreparedPool::budget_bytes(&c)
             + copy_transition

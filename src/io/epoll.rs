@@ -1,5 +1,5 @@
-//! epoll backend of the reactor (Linux). One registration per descriptor
-//! carries the token, read and write interest, and peer half-close.
+//! epoll backend of the reactor (Linux). Descriptors interested in reading
+//! or writing report readiness and peer half-close.
 //!
 //! A closed descriptor's registration survives while a duplicate of its file
 //! remains, so registrations are removed explicitly before their descriptor
@@ -33,8 +33,14 @@ pub(super) fn change(
     current: &mut Option<Interest>,
     next: Option<Interest>,
 ) -> std::io::Result<()> {
-    let (operation, interest) = match (*current, next) {
-        (None, None) => return Ok(()),
+    // Linux reports hangup even with no requested events. An inactive
+    // descriptor must leave the kernel queue until its owner resumes it.
+    let active = |interest: &Interest| interest.read || interest.write;
+    let (operation, interest) = match (current.filter(active), next.filter(active)) {
+        (None, None) => {
+            *current = next;
+            return Ok(());
+        }
         (None, Some(interest)) => (libc::EPOLL_CTL_ADD, interest),
         (Some(_), Some(interest)) => (libc::EPOLL_CTL_MOD, interest),
         (Some(interest), None) => (libc::EPOLL_CTL_DEL, interest),

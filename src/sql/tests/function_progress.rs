@@ -1,5 +1,30 @@
 use super::*;
 
+#[test]
+fn shared_backend_requests_have_no_following_expression_to_replay() {
+    let mut budget = Budget::new(1 << 16);
+    let mut arena = Arena::new(&mut budget, "backend request statements", 1 << 16).unwrap();
+    for (sql, shared) in [
+        ("SELECT pg_cancel_backend(42)", true),
+        ("SELECT pg_catalog.pg_terminate_backend($1)", true),
+        ("SELECT pg_reload_conf()", true),
+        ("SELECT pg_cancel_backend(42), random()", false),
+        ("SELECT pg_cancel_backend(pg_backend_pid())", false),
+        (
+            "SELECT pg_cancel_backend(42) FROM generate_series(1, 2)",
+            false,
+        ),
+    ] {
+        arena.reset();
+        let statement = Parser::new(sql, &arena)
+            .unwrap()
+            .next_stmt()
+            .unwrap()
+            .unwrap();
+        assert_eq!(backend_request_statement(&statement), shared, "{sql}");
+    }
+}
+
 fn resume_function_progress_wait(
     engine: &mut Engine,
     writer: &mut ConfiguredTransactionSession,

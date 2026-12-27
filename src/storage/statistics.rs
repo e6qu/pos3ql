@@ -339,11 +339,11 @@ pub(crate) struct StatisticsReceiptLease {
 
 impl StatisticsReceiptPool {
     pub(crate) fn budget_bytes(config: &Config) -> usize {
-        size_of::<Self>()
-            + 2 * size_of::<usize>()
-            + config.query_workspace_slots
-                * (size_of::<Mutex<ReceiptWorkspace>>()
-                    + table_slot_capacity(config) * size_of::<RelationStatisticsReceipt>())
+        let receipts =
+            table_slot_capacity(config).saturating_mul(size_of::<RelationStatisticsReceipt>());
+        let workspace = size_of::<Mutex<ReceiptWorkspace>>().saturating_add(receipts);
+        (size_of::<Self>() + 2 * size_of::<usize>())
+            .saturating_add(config.execution_workspace_slots().saturating_mul(workspace))
     }
 
     pub(crate) fn new(config: &Config, budget: &mut Budget) -> Result<Arc<Self>, BudgetError> {
@@ -354,9 +354,9 @@ impl StatisticsReceiptPool {
         let mut slots = FixedVec::new(
             budget,
             "statistics receipt workspaces",
-            config.query_workspace_slots,
+            config.execution_workspace_slots(),
         )?;
-        for _ in 0..config.query_workspace_slots {
+        for _ in 0..config.execution_workspace_slots() {
             slots
                 .push(Mutex::new(ReceiptWorkspace {
                     retained: false,
@@ -366,7 +366,7 @@ impl StatisticsReceiptPool {
                         table_slot_capacity(config),
                     )?,
                 }))
-                .expect("sized to query_workspace_slots");
+                .expect("sized to the execution workspace count");
         }
         Ok(Arc::new(Self { slots }))
     }
@@ -1613,12 +1613,16 @@ mod tests {
             let captured = storage.capture_statistics_for_wal(table, 7).unwrap();
             let first = pool.retain_at(0).unwrap();
             let second = pool.retain_at(1).unwrap();
+            let reactor = pool.retain_at(config.query_workspace_slots).unwrap();
             assert_eq!(
                 pool.retain_at(0).err().unwrap().sqlstate,
                 sqlstate::PROGRAM_LIMIT_EXCEEDED
             );
             assert_eq!(
-                pool.retain_at(2).err().unwrap().sqlstate,
+                pool.retain_at(config.execution_workspace_slots())
+                    .err()
+                    .unwrap()
+                    .sqlstate,
                 sqlstate::INTERNAL_ERROR
             );
             for _ in 0..table_slot_capacity(&config) {
@@ -1641,6 +1645,7 @@ mod tests {
             assert!(!storage.statistics_wal_dirty(table));
             drop(reused);
             drop(second);
+            drop(reactor);
         });
     }
 

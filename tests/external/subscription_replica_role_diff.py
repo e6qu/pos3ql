@@ -16,13 +16,18 @@ ends.
 """
 
 import argparse
+import faulthandler
 import time
+import traceback
 
 import psycopg
 
 
 def connect(port):
-    return psycopg.connect(host="127.0.0.1", port=port, user="postgres", dbname="postgres", autocommit=True)
+    return psycopg.connect(
+        host="127.0.0.1", port=port, user="postgres", dbname="postgres",
+        connect_timeout=5, autocommit=True,
+    )
 
 
 def snapshot(connection):
@@ -210,6 +215,10 @@ def main():
             publisher.execute("DELETE FROM replica_role_routine WHERE id = 3")
             routine_log += fired("DELETE", 3)
             compare_routines("streamed DELETE fires ALWAYS triggers that call PL/pgSQL", ([(1, "one!"), (2, "deux!")], routine_log))
+        except Exception:
+            # Report the first failure even if dropping a subscription also stalls.
+            traceback.print_exc()
+            raise
         finally:
             for connection, name in reversed(created):
                 connection.execute(f"DROP SUBSCRIPTION {name}")
@@ -223,4 +232,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # A blocked query or cleanup can outlive the snapshot polling deadline.
+    faulthandler.dump_traceback_later(90, exit=True)
+    try:
+        main()
+    finally:
+        faulthandler.cancel_dump_traceback_later()

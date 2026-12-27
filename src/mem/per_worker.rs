@@ -2,9 +2,8 @@
 //!
 //! A worker runs one statement step at a time, so scratch sized for one
 //! step's nesting is enough per worker, and concurrent steps never contend
-//! for it. Each worker thread names its index once at startup. Every other
-//! thread (the reactor, startup, tests) uses index 0: the reactor runs
-//! engine code only while no batch runs, so it never overlaps worker 0.
+//! for it. Index zero belongs to the reactor, startup and embedded callers.
+//! SQL worker threads use the slots that follow it.
 
 use core::cell::Cell;
 

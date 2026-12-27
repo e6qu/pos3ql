@@ -45,8 +45,15 @@ fn rollback_wakes_a_relation_wait_registered_after_snapshot_release() {
         },
         reader.transaction.txid,
     ));
-    writer.success(&mut engine, "ROLLBACK", true);
+    // Observe the rollback before a Query can publish another boundary.
+    engine.restore_execution_identity(ExecutionIdentity::new(
+        writer.connection_id,
+        engine.storage.current_database_oid(),
+    ));
+    let generation = engine.lock_generation();
+    crate::mem::guard::forbid_alloc(|| engine.rollback_txn(&mut writer.transaction, &writer.guc));
     engine.test_publisher().publication_observer = None;
+    assert_ne!(engine.lock_generation(), generation);
     assert_eq!(
         engine.statement_wait_generation(StatementWait::Lock, reader.connection_id),
         0,

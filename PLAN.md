@@ -105,7 +105,7 @@ checklists below track the work within each bundle.
 
 | Bundle | Acceptance check |
 |---|---|
-| 1. Executor and worker progress | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. [#821](https://github.com/e6qu/pos3ql/pull/821) landed wide retained joins and commit resume improvements. [#830](https://github.com/e6qu/pos3ql/pull/830) moved SQL dispatch off the socket reactor so it can keep serving other sessions. See the remaining [worker](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [resume](#pause-and-resume-the-remaining-paths) checks. |
+| 1. Executor and worker progress | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. [#821](https://github.com/e6qu/pos3ql/pull/821) landed wide retained joins and commit resume improvements. [#830](https://github.com/e6qu/pos3ql/pull/830) moved SQL dispatch off the socket reactor so it can keep serving other sessions. [#831](https://github.com/e6qu/pos3ql/pull/831) tied lock retries to the registered blocker. See the remaining [worker](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [resume](#pause-and-resume-the-remaining-paths) checks. |
 | 2. Capacity and overload | Transactions and concurrent workloads stay within the startup budget. Overload releases state, reports named errors and leaves capacity for commit, rollback, required reads and cleanup. See [fixed capacity](#share-fixed-capacity-by-demand). |
 | 3. PostgreSQL application compatibility | PostgreSQL results, errors and effects match on the audited surface. Unsupported features return documented errors. The client, migration, dump and restore, differential and regression suites pass on every native target. See [public behavior](#match-postgresql-at-the-public-interface) and [feature gaps](#implement-refused-features). |
 | 4. Durability, recovery and failover | After the active server and its disk are discarded, a replacement recovers acknowledged commits in both transaction modes. Real clients reconnect to the replacement, and an isolated former publisher cannot continue writing. See [production qualification](#qualify-production-deployment). |
@@ -534,7 +534,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 **Client coverage**
 
-- [ ] Add executable Npgsql client coverage to the driver suite.
+- [x] Run Npgsql against PostgreSQL and pos3ql. The fixture checks binary
+  prepared parameter rebinding, batches and column descriptions, binary
+  COPY including cancellation and empty exports, savepoint recovery, and
+  pooled session reset. Binary COPY output keeps the header in the first
+  row's message, or in the trailer's message for an empty export. Both
+  output paths validate binary column types before the COPY response.
 
 **Done when:** the checks compare only the public interface; no statement is
 refused for an internal figure; the items above are closed; and the client

@@ -2501,13 +2501,116 @@ fn streamed_copy_fails_after_delivered_rows_and_matches_unstreamed_output() {
         fixture.engine.result_stream_metrics().spooled_shape,
         spooled + 1
     );
-    let data = |response: &[u8]| -> Vec<u8> {
-        messages(response)
-            .iter()
-            .filter(|message| message.0 == b'd')
-            .flat_map(|message| message.1.iter().copied())
-            .collect()
-    };
-    assert_eq!(data(&streamed), data(&small));
-    assert!(data(&streamed).starts_with(b"PGCOPY\n\xff\r\n\0"));
+    let frames = messages(&streamed);
+    assert_eq!(frames, messages(&small));
+    assert_eq!(frames[0], (b'H', &b"\x01\0\x02\0\x01\0\x01"[..]));
+    let header = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
+    for (index, (kind, payload)) in frames[1..5001].iter().enumerate() {
+        assert_eq!(*kind, b'd');
+        let row = if index == 0 {
+            payload.strip_prefix(header).unwrap()
+        } else {
+            payload
+        };
+        assert_eq!(row.len(), 214);
+        assert_eq!(&row[..6], b"\0\x02\0\0\0\xc8");
+        assert_eq!(&row[206..210], b"\0\0\0\x04");
+        assert_eq!(row[210..], ((index + 1) as u32).to_be_bytes());
+    }
+    assert_eq!(
+        frames[5001..],
+        [
+            (b'd', &b"\xff\xff"[..]),
+            (b'c', b""),
+            (b'C', b"COPY 5000\0"),
+            (b'Z', b"I")
+        ]
+    );
+}
+
+#[test]
+fn empty_binary_copy_combines_header_and_trailer() {
+    let (mut fixture, mut conn, mut client, _, _) =
+        stream_fixture(crate::config::TransactionMode::Mvcc, "copy-empty-binary");
+    for (select, retained) in [
+        (
+            "SELECT id FROM big WHERE id < 0 UNION ALL SELECT g FROM generate_series(1, 0) g",
+            true,
+        ),
+        (
+            "SELECT id FROM big WHERE EXISTS (SELECT 1 WHERE big.id < 0) ORDER BY id",
+            false,
+        ),
+    ] {
+        let opened = fixture.engine.result_stream_metrics().opened;
+        let response = run(
+            &mut conn,
+            &mut fixture.engine,
+            &mut client,
+            &format!("COPY ({select}) TO STDOUT (FORMAT binary)"),
+        );
+        assert_eq!(
+            messages(&response),
+            [
+                (b'H', &b"\x01\0\x01\0\x01"[..]),
+                (b'd', b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0\xff\xff"),
+                (b'c', b""),
+                (b'C', b"COPY 0\0"),
+                (b'Z', b"I"),
+            ]
+        );
+        assert_eq!(
+            fixture.engine.result_stream_metrics().opened,
+            opened + u64::from(retained)
+        );
+    }
+}
+
+#[test]
+fn streamed_binary_copy_checks_output_types_before_sending_copy_out_response() {
+    let mut config = fixture_config(
+        crate::config::TransactionMode::Mvcc,
+        "copy-binary-types",
+        1 << 20,
+    );
+    config.result_stream_bytes = 1 << 20;
+    let mut fixture = Fixture::with_config(config);
+    let (mut conn, mut client) = connection(&mut fixture, 1);
+    let setup = run(
+        &mut conn,
+        &mut fixture.engine,
+        &mut client,
+        "CREATE TABLE permissions (item aclitem, items aclitem[])",
+    );
+    assert!(messages(&setup).iter().all(|message| message.0 != b'E'));
+    let opened = fixture.engine.result_stream_metrics().opened;
+    let scalar = run(
+        &mut conn,
+        &mut fixture.engine,
+        &mut client,
+        "COPY (SELECT item FROM permissions UNION ALL SELECT item FROM permissions) \
+         TO STDOUT (FORMAT binary)",
+    );
+    let scalar = messages(&scalar);
+    assert_eq!(
+        scalar.iter().map(|message| message.0).collect::<Vec<_>>(),
+        b"EZ"
+    );
+    assert_eq!(sqlstate_of(scalar[0].1), "42883");
+    assert!(
+        String::from_utf8_lossy(scalar[0].1)
+            .contains("no binary output function available for type aclitem")
+    );
+    assert_eq!(fixture.engine.result_stream_metrics().opened, opened);
+
+    let array = run(
+        &mut conn,
+        &mut fixture.engine,
+        &mut client,
+        "COPY (SELECT items FROM permissions UNION ALL SELECT items FROM permissions) \
+         TO STDOUT (FORMAT binary)",
+    );
+    let array = messages(&array);
+    assert_eq!(array[array.len() - 2], (b'C', &b"COPY 0\0"[..]));
+    assert_eq!(fixture.engine.result_stream_metrics().opened, opened + 1);
 }

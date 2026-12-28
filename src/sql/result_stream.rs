@@ -426,7 +426,12 @@ impl Engine {
                 for (name, column) in names.iter_mut().zip(&columns[..count]) {
                     *name = column.name;
                 }
-                let format = exec::copy_fmt_for_columns(&names[..count], &statement.options)?;
+                let format = exec::copy_fmt_for_columns(
+                    &self.shared.storage,
+                    txid,
+                    &columns[..count],
+                    &statement.options,
+                )?;
                 copy_format = Some((format, names, count));
                 text
             } else {
@@ -794,7 +799,7 @@ impl Engine {
                 stream.release(cursors);
                 txn.release_suspended_statement();
                 if let Some(format) = state.copy {
-                    exec::finish_copy_out(&format, responder)?;
+                    exec::finish_copy_out(&format, responder, state.emitted)?;
                 }
                 responder.command_complete(tag.as_str())?;
                 Ok(StreamStep::Complete)
@@ -985,6 +990,7 @@ impl Engine {
                     &stream.header,
                     &mut state.header_pending,
                     state.copy.as_ref(),
+                    state.emitted,
                     state.source_snapshot,
                     arena,
                     txn,
@@ -1122,6 +1128,7 @@ impl Engine {
         header: &crate::mem::buffer::FixedBuf,
         header_pending: &mut bool,
         copy: Option<&exec::CopyFmt>,
+        rows_emitted: u64,
         source_snapshot: u32,
         arena: &Arena,
         txn: &mut TxnState,
@@ -1240,6 +1247,7 @@ impl Engine {
                     frame,
                     responder,
                     projected.as_slice(),
+                    rows_emitted,
                 )?,
                 None => query::emit_data_row(
                     &self.shared.storage,

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Differential driver conformance: run real PostgreSQL client drivers (pgJDBC,
-# jackc/pgx, node-postgres) against a real PostgreSQL AND against pos3ql, and
+# jackc/pgx, node-postgres, Npgsql) against a real PostgreSQL AND against pos3ql, and
 # diff each driver's transcript. Every driver exercises the wire protocol its
 # own way — extended-protocol binds, binary parameter/result formats, and the
 # DatabaseMetaData / catalog introspection ORMs and tools issue — so a mismatch
@@ -14,7 +14,6 @@
 set -u
 cd "$(dirname "$0")/../.." || exit
 DRV=tests/external/drivers
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/pos3ql-drivers.XXXXXX")
 
 PGHOST=${PGHOST:-127.0.0.1}
 PGPORT=${PGPORT:-5432}
@@ -23,12 +22,16 @@ export PGHOST PGPORT PGUSER
 P3_PORT=${P3_PORT:-15599}
 : "${POS3QL_VENV:?set the pinned Python test environment}"
 : "${POS3QL_DRIVER_EVIDENCE:?set the client evidence directory}"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/pos3ql-drivers.XXXXXX") || exit 1
 
 PASS=0 FAIL=0
 ok()  { PASS=$((PASS+1)); echo "PASS: $1"; }
 bad() { FAIL=$((FAIL+1)); echo "FAIL: $1"; }
 cleanup() {
-  [[ -n "${P3_PID:-}" ]] && kill "$P3_PID" 2>/dev/null
+  if [[ -n "${P3_PID:-}" ]]; then
+    kill "$P3_PID" 2>/dev/null || true
+    wait "$P3_PID" 2>/dev/null || true
+  fi
   mkdir -p "$POS3QL_DRIVER_EVIDENCE"
   find "$WORK" -maxdepth 1 -type f -exec cp {} "$POS3QL_DRIVER_EVIDENCE/" \;
   rm -rf "$WORK"
@@ -100,11 +103,27 @@ max_prepared_transactions = 8
 EOF
 "$POS3QL_BIN" --config "$WORK/p3.conf" > "$WORK/p3.log" 2>&1 &
 P3_PID=$!
+server_ready=false
 for _ in $(seq 1 100); do
-  psql -h 127.0.0.1 -p "$P3_PORT" -U "$PGUSER" -d postgres -tAc "SELECT 1" >/dev/null 2>&1 && break
+  if PGCONNECT_TIMEOUT=2 psql -h 127.0.0.1 -p "$P3_PORT" -U "$PGUSER" -d postgres -tAc "SELECT 1" >/dev/null 2>&1; then
+    server_ready=true
+    break
+  fi
+  kill -0 "$P3_PID" 2>/dev/null || break
   sleep 0.1
 done
-echo "reference: $(psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d postgres -tAc 'SHOW server_version')"
+if [[ $server_ready != true ]]; then
+  echo "FAIL: pos3ql did not accept driver connections"
+  tail -80 "$WORK/p3.log"
+  exit 1
+fi
+if ! PGCONNECT_TIMEOUT=2 psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d postgres \
+    -tAc 'SHOW server_version' > "$WORK/reference-version.txt" 2>&1; then
+  echo "FAIL: the PostgreSQL reference did not accept driver connections"
+  cat "$WORK/reference-version.txt"
+  exit 1
+fi
+echo "reference: $(cat "$WORK/reference-version.txt")"
 "$POS3QL_VENV/bin/python" -m pip freeze > "$WORK/python-packages.txt" || exit 1
 
 # Run a driver transcript against a host:port, writing to $1.
@@ -232,6 +251,24 @@ if command -v node >/dev/null; then
   diff_driver node nodedrv
 else
   echo "SKIP: node (no node)"
+fi
+
+# --- Npgsql (.NET) --------------------------------------------------------
+# Build once from the locked packages and keep restore/build logs apart
+# from the transcript produced by both runs of the same assembly.
+NPGSQL_DIR="$WORK/npgsql"
+if cp -R "$DRV/npgsql" "$NPGSQL_DIR" && (
+  cd "$NPGSQL_DIR" || exit 1
+  export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+  dotnet --version > "$WORK/dotnet-version.txt" &&
+    dotnet restore --locked-mode --source https://api.nuget.org/v3/index.json &&
+    dotnet build --no-restore --configuration Release --output "$NPGSQL_DIR/out"
+) > "$WORK/npgsql-build.log" 2>&1; then
+  npgsql() { run "$1" "$2" "$3" dotnet "$NPGSQL_DIR/out/NpgsqlDriver.dll"; }
+  diff_driver npgsql npgsql
+else
+  bad "npgsql (locked restore or build failed)"
+  cat "$WORK/npgsql-build.log"
 fi
 
 echo ""

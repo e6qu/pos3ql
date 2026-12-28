@@ -1572,8 +1572,7 @@ impl<'b> Responder<'b> {
         })
     }
 
-    /// One raw binary replication CopyData frame. Unlike COPY rows, logical
-    /// replication payloads carry their own message boundaries and no newline.
+    /// One CopyData frame with a caller-encoded payload.
     pub fn copy_data(&mut self, write: &dyn Fn(&mut MsgOut)) -> Result<(), WireFull> {
         self.with_retry(|buffer| {
             let mut message = MsgOut::begin(buffer, b'd');
@@ -1582,15 +1581,20 @@ impl<'b> Responder<'b> {
         })
     }
 
-    /// The binary COPY file header: the 11-byte signature, an int32 flags word,
-    /// and an int32 header-extension length (both zero). One CopyData message.
-    pub fn copy_binary_header(&mut self) -> Result<(), WireFull> {
-        self.with_retry(|buffer| {
-            let mut m = MsgOut::begin(buffer, b'd');
-            m.bytes(b"PGCOPY\n\xff\r\n\0");
-            m.i32(0);
-            m.i32(0);
-            m.finish()
+    fn copy_binary_data(
+        &mut self,
+        first_frame: bool,
+        write: &dyn Fn(&mut MsgOut),
+    ) -> Result<(), WireFull> {
+        self.copy_data(&|m| {
+            // PostgreSQL puts the header in the same frame as the first row,
+            // or the trailer if the result is empty.
+            if first_frame {
+                m.bytes(b"PGCOPY\n\xff\r\n\0");
+                m.i32(0); // Flags.
+                m.i32(0); // Header extension length.
+            }
+            write(m);
         })
     }
 
@@ -1600,23 +1604,20 @@ impl<'b> Responder<'b> {
     /// flush-and-retry path, so it must be deterministic.
     pub fn copy_binary_row(
         &mut self,
+        first_row: bool,
         n_fields: usize,
         write: &dyn Fn(&mut MsgOut),
     ) -> Result<(), WireFull> {
-        self.with_retry(|buffer| {
-            let mut m = MsgOut::begin(buffer, b'd');
+        self.copy_binary_data(first_row, &|m| {
             m.i16(n_fields as i16);
-            write(&mut m);
-            m.finish()
+            write(m);
         })
     }
 
-    /// The binary COPY trailer: an int16 field count of -1. One CopyData message.
-    pub fn copy_binary_trailer(&mut self) -> Result<(), WireFull> {
-        self.with_retry(|buffer| {
-            let mut m = MsgOut::begin(buffer, b'd');
+    /// The binary COPY trailer uses an int16 field count of -1.
+    pub fn copy_binary_trailer(&mut self, empty: bool) -> Result<(), WireFull> {
+        self.copy_binary_data(empty, &|m| {
             m.i16(-1);
-            m.finish()
         })
     }
 

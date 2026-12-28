@@ -87358,17 +87358,14 @@ pub(crate) fn copy_select_text<'a>(
         .map_err(|_| sql_err!(sqlstate::INTERNAL_ERROR, "COPY query text is not UTF-8"))
 }
 
-/// Starts `COPY ... TO STDOUT` output: CopyOutResponse, the binary header and
-/// the optional header line of column names.
+/// Starts `COPY ... TO STDOUT` with CopyOutResponse and the optional header
+/// line of column names.
 pub(crate) fn begin_copy_out(
     fmt: &CopyFmt,
     names: &[&str],
     responder: &mut Responder,
 ) -> Result<(), crate::pg::wire::WireFull> {
     responder.copy_out_response(names.len(), fmt.binary)?;
-    if fmt.binary {
-        responder.copy_binary_header()?;
-    }
     if !matches!(fmt.header, crate::sql::ast::CopyHeader::None) {
         responder.copy_data_row(&|out| {
             for (i, name) in names.iter().enumerate() {
@@ -87398,9 +87395,10 @@ pub(crate) fn begin_copy_out(
 pub(crate) fn finish_copy_out(
     fmt: &CopyFmt,
     responder: &mut Responder,
+    rows_emitted: u64,
 ) -> Result<(), crate::pg::wire::WireFull> {
     if fmt.binary {
-        responder.copy_binary_trailer()?;
+        responder.copy_binary_trailer(rows_emitted == 0)?;
     }
     responder.copy_done()
 }
@@ -87414,6 +87412,7 @@ pub(crate) fn emit_copy_row(
     arena: &Arena,
     responder: &mut Responder,
     values: &[Datum],
+    rows_emitted: u64,
 ) -> Result<Result<(), SqlError>, crate::pg::wire::WireFull> {
     let n = values.len();
     if fmt.binary {
@@ -87430,7 +87429,7 @@ pub(crate) fn emit_copy_row(
                 Err(error) => return Ok(Err(error)),
             };
         }
-        responder.copy_binary_row(n, &|m| {
+        responder.copy_binary_row(rows_emitted == 0, n, &|m| {
             for (i, plan) in plans.iter().enumerate().take(n) {
                 encode_binary_field_plan(m, &values[i], *plan);
             }
@@ -87619,11 +87618,12 @@ fn copy_out_rows(
     let fmt = &fmt;
     let mut count = 0u64;
     super::query::select_into_rows(storage, txid, sel, arena, params, None, seq, &mut |vals| {
-        emit_copy_row(storage, txid, fmt, arena, responder, &vals[..n]).map_err(&mut wire)??;
+        emit_copy_row(storage, txid, fmt, arena, responder, &vals[..n], count)
+            .map_err(&mut wire)??;
         count += 1;
         Ok(())
     })?;
-    finish_copy_out(fmt, responder).map_err(&mut wire)?;
+    finish_copy_out(fmt, responder, count).map_err(&mut wire)?;
     Ok(count)
 }
 

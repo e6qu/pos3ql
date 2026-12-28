@@ -2501,13 +2501,60 @@ fn streamed_copy_fails_after_delivered_rows_and_matches_unstreamed_output() {
         fixture.engine.result_stream_metrics().spooled_shape,
         spooled + 1
     );
-    let data = |response: &[u8]| -> Vec<u8> {
-        messages(response)
-            .iter()
-            .filter(|message| message.0 == b'd')
-            .flat_map(|message| message.1.iter().copied())
-            .collect()
-    };
-    assert_eq!(data(&streamed), data(&small));
-    assert!(data(&streamed).starts_with(b"PGCOPY\n\xff\r\n\0"));
+    let frames = messages(&streamed);
+    assert_eq!(frames, messages(&small));
+    assert_eq!(frames[0], (b'H', &b"\x01\0\x02\0\x01\0\x01"[..]));
+    let header = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
+    for (index, (kind, payload)) in frames[1..5001].iter().enumerate() {
+        assert_eq!(*kind, b'd');
+        let row = if index == 0 {
+            payload.strip_prefix(header).unwrap()
+        } else {
+            payload
+        };
+        assert_eq!(row.len(), 214);
+        assert_eq!(&row[..6], b"\0\x02\0\0\0\xc8");
+        assert_eq!(&row[206..210], b"\0\0\0\x04");
+        assert_eq!(row[210..], ((index + 1) as u32).to_be_bytes());
+    }
+    assert_eq!(
+        frames[5001..],
+        [
+            (b'd', &b"\xff\xff"[..]),
+            (b'c', b""),
+            (b'C', b"COPY 5000\0"),
+            (b'Z', b"I")
+        ]
+    );
+}
+
+#[test]
+fn empty_binary_copy_combines_header_and_trailer() {
+    let (mut fixture, mut conn, mut client, _, _) =
+        stream_fixture(crate::config::TransactionMode::Mvcc, "copy-empty-binary");
+    let before = fixture.engine.result_stream_metrics();
+    for select in [
+        "SELECT id FROM big WHERE id < 0",
+        "SELECT id FROM big WHERE EXISTS (SELECT 1 WHERE big.id < 0) ORDER BY id",
+    ] {
+        let response = run(
+            &mut conn,
+            &mut fixture.engine,
+            &mut client,
+            &format!("COPY ({select}) TO STDOUT (FORMAT binary)"),
+        );
+        assert_eq!(
+            messages(&response),
+            [
+                (b'H', &b"\x01\0\x01\0\x01"[..]),
+                (b'd', b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0\xff\xff"),
+                (b'c', b""),
+                (b'C', b"COPY 0\0"),
+                (b'Z', b"I"),
+            ]
+        );
+    }
+    let after = fixture.engine.result_stream_metrics();
+    assert_eq!(after.opened, before.opened + 1);
+    assert_eq!(after.spooled_shape, before.spooled_shape + 1);
 }

@@ -8,7 +8,9 @@ and the exact external blocker or reason the defect cannot be repaired.
 The driver harness reports a server startup or reference connection failure
 before running the client suites. The Npgsql fixture checks connector reuse
 and session reset, including reuse after prepared commands, binary COPY and
-recovery from a statement error inside a transaction.
+recovery from a statement error inside a transaction. Binary COPY framing
+tests check that streams and spooled results put the file header in the same
+message as the first row or, for an empty export, the trailer.
 Worker coverage includes identity resets at commit, role renames across
 connections, and snapshot imports in implicit transaction blocks. The SQL
 fixtures check diagnostics against behavior verified on PostgreSQL 18.7.

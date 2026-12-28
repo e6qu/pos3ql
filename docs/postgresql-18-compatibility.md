@@ -41,7 +41,8 @@ Application fixtures run SQLAlchemy models and Alembic upgrades/downgrades
 through psycopg2 and psycopg 3 against both PostgreSQL and pos3ql.
 The Npgsql fixture exercises prepared parameter rebinding, batched and
 schema-only readers, binary COPY import and export, savepoint recovery,
-and pooled session reset on both servers.
+and pooled session reset on both servers. Binary COPY output follows
+PostgreSQL's message boundaries for both rows and empty results.
 
 ### Behavior details
 

@@ -536,7 +536,9 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 - [x] Run Npgsql against PostgreSQL and pos3ql. The fixture checks binary
   prepared parameter rebinding, batches and column descriptions, binary
-  COPY including cancellation, savepoint recovery, and pooled session reset.
+  COPY including cancellation and empty exports, savepoint recovery, and
+  pooled session reset. Binary COPY output keeps the header in the first
+  row's message, or in the trailer's message for an empty export.
 
 **Done when:** the checks compare only the public interface; no statement is
 refused for an internal figure; the items above are closed; and the client

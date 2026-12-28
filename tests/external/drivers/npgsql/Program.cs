@@ -170,7 +170,12 @@ static void TestCopy(NpgsqlConnection connection)
         }
         Equal(-1, reader.StartRow(), "COPY end without canceled import");
     }
-    Console.WriteLine("binary COPY import, cancellation and ordered export");
+    using (var empty = connection.BeginBinaryExport(
+        "COPY (SELECT id FROM npgsql_driver_items WHERE id < 0) TO STDOUT (FORMAT binary)"))
+    {
+        Equal(-1, empty.StartRow(), "empty COPY export");
+    }
+    Console.WriteLine("binary COPY import, cancellation and populated and empty exports");
 }
 
 static void TestSavepoint(NpgsqlConnection connection)

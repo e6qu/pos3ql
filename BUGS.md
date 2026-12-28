@@ -11,6 +11,10 @@ members, and the catalog state before and after a rollback. The forced-spill
 role fixture checks that a non-superuser with wrapper `USAGE` can create a
 foreign server while catalog history captures its changes. The core smoke
 test checks masking in `pg_user_mappings` and access denial to `pg_user_mapping`.
+The forced-spill partition fixture checks that a cold read counts one
+index scan per leaf even when the SELECT restarts. The storage regression
+checks that restarting preserves earlier scans, other transactions' counts
+and index statistics resets.
 The driver harness reports a server startup or reference connection failure
 before running the client suites. The Npgsql fixture checks connector reuse
 and session reset, including reuse after prepared commands, binary COPY and

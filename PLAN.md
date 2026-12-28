@@ -237,7 +237,8 @@ Foreign catalog changes register the transaction blocking a name, object,
 or dependent definition. Rewinding pending catalog changes wakes the waiters
 while the owning transaction stays open.
 An ordinary SELECT that starts over after a cold read drops the discarded
-attempt's sequential scan counters.
+attempt's sequential and index scan statistics. Shared index counters
+receive the completed attempt's counts for the same index and reset generation.
 The multi-worker writer fixture checks which backend blocks each statement
 and starts checking for a response after the blocker resolves.
 Queued notices and their context follow the connection across worker

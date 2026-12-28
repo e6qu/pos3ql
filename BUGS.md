@@ -7,7 +7,9 @@ recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
 The foreign-data catalog fixture checks private helper access, column-level
 option visibility, `PUBLIC` mapping options for server owners and their
-members, and the catalog state before and after a rollback.
+members, and the catalog state before and after a rollback. The forced-spill
+role fixture checks that a non-superuser with wrapper `USAGE` can create a
+foreign server while catalog history captures its changes.
 The driver harness reports a server startup or reference connection failure
 before running the client suites. The Npgsql fixture checks connector reuse
 and session reset, including reuse after prepared commands, binary COPY and

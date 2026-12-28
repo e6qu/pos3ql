@@ -7773,7 +7773,11 @@ pub(crate) fn synthesize_current<'a>(
     } else {
         "pg_catalog"
     };
-    if foreign_information::private_relation(namespace, name) {
+    // History records complete rows under the writer's transaction. SELECT
+    // permissions apply when those rows are exposed to a query.
+    if matches!(purpose, Materialization::Query)
+        && foreign_information::private_relation(namespace, name)
+    {
         foreign_information::require_private_read(
             storage,
             txid,

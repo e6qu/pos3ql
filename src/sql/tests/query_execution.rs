@@ -1,5 +1,5 @@
 use super::object_reads::{
-    accept, advance, read_request, replace_blocks, replace_uncached_blocks, reply,
+    HttpObjectServer, accept, advance, read_request, replace_blocks, replace_uncached_blocks, reply,
 };
 use super::*;
 use crate::sql::cursor::CursorScroll;
@@ -46,7 +46,6 @@ fn cold_partition_select_does_not_count_discarded_scan_attempts() {
     config.disk_cache_bytes = 0;
     config.memtable_bytes = 8 << 20;
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
-    let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 227);
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
@@ -66,25 +65,19 @@ fn cold_partition_select_does_not_count_discarded_scan_attempts() {
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
     let mut network = config.clone();
-    network.object_store_sim = false;
-    network.object_store_endpoint = listener.local_addr().unwrap().to_string();
-    network.object_store_access_key = "test-access".to_owned();
-    network.object_store_secret_key = "test-secret".to_owned();
+    // A partition scan can open a synchronous read while an async GET waits.
+    let server = HttpObjectServer::start(&mut network);
     replace_blocks(&mut engine, &network, config.block_cache_bytes);
     session.success(&mut engine, "BEGIN", true);
     session.send.clear();
     session.arena.reset();
 
-    let prefix = format!("/{}/", config.object_store_bucket);
-    let owner = ExecutionIdentity::new(1, engine.execution_identity().database_oid).read_owner();
     let mut waited = false;
-    let mut deadline = crate::test_wait::deadline();
+    let deadline = crate::test_wait::deadline();
     loop {
+        engine.bind_query_connection(session.connection_id);
         advance(&mut engine);
-        let previous = engine.replace_read_owner(Some(owner));
         let outcome = crate::mem::guard::forbid_alloc(|| {
             engine.execute_simple_from_steps(
                 "SELECT id, payload FROM cold_partition ORDER BY id",
@@ -100,7 +93,6 @@ fn cold_partition_select_does_not_count_discarded_scan_attempts() {
             )
         })
         .unwrap();
-        let _ = engine.replace_read_owner(previous);
         match outcome {
             ExecutionStatus::Complete => break,
             ExecutionStatus::Blocked {
@@ -112,29 +104,18 @@ fn cold_partition_select_does_not_count_discarded_scan_attempts() {
                 waited = true;
             }
         }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let request = read_request(&mut engine, &mut stream);
-                let body = namespace
-                    .borrow()
-                    .object_bytes(object_key(&request, &prefix))
-                    .unwrap()
-                    .to_vec();
-                reply(&mut stream, &request, &body);
-                deadline = crate::test_wait::deadline();
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    Instant::now() < deadline,
-                    "cold partition scan did not advance"
-                );
-                std::thread::yield_now();
-            }
-            Err(error) => panic!("cold partition accept: {error}"),
-        }
+        assert!(
+            Instant::now() < deadline,
+            "cold partition scan did not advance"
+        );
+        std::thread::yield_now();
     }
     assert!(waited, "the query must restart across a cold read");
-    assert!(error_sqlstates(session.send.readable()).is_empty());
+    assert!(
+        error_sqlstates(session.send.readable()).is_empty(),
+        "{}",
+        String::from_utf8_lossy(session.send.readable())
+    );
     assert_eq!(
         data_rows(session.send.readable()),
         ["1|a", "2|b", "11|c", "12|d"]
@@ -149,6 +130,8 @@ fn cold_partition_select_does_not_count_discarded_scan_attempts() {
         ["1|2", "1|2"],
     );
     session.success(&mut engine, "ROLLBACK", true);
+    drop((session, engine, server));
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
 }
 
 #[test]

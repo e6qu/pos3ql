@@ -1,6 +1,8 @@
 //! Fixed counter slots are admitted with catalog changes, then pinned by readers.
 
 use super::*;
+use crate::mem::arena::ArenaList;
+use core::cell::RefCell;
 
 const MAX_IMPLICIT: usize = MAX_COLUMNS + MAX_UNIQUES + MAX_EXCLUSIONS;
 
@@ -20,6 +22,7 @@ pub(super) struct IndexCounterSlot {
     reservations: usize,
     readers: usize,
     pub(super) statistics: IndexCumulativeStatistics,
+    reset_generation: u64,
     /// `pg_class.relpages` and `reltuples`, which no statistics reset
     /// touches, and whether a commit still has to journal them.
     relation: Option<IndexRelationCounts>,
@@ -43,6 +46,7 @@ impl IndexCounterSlot {
         reservations: 0,
         readers: 0,
         statistics: IndexCumulativeStatistics::EMPTY,
+        reset_generation: 0,
         relation: None,
         relation_revision: 0,
         relation_written: 0,
@@ -60,6 +64,16 @@ impl IndexCounterSlot {
             self.relation_staged = None;
             self.relation_unmodelled = false;
         }
+    }
+
+    pub(super) fn reset_statistics(&mut self) {
+        self.reset_generation = self.reset_generation.wrapping_add(1);
+        self.statistics = IndexCumulativeStatistics {
+            database: self.statistics.database,
+            oid: self.statistics.oid,
+            owner: self.statistics.owner,
+            ..IndexCumulativeStatistics::EMPTY
+        };
     }
 }
 
@@ -187,6 +201,63 @@ pub(crate) struct IndexStatisticsTicket {
     source: IndexStatisticsSource,
 }
 
+#[derive(Clone, Copy, Default)]
+struct IndexReads {
+    scans: u64,
+    last_scan: Option<i64>,
+    entries: u64,
+    fetches: u64,
+}
+
+impl IndexReads {
+    fn add(&mut self, reads: Self) {
+        self.scans = self.scans.saturating_add(reads.scans);
+        self.last_scan = self.last_scan.max(reads.last_scan);
+        self.entries = self.entries.saturating_add(reads.entries);
+        self.fetches = self.fetches.saturating_add(reads.fetches);
+    }
+
+    fn publish(self, statistics: &mut IndexCumulativeStatistics) {
+        statistics.idx_scan = statistics.idx_scan.saturating_add(self.scans);
+        statistics.last_idx_scan = statistics.last_idx_scan.max(self.last_scan);
+        statistics.idx_tup_read = statistics.idx_tup_read.saturating_add(self.entries);
+        statistics.idx_tup_fetch = statistics.idx_tup_fetch.saturating_add(self.fetches);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IndexReadDelta {
+    position: CounterPosition,
+    reset_generation: u64,
+    reads: IndexReads,
+}
+
+impl IndexReadDelta {
+    fn matches(self, slot: &IndexCounterSlot) -> bool {
+        slot.source.is_some()
+            && self.position.generation == slot.generation
+            && self.reset_generation == slot.reset_generation
+    }
+}
+
+struct IndexReadAttempt<'a> {
+    statistics: &'a Mutex<CumulativeStatistics>,
+    txid: u32,
+    deltas: RefCell<ArenaList<'a, IndexReadDelta>>,
+}
+
+thread_local! {
+    static INDEX_READ_ATTEMPT: Cell<*const ()> = const { Cell::new(core::ptr::null()) };
+}
+
+struct IndexReadAttemptScope(*const ());
+
+impl Drop for IndexReadAttemptScope {
+    fn drop(&mut self) {
+        INDEX_READ_ATTEMPT.with(|attempt| attempt.set(self.0));
+    }
+}
+
 impl IndexStatisticsCapture<'_> {
     pub(crate) fn ticket(&self) -> IndexStatisticsTicket {
         IndexStatisticsTicket {
@@ -215,27 +286,71 @@ impl IndexStatisticsCapture<'_> {
             ))
     }
 
-    pub(super) fn record_scan(&self, entries: usize, observed_at: i64) {
-        let mut statistics = self
-            .statistics
-            .lock()
-            .expect("cumulative statistics lock poisoned");
-        let slot = &mut statistics.indexes[self.position.slot];
-        assert_eq!(slot.generation, self.position.generation);
-        let value = &mut slot.statistics;
-        value.idx_scan = value.idx_scan.saturating_add(1);
-        value.last_idx_scan = Some(observed_at);
-        value.idx_tup_read = value.idx_tup_read.saturating_add(entries as u64);
+    pub(super) fn record_scan(
+        &self,
+        txid: u32,
+        entries: usize,
+        observed_at: i64,
+    ) -> Result<(), SqlError> {
+        self.record_reads(
+            txid,
+            IndexReads {
+                scans: 1,
+                last_scan: Some(observed_at),
+                entries: entries as u64,
+                fetches: 0,
+            },
+        )
     }
 
-    pub(super) fn record_tuple(&self) {
+    pub(super) fn record_tuple(&self, txid: u32) -> Result<(), SqlError> {
+        self.record_reads(
+            txid,
+            IndexReads {
+                fetches: 1,
+                ..IndexReads::default()
+            },
+        )
+    }
+
+    fn record_reads(&self, txid: u32, reads: IndexReads) -> Result<(), SqlError> {
         let mut statistics = self
             .statistics
             .lock()
             .expect("cumulative statistics lock poisoned");
         let slot = &mut statistics.indexes[self.position.slot];
         assert_eq!(slot.generation, self.position.generation);
-        slot.statistics.idx_tup_fetch = slot.statistics.idx_tup_fetch.saturating_add(1);
+        let active = INDEX_READ_ATTEMPT.with(Cell::get);
+        // The scope keeps the stack-owned attempt live on this thread.
+        let attempt = unsafe { active.cast::<IndexReadAttempt<'_>>().as_ref() };
+        let Some(attempt) = attempt.filter(|attempt| {
+            attempt.txid == txid && core::ptr::eq(attempt.statistics, self.statistics)
+        }) else {
+            reads.publish(&mut slot.statistics);
+            return Ok(());
+        };
+        let to_sql_error = |error| sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "{}", error);
+        let delta = IndexReadDelta {
+            position: self.position,
+            reset_generation: slot.reset_generation,
+            reads,
+        };
+        let mut deltas = attempt.deltas.borrow_mut();
+        if let Some(saved) = deltas
+            .as_mut_slice()
+            .map_err(to_sql_error)?
+            .iter_mut()
+            .find(|saved| saved.position.slot == self.position.slot)
+        {
+            if saved.matches(slot) {
+                saved.reads.add(reads);
+            } else {
+                *saved = delta;
+            }
+        } else {
+            deltas.push(delta).map_err(to_sql_error)?;
+        }
+        Ok(())
     }
 }
 
@@ -253,6 +368,37 @@ impl Drop for IndexStatisticsCapture<'_> {
 }
 
 impl Storage {
+    pub(super) fn with_index_read_attempt<T>(
+        &self,
+        txid: u32,
+        arena: &Arena,
+        attempt: impl FnOnce() -> (T, bool),
+    ) -> (T, bool) {
+        let pending = IndexReadAttempt {
+            statistics: &self.cumulative_statistics,
+            txid,
+            deltas: RefCell::new(ArenaList::new_persistent(arena)),
+        };
+        let scope = IndexReadAttemptScope(
+            INDEX_READ_ATTEMPT.with(|active| active.replace(core::ptr::from_ref(&pending).cast())),
+        );
+        let (result, restart) = attempt();
+        drop(scope);
+        let deltas = pending.deltas.into_inner();
+        if !restart && !deltas.is_empty() {
+            let mut statistics = self.cumulative_statistics();
+            for delta in deltas.borrowed_slice() {
+                let slot = &mut statistics.indexes[delta.position.slot];
+                // Concurrent reads add their own deltas. A reset or a new
+                // index in this slot invalidates counts for its old occupant.
+                if delta.matches(slot) {
+                    delta.reads.publish(&mut slot.statistics);
+                }
+            }
+        }
+        (result, restart)
+    }
+
     pub(crate) fn index_statistics_bytes(slots: usize) -> Option<usize> {
         core::alloc::Layout::array::<IndexCounterSlot>(slots)
             .ok()

@@ -19,6 +19,7 @@ use super::{
     PG_STATIO_INDEXES_COLUMNS, PG_STATIO_SEQUENCES_COLUMNS, PG_STATIO_TABLES_COLUMNS,
     PG_WAIT_EVENTS_COLUMNS, SynthDef,
 };
+use crate::sql::types::ArrElem;
 
 pub(super) fn definition(name: &str, information_schema: bool) -> Option<SynthDef<'_>> {
     let columns: &[(&str, ColType)] = match (information_schema, name) {
@@ -1169,6 +1170,50 @@ pub(super) fn definition(name: &str, information_schema: bool) -> Option<SynthDe
             ("seqmin", ColType::Int8),
             ("seqcache", ColType::Int8),
             ("seqcycle", ColType::Bool),
+        ],
+        (true, "_pg_foreign_data_wrappers") => &[
+            ("oid", ColType::Oid),
+            ("fdwowner", ColType::Oid),
+            ("fdwoptions", ColType::Array(ArrElem::Text)),
+            ("foreign_data_wrapper_catalog", ColType::Name),
+            ("foreign_data_wrapper_name", ColType::Name),
+            ("authorization_identifier", ColType::Name),
+            ("foreign_data_wrapper_language", ColType::Varchar),
+        ],
+        (true, "_pg_foreign_servers") => &[
+            ("oid", ColType::Oid),
+            ("srvoptions", ColType::Array(ArrElem::Text)),
+            ("foreign_server_catalog", ColType::Name),
+            ("foreign_server_name", ColType::Name),
+            ("foreign_data_wrapper_catalog", ColType::Name),
+            ("foreign_data_wrapper_name", ColType::Name),
+            ("foreign_server_type", ColType::Varchar),
+            ("foreign_server_version", ColType::Varchar),
+            ("authorization_identifier", ColType::Name),
+        ],
+        (true, "_pg_foreign_tables") => &[
+            ("foreign_table_catalog", ColType::Name),
+            ("foreign_table_schema", ColType::Name),
+            ("foreign_table_name", ColType::Name),
+            ("ftoptions", ColType::Array(ArrElem::Text)),
+            ("foreign_server_catalog", ColType::Name),
+            ("foreign_server_name", ColType::Name),
+            ("authorization_identifier", ColType::Name),
+        ],
+        (true, "_pg_foreign_table_columns") => &[
+            ("nspname", ColType::Name),
+            ("relname", ColType::Name),
+            ("attname", ColType::Name),
+            ("attfdwoptions", ColType::Array(ArrElem::Text)),
+        ],
+        (true, "_pg_user_mappings") => &[
+            ("oid", ColType::Oid),
+            ("umoptions", ColType::Array(ArrElem::Text)),
+            ("umuser", ColType::Oid),
+            ("authorization_identifier", ColType::Name),
+            ("foreign_server_catalog", ColType::Name),
+            ("foreign_server_name", ColType::Name),
+            ("srvowner", ColType::Name),
         ],
         (true, "foreign_data_wrappers") => &[
             ("foreign_data_wrapper_catalog", ColType::Name),

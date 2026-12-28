@@ -5162,6 +5162,90 @@ fn retired_relation_counters_never_reach_a_reusing_table() {
 }
 
 #[test]
+fn restarted_reads_keep_only_completed_scan_statistics() {
+    let config = test_config();
+    let mut budget = test_budget(&config);
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let arena = Arena::new(&mut budget, "statement read statistics", 4096).unwrap();
+    let mut definition = make_def("read_statistics", &[("id", ColType::Int4, true)]);
+    definition.columns[0].primary = true;
+    let table = storage.create_table(definition).unwrap();
+    let relation = storage.select_relation(table);
+    let database = storage.table(table).database();
+    let oid = storage
+        .table_def(table, 0)
+        .column_index_identity(0)
+        .unwrap()
+        .oid();
+    let index = storage.capture_index_statistics(1, table, oid).unwrap();
+    let read = |txid, index, entries, time| {
+        storage
+            .record_relation_scan(txid, relation, index, entries, time)
+            .unwrap();
+        storage
+            .record_relation_tuple_read(txid, relation, index)
+            .unwrap();
+    };
+
+    crate::mem::guard::forbid_alloc(|| {
+        read(1, None, 0, 10);
+        read(1, Some(&index), 3, 10);
+        storage.set_cumulative_transaction_nest_level(1, 2);
+        storage
+            .with_relation_read_attempt(1, &arena, || {
+                read(1, None, 0, 20);
+                read(1, Some(&index), 4, 20);
+                read(2, Some(&index), 5, 21);
+                ((), true)
+            })
+            .unwrap();
+        let local = storage.relation_transaction_statistics(1, relation);
+        assert_eq!((local.seq_scan, local.seq_tup_read), (1, 1));
+        assert_eq!(
+            (local.idx_scan, local.idx_tup_read, local.idx_tup_fetch),
+            (1, 3, 1)
+        );
+        assert_eq!(
+            (local.last_seq_scan, local.last_idx_scan),
+            (Some(10), Some(10))
+        );
+        assert_eq!(
+            storage
+                .relation_transaction_statistics(2, relation)
+                .idx_scan,
+            1
+        );
+        let shared = storage.index_cumulative_statistics(database, oid);
+        assert_eq!(
+            (shared.idx_scan, shared.idx_tup_read, shared.idx_tup_fetch),
+            (2, 8, 2)
+        );
+        assert_eq!(shared.last_idx_scan, Some(21));
+
+        storage
+            .with_relation_read_attempt(1, &arena, || {
+                read(1, Some(&index), 4, 30);
+                storage.reset_index_statistics(database, oid);
+                read(1, Some(&index), 6, 31);
+                read(2, Some(&index), 7, 32);
+                ((), false)
+            })
+            .unwrap();
+        let local = storage.relation_transaction_statistics(1, relation);
+        assert_eq!(
+            (local.idx_scan, local.idx_tup_read, local.idx_tup_fetch),
+            (3, 13, 3)
+        );
+        let shared = storage.index_cumulative_statistics(database, oid);
+        assert_eq!(
+            (shared.idx_scan, shared.idx_tup_read, shared.idx_tup_fetch),
+            (2, 13, 2)
+        );
+        assert_eq!(shared.last_idx_scan, Some(32));
+    });
+}
+
+#[test]
 fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
     let mut config = test_config();
     config.index_statistics_slots = 3;

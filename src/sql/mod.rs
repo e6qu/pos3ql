@@ -20764,42 +20764,34 @@ impl Engine {
             // A rejected shape owns no retained reader or arena description.
             unsafe { arena.rewind_to(mark) };
         }
-        let read_checkpoint = if level == StatementLevel::TopLevel && self.block_reads.is_some() {
-            match self
-                .shared
-                .storage
-                .checkpoint_sequential_reads(txn.txid, arena)
-            {
-                Ok(checkpoint) => Some(checkpoint),
-                Err(error) => return Ok(Err(error)),
-            }
-        } else {
-            None
-        };
-        let effect_epoch = query::statement_effect_epoch();
+        let retryable = level == StatementLevel::TopLevel && self.block_reads.is_some();
+        let shared = retryable.then(|| std::sync::Arc::clone(&self.shared));
         let transaction = txn.txid;
-        let outcome = self.execute_select_attempts(
-            statement,
-            arena,
-            params,
-            source_snapshot,
-            txn,
-            sqlprep,
-            cursors,
-            guc,
-            responder,
-        );
-        if let Some(checkpoint) = read_checkpoint
-            && matches!(&outcome, Ok(Err(error)) if error.sqlstate == sqlstate::INTERNAL_IO_WAIT)
-            && transaction == txn.txid
-            && effect_epoch == query::statement_effect_epoch()
-        {
-            // These scans will start again at the retained statement snapshot.
-            self.shared
+        let mut execute = || {
+            let effect_epoch = query::statement_effect_epoch();
+            let outcome = self.execute_select_attempts(
+                statement,
+                arena,
+                params,
+                source_snapshot,
+                txn,
+                sqlprep,
+                cursors,
+                guc,
+                responder,
+            );
+            let restart = matches!(&outcome, Ok(Err(error)) if error.sqlstate == sqlstate::INTERNAL_IO_WAIT)
+                && transaction == txn.txid
+                && effect_epoch == query::statement_effect_epoch();
+            (outcome, restart)
+        };
+        match shared {
+            Some(shared) => shared
                 .storage
-                .rewind_sequential_reads(transaction, checkpoint);
+                .with_relation_read_attempt(transaction, arena, execute)
+                .unwrap_or_else(|error| Ok(Err(error))),
+            None => execute().0,
         }
-        outcome
     }
 
     /// Runs a read-only SELECT in attempts: an attempt that stops for a

@@ -18521,12 +18521,16 @@ pub(crate) struct RelationTransactionStatistics {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SequentialReadCheckpoint {
+struct RelationReadCheckpoint {
     relation: SelectedRelation,
     nest_level: usize,
-    scans: u64,
-    last_scan: Option<i64>,
-    tuples: u64,
+    seq_scan: u64,
+    last_seq_scan: Option<i64>,
+    seq_tup_read: u64,
+    idx_scan: u64,
+    last_idx_scan: Option<i64>,
+    idx_tup_read: u64,
+    idx_tup_fetch: u64,
 }
 
 impl RelationTransactionStatistics {
@@ -21347,8 +21351,7 @@ impl Storage {
                     statistics.idx_tup_read.saturating_add(index_entries as u64);
             })?;
         }
-        index.record_scan(index_entries, observed_at);
-        Ok(())
+        index.record_scan(txid, index_entries, observed_at)
     }
 
     pub(crate) fn record_relation_tuple_read(
@@ -21365,43 +21368,59 @@ impl Storage {
                 statistics.idx_tup_fetch = statistics.idx_tup_fetch.saturating_add(1);
             })?;
         }
-        index.record_tuple();
-        Ok(())
+        index.record_tuple(txid)
     }
 
-    /// Captures the transaction's sequential read counters before an
-    /// executor attempt that may have to start its scans again.
-    pub(crate) fn checkpoint_sequential_reads<'a>(
+    /// `attempt` returns whether the executor will restart at its retained
+    /// statement snapshot. Discard read statistics for those attempts.
+    pub(crate) fn with_relation_read_attempt<T>(
+        &self,
+        txid: u32,
+        arena: &Arena,
+        attempt: impl FnOnce() -> (T, bool),
+    ) -> Result<T, SqlError> {
+        let checkpoint = self.checkpoint_relation_reads(txid, arena)?;
+        let (result, restart) = self.with_index_read_attempt(txid, arena, attempt);
+        if restart {
+            self.rewind_relation_reads(txid, checkpoint);
+        }
+        Ok(result)
+    }
+
+    fn checkpoint_relation_reads<'a>(
         &self,
         txid: u32,
         arena: &'a Arena,
-    ) -> Result<&'a [SequentialReadCheckpoint], SqlError> {
+    ) -> Result<&'a [RelationReadCheckpoint], SqlError> {
         let cumulative = self.cumulative_statistics();
-        let mut entries = cumulative
-            .relation_transactions
-            .iter()
-            .filter(|entry| entry.txid == txid && (entry.seq_scan != 0 || entry.seq_tup_read != 0));
+        let mut entries = cumulative.relation_transactions.iter().filter(|entry| {
+            entry.txid == txid
+                && (entry.seq_scan != 0
+                    || entry.seq_tup_read != 0
+                    || entry.idx_scan != 0
+                    || entry.idx_tup_fetch != 0)
+        });
         let len = entries.clone().count();
         arena
             .alloc_slice_with(len, |_| {
                 let entry = entries.next().expect("counted under the statistics guard");
-                SequentialReadCheckpoint {
+                RelationReadCheckpoint {
                     relation: entry.relation,
                     nest_level: entry.nest_level,
-                    scans: entry.seq_scan,
-                    last_scan: entry.last_seq_scan,
-                    tuples: entry.seq_tup_read,
+                    seq_scan: entry.seq_scan,
+                    last_seq_scan: entry.last_seq_scan,
+                    seq_tup_read: entry.seq_tup_read,
+                    idx_scan: entry.idx_scan,
+                    last_idx_scan: entry.last_idx_scan,
+                    idx_tup_read: entry.idx_tup_read,
+                    idx_tup_fetch: entry.idx_tup_fetch,
                 }
             })
             .map(|entries| &*entries)
             .map_err(|error| sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "{}", error))
     }
 
-    pub(crate) fn rewind_sequential_reads(
-        &self,
-        txid: u32,
-        checkpoint: &[SequentialReadCheckpoint],
-    ) {
+    fn rewind_relation_reads(&self, txid: u32, checkpoint: &[RelationReadCheckpoint]) {
         let mut cumulative = self.cumulative_statistics();
         for entry in cumulative
             .relation_transactions
@@ -21411,12 +21430,13 @@ impl Storage {
             let saved = checkpoint.iter().find(|saved| {
                 saved.relation == entry.relation && saved.nest_level == entry.nest_level
             });
-            let (scans, last_scan, tuples) = saved.map_or((0, None, 0), |saved| {
-                (saved.scans, saved.last_scan, saved.tuples)
-            });
-            entry.seq_scan = scans;
-            entry.last_seq_scan = last_scan;
-            entry.seq_tup_read = tuples;
+            entry.seq_scan = saved.map_or(0, |saved| saved.seq_scan);
+            entry.last_seq_scan = saved.and_then(|saved| saved.last_seq_scan);
+            entry.seq_tup_read = saved.map_or(0, |saved| saved.seq_tup_read);
+            entry.idx_scan = saved.map_or(0, |saved| saved.idx_scan);
+            entry.last_idx_scan = saved.and_then(|saved| saved.last_idx_scan);
+            entry.idx_tup_read = saved.map_or(0, |saved| saved.idx_tup_read);
+            entry.idx_tup_fetch = saved.map_or(0, |saved| saved.idx_tup_fetch);
         }
     }
 
@@ -22024,12 +22044,7 @@ impl Storage {
         }
         for entry in cumulative.indexes.iter_mut() {
             if entry.statistics.database == database {
-                entry.statistics = IndexCumulativeStatistics {
-                    database,
-                    oid: entry.statistics.oid,
-                    owner: entry.statistics.owner,
-                    ..IndexCumulativeStatistics::EMPTY
-                };
+                entry.reset_statistics();
             }
         }
         let functions = &mut cumulative.functions;
@@ -22067,12 +22082,7 @@ impl Storage {
                 && entry.statistics.database == database
                 && entry.statistics.oid == oid
             {
-                entry.statistics = IndexCumulativeStatistics {
-                    database,
-                    oid,
-                    owner: entry.statistics.owner,
-                    ..IndexCumulativeStatistics::EMPTY
-                };
+                entry.reset_statistics();
             }
         }
     }

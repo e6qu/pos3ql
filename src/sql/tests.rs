@@ -10539,17 +10539,23 @@ fn foreign_data_catalog_views_enforce_postgresql_credential_visibility() {
         &mut engine,
         &mut budget,
         "SET ROLE mapping_observer; \
-         SELECT umoptions IS NULL FROM pg_user_mapping; \
          SELECT umoptions IS NULL FROM pg_user_mappings; \
          SELECT option_name, option_value IS NULL \
            FROM information_schema.user_mapping_options ORDER BY option_name; RESET ROLE",
     );
     assert_eq!(
         data_rows(&hidden),
-        ["t", "t", "password|t", "user|t"],
+        ["t", "password|t", "user|t"],
         "{}",
         String::from_utf8_lossy(&hidden)
     );
+
+    let restricted = run_with(
+        &mut engine,
+        &mut budget,
+        "SET ROLE mapping_observer; SELECT count(*) FROM pg_user_mapping",
+    );
+    assert_eq!(error_sqlstates(&restricted), ["42501"]);
 }
 
 #[test]

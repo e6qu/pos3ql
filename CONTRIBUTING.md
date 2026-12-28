@@ -199,7 +199,7 @@ they add no callable functions.
 |---|---|---|
 | CI | `ci.yml` | Formatting and type checks; architecture, bug, docs, vendor, fixture-number, timeout and duplicate guards; tool tests; Linux amd64 build and Clippy; 12 library shards (`tools/test-lib-shard.sh N-of-12`); native build, two library test suite builds with their partition guard, test (call contracts and boundaries in separate jobs) and lint on Linux arm64 and macOS arm64; macOS mutex ThreadSanitizer gate; Miri ownership (`memory-sql`, `sql-exec`, `storage`, `storage-definitions`, `storage-waits`); object-store qualification; storage VOPR; release install; performance smoke; embedded capacity |
 | Differential | `differential.yml` | One release binary, then sharded PostgreSQL comparisons, vendored SQLLogicTest and regression slices, generated queries and external execution paths (`tests/external/ci_diff.sh`) |
-| Drivers | `drivers.yml` | pgJDBC, pgx, node-postgres, psycopg2, and SQLAlchemy/Alembic with both psycopg2 and psycopg 3, against PostgreSQL and pos3ql (`tests/external/ci_drivers.sh`) |
+| Drivers | `drivers.yml` | pgJDBC, pgx, node-postgres, Npgsql, psycopg2, and SQLAlchemy/Alembic with both psycopg2 and psycopg 3, against PostgreSQL and pos3ql (`tests/external/ci_drivers.sh`) |
 | coverage | `coverage.yml` | Instrumented library and external shards (`tools/coverage.sh`), crash torture, worker reload and cold recovery in both transaction modes, merged 70% line floor (`tools/coverage-merge.py 70`) |
 
 Each workflow first calls `formatting.yml`: `cargo fmt --check` plus
@@ -304,6 +304,12 @@ To compare the two:
   `264310fd7b2cd76738787dc0b9f7ea2e3b11adc1`). The script verifies checksum and
   jar structure on download and cache restore. Change version, checksum, source
   and cache key together.
+- The Npgsql fixture targets .NET 10. Its project pins the NuGet versions and
+  SHA-512 hashes in
+  [packages.lock.json](tests/external/drivers/npgsql/packages.lock.json).
+  The driver harness restores in locked mode from the public NuGet feed,
+  builds once, and retains the restore and build log, SDK version, and
+  both server transcripts. [Npgsql 10.0.4 on NuGet](https://www.nuget.org/packages/Npgsql/10.0.4)
 - PostgreSQL 18.6 containers come from
   [Google's Docker Hub cache](https://docs.cloud.google.com/artifact-registry/docs/pull-cached-dockerhub-images),
   pinned to the Linux amd64 manifest

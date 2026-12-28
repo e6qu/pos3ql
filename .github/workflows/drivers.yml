@@ -105,6 +105,10 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
       - name: Client and migration conformance against PostgreSQL
         env:
           PGHOST: 127.0.0.1

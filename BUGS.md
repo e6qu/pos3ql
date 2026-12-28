@@ -5,6 +5,10 @@ Track unfinished release work in [PLAN.md](PLAN.md). The
 [verification guide](CONTRIBUTING.md#verification) lists the worker and
 recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
+The driver harness reports a server startup or reference connection failure
+before running the client suites. The Npgsql fixture checks connector reuse
+and session reset, including reuse after prepared commands, binary COPY and
+recovery from a statement error inside a transaction.
 Worker coverage includes identity resets at commit, role renames across
 connections, and snapshot imports in implicit transaction blocks. The SQL
 fixtures check diagnostics against behavior verified on PostgreSQL 18.7.

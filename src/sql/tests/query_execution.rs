@@ -50,13 +50,14 @@ fn cold_partition_select_does_not_count_discarded_scan_attempts() {
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    // The test store allocates its journal writes during fixture setup.
     session.success(
         &mut engine,
         "CREATE TABLE cold_partition(id int, payload text) PARTITION BY RANGE (id);
          CREATE TABLE cold_partition_low PARTITION OF cold_partition FOR VALUES FROM (0) TO (10);
          CREATE TABLE cold_partition_high PARTITION OF cold_partition FOR VALUES FROM (10) TO (20);
          INSERT INTO cold_partition VALUES (1,'a'), (2,'b'), (11,'c'), (12,'d')",
-        true,
+        false,
     );
     assert!(engine.checkpoint().unwrap());
     drop((session, engine));

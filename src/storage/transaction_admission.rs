@@ -387,72 +387,76 @@ mod tests {
         });
     }
 
-    #[test]
-    fn transaction_admission_completion_wakes_after_intermediate_owner_cleanup() {
-        for success in [true, false] {
+    mod wait_registration {
+        use super::*;
+
+        #[test]
+        fn transaction_admission_completion_wakes_after_intermediate_owner_cleanup() {
             let (storage, _) = fixture(TransactionMode::Mvcc);
-            crate::mem::guard::forbid_alloc(|| {
-                let installing = storage.begin_transaction_installation(8, 9).unwrap();
-                let reader = storage.transaction_wait_owner(99);
-                assert_eq!(
-                    storage.statement_snapshot_lsn(99).unwrap_err().sqlstate,
-                    sqlstate::INTERNAL_LOCK_WAIT
-                );
-                assert!(!storage.lock_state().row.wait_ready(reader));
-                storage.end_transaction_snapshots(8, crate::storage::SnapshotCleanup::Schedule);
-                assert!(storage.lock_state().row.wait_ready(reader));
-                assert_eq!(
-                    storage.statement_snapshot_lsn(99).unwrap_err().sqlstate,
-                    sqlstate::INTERNAL_LOCK_WAIT
-                );
-                assert!(!storage.lock_state().row.wait_ready(reader));
-                if success {
-                    installing.complete();
-                } else {
-                    drop(installing);
-                }
-                assert!(
-                    storage.lock_state().row.wait_ready(reader),
-                    "final publication must release a wait registered after snapshot cleanup"
-                );
-                if success {
-                    assert_eq!(storage.statement_snapshot_lsn(99).unwrap(), 9);
-                } else {
+            for (success, lsn) in [(true, 9), (false, 11)] {
+                crate::mem::guard::forbid_alloc(|| {
+                    let installing = storage.begin_transaction_installation(8, lsn).unwrap();
+                    let reader = storage.transaction_wait_owner(99);
                     assert_eq!(
                         storage.statement_snapshot_lsn(99).unwrap_err().sqlstate,
-                        sqlstate::TRANSACTION_RESOLUTION_UNKNOWN
+                        sqlstate::INTERNAL_LOCK_WAIT
                     );
-                }
-            });
+                    assert!(!storage.lock_state().row.wait_ready(reader));
+                    storage.end_transaction_snapshots(8, crate::storage::SnapshotCleanup::Schedule);
+                    assert!(storage.lock_state().row.wait_ready(reader));
+                    assert_eq!(
+                        storage.statement_snapshot_lsn(99).unwrap_err().sqlstate,
+                        sqlstate::INTERNAL_LOCK_WAIT
+                    );
+                    assert!(!storage.lock_state().row.wait_ready(reader));
+                    if success {
+                        installing.complete();
+                    } else {
+                        drop(installing);
+                    }
+                    assert!(
+                        storage.lock_state().row.wait_ready(reader),
+                        "final publication must release a wait registered after snapshot cleanup"
+                    );
+                    if success {
+                        assert_eq!(storage.statement_snapshot_lsn(99).unwrap(), lsn);
+                    } else {
+                        assert_eq!(
+                            storage.statement_snapshot_lsn(99).unwrap_err().sqlstate,
+                            sqlstate::TRANSACTION_RESOLUTION_UNKNOWN
+                        );
+                    }
+                });
+            }
         }
-    }
 
-    #[test]
-    fn concurrent_index_wait_ends_when_the_snapshot_holder_retires() {
-        let (storage, _) = fixture(TransactionMode::Mvcc);
-        crate::mem::guard::forbid_alloc(|| {
-            crate::sql::set_execution_connection_id(11);
-            let holder = storage.start_transaction_identity().unwrap();
-            crate::sql::set_execution_connection_id(22);
-            let waiter = storage.start_transaction_identity().unwrap();
-            let mut next = 0;
-            assert_eq!(
+        #[test]
+        fn concurrent_index_wait_ends_when_the_snapshot_holder_retires() {
+            let (storage, _) = fixture(TransactionMode::Mvcc);
+            crate::mem::guard::forbid_alloc(|| {
+                crate::sql::set_execution_connection_id(11);
+                let holder = storage.start_transaction_identity().unwrap();
+                crate::sql::set_execution_connection_id(22);
+                let waiter = storage.start_transaction_identity().unwrap();
+                let mut next = 0;
+                assert_eq!(
+                    storage
+                        .wait_for_index_holders(waiter, &[holder], &mut next)
+                        .unwrap_err()
+                        .sqlstate,
+                    sqlstate::INTERNAL_LOCK_WAIT
+                );
+                assert!(!storage.lock_wait_ready(22));
+                storage.finish_transaction_identity(holder, false);
+                assert!(storage.lock_wait_ready(22));
                 storage
                     .wait_for_index_holders(waiter, &[holder], &mut next)
-                    .unwrap_err()
-                    .sqlstate,
-                sqlstate::INTERNAL_LOCK_WAIT
-            );
-            assert!(!storage.lock_wait_ready(22));
-            storage.finish_transaction_identity(holder, false);
-            assert!(storage.lock_wait_ready(22));
-            storage
-                .wait_for_index_holders(waiter, &[holder], &mut next)
-                .unwrap();
-            assert_eq!(next, 1);
-            storage.finish_transaction_identity(waiter, false);
-            crate::sql::set_execution_connection_id(0);
-        });
+                    .unwrap();
+                assert_eq!(next, 1);
+                storage.finish_transaction_identity(waiter, false);
+                crate::sql::set_execution_connection_id(0);
+            });
+        }
     }
 
     #[test]

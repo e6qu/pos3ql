@@ -16,6 +16,7 @@ GROUPS = {
         "storage::definition_images::",
         "storage::transaction_admission::",
     ),
+    "storage-waits": ("storage::transaction_admission::tests::wait_registration::",),
 }
 
 

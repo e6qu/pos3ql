@@ -117,6 +117,8 @@ mod information;
 mod privileges;
 #[path = "catalog_routines.rs"]
 mod routines;
+#[path = "catalog_type_information.rs"]
+mod type_information;
 
 #[path = "catalog_builtin_properties.rs"]
 mod builtin_properties;
@@ -7493,6 +7495,60 @@ pub(crate) fn synthesize<'a>(
             "parameters" => {
                 return routines::parameters(storage, txid, views::Read::Statement, arena);
             }
+            "attributes" => {
+                return type_information::attributes(storage, txid, views::Read::Statement, arena);
+            }
+            "character_sets" => {
+                return type_information::character_sets(
+                    storage,
+                    txid,
+                    views::Read::Statement,
+                    arena,
+                );
+            }
+            "domains" => {
+                return type_information::domains(storage, txid, views::Read::Statement, arena);
+            }
+            "domain_udt_usage" => {
+                return type_information::domain_udt_usage(
+                    storage,
+                    txid,
+                    views::Read::Statement,
+                    arena,
+                );
+            }
+            "user_defined_types" => {
+                return type_information::user_defined_types(
+                    storage,
+                    txid,
+                    views::Read::Statement,
+                    arena,
+                );
+            }
+            "data_type_privileges" => {
+                return type_information::data_type_privileges(
+                    storage,
+                    txid,
+                    views::Read::Statement,
+                    arena,
+                );
+            }
+            "element_types" => {
+                return type_information::element_types(
+                    storage,
+                    txid,
+                    views::Read::Statement,
+                    arena,
+                );
+            }
+            "udt_privileges" | "role_udt_grants" => {
+                let visibility = if name == "udt_privileges" {
+                    privileges::Visibility::Accessible
+                } else {
+                    privileges::Visibility::EnabledRoles
+                };
+                return privileges::types(storage, txid, views::Read::Statement, visibility, arena);
+            }
             "routine_privileges" => {
                 return privileges::routines(
                     storage,
@@ -8193,7 +8249,36 @@ pub(crate) fn synthesize_current<'a>(
             privileges::Visibility::EnabledRoles,
             arena,
         ),
-        (true, "domains") => info_domains(storage, txid, arena),
+        (true, "domains") => type_information::domains(storage, txid, views::Read::Current, arena),
+        (true, "attributes") => {
+            type_information::attributes(storage, txid, views::Read::Current, arena)
+        }
+        (true, "character_sets") => {
+            type_information::character_sets(storage, txid, views::Read::Current, arena)
+        }
+        (true, "user_defined_types") => {
+            type_information::user_defined_types(storage, txid, views::Read::Current, arena)
+        }
+        (true, "data_type_privileges") => {
+            type_information::data_type_privileges(storage, txid, views::Read::Current, arena)
+        }
+        (true, "element_types") => {
+            type_information::element_types(storage, txid, views::Read::Current, arena)
+        }
+        (true, "udt_privileges") => privileges::types(
+            storage,
+            txid,
+            views::Read::Current,
+            privileges::Visibility::Accessible,
+            arena,
+        ),
+        (true, "role_udt_grants") => privileges::types(
+            storage,
+            txid,
+            views::Read::Current,
+            privileges::Visibility::EnabledRoles,
+            arena,
+        ),
         (true, "domain_constraints") => {
             constraints::domains(storage, txid, views::Read::Current, arena)
         }
@@ -8202,7 +8287,9 @@ pub(crate) fn synthesize_current<'a>(
         }
         (true, "column_domain_usage") => info_column_domain_usage(storage, txid, arena),
         (true, "column_udt_usage") => info_column_udt_usage(storage, txid, arena),
-        (true, "domain_udt_usage") => info_domain_udt_usage(storage, txid, arena),
+        (true, "domain_udt_usage") => {
+            type_information::domain_udt_usage(storage, txid, views::Read::Current, arena)
+        }
         (true, "collations") => info_collations(storage, txid, arena),
         (true, "collation_character_set_applicability") => {
             info_collation_character_set_applicability(storage, txid, arena)
@@ -32477,170 +32564,6 @@ fn not_null_constraint_name<Definition0: crate::storage::DefinitionBacking>(
     .expect("stored NOT NULL constraint has a durable name")
 }
 
-fn info_domains<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    use super::information_schema_domains::InformationSchemaDomain;
-    let definition = schema::require("domains", true);
-    let visible_domains = (0..storage.domain_count())
-        .filter(|&slot| storage.domain_slot_visible_to(slot, txid))
-        .count();
-    let output = arena
-        .alloc_slice_with(visible_domains + InformationSchemaDomain::ALL.len(), |_| {
-            &[] as &[Datum]
-        })
-        .map_err(|_| arena_full())?;
-    let mut count = 0;
-    let character_bytes = storage
-        .current_database_encoding(txid)
-        .maximum_character_bytes();
-    for domain in InformationSchemaDomain::ALL {
-        let base = domain.base();
-        let scalar =
-            information::ScalarMetadata::new(base.oid(), domain.base_type_mod(), character_bytes)?;
-        let collated = domain.collation() == crate::sql::ast::Collation::C;
-        let collation = |value: &'static str| {
-            if collated {
-                text(value, arena)
-            } else {
-                Ok(Datum::Null)
-            }
-        };
-        output[count] = row(
-            &[
-                text("postgres", arena)?,
-                text("information_schema", arena)?,
-                text(domain.name(), arena)?,
-                text(base.name(), arena)?,
-                scalar.character_length.map_or(Datum::Null, Datum::Int4),
-                scalar.octet_length.map_or(Datum::Null, Datum::Int4),
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                collation("postgres")?,
-                collation("pg_catalog")?,
-                collation("C")?,
-                scalar.precision.map_or(Datum::Null, Datum::Int4),
-                scalar.radix.map_or(Datum::Null, Datum::Int4),
-                scalar.scale.map_or(Datum::Null, Datum::Int4),
-                scalar.datetime_precision.map_or(Datum::Null, Datum::Int4),
-                Datum::Null,
-                Datum::Null,
-                match domain.default_text() {
-                    Some(default) => text(default, arena)?,
-                    None => Datum::Null,
-                },
-                text("postgres", arena)?,
-                text("pg_catalog", arena)?,
-                text(base.catalog_name(), arena)?,
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                text("1", arena)?,
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    for slot in 0..storage.domain_count() {
-        let domain = storage.domain_for(slot, txid);
-        if !storage.domain_slot_visible_to(slot, txid) {
-            continue;
-        }
-        let type_mod = TypeMod::decode(domain.base, domain.base_type_mod);
-        let scalar = information::ScalarMetadata::new(
-            domain.base.oid(),
-            domain.base_type_mod,
-            storage
-                .current_database_encoding(txid)
-                .maximum_character_bytes(),
-        )?;
-        let interval_type = information_schema_interval_type(type_mod);
-        let (data_type, udt_schema, udt_name) = match domain.base_domain {
-            Some(parent) => (
-                "USER-DEFINED",
-                parent.schema,
-                StackStr::<64>::from_str(parent.name.as_str()),
-            ),
-            None => (
-                domain.base.name(),
-                SqlName::parse("pg_catalog").expect("catalog schema fits"),
-                StackStr::<64>::from_str(domain.base.catalog_name()),
-            ),
-        };
-        let default = match domain.default_expr {
-            Some(value) => text(
-                super::enum_values::checks::default_display(value.as_str(), arena)?,
-                arena,
-            )?,
-            None => Datum::Null,
-        };
-        // Every collation but `pg_catalog.default` is named.
-        let collation_names = match domain.collation {
-            crate::sql::ast::Collation::None | crate::sql::ast::Collation::Default => None,
-            crate::sql::ast::Collation::Catalog(selected) => {
-                let definition = storage.collation_definition(selected, txid)?;
-                Some((
-                    StackStr::<64>::from_str(definition.schema.as_str()),
-                    StackStr::<64>::from_str(definition.name.as_str()),
-                ))
-            }
-            builtin => Some((
-                StackStr::<64>::from_str("pg_catalog"),
-                StackStr::<64>::from_str(builtin.name()),
-            )),
-        };
-        let collation_columns = match &collation_names {
-            Some((schema, name)) => [
-                text("postgres", arena)?,
-                text(schema.as_str(), arena)?,
-                text(name.as_str(), arena)?,
-            ],
-            None => [Datum::Null; 3],
-        };
-        output[count] = row(
-            &[
-                text("postgres", arena)?,
-                text(domain.schema.as_str(), arena)?,
-                text(domain.name.as_str(), arena)?,
-                text(data_type, arena)?,
-                scalar.character_length.map_or(Datum::Null, Datum::Int4),
-                scalar.octet_length.map_or(Datum::Null, Datum::Int4),
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                collation_columns[0],
-                collation_columns[1],
-                collation_columns[2],
-                scalar.precision.map_or(Datum::Null, Datum::Int4),
-                scalar.radix.map_or(Datum::Null, Datum::Int4),
-                scalar.scale.map_or(Datum::Null, Datum::Int4),
-                scalar.datetime_precision.map_or(Datum::Null, Datum::Int4),
-                match interval_type {
-                    Some(value) => text(value.as_str(), arena)?,
-                    None => Datum::Null,
-                },
-                Datum::Null,
-                default,
-                text("postgres", arena)?,
-                text(udt_schema.as_str(), arena)?,
-                text(udt_name.as_str(), arena)?,
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                text("1", arena)?,
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    finish(definition, &output[..count], arena)
-}
-
 #[derive(Clone, Copy)]
 enum InformationSchemaTypeUsage {
     Domain,
@@ -32838,67 +32761,6 @@ fn information_schema_usage_type(
             ),
         })),
     }
-}
-
-fn info_domain_udt_usage<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    use super::information_schema_domains::InformationSchemaDomain;
-    let definition = schema::require("domain_udt_usage", true);
-    let visible_domains = (0..storage.domain_count())
-        .filter(|&slot| storage.domain_slot_visible_to(slot, txid))
-        .count();
-    let output = arena
-        .alloc_slice_with(visible_domains + InformationSchemaDomain::ALL.len(), |_| {
-            &[] as &[Datum]
-        })
-        .map_err(|_| arena_full())?;
-    let mut count = 0;
-    for domain in InformationSchemaDomain::ALL {
-        output[count] = row(
-            &[
-                text("postgres", arena)?,
-                text("pg_catalog", arena)?,
-                text(domain.base().catalog_name(), arena)?,
-                text("postgres", arena)?,
-                text("information_schema", arena)?,
-                text(domain.name(), arena)?,
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    for slot in 0..storage.domain_count() {
-        let domain = storage.domain_for(slot, txid);
-        if !storage.domain_slot_visible_to(slot, txid) {
-            continue;
-        }
-        let (udt_schema, udt_name) = match domain.base_domain {
-            Some(parent) => (
-                parent.schema,
-                StackStr::<64>::from_str(parent.name.as_str()),
-            ),
-            None => (
-                SqlName::parse("pg_catalog").expect("catalog schema fits"),
-                StackStr::<64>::from_str(domain.base.catalog_name()),
-            ),
-        };
-        output[count] = row(
-            &[
-                text("postgres", arena)?,
-                text(udt_schema.as_str(), arena)?,
-                text(udt_name.as_str(), arena)?,
-                text("postgres", arena)?,
-                text(domain.schema.as_str(), arena)?,
-                text(domain.name.as_str(), arena)?,
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    finish(definition, &output[..count], arena)
 }
 
 fn information_schema_interval_type(type_mod: TypeMod) -> Option<StackStr<48>> {

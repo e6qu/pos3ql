@@ -5,6 +5,11 @@ Track unfinished release work in [PLAN.md](PLAN.md). The
 [verification guide](CONTRIBUTING.md#verification) lists the worker and
 recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
+The type information schema fixture checks composite attributes and their
+original positions after a drop, array elements across tables, domains and
+routine signatures, column-only grants, inherited type access and rollback.
+The domains view applies type usage grants and reports the declared base type.
+The domain usage view checks ownership of the base type.
 The foreign-data catalog fixture checks private helper access, column-level
 option visibility, `PUBLIC` mapping options for server owners and their
 members, and the catalog state before and after a rollback. The forced-spill

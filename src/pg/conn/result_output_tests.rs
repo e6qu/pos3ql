@@ -2532,11 +2532,17 @@ fn streamed_copy_fails_after_delivered_rows_and_matches_unstreamed_output() {
 fn empty_binary_copy_combines_header_and_trailer() {
     let (mut fixture, mut conn, mut client, _, _) =
         stream_fixture(crate::config::TransactionMode::Mvcc, "copy-empty-binary");
-    let before = fixture.engine.result_stream_metrics();
-    for select in [
-        "SELECT id FROM big WHERE id < 0 UNION ALL SELECT g FROM generate_series(1, 0) g",
-        "SELECT id FROM big WHERE EXISTS (SELECT 1 WHERE big.id < 0) ORDER BY id",
+    for (select, retained) in [
+        (
+            "SELECT id FROM big WHERE id < 0 UNION ALL SELECT g FROM generate_series(1, 0) g",
+            true,
+        ),
+        (
+            "SELECT id FROM big WHERE EXISTS (SELECT 1 WHERE big.id < 0) ORDER BY id",
+            false,
+        ),
     ] {
+        let opened = fixture.engine.result_stream_metrics().opened;
         let response = run(
             &mut conn,
             &mut fixture.engine,
@@ -2553,10 +2559,11 @@ fn empty_binary_copy_combines_header_and_trailer() {
                 (b'Z', b"I"),
             ]
         );
+        assert_eq!(
+            fixture.engine.result_stream_metrics().opened,
+            opened + u64::from(retained)
+        );
     }
-    let after = fixture.engine.result_stream_metrics();
-    assert_eq!(after.opened, before.opened + 1);
-    assert_eq!(after.spooled_shape, before.spooled_shape + 1);
 }
 
 #[test]

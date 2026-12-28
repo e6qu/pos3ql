@@ -35191,6 +35191,7 @@ fn rollback_catalog_change(storage: &Storage, undo: DdlUndo, txid: u32) {
             storage.restore_comment_identity_pending(slot as usize, prior);
         }
     }
+    storage.wake_transaction_waiters(txid);
 }
 
 fn rollback_transaction_overlays(storage: &Storage, txn: &TxnState) {

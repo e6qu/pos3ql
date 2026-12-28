@@ -966,12 +966,17 @@ mod tests {
         use crate::sql::ast::{LockStrength, LockWait};
         use crate::sql::lock::LockDecision;
 
-        let (storage, table) = fixture(&test_config());
+        let mut config = test_config();
+        config.max_connections = 3;
+        let (storage, table) = fixture(&config);
         crate::mem::guard::forbid_alloc(|| {
             crate::sql::set_execution_connection_id(11);
             let writer = storage.start_transaction_identity().unwrap();
             crate::sql::set_execution_connection_id(22);
             let reader = storage.start_transaction_identity().unwrap();
+            crate::sql::set_execution_connection_id(33);
+            let unrelated = storage.start_transaction_identity().unwrap();
+            crate::sql::set_execution_connection_id(22);
             let image = storage.heap.append_row_image(&[Datum::Int4(1)]).unwrap();
             let undo = storage
                 .write_pending_image(
@@ -988,10 +993,22 @@ mod tests {
                     .unwrap(),
                 LockDecision::Acquired
             );
+            let observed_at = storage.lock_generation();
+            storage.wake_transaction_waiters(unrelated);
+            storage.finish_transaction_identity(unrelated, false);
+            crate::sql::lock::begin_step(observed_at);
             storage.wait_for_transaction(reader, writer).unwrap();
+            crate::sql::lock::end_step();
             assert!(!storage.lock_wait_ready(22));
             storage.restore_pending(table, 1, writer, undo);
             assert!(storage.lock_wait_ready(22));
+            crate::sql::lock::begin_step(observed_at);
+            storage.wait_for_transaction(reader, writer).unwrap();
+            crate::sql::lock::end_step();
+            assert!(
+                storage.lock_wait_ready(22),
+                "the observed row image was removed"
+            );
             assert_eq!(
                 storage
                     .acquire_row_lock(table, 1, reader, LockStrength::Update, LockWait::Wait)
@@ -1003,6 +1020,13 @@ mod tests {
             storage.release_row_locks(writer);
             assert!(storage.lock_wait_ready(22));
             storage.finish_transaction_identity(writer, false);
+            crate::sql::lock::begin_step(storage.lock_generation());
+            storage.wait_for_transaction(reader, writer).unwrap();
+            crate::sql::lock::end_step();
+            assert!(
+                storage.lock_wait_ready(22),
+                "a retired transaction cannot block"
+            );
             storage.finish_transaction_identity(reader, false);
             crate::sql::set_execution_connection_id(0);
         });

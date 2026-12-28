@@ -71,6 +71,9 @@ Lock retries follow the wait edge recorded for each backend. A regression
 keeps a lock waiter parked across an unrelated commit. The registration
 fixture covers a release before wait registration, and the row rewind
 fixture covers a pending image removed while its writer keeps the row lock.
+The COPY index fixture checks the actual blocking backend while other sessions
+commit. A retired blocker and a change to the observed writer's pending image
+invalidate registration. Other transactions releasing resources do not.
 Concurrent index and partition detach waits register before snapshot or
 transaction cleanup can retire their blocker.
 Foreign catalog fixtures verify the blocker for conflicting creates,

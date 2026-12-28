@@ -7667,6 +7667,7 @@ mod tests {
                 loader.begin_copy_in("COPY copy_indexed FROM STDIN", false);
                 loader.send_copy_input(data.as_bytes(), 5, false);
             }
+            await_blocker(&mut observer, &loader, &blocker);
             await_lock_waiters(&mut observer, 1);
             assert_eq!(
                 observer.value("SELECT last_value FROM copy_key_calls"),

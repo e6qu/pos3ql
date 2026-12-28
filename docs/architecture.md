@@ -183,10 +183,11 @@ Writers beside each other stay correct at their own choke points:
   on resume and reuses the sequence values it took.
 - **Lock waits** register the backend and its blocker in the fixed wait
   graph. A release removes the affected edges, so unrelated transactions
-  can finish while the statement stays parked. A step that checked a
-  blocker under a separate guard uses the release generation to detect
-  a race before registering the edge. Removing a pending row image can
-  wake a waiter even while the writer keeps the row lock.
+  can finish while the statement stays parked. A step that observed a
+  pending change under a separate guard checks whether that transaction
+  is still active and whether it released that change during the step.
+  Removing a pending row image can wake a waiter even while the writer
+  keeps the row lock.
 
 A transaction whose every step was shared changed only rows it owns. It
 commits or rolls back in its shared step under the engine's **commit

@@ -227,14 +227,15 @@ a lock released in the same turn can wake a newly parked step.
 Final lock release uses the transaction's live backend identity to wake
 waiters that registered during commit or rollback.
 The reactor retries a lock wait when its dependency is removed or its
-timeout expires. A release racing an earlier blocker observation requests
-a fresh observation. Rewinding a tentative row wakes its waiters even
+timeout expires. If the observed transaction retires or releases a resource
+during observation, the waiter checks again. Other transactions finishing
+leave that registration valid. Rewinding a tentative row wakes its waiters even
 when the transaction keeps the row lock.
 Partition detach and concurrent index build register blockers while
 holding the snapshot or transaction guard that establishes the wait.
 Foreign catalog changes register the transaction blocking a name, object,
-or dependent definition. Savepoint rollback wakes those waiters when it
-removes the pending change.
+or dependent definition. Rewinding pending catalog changes wakes the waiters
+while the owning transaction stays open.
 An ordinary SELECT that starts over after a cold read drops the discarded
 attempt's sequential scan counters.
 The multi-worker writer fixture checks which backend blocks each statement

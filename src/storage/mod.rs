@@ -18157,6 +18157,7 @@ pub(crate) fn foreign_statement_context_workspace_bytes(config: &Config) -> usiz
 struct ActiveTransactionIdentity {
     transaction_id: u32,
     connection_id: Option<i32>,
+    wait_release_generation: u64,
     assigned: bool,
 }
 
@@ -18240,6 +18241,7 @@ impl TransactionIdentityState {
             .push(ActiveTransactionIdentity {
                 transaction_id,
                 connection_id: (connection_id > 0).then_some(connection_id),
+                wait_release_generation: 0,
                 assigned: false,
             })
             .expect("transaction identity capacity was checked under its guard");
@@ -57980,22 +57982,15 @@ impl Storage {
 
     pub(crate) fn prepare_transaction_locks(&self, transaction_id: u32) {
         let prepared_owner = crate::sql::lock::prepared_wait_owner(transaction_id);
-        let prior_owner = {
-            let mut identities = self.transaction_identity_state();
-            let Some(identity) = identities
-                .active
-                .iter_mut()
-                .find(|identity| identity.transaction_id == transaction_id)
-            else {
-                return;
-            };
-            let prior = identity
-                .connection_id
-                .map(crate::sql::lock::connection_wait_owner)
-                .unwrap_or(prepared_owner);
-            identity.connection_id = None;
-            prior
+        let mut identities = self.transaction_identity_state();
+        let Some(identity) = identities
+            .active
+            .iter_mut()
+            .find(|identity| identity.transaction_id == transaction_id)
+        else {
+            return;
         };
+        let prior_owner = identity.wait_owner();
         if prior_owner == prepared_owner {
             return;
         }
@@ -58010,7 +58005,8 @@ impl Storage {
         // Incoming edges identify a backend, not an individual held resource.
         // Its session locks stay with that backend after PREPARE; wake waiters
         // to resolve the holder again before detaching transaction locks.
-        locks.row.observed_resource_released(prior_owner);
+        identity.connection_id = None;
+        identity.wait_release_generation = locks.row.observed_resource_released(prior_owner);
         locks.row.rebind_wait_owner(prior_owner, prepared_owner);
         locks
             .advisory
@@ -58109,7 +58105,7 @@ impl Storage {
         }
         self.lock_state()
             .row
-            .observed_resource_released(identity.wait_owner());
+            .resource_released(identity.wait_owner());
     }
 
     fn record_transaction_status(
@@ -59208,17 +59204,37 @@ impl Storage {
     }
 
     pub(crate) fn wake_transaction_waiters(&self, transaction: u32) {
-        let identities = self.transaction_identity_state();
-        self.lock_state()
-            .row
-            .observed_resource_released(identities.wait_owner(transaction));
+        let mut identities = self.transaction_identity_state();
+        let identity = identities
+            .active
+            .iter_mut()
+            .find(|identity| identity.transaction_id == transaction);
+        let owner = identity.as_deref().map_or_else(
+            || crate::sql::lock::prepared_wait_owner(transaction),
+            |identity| identity.wait_owner(),
+        );
+        let generation = self.lock_state().row.observed_resource_released(owner);
+        if let Some(identity) = identity {
+            identity.wait_release_generation = generation;
+        }
     }
 
     pub(crate) fn wait_for_transaction(&self, waiter: u32, blocker: u32) -> Result<(), SqlError> {
         let identities = self.transaction_identity_state();
         let waiter = identities.wait_owner(waiter);
-        let blocker = identities.wait_owner(blocker);
-        self.lock_state().row.wait_for_observed(waiter, blocker)
+        let identity = identities
+            .active
+            .iter()
+            .find(|identity| identity.transaction_id == blocker);
+        let owner = identity.map_or_else(
+            || crate::sql::lock::prepared_wait_owner(blocker),
+            |identity| identity.wait_owner(),
+        );
+        self.lock_state().row.wait_for_observed(
+            waiter,
+            owner,
+            identity.map(|identity| identity.wait_release_generation),
+        )
     }
 
     fn catalog_ddl_wait_error(&self, waiter: u32, blocker: u32, name: &str) -> SqlError {

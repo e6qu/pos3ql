@@ -15,7 +15,7 @@ use crate::sql_err;
 use core::cell::Cell;
 
 thread_local! {
-    /// Detects a resource release between observing a blocker and registering it.
+    /// Bounds when this step could have observed a pending transaction.
     static STEP_GENERATION: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
@@ -110,16 +110,8 @@ impl LockManager {
         !self.waits.iter().any(|edge| edge.waiter == waiter)
     }
 
-    /// Invalidates earlier observations of blockers. A step may advance past
-    /// its own release while nobody else has advanced ahead of it.
     fn advance_generation(&mut self) {
-        let before = self.generation;
         self.generation = self.generation.wrapping_add(1).max(1);
-        STEP_GENERATION.with(|start| {
-            if start.get() == Some(before) {
-                start.set(Some(self.generation));
-            }
-        });
     }
 
     pub(crate) fn visit_owner(
@@ -209,17 +201,23 @@ impl LockManager {
         Ok(LockDecision::Acquired)
     }
 
-    /// A caller observed a resource under another guard. If a release raced
-    /// with that observation, retry before inserting a possibly stale edge.
+    /// The caller still holds the transaction identity guard. A retired
+    /// blocker has no generation. A live blocker starts at zero and takes
+    /// a nonzero generation each time it releases an observed resource.
     pub(crate) fn wait_for_observed(
         &mut self,
         waiter: WaitOwner,
         blocker: WaitOwner,
+        release_generation: Option<u64>,
     ) -> Result<(), SqlError> {
-        if STEP_GENERATION
-            .with(Cell::get)
-            .is_some_and(|start| start != self.generation)
-        {
+        let invalidated = STEP_GENERATION.with(Cell::get).is_some_and(|start| {
+            release_generation.is_none_or(|release| {
+                release != 0
+                    && (1..=self.generation.wrapping_sub(start))
+                        .contains(&release.wrapping_sub(start))
+            })
+        });
+        if invalidated {
             self.clear_wait(waiter);
             return Ok(());
         }
@@ -273,9 +271,10 @@ impl LockManager {
 
     /// A step can have observed this blocker under another guard and still
     /// be on its way to the lock registry.
-    pub(crate) fn observed_resource_released(&mut self, owner: WaitOwner) {
+    pub(crate) fn observed_resource_released(&mut self, owner: WaitOwner) -> u64 {
         self.retire_waits(owner);
         self.advance_generation();
+        self.generation
     }
 
     fn retire_waits(&mut self, owner: WaitOwner) -> bool {
@@ -1724,20 +1723,24 @@ mod tests {
         crate::mem::guard::forbid_alloc(|| {
             graph.generation = u64::MAX;
             let before_observation = graph.generation();
-            graph.observed_resource_released(writer);
+            let writer_release = graph.observed_resource_released(writer);
             assert_eq!(graph.generation(), 1);
             begin_step(before_observation);
-            graph.wait_for_observed(reader, writer).unwrap();
+            graph
+                .wait_for_observed(reader, writer, Some(writer_release))
+                .unwrap();
             end_step();
             assert!(graph.wait_ready(reader));
             assert_eq!(graph.blocker_pid_count(22), 0);
 
             begin_step(graph.generation());
             graph.observed_resource_released(reader);
-            graph.wait_for_observed(reader, writer).unwrap();
-            end_step();
+            graph
+                .wait_for_observed(reader, writer, Some(writer_release))
+                .unwrap();
             assert!(!graph.wait_ready(reader));
-            graph.resource_released(writer);
+            graph.wait_for_observed(reader, writer, None).unwrap();
+            end_step();
             assert!(graph.wait_ready(reader));
         });
     }

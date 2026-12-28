@@ -1470,12 +1470,7 @@ impl Conn {
         }
     }
 
-    pub(crate) fn parked_retry_ready(
-        &self,
-        engine: &Engine,
-        generation: u64,
-        retry_waiters: bool,
-    ) -> bool {
+    pub(crate) fn parked_retry_ready(&self, engine: &Engine, retry_waiters: bool) -> bool {
         if !self.parked {
             return false;
         }
@@ -1483,7 +1478,7 @@ impl Conn {
             .is_some_and(|remaining| remaining.is_zero())
             || match self.parked_wait {
                 crate::sql::StatementWait::Lock => {
-                    self.parked_generation != generation || self.lock_timeout_expired()
+                    engine.lock_wait_ready(self.id) || self.lock_timeout_expired()
                 }
                 // Progress on another session's read does not finish this
                 // one's: rerunning it would only count as a restart.
@@ -1519,10 +1514,9 @@ impl Conn {
         &mut self,
         engine: &mut Engine,
         cancel_key: &[u8],
-        generation: u64,
         retry_waiters: bool,
     ) -> Option<PendingResponse> {
-        if !self.parked_retry_ready(engine, generation, retry_waiters) {
+        if !self.parked_retry_ready(engine, retry_waiters) {
             return None;
         }
         // The worker may have served another database while this statement
@@ -2094,7 +2088,7 @@ impl Conn {
                 } else {
                     crate::sql::StatementWait::of_internal(error.sqlstate)
                 };
-                self.park(wait, engine.statement_wait_generation(wait, self.id));
+                self.park(wait, engine.statement_wait_generation(wait));
                 return Step::Parked;
             }
             let mut responder = output(&mut self.send, &mut self.overflow);
@@ -2598,7 +2592,7 @@ impl Conn {
                     if let Err(error) = result {
                         if is_engine_wait(&error) && self.txn.staged_commit().is_some() {
                             let wait = crate::sql::StatementWait::ObjectIo;
-                            self.park(wait, engine.statement_wait_generation(wait, self.id));
+                            self.park(wait, engine.statement_wait_generation(wait));
                             engine.park_backend_statement(self.id, self.parked_wait);
                             return Step::Parked;
                         }
@@ -2708,7 +2702,7 @@ impl Conn {
                     } else {
                         crate::sql::StatementWait::of_internal(error.sqlstate)
                     };
-                    self.park(wait, engine.statement_wait_generation(wait, self.id));
+                    self.park(wait, engine.statement_wait_generation(wait));
                     engine.park_backend_statement(self.id, self.parked_wait);
                     return Step::Parked;
                 }
@@ -2864,7 +2858,7 @@ impl Conn {
                 Step::Continue
             }
             Ok(crate::sql::ExtendedExecutionStatus::Blocked { wait }) => {
-                self.park(wait, engine.statement_wait_generation(wait, self.id));
+                self.park(wait, engine.statement_wait_generation(wait));
                 engine.park_backend_statement(self.id, self.parked_wait);
                 Step::Parked
             }
@@ -3404,7 +3398,7 @@ impl Conn {
     /// Parks a COPY whose row or end waits; its message runs it again.
     fn park_copy(&mut self, engine: &mut Engine, error: &SqlError) -> Step {
         let wait = crate::sql::StatementWait::of_internal(error.sqlstate);
-        self.park(wait, engine.statement_wait_generation(wait, self.id));
+        self.park(wait, engine.statement_wait_generation(wait));
         engine.park_backend_statement(self.id, self.parked_wait);
         Step::Parked
     }
@@ -3680,7 +3674,7 @@ impl Conn {
             };
             copy.waiting = true;
             self.copy = Some(copy);
-            self.park(wait, engine.statement_wait_generation(wait, self.id));
+            self.park(wait, engine.statement_wait_generation(wait));
             engine.park_backend_statement(self.id, self.parked_wait);
             return Step::Parked;
         }
@@ -3991,7 +3985,7 @@ impl Conn {
             return None;
         }
         let wait = crate::sql::StatementWait::of_internal(error.sqlstate);
-        self.park(wait, engine.statement_wait_generation(wait, self.id));
+        self.park(wait, engine.statement_wait_generation(wait));
         engine.park_backend_statement(self.id, self.parked_wait);
         Some(Step::Parked)
     }
@@ -4757,7 +4751,7 @@ impl Conn {
                     return Step::Continue;
                 }
                 Ok(crate::sql::ExtendedExecutionStatus::Blocked { wait }) => {
-                    self.park(wait, engine.statement_wait_generation(wait, self.id));
+                    self.park(wait, engine.statement_wait_generation(wait));
                     engine.park_backend_statement(self.id, self.parked_wait);
                     if !self.txn.retains_statement_progress() && !self.txn.commit_pending() {
                         if paged {
@@ -5112,7 +5106,7 @@ impl Conn {
                 wait,
             }) => {
                 self.resume_statement = completed_statements;
-                self.park(wait, engine.statement_wait_generation(wait, self.id));
+                self.park(wait, engine.statement_wait_generation(wait));
                 engine.park_backend_statement(self.id, self.parked_wait);
                 self.arena.recycle_front();
                 if !self.truncate_output(output_mark) {
@@ -5271,7 +5265,7 @@ impl Conn {
                 Step::Continue
             }
             Ok(crate::sql::StreamStep::Wait(wait)) => {
-                self.park(wait, engine.statement_wait_generation(wait, self.id));
+                self.park(wait, engine.statement_wait_generation(wait));
                 engine.park_backend_statement(self.id, self.parked_wait);
                 self.arena.recycle_front();
                 Step::Parked
@@ -5438,7 +5432,7 @@ impl Conn {
             }
             Ok(crate::sql::StreamStep::Wait(wait)) => {
                 self.resume_statement = statement;
-                self.park(wait, engine.statement_wait_generation(wait, self.id));
+                self.park(wait, engine.statement_wait_generation(wait));
                 engine.park_backend_statement(self.id, self.parked_wait);
                 self.arena.recycle_front();
                 Some(Step::Parked)
@@ -8822,7 +8816,7 @@ mod tests {
                 let journal_lsn = engine.journal_lsn();
                 for _ in 0..2 {
                     let pending = crate::mem::guard::forbid_alloc(|| {
-                        conn.retry_parked(&mut engine, &[0; 16], 0, true).unwrap()
+                        conn.retry_parked(&mut engine, &[0; 16], true).unwrap()
                     });
                     assert_eq!(pending.after, After::Continue);
                     assert!(conn.parked);
@@ -8833,7 +8827,7 @@ mod tests {
                 // Simulator uploads allocate their remote fixture objects.
                 engine.commit_wal().unwrap();
                 let pending = crate::mem::guard::forbid_alloc(|| {
-                    conn.retry_parked(&mut engine, &[0; 16], 0, true).unwrap()
+                    conn.retry_parked(&mut engine, &[0; 16], true).unwrap()
                 });
                 assert_eq!(pending.after, After::Continue);
                 assert!(!conn.parked);
@@ -8871,7 +8865,7 @@ mod tests {
                     // The simulated remote store allocates its fixture objects.
                     engine.commit_wal().unwrap();
                     let step = crate::mem::guard::forbid_alloc(|| {
-                        conn.retry_parked(&mut engine, &[0; 16], 0, true).unwrap()
+                        conn.retry_parked(&mut engine, &[0; 16], true).unwrap()
                     });
                     assert_eq!(step.after, After::Continue);
                 }
@@ -9027,13 +9021,8 @@ mod tests {
             assert!(!conn.lock_timeout_expired());
             let prefix = conn.send.readable().to_vec();
             assert!(
-                crate::mem::guard::forbid_alloc(|| conn.retry_parked(
-                    &mut engine,
-                    &[0; 16],
-                    u64::MAX,
-                    true
-                ))
-                .is_none()
+                crate::mem::guard::forbid_alloc(|| conn.retry_parked(&mut engine, &[0; 16], true))
+                    .is_none()
             );
             assert_eq!(conn.send.readable(), prefix);
             request(&mut other, &mut engine, "SELECT count(*) FROM cache_orders");
@@ -9045,7 +9034,7 @@ mod tests {
                 );
                 assert_eq!(conn.parked_wait_remaining(), Some(Duration::ZERO));
                 let pending = crate::mem::guard::forbid_alloc(|| {
-                    conn.retry_parked(&mut engine, &[0; 16], conn.parked_generation, false)
+                    conn.retry_parked(&mut engine, &[0; 16], false)
                 })
                 .unwrap();
                 assert_eq!(pending.after, After::Continue);
@@ -9083,7 +9072,7 @@ mod tests {
                     let durable_advanced = engine.durable_lsn() > before_durable;
                     assert!(!engine.checkpoint_beat().failed());
                     if let Some(pending) = crate::mem::guard::forbid_alloc(|| {
-                        conn.retry_parked(&mut engine, &[0; 16], 0, durable_advanced)
+                        conn.retry_parked(&mut engine, &[0; 16], durable_advanced)
                     }) {
                         assert_eq!(pending.after, After::Continue);
                     }
@@ -9214,7 +9203,7 @@ mod tests {
                 wire::MSG_ERROR_RESPONSE
             ));
             let pending = crate::mem::guard::forbid_alloc(|| {
-                conn.retry_parked(&mut engine, &[0; 16], 0, true).unwrap()
+                conn.retry_parked(&mut engine, &[0; 16], true).unwrap()
             });
             assert_eq!(pending.after, After::Continue);
             assert!(conn.parked, "an early wakeup must retain the same request");
@@ -9270,7 +9259,7 @@ mod tests {
                 }
                 assert!(saved);
                 let pending = crate::mem::guard::forbid_alloc(|| {
-                    conn.retry_parked(&mut engine, &[0; 16], 0, true).unwrap()
+                    conn.retry_parked(&mut engine, &[0; 16], true).unwrap()
                 });
                 assert_eq!(pending.after, After::Continue);
                 assert!(!conn.parked && conn.recv.is_empty());
@@ -9320,7 +9309,7 @@ mod tests {
                         assert!(conn.txn.staged_commit().is_some());
                         for _ in 0..2 {
                             let waiting = crate::mem::guard::forbid_alloc(|| {
-                                conn.retry_parked(engine, &[0; 16], 0, true).unwrap()
+                                conn.retry_parked(engine, &[0; 16], true).unwrap()
                             });
                             assert_eq!(waiting.after, After::Continue);
                             assert!(conn.parked && conn.txn.staged_commit().is_some());
@@ -9332,7 +9321,7 @@ mod tests {
                         // The simulated remote store may allocate fixture objects.
                         engine.commit_wal().unwrap();
                         let pending = crate::mem::guard::forbid_alloc(|| {
-                            conn.retry_parked(engine, &[0; 16], 0, true).unwrap()
+                            conn.retry_parked(engine, &[0; 16], true).unwrap()
                         });
                         assert_eq!(
                             pending.after,
@@ -10275,9 +10264,8 @@ mod tests {
                 reader.parked_deadline = Some(Instant::now());
             }
             installing.complete();
-            let generation = engine.lock_generation();
             let response = crate::mem::guard::forbid_alloc(|| {
-                reader.retry_parked(&mut engine, &[0; 16], generation, false)
+                reader.retry_parked(&mut engine, &[0; 16], false)
             })
             .unwrap();
             assert!(matches!(response.after, After::Continue));
@@ -10383,11 +10371,9 @@ mod tests {
         assert_eq!(reader.recv.readable(), parse);
         assert!(reader.parked);
         installing.complete();
-        let generation = engine.lock_generation();
-        let response = crate::mem::guard::forbid_alloc(|| {
-            reader.retry_parked(&mut engine, &[0; 16], generation, false)
-        })
-        .unwrap();
+        let response =
+            crate::mem::guard::forbid_alloc(|| reader.retry_parked(&mut engine, &[0; 16], false))
+                .unwrap();
         assert!(matches!(response.after, After::Continue));
         assert!(!reader.parked);
         assert_eq!(
@@ -11136,7 +11122,7 @@ mod tests {
             assert_eq!(
                 crate::mem::guard::forbid_alloc(|| {
                     connection
-                        .retry_parked(&mut engine, CANCEL_KEY, 0, false)
+                        .retry_parked(&mut engine, CANCEL_KEY, false)
                         .unwrap()
                 })
                 .after,
@@ -11159,7 +11145,7 @@ mod tests {
                 }));
                 let pending = crate::mem::guard::forbid_alloc(|| {
                     connection
-                        .retry_parked(&mut engine, CANCEL_KEY, 0, true)
+                        .retry_parked(&mut engine, CANCEL_KEY, true)
                         .unwrap()
                 });
                 assert_eq!(pending.after, After::Continue);
@@ -11168,7 +11154,7 @@ mod tests {
             engine.commit_wal().unwrap();
             let pending = crate::mem::guard::forbid_alloc(|| {
                 connection
-                    .retry_parked(&mut engine, CANCEL_KEY, 0, true)
+                    .retry_parked(&mut engine, CANCEL_KEY, true)
                     .unwrap()
             });
             assert_eq!(pending.after, After::Continue);
@@ -12434,8 +12420,8 @@ mod tests {
             crate::sql::txn::CommitBarrier::Journal,
         );
         waiter.park(crate::sql::StatementWait::ObjectIo, 0);
-        assert!(!waiter.parked_retry_ready(&engine, 0, false));
-        assert!(waiter.parked_retry_ready(&engine, 0, true));
+        assert!(!waiter.parked_retry_ready(&engine, false));
+        assert!(waiter.parked_retry_ready(&engine, true));
 
         let mut writer = Conn::new(&config, &mut budget).unwrap();
         writer.id = 1;
@@ -12450,7 +12436,7 @@ mod tests {
         ));
         assert!(!has_backend_message(writer.send.readable(), b'E'));
         engine.commit_wal().unwrap();
-        assert!(waiter.parked_retry_ready(&engine, 0, false));
+        assert!(waiter.parked_retry_ready(&engine, false));
     }
 
     #[test]
@@ -12764,7 +12750,7 @@ mod tests {
             } else if matches!(outcome, "timeout" | "copy-timeout") {
                 conn.txn.expire_suspended_statement_deadline();
                 assert!(crate::mem::guard::forbid_alloc(|| {
-                    conn.retry_parked(&mut engine, &[0; 16], 0, true).is_some()
+                    conn.retry_parked(&mut engine, &[0; 16], true).is_some()
                 }));
             }
             server.hold_response.store(false, Ordering::Release);
@@ -12781,7 +12767,7 @@ mod tests {
                                 .advance_pending_block_read(slot)
                                 .unwrap();
                         }
-                        let _ = conn.retry_parked(&mut engine, &[0; 16], 0, true);
+                        let _ = conn.retry_parked(&mut engine, &[0; 16], true);
                     });
                     std::thread::yield_now();
                 }
@@ -12795,7 +12781,7 @@ mod tests {
                 ));
                 engine.commit_wal().unwrap();
                 assert!(crate::mem::guard::forbid_alloc(|| {
-                    conn.retry_parked(&mut engine, &[0; 16], 0, true).is_some()
+                    conn.retry_parked(&mut engine, &[0; 16], true).is_some()
                 }));
                 assert!(!has_backend_message(
                     conn.send.readable(),
@@ -13029,10 +13015,13 @@ mod tests {
                     (2, true)
                 );
                 let prefix = conn.send.readable().to_vec();
-                let generation = engine.lock_generation();
+                // Another resource of the holder can clear this edge before
+                // the relation lock itself is released.
+                engine
+                    .publication_storage_for_tests()
+                    .wake_transaction_waiters(blocker.txn.txid);
                 let pending = crate::mem::guard::forbid_alloc(|| {
-                    conn.retry_parked(&mut engine, &[0; 16], generation.wrapping_add(1), true)
-                        .unwrap()
+                    conn.retry_parked(&mut engine, &[0; 16], true).unwrap()
                 });
                 assert_eq!(pending.after, After::Continue);
                 assert!(conn.parked);
@@ -13053,10 +13042,8 @@ mod tests {
                     } else {
                         conn.parked_deadline = Some(Instant::now());
                     }
-                    let generation = engine.lock_generation();
                     let pending = crate::mem::guard::forbid_alloc(|| {
-                        conn.retry_parked(&mut engine, &[0; 16], generation, true)
-                            .unwrap()
+                        conn.retry_parked(&mut engine, &[0; 16], true).unwrap()
                     });
                     assert_eq!(pending.after, After::Continue);
                 }

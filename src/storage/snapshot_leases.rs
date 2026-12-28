@@ -569,11 +569,12 @@ mod tests {
             assert_eq!(storage.oldest_snapshot(), Some(7));
             let blocker = storage.schema_lock_blocker(99).unwrap();
             assert_eq!(blocker, super::super::SchemaLockBlocker::Connection(77));
-            storage.wait_for_schema_lock(99, blocker).unwrap();
+            assert!(storage.wait_for_schema_lock(99).unwrap());
             let generation = storage.lock_generation();
             storage.invalidate_replication_snapshot(77);
             assert!(storage.lock_generation() > generation);
             assert_eq!(storage.schema_lock_blocker(99), None);
+            assert!(!storage.wait_for_schema_lock(99).unwrap());
             assert_eq!(storage.oldest_snapshot(), None);
             storage.invalidate_replication_snapshot(77);
             assert_eq!(storage.snapshot_state().exported.len(), 0);

@@ -70,8 +70,7 @@ fn send(conn: &mut Conn, engine: &mut Engine, client: &mut TcpStream, sql: &str)
 
 /// Retries a parked connection as the reactor does after its wait timeout.
 fn retry(conn: &mut Conn, engine: &mut Engine) -> bool {
-    let generation = engine.lock_generation();
-    match conn.retry_parked(engine, KEY, generation, false) {
+    match conn.retry_parked(engine, KEY, false) {
         Some(pending) => {
             conn.finish_response(pending, None);
             true

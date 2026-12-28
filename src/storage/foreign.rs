@@ -8,7 +8,10 @@ use crate::sql::eval::{SqlError, sqlstate};
 use crate::sql_err;
 use crate::util::StackStr;
 
-use super::{CatalogDdlState, CatalogIdentity, DatabaseOid, Ownership, PendingOwnership, SqlName};
+use super::{
+    CatalogDdlState, CatalogIdentity, DatabaseOid, MAX_CATALOG_CREATION, Ownership,
+    PendingOwnership, SqlName, Storage,
+};
 
 /// One OPTIONS clause follows the parser's complete bounded list.
 pub(crate) const MAX_FOREIGN_OPTIONS: usize = super::MAX_DEFINITION_ITEMS;
@@ -447,7 +450,7 @@ impl<D: Copy> ForeignCatalogEntry<D> {
     pub(crate) fn pending_owner_other_than(&self, txid: u32) -> Option<u32> {
         [
             self.ddl_state.pending_txid(),
-            self.pending.map(|pending| pending.txid),
+            self.pending.as_ref().map(|pending| pending.txid),
             self.ownership.pending.map(|pending| pending.txid),
         ]
         .into_iter()
@@ -548,24 +551,33 @@ impl ForeignCatalog {
         Ok(None)
     }
 
-    fn entry_blocks_create<D: Copy>(
-        entry: &ForeignCatalogEntry<D>,
+    fn check_key<D: Copy>(
+        entries: &[ForeignCatalogEntry<D>],
         database: DatabaseOid,
         txid: u32,
-        identity_matches: impl Fn(D) -> bool,
-    ) -> bool {
-        if entry.database != database || entry.ddl_state == CatalogDdlState::Absent {
-            return false;
+        storage: &Storage,
+        name: &str,
+        matches: impl Fn(&D) -> bool,
+        duplicate: impl FnOnce() -> SqlError,
+    ) -> Result<(), SqlError> {
+        for entry in entries.iter().filter(|entry| {
+            entry.database == database && entry.ddl_state != CatalogDdlState::Absent
+        }) {
+            // Both names remain reserved until another transaction finishes a rename.
+            if let Some(owner) = entry.pending_owner_other_than(txid)
+                && (matches(&entry.definition)
+                    || entry
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| matches(&pending.definition)))
+            {
+                return Err(storage.catalog_ddl_wait_error(txid, owner, name));
+            }
+            if entry.visible_to(txid) && matches(entry.definition_for(txid)) {
+                return Err(duplicate());
+            }
         }
-        if entry.pending_owner_other_than(txid).is_some()
-            && (identity_matches(entry.definition)
-                || entry
-                    .pending
-                    .is_some_and(|pending| identity_matches(pending.definition)))
-        {
-            return true;
-        }
-        entry.visible_to(txid) && identity_matches(*entry.definition_for(txid))
+        Ok(())
     }
 
     pub(crate) fn wrapper_capacity(&self) -> usize {
@@ -724,33 +736,30 @@ impl ForeignCatalog {
     pub(crate) fn create_wrapper(
         &mut self,
         database: DatabaseOid,
-        created_at: u64,
+        storage: &Storage,
         definition: ForeignDataWrapperDefinition,
         ownership: Ownership,
         txid: u32,
     ) -> Result<usize, SqlError> {
-        if let Some(entry) = self.wrappers.iter().find(|entry| {
-            Self::entry_blocks_create(entry, database, txid, |candidate| {
-                candidate.name == definition.name
-            })
-        }) {
-            if let Some(owner) = entry.pending_owner_other_than(txid) {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_LOCK_WAIT,
-                    "waiting for transaction {} to finish changing foreign-data wrapper",
-                    owner
-                ));
-            }
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_OBJECT,
-                "foreign-data wrapper \"{}\" already exists",
-                definition.name.as_str()
-            ));
-        }
+        Self::check_key(
+            &self.wrappers,
+            database,
+            txid,
+            storage,
+            definition.name.as_str(),
+            |candidate| candidate.name == definition.name,
+            || {
+                sql_err!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "foreign-data wrapper \"{}\" already exists",
+                    definition.name.as_str()
+                )
+            },
+        )?;
         Self::create_entry(
             &mut self.wrappers,
             database,
-            created_at,
+            storage,
             definition,
             ownership,
             txid,
@@ -761,33 +770,30 @@ impl ForeignCatalog {
     pub(crate) fn create_server(
         &mut self,
         database: DatabaseOid,
-        created_at: u64,
+        storage: &Storage,
         definition: ForeignServerDefinition,
         ownership: Ownership,
         txid: u32,
     ) -> Result<usize, SqlError> {
-        if let Some(entry) = self.servers.iter().find(|entry| {
-            Self::entry_blocks_create(entry, database, txid, |candidate| {
-                candidate.name == definition.name
-            })
-        }) {
-            if let Some(owner) = entry.pending_owner_other_than(txid) {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_LOCK_WAIT,
-                    "waiting for transaction {} to finish changing foreign server",
-                    owner
-                ));
-            }
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_OBJECT,
-                "server \"{}\" already exists",
-                definition.name.as_str()
-            ));
-        }
+        Self::check_key(
+            &self.servers,
+            database,
+            txid,
+            storage,
+            definition.name.as_str(),
+            |candidate| candidate.name == definition.name,
+            || {
+                sql_err!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "server \"{}\" already exists",
+                    definition.name.as_str()
+                )
+            },
+        )?;
         Self::create_entry(
             &mut self.servers,
             database,
-            created_at,
+            storage,
             definition,
             ownership,
             txid,
@@ -798,31 +804,28 @@ impl ForeignCatalog {
     pub(crate) fn create_mapping(
         &mut self,
         database: DatabaseOid,
-        created_at: u64,
+        storage: &Storage,
         definition: UserMappingDefinition,
         txid: u32,
     ) -> Result<usize, SqlError> {
-        if let Some(entry) = self.mappings.iter().find(|entry| {
-            Self::entry_blocks_create(entry, database, txid, |candidate| {
-                candidate.server == definition.server && candidate.user == definition.user
-            })
-        }) {
-            if let Some(owner) = entry.pending_owner_other_than(txid) {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_LOCK_WAIT,
-                    "waiting for transaction {} to finish changing user mapping",
-                    owner
-                ));
-            }
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_OBJECT,
-                "user mapping already exists for server"
-            ));
-        }
+        Self::check_key(
+            &self.mappings,
+            database,
+            txid,
+            storage,
+            "user mapping",
+            |candidate| candidate.server == definition.server && candidate.user == definition.user,
+            || {
+                sql_err!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "user mapping already exists for server"
+                )
+            },
+        )?;
         Self::create_entry(
             &mut self.mappings,
             database,
-            created_at,
+            storage,
             definition,
             Ownership::BOOTSTRAP,
             txid,
@@ -833,32 +836,29 @@ impl ForeignCatalog {
     pub(crate) fn create_table(
         &mut self,
         database: DatabaseOid,
-        created_at: u64,
+        storage: &Storage,
         definition: ForeignTableDefinition,
         ownership: Ownership,
         txid: u32,
     ) -> Result<usize, SqlError> {
-        if let Some(entry) = self.tables.iter().find(|entry| {
-            Self::entry_blocks_create(entry, database, txid, |candidate| {
-                candidate.table == definition.table
-            })
-        }) {
-            if let Some(owner) = entry.pending_owner_other_than(txid) {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_LOCK_WAIT,
-                    "waiting for transaction {} to finish changing foreign table binding",
-                    owner
-                ));
-            }
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_TABLE,
-                "foreign table binding already exists"
-            ));
-        }
+        Self::check_key(
+            &self.tables,
+            database,
+            txid,
+            storage,
+            "foreign table binding",
+            |candidate| candidate.table == definition.table,
+            || {
+                sql_err!(
+                    sqlstate::DUPLICATE_TABLE,
+                    "foreign table binding already exists"
+                )
+            },
+        )?;
         Self::create_entry(
             &mut self.tables,
             database,
-            created_at,
+            storage,
             definition,
             ownership,
             txid,
@@ -869,12 +869,15 @@ impl ForeignCatalog {
     fn create_entry<D: Copy>(
         entries: &mut FixedVec<ForeignCatalogEntry<D>>,
         database: DatabaseOid,
-        created_at: u64,
+        storage: &Storage,
         definition: D,
         ownership: Ownership,
         txid: u32,
         noun: &'static str,
     ) -> Result<usize, SqlError> {
+        let created_at = storage
+            .catalog_sequence
+            .next_bounded(MAX_CATALOG_CREATION, "catalog object")?;
         CatalogIdentity::require(created_at)?;
         if entries.iter().any(|entry| {
             entry.database == database
@@ -1406,14 +1409,28 @@ impl ForeignCatalog {
         slot: usize,
         definition: ForeignDataWrapperDefinition,
         txid: u32,
+        storage: &Storage,
     ) -> Result<Option<PendingForeignDefinition<ForeignDataWrapperDefinition>>, SqlError> {
-        Self::alter_entry(
-            &mut self.wrappers,
-            slot,
-            definition,
-            txid,
-            "foreign-data wrapper",
-        )
+        let entry = &self.wrappers[slot];
+        if entry.definition_for(txid).name != definition.name {
+            Self::check_key(
+                &self.wrappers,
+                entry.database,
+                txid,
+                storage,
+                definition.name.as_str(),
+                |candidate| candidate.name == definition.name,
+                || {
+                    sql_err!(
+                        sqlstate::DUPLICATE_OBJECT,
+                        "foreign-data wrapper \"{}\" already exists",
+                        definition.name.as_str()
+                    )
+                },
+            )?;
+        }
+        Self::alter_entry(&mut self.wrappers[slot], definition, txid)
+            .map_err(|owner| storage.catalog_ddl_wait_error(txid, owner, definition.name.as_str()))
     }
 
     pub(crate) fn alter_server(
@@ -1421,8 +1438,28 @@ impl ForeignCatalog {
         slot: usize,
         definition: ForeignServerDefinition,
         txid: u32,
+        storage: &Storage,
     ) -> Result<Option<PendingForeignDefinition<ForeignServerDefinition>>, SqlError> {
-        Self::alter_entry(&mut self.servers, slot, definition, txid, "foreign server")
+        let entry = &self.servers[slot];
+        if entry.definition_for(txid).name != definition.name {
+            Self::check_key(
+                &self.servers,
+                entry.database,
+                txid,
+                storage,
+                definition.name.as_str(),
+                |candidate| candidate.name == definition.name,
+                || {
+                    sql_err!(
+                        sqlstate::DUPLICATE_OBJECT,
+                        "server \"{}\" already exists",
+                        definition.name.as_str()
+                    )
+                },
+            )?;
+        }
+        Self::alter_entry(&mut self.servers[slot], definition, txid)
+            .map_err(|owner| storage.catalog_ddl_wait_error(txid, owner, definition.name.as_str()))
     }
 
     pub(crate) fn alter_mapping(
@@ -1430,8 +1467,10 @@ impl ForeignCatalog {
         slot: usize,
         definition: UserMappingDefinition,
         txid: u32,
+        storage: &Storage,
     ) -> Result<Option<PendingForeignDefinition<UserMappingDefinition>>, SqlError> {
-        Self::alter_entry(&mut self.mappings, slot, definition, txid, "user mapping")
+        Self::alter_entry(&mut self.mappings[slot], definition, txid)
+            .map_err(|owner| storage.catalog_ddl_wait_error(txid, owner, "user mapping"))
     }
 
     pub(crate) fn alter_table(
@@ -1439,28 +1478,23 @@ impl ForeignCatalog {
         slot: usize,
         definition: ForeignTableDefinition,
         txid: u32,
+        storage: &Storage,
     ) -> Result<Option<PendingForeignDefinition<ForeignTableDefinition>>, SqlError> {
-        Self::alter_entry(&mut self.tables, slot, definition, txid, "foreign table")
+        Self::alter_entry(&mut self.tables[slot], definition, txid)
+            .map_err(|owner| storage.catalog_ddl_wait_error(txid, owner, "foreign table"))
     }
 
     fn alter_entry<D: Copy>(
-        entries: &mut FixedVec<ForeignCatalogEntry<D>>,
-        slot: usize,
+        entry: &mut ForeignCatalogEntry<D>,
         definition: D,
         txid: u32,
-        noun: &'static str,
-    ) -> Result<Option<PendingForeignDefinition<D>>, SqlError> {
-        if let Some(owner) = entries[slot].pending_owner_other_than(txid) {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_LOCK_WAIT,
-                "waiting for transaction {} to finish changing {}",
-                owner,
-                noun,
-            ));
+    ) -> Result<Option<PendingForeignDefinition<D>>, u32> {
+        if let Some(owner) = entry.pending_owner_other_than(txid) {
+            return Err(owner);
         }
-        let prior = entries[slot].pending;
-        entries[slot].pending = Some(PendingForeignDefinition { txid, definition });
-        Ok(prior)
+        Ok(entry
+            .pending
+            .replace(PendingForeignDefinition { txid, definition }))
     }
 
     pub(crate) fn commit_create(&mut self, class: ForeignObjectClass, slot: usize) {
@@ -1471,7 +1505,13 @@ impl ForeignCatalog {
         *entry.ownership() = ownership;
     }
 
-    pub(crate) fn rollback_create(&mut self, class: ForeignObjectClass, slot: usize) {
+    pub(crate) fn rollback_create(
+        &mut self,
+        class: ForeignObjectClass,
+        slot: usize,
+        storage: &Storage,
+    ) {
+        let transaction = self.entry(class, slot).ddl_state().pending_txid();
         match class {
             ForeignObjectClass::Wrapper => {
                 self.wrappers[slot] =
@@ -1487,11 +1527,67 @@ impl ForeignCatalog {
                 self.tables[slot] = ForeignCatalogEntry::empty(ForeignTableDefinition::EMPTY)
             }
         }
+        if let Some(transaction) = transaction {
+            storage.wake_transaction_waiters(transaction);
+        }
     }
 
-    pub(crate) fn stage_drop(&mut self, class: ForeignObjectClass, slot: usize, txid: u32) {
-        let state = self.entry(class, slot).ddl_state();
+    pub(crate) fn stage_drop(
+        &mut self,
+        class: ForeignObjectClass,
+        slot: usize,
+        txid: u32,
+        storage: &Storage,
+    ) -> Result<(), SqlError> {
+        let entry = self.entry(class, slot);
+        if let Some(owner) = entry.pending_owner_other_than(txid) {
+            return Err(storage.catalog_ddl_wait_error(txid, owner, "foreign catalog object"));
+        }
+        let state = entry.ddl_state();
+        let database = super::current_database();
+        let dependent = match class {
+            ForeignObjectClass::Wrapper => {
+                Self::pending_dependent(&self.servers, database, txid, |value| {
+                    usize::from(value.wrapper) == slot
+                })
+            }
+            ForeignObjectClass::Server => {
+                Self::pending_dependent(&self.mappings, database, txid, |value| {
+                    usize::from(value.server) == slot
+                })
+                .or_else(|| {
+                    Self::pending_dependent(&self.tables, database, txid, |value| {
+                        usize::from(value.server) == slot
+                    })
+                })
+            }
+            ForeignObjectClass::Mapping | ForeignObjectClass::Table => None,
+        };
+        if let Some(owner) = dependent {
+            return Err(storage.catalog_ddl_wait_error(txid, owner, "foreign catalog dependency"));
+        }
         *self.entry_mut(class, slot).ddl_state() = state.drop_by(txid);
+        Ok(())
+    }
+
+    fn pending_dependent<D: Copy>(
+        entries: &[ForeignCatalogEntry<D>],
+        database: DatabaseOid,
+        txid: u32,
+        references_parent: impl Fn(&D) -> bool,
+    ) -> Option<u32> {
+        entries.iter().find_map(|entry| {
+            if entry.database != database {
+                return None;
+            }
+            entry.pending_owner_other_than(txid).filter(|_| {
+                references_parent(&entry.definition)
+                    || entry
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| references_parent(&pending.definition))
+            })
+        })
     }
 
     pub(crate) fn commit_drop(&mut self, class: ForeignObjectClass, slot: usize) {
@@ -1512,9 +1608,16 @@ impl ForeignCatalog {
         }
     }
 
-    pub(crate) fn rollback_drop(&mut self, class: ForeignObjectClass, slot: usize, txid: u32) {
+    pub(crate) fn rollback_drop(
+        &mut self,
+        class: ForeignObjectClass,
+        slot: usize,
+        txid: u32,
+        storage: &Storage,
+    ) {
         let state = self.entry(class, slot).ddl_state();
         *self.entry_mut(class, slot).ddl_state() = state.rollback_drop(txid);
+        storage.wake_transaction_waiters(txid);
     }
 
     pub(crate) fn commit_alter(&mut self, class: ForeignObjectClass, slot: usize, txid: u32) {
@@ -1537,32 +1640,46 @@ impl ForeignCatalog {
         &mut self,
         slot: usize,
         prior: Option<PendingForeignDefinition<ForeignDataWrapperDefinition>>,
+        storage: &Storage,
     ) {
-        self.wrappers[slot].pending = prior;
+        Self::rollback_entry_alter(&mut self.wrappers[slot], prior, storage);
     }
 
     pub(crate) fn rollback_server_alter(
         &mut self,
         slot: usize,
         prior: Option<PendingForeignDefinition<ForeignServerDefinition>>,
+        storage: &Storage,
     ) {
-        self.servers[slot].pending = prior;
+        Self::rollback_entry_alter(&mut self.servers[slot], prior, storage);
     }
 
     pub(crate) fn rollback_mapping_alter(
         &mut self,
         slot: usize,
         prior: Option<PendingForeignDefinition<UserMappingDefinition>>,
+        storage: &Storage,
     ) {
-        self.mappings[slot].pending = prior;
+        Self::rollback_entry_alter(&mut self.mappings[slot], prior, storage);
     }
 
     pub(crate) fn rollback_table_alter(
         &mut self,
         slot: usize,
         prior: Option<PendingForeignDefinition<ForeignTableDefinition>>,
+        storage: &Storage,
     ) {
-        self.tables[slot].pending = prior;
+        Self::rollback_entry_alter(&mut self.tables[slot], prior, storage);
+    }
+
+    fn rollback_entry_alter<D: Copy>(
+        entry: &mut ForeignCatalogEntry<D>,
+        prior: Option<PendingForeignDefinition<D>>,
+        storage: &Storage,
+    ) {
+        if let Some(discarded) = core::mem::replace(&mut entry.pending, prior) {
+            storage.wake_transaction_waiters(discarded.txid);
+        }
     }
 
     pub(crate) fn owner_to(&self, class: ForeignObjectClass, slot: usize, txid: u32) -> u16 {
@@ -1580,13 +1697,9 @@ impl ForeignCatalog {
         slot: usize,
         owner: u16,
         txid: u32,
-    ) -> Result<Option<PendingOwnership>, SqlError> {
+    ) -> Result<Option<PendingOwnership>, u32> {
         if let Some(blocker) = self.entry(class, slot).pending_owner_other_than(txid) {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_LOCK_WAIT,
-                "waiting for transaction {} to finish changing foreign catalog object",
-                blocker,
-            ));
+            return Err(blocker);
         }
         let ownership = match self.entry_mut(class, slot) {
             ForeignEntryMut::Wrapper(entry) => &mut entry.ownership,
@@ -1617,12 +1730,11 @@ impl ForeignCatalog {
         class: ForeignObjectClass,
         slot: usize,
         prior: Option<PendingOwnership>,
+        storage: &Storage,
     ) {
-        match self.entry_mut(class, slot) {
-            ForeignEntryMut::Wrapper(entry) => entry.ownership.pending = prior,
-            ForeignEntryMut::Server(entry) => entry.ownership.pending = prior,
-            ForeignEntryMut::Mapping(entry) => entry.ownership.pending = prior,
-            ForeignEntryMut::Table(entry) => entry.ownership.pending = prior,
+        let mut entry = self.entry_mut(class, slot);
+        if let Some(discarded) = core::mem::replace(&mut entry.ownership().pending, prior) {
+            storage.wake_transaction_waiters(discarded.txid);
         }
     }
 
@@ -2037,7 +2149,7 @@ mod prepared_tests {
                 name: SqlName::parse("renamed").unwrap(),
                 ..wrapper
             };
-            catalog.alter_wrapper(0, renamed, 7).unwrap();
+            ForeignCatalog::alter_entry(&mut catalog.wrappers[0], renamed, 7).unwrap();
             for name in [wrapper.name, renamed.name] {
                 assert!(
                     catalog

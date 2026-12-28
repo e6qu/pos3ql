@@ -1,4 +1,6 @@
-use super::object_reads::{accept, advance, read_request, replace_uncached_blocks, reply};
+use super::object_reads::{
+    HttpObjectServer, accept, advance, read_request, replace_blocks, replace_uncached_blocks, reply,
+};
 use super::*;
 use crate::sql::cursor::CursorScroll;
 use crate::storage::{RowCursor, RowCursorBuffers, SpilledRowRepresentation};
@@ -28,6 +30,108 @@ fn object_key<'a>(request: &'a str, prefix: &str) -> &'a str {
         .unwrap()
         .strip_prefix(prefix)
         .unwrap()
+}
+
+#[test]
+fn cold_partition_select_does_not_count_discarded_scan_attempts() {
+    let mut config = test_config("cold-partition-scan-counters");
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("partition-scan-counters-{}", std::process::id());
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.object_store_get_slots = 4;
+    config.object_store_hedge_after_ms = 0;
+    config.block_cache_bytes = 1 << 20;
+    config.disk_cache_bytes = 0;
+    config.memtable_bytes = 8 << 20;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    // The test store allocates its journal writes during fixture setup.
+    session.success(
+        &mut engine,
+        "CREATE TABLE cold_partition(id int, payload text) PARTITION BY RANGE (id);
+         CREATE TABLE cold_partition_low PARTITION OF cold_partition FOR VALUES FROM (0) TO (10);
+         CREATE TABLE cold_partition_high PARTITION OF cold_partition FOR VALUES FROM (10) TO (20);
+         INSERT INTO cold_partition VALUES (1,'a'), (2,'b'), (11,'c'), (12,'d')",
+        false,
+    );
+    assert!(engine.checkpoint().unwrap());
+    drop((session, engine));
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    let mut network = config.clone();
+    // A partition scan can open a synchronous read while an async GET waits.
+    let server = HttpObjectServer::start(&mut network);
+    replace_blocks(&mut engine, &network, config.block_cache_bytes);
+    session.success(&mut engine, "BEGIN", true);
+    session.send.clear();
+    session.arena.reset();
+
+    let mut waited = false;
+    let deadline = crate::test_wait::deadline();
+    loop {
+        engine.bind_query_connection(session.connection_id);
+        advance(&mut engine);
+        let outcome = crate::mem::guard::forbid_alloc(|| {
+            engine.execute_simple_from_steps(
+                "SELECT id, payload FROM cold_partition ORDER BY id",
+                0,
+                &mut session.arena,
+                &mut session.transaction,
+                &mut session.pool,
+                &mut session.cursors,
+                &session.guc,
+                &mut Responder::new(&mut session.send),
+                session.connection_id,
+                false,
+            )
+        })
+        .unwrap();
+        match outcome {
+            ExecutionStatus::Complete => break,
+            ExecutionStatus::Blocked {
+                wait, output_mark, ..
+            } => {
+                assert_eq!(wait, StatementWait::ObjectIo);
+                output_mark.truncate_unsent(&mut session.send);
+                session.arena.recycle_front();
+                waited = true;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cold partition scan did not advance"
+        );
+        std::thread::yield_now();
+    }
+    assert!(waited, "the query must restart across a cold read");
+    assert!(
+        error_sqlstates(session.send.readable()).is_empty(),
+        "{}",
+        String::from_utf8_lossy(session.send.readable())
+    );
+    assert_eq!(
+        data_rows(session.send.readable()),
+        ["1|a", "2|b", "11|c", "12|d"]
+    );
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "SELECT seq_scan, seq_tup_read FROM pg_stat_xact_user_tables
+             WHERE relname IN ('cold_partition_low', 'cold_partition_high') ORDER BY relname",
+            true,
+        )),
+        ["1|2", "1|2"],
+    );
+    session.success(&mut engine, "ROLLBACK", true);
+    drop((session, engine, server));
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
 }
 
 #[test]

@@ -201,9 +201,9 @@ fn drain_after(
             crate::mem::guard::forbid_alloc(|| conn.on_writable()),
             After::Continue
         );
-        if let Some(pending) = crate::mem::guard::forbid_alloc(|| {
-            conn.retry_parked(engine, KEY, engine.lock_generation(), false)
-        }) {
+        if let Some(pending) =
+            crate::mem::guard::forbid_alloc(|| conn.retry_parked(engine, KEY, false))
+        {
             assert_eq!(
                 crate::mem::guard::forbid_alloc(|| conn.finish_response(pending, None)),
                 After::Continue
@@ -1351,11 +1351,9 @@ fn result_streams_end_on_cancel_timeout_and_disconnect() {
                 .contains(&armed),
             "the stream keeps the statement's deadline"
         );
-        let generation = fixture.engine.lock_generation();
-        let pending = crate::mem::guard::forbid_alloc(|| {
-            conn.retry_parked(&mut fixture.engine, KEY, generation, false)
-        })
-        .expect("the deadline wakes the stream");
+        let pending =
+            crate::mem::guard::forbid_alloc(|| conn.retry_parked(&mut fixture.engine, KEY, false))
+                .expect("the deadline wakes the stream");
         conn.finish_response(pending, None);
         assert!(!conn.result_streams.is_active());
         let response = drain(&mut conn, &mut fixture.engine, &mut client, 1);
@@ -1592,8 +1590,7 @@ fn stream_rows_wait_for_locks_without_repeating_delivered_rows_or_effects() {
         assert!(Instant::now() < deadline, "stream did not reach the lock");
         read_available(&mut client, &mut received);
         assert_eq!(conn.on_writable(), After::Continue);
-        let generation = fixture.engine.lock_generation();
-        if let Some(pending) = conn.retry_parked(&mut fixture.engine, KEY, generation, false) {
+        if let Some(pending) = conn.retry_parked(&mut fixture.engine, KEY, false) {
             conn.finish_response(pending, None);
         }
     }
@@ -1704,11 +1701,14 @@ fn queued_output_does_not_turn_a_lock_wait_into_a_client_wait() {
     assert_eq!(readable(&mut conn, &mut fixture.engine), After::Continue);
     assert_eq!(conn.parked_wait(), Some(crate::sql::StatementWait::Lock));
     assert!(conn.overflow_bytes() > 0);
-    // A wake whose lock is still held keeps the statement waiting for it.
-    let generation = fixture.engine.lock_generation() + 1;
-    if let Some(pending) = conn.retry_parked(&mut fixture.engine, KEY, generation, false) {
-        conn.finish_response(pending, None);
-    }
+    let (mut observer, mut observer_client) = connection(&mut fixture, 3);
+    run(
+        &mut observer,
+        &mut fixture.engine,
+        &mut observer_client,
+        "SELECT 1",
+    );
+    assert!(conn.retry_parked(&mut fixture.engine, KEY, false).is_none());
     assert_eq!(conn.parked_wait(), Some(crate::sql::StatementWait::Lock));
     assert!(conn.cancel_parked(&mut fixture.engine));
     let response = drain(&mut conn, &mut fixture.engine, &mut client, 1);
@@ -1941,10 +1941,9 @@ fn tls_result_streams_resume_while_the_client_reads_ciphertext() {
             crate::mem::guard::forbid_alloc(|| conn.on_writable()),
             After::Continue
         );
-        let generation = fixture.engine.lock_generation();
-        if let Some(pending) = crate::mem::guard::forbid_alloc(|| {
-            conn.retry_parked(&mut fixture.engine, KEY, generation, false)
-        }) {
+        if let Some(pending) =
+            crate::mem::guard::forbid_alloc(|| conn.retry_parked(&mut fixture.engine, KEY, false))
+        {
             assert_eq!(
                 crate::mem::guard::forbid_alloc(|| conn.finish_response(pending, None)),
                 After::Continue

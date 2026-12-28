@@ -182,9 +182,9 @@ fn real_lock_waits_resume_nested_procedural_work_without_repeating_prior_stateme
                 );
                 storage.release_advisory_transaction_locks(300);
                 storage.finish_transaction_identity(300, true);
-                let waiting = storage.lock_wait_generation(1);
+                assert!(!storage.lock_wait_ready(1));
                 storage.release_advisory_transaction_locks(200);
-                assert_ne!(storage.lock_wait_generation(1), waiting);
+                assert!(storage.lock_wait_ready(1));
                 storage.finish_transaction_identity(200, true);
                 crate::sql::set_execution_connection_id(1);
             }

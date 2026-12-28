@@ -3,8 +3,8 @@
 //! The executor owns no provider-specific state here. Row identities are the
 //! stable `(table slot, rowid)` pair already used by MVCC and durable SSTs;
 //! locks are process-local transaction state and are released at transaction
-//! end. A blocked connection remains parked by the protocol reactor and retries
-//! the statement after `generation` changes.
+//! end. A blocked connection remains parked until the lock registry retires
+//! its wait edge.
 
 use crate::mem::budget::{Budget, BudgetError};
 use crate::mem::fixed_vec::FixedVec;
@@ -15,12 +15,11 @@ use crate::sql_err;
 use core::cell::Cell;
 
 thread_local! {
-    /// The row-lock generation when the calling thread's SQL step began.
+    /// Bounds when this step could have observed a pending transaction.
     static STEP_GENERATION: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Records the row-lock generation a SQL step begins with, until
-/// [`end_step`]; see [`LockManager::wait_generation`].
+/// Records the generation a SQL step begins with, until [`end_step`].
 pub(crate) fn begin_step(generation: u64) {
     STEP_GENERATION.with(|start| start.set(Some(generation)));
 }
@@ -77,8 +76,7 @@ pub(crate) enum LockDecision {
 }
 
 /// Fixed-capacity row-lock registry plus one outgoing wait edge per live
-/// transaction. Connections themselves are the wait queues: a generation
-/// change makes the reactor retry every parked statement.
+/// transaction. Removing an edge makes its waiter eligible to retry.
 pub(crate) struct LockManager {
     locks: FixedVec<RowLock>,
     waits: FixedVec<WaitEdge>,
@@ -108,30 +106,12 @@ impl LockManager {
         self.generation
     }
 
-    /// Zero forces a retry if release raced with handing the wait to the reactor.
-    /// Live generations are always nonzero. A step that saw its blocker and
-    /// registered the wait in separate lock holds may have missed a release
-    /// between them, as a step beside it can release at any moment; it
-    /// reports the generation its step began with (moved past its own
-    /// releases), so another's release during the step retries it.
-    pub(crate) fn wait_generation(&self, waiter: WaitOwner) -> u64 {
-        if self.waits.iter().any(|edge| edge.waiter == waiter) {
-            STEP_GENERATION.with(Cell::get).unwrap_or(self.generation)
-        } else {
-            0
-        }
+    pub(crate) fn wait_ready(&self, waiter: WaitOwner) -> bool {
+        !self.waits.iter().any(|edge| edge.waiter == waiter)
     }
 
-    /// Announces a release to waiters. The calling step's own release does
-    /// not count as one it missed, unless another came first.
     fn advance_generation(&mut self) {
-        let before = self.generation;
         self.generation = self.generation.wrapping_add(1).max(1);
-        STEP_GENERATION.with(|start| {
-            if start.get() == Some(before) {
-                start.set(Some(self.generation));
-            }
-        });
     }
 
     pub(crate) fn visit_owner(
@@ -189,7 +169,7 @@ impl LockManager {
                     "could not obtain lock on row in relation"
                 )),
                 LockWait::Wait => {
-                    self.set_wait(wait_owner, blocker.wait_owner)?;
+                    self.wait_for(wait_owner, blocker.wait_owner)?;
                     Ok(LockDecision::Waiting)
                 }
             };
@@ -221,43 +201,40 @@ impl LockManager {
         Ok(LockDecision::Acquired)
     }
 
-    /// Parks `waiter` behind a transaction-owned resource whose identity is
-    /// tracked by its subsystem (pending row/catalog versions, for example)
-    /// rather than by the row-lock registry itself.
-    pub(crate) fn wait_for(
+    /// The caller still holds the transaction identity guard. A retired
+    /// blocker has no generation. A live blocker starts at zero and takes
+    /// a nonzero generation each time it releases an observed resource.
+    pub(crate) fn wait_for_observed(
         &mut self,
         waiter: WaitOwner,
         blocker: WaitOwner,
+        release_generation: Option<u64>,
     ) -> Result<(), SqlError> {
-        self.set_wait(waiter, blocker)
+        let invalidated = STEP_GENERATION.with(Cell::get).is_some_and(|start| {
+            release_generation.is_none_or(|release| {
+                release != 0
+                    && (1..=self.generation.wrapping_sub(start))
+                        .contains(&release.wrapping_sub(start))
+            })
+        });
+        if invalidated {
+            self.clear_wait(waiter);
+            return Ok(());
+        }
+        self.wait_for(waiter, blocker)
     }
 
     pub(crate) fn release(&mut self, owner: u32, wait_owner: WaitOwner) {
-        let mut changed = false;
         let mut index = 0usize;
         while index < self.locks.len() {
             if self.locks[index].owner == owner {
                 self.locks.swap_remove(index);
-                changed = true;
             } else {
                 index += 1;
             }
         }
         self.clear_wait(wait_owner);
-        // Waiters on this owner retry against the registry rather than keeping
-        // stale graph edges after the blocker disappears.
-        index = 0;
-        while index < self.waits.len() {
-            if self.waits[index].blocker == wait_owner {
-                self.waits.swap_remove(index);
-                changed = true;
-            } else {
-                index += 1;
-            }
-        }
-        if changed {
-            self.advance_generation();
-        }
+        self.resource_released(wait_owner);
     }
 
     pub(crate) fn rollback_to(&mut self, owner: u32, wait_owner: WaitOwner, mark: u64) {
@@ -282,42 +259,35 @@ impl LockManager {
         }
         self.clear_wait(wait_owner);
         if changed {
-            index = 0;
-            while index < self.waits.len() {
-                if self.waits[index].blocker == wait_owner {
-                    self.waits.swap_remove(index);
-                } else {
-                    index += 1;
-                }
-            }
-            self.advance_generation();
+            self.resource_released(wait_owner);
         }
     }
 
     pub(crate) fn resource_released(&mut self, owner: WaitOwner) {
-        let mut changed = false;
-        let mut index = 0usize;
-        while index < self.waits.len() {
-            if self.waits[index].blocker == owner {
-                self.waits.swap_remove(index);
-                changed = true;
-            } else {
-                index += 1;
-            }
-        }
-        if changed {
+        if self.retire_waits(owner) {
             self.advance_generation();
         }
     }
 
-    /// Earlier snapshot or lock cleanup may already have removed an admission
-    /// wait edge. The final visibility transition must still wake its reader.
-    pub(crate) fn publication_finished(&mut self, owner: WaitOwner) {
-        let before = self.generation;
-        self.resource_released(owner);
-        if self.generation == before {
-            self.advance_generation();
+    /// A step can have observed this blocker under another guard and still
+    /// be on its way to the lock registry.
+    pub(crate) fn observed_resource_released(&mut self, owner: WaitOwner) -> u64 {
+        self.retire_waits(owner);
+        self.advance_generation();
+        self.generation
+    }
+
+    fn retire_waits(&mut self, owner: WaitOwner) -> bool {
+        let before = self.waits.len();
+        let mut index = 0usize;
+        while index < self.waits.len() {
+            if self.waits[index].blocker == owner {
+                self.waits.swap_remove(index);
+            } else {
+                index += 1;
+            }
         }
+        self.waits.len() != before
     }
 
     pub(crate) fn blocker_pids(&self, waiter_pid: i32, output: &mut [i32]) -> usize {
@@ -358,7 +328,13 @@ impl LockManager {
         }
     }
 
-    fn set_wait(&mut self, waiter: WaitOwner, blocker: WaitOwner) -> Result<(), SqlError> {
+    /// Registers a dependency while the guard that proved it still protects
+    /// the resource. Publication admission holds its guard through this call.
+    pub(crate) fn wait_for(
+        &mut self,
+        waiter: WaitOwner,
+        blocker: WaitOwner,
+    ) -> Result<(), SqlError> {
         if let Some(edge) = self.waits.iter_mut().find(|edge| edge.waiter == waiter) {
             edge.blocker = blocker;
         } else {
@@ -1722,33 +1698,50 @@ mod tests {
     }
 
     #[test]
-    fn lock_wait_handoff_handles_release_before_or_after_parking_and_generation_wrap() {
+    fn lock_wait_handoff_retries_only_the_released_dependency() {
+        let mut budget = Budget::new(4096);
+        let mut graph = LockManager::new(&mut budget, 4, 4).unwrap();
+        let writer = connection_wait_owner(11);
+        let reader = connection_wait_owner(22);
+        let unrelated = connection_wait_owner(33);
+        crate::mem::guard::forbid_alloc(|| {
+            graph.wait_for(reader, writer).unwrap();
+            assert!(!graph.wait_ready(reader));
+            graph.observed_resource_released(unrelated);
+            assert!(!graph.wait_ready(reader));
+            graph.resource_released(writer);
+            assert!(graph.wait_ready(reader));
+        });
+    }
+
+    #[test]
+    fn generation_wrap_rejects_a_blocker_observed_before_its_release() {
         let mut budget = Budget::new(4096);
         let mut graph = LockManager::new(&mut budget, 4, 4).unwrap();
         let writer = connection_wait_owner(11);
         let reader = connection_wait_owner(22);
         crate::mem::guard::forbid_alloc(|| {
-            graph.wait_for(reader, writer).unwrap();
-            let parked = graph.wait_generation(reader);
-            assert_ne!(parked, 0);
-            graph.resource_released(writer);
-            assert_ne!(
-                graph.generation(),
-                parked,
-                "release after parking must wake the connection"
-            );
-            assert_eq!(
-                graph.wait_generation(reader),
-                0,
-                "release before parking must request an immediate retry"
-            );
-            assert_ne!(graph.wait_generation(reader), graph.generation());
             graph.generation = u64::MAX;
-            graph.wait_for(reader, writer).unwrap();
-            assert_eq!(graph.wait_generation(reader), u64::MAX);
-            graph.publication_finished(writer);
+            let before_observation = graph.generation();
+            let writer_release = graph.observed_resource_released(writer);
             assert_eq!(graph.generation(), 1);
-            assert_eq!(graph.wait_generation(reader), 0);
+            begin_step(before_observation);
+            graph
+                .wait_for_observed(reader, writer, Some(writer_release))
+                .unwrap();
+            end_step();
+            assert!(graph.wait_ready(reader));
+            assert_eq!(graph.blocker_pid_count(22), 0);
+
+            begin_step(graph.generation());
+            graph.observed_resource_released(reader);
+            graph
+                .wait_for_observed(reader, writer, Some(writer_release))
+                .unwrap();
+            assert!(!graph.wait_ready(reader));
+            graph.wait_for_observed(reader, writer, None).unwrap();
+            end_step();
+            assert!(graph.wait_ready(reader));
         });
     }
 }

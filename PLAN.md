@@ -105,7 +105,7 @@ checklists below track the work within each bundle.
 
 | Bundle | Acceptance check |
 |---|---|
-| 1. Executor and worker progress | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. [#821](https://github.com/e6qu/pos3ql/pull/821) landed wide retained joins and commit resume improvements. See the remaining [worker](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [resume](#pause-and-resume-the-remaining-paths) checks. |
+| 1. Executor and worker progress | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. [#821](https://github.com/e6qu/pos3ql/pull/821) landed wide retained joins and commit resume improvements. [#830](https://github.com/e6qu/pos3ql/pull/830) moved SQL dispatch off the socket reactor so it can keep serving other sessions. See the remaining [worker](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [resume](#pause-and-resume-the-remaining-paths) checks. |
 | 2. Capacity and overload | Transactions and concurrent workloads stay within the startup budget. Overload releases state, reports named errors and leaves capacity for commit, rollback, required reads and cleanup. See [fixed capacity](#share-fixed-capacity-by-demand). |
 | 3. PostgreSQL application compatibility | PostgreSQL results, errors and effects match on the audited surface. Unsupported features return documented errors. The client, migration, dump and restore, differential and regression suites pass on every native target. See [public behavior](#match-postgresql-at-the-public-interface) and [feature gaps](#implement-refused-features). |
 | 4. Durability, recovery and failover | After the active server and its disk are discarded, a replacement recovers acknowledged commits in both transaction modes. Real clients reconnect to the replacement, and an isolated former publisher cannot continue writing. See [production qualification](#qualify-production-deployment). |
@@ -226,6 +226,18 @@ The reactor retries parked work after it releases buffered responses, so
 a lock released in the same turn can wake a newly parked step.
 Final lock release uses the transaction's live backend identity to wake
 waiters that registered during commit or rollback.
+The reactor retries a lock wait when its dependency is removed or its
+timeout expires. If the observed transaction retires or releases a resource
+during observation, the waiter checks again. Other transactions finishing
+leave that registration valid. Rewinding a tentative row wakes its waiters even
+when the transaction keeps the row lock.
+Partition detach and concurrent index build register blockers while
+holding the snapshot or transaction guard that establishes the wait.
+Foreign catalog changes register the transaction blocking a name, object,
+or dependent definition. Rewinding pending catalog changes wakes the waiters
+while the owning transaction stays open.
+An ordinary SELECT that starts over after a cold read drops the discarded
+attempt's sequential scan counters.
 The multi-worker writer fixture checks which backend blocks each statement
 and starts checking for a response after the blocker resolves.
 Queued notices and their context follow the connection across worker

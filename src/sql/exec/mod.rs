@@ -3938,17 +3938,18 @@ pub fn alter_foreign_data_wrapper(
             }
         }
         super::ast::AlterForeignDataWrapperAction::Rename(new_name) => {
-            if storage.foreign_wrapper(new_name, txn.txid).is_some() {
+            let target = match SqlName::parse(new_name) {
+                Ok(name) => name,
+                Err(error) => return sql_fail(error),
+            };
+            if target == definition.name {
                 return sql_fail(sql_err!(
                     sqlstate::DUPLICATE_OBJECT,
                     "foreign-data wrapper \"{}\" already exists",
                     new_name
                 ));
             }
-            definition.name = match SqlName::parse(new_name) {
-                Ok(name) => name,
-                Err(error) => return sql_fail(error),
-            };
+            definition.name = target;
             let prior = match storage.alter_foreign_wrapper(slot, definition, txn.txid) {
                 Ok(prior) => prior,
                 Err(error) => return sql_fail(error),
@@ -4062,17 +4063,18 @@ pub fn alter_foreign_server(
             }
         }
         super::ast::AlterForeignServerAction::Rename(new_name) => {
-            if storage.foreign_server(new_name, txn.txid).is_some() {
+            let target = match SqlName::parse(new_name) {
+                Ok(name) => name,
+                Err(error) => return sql_fail(error),
+            };
+            if target == definition.name {
                 return sql_fail(sql_err!(
                     sqlstate::DUPLICATE_OBJECT,
                     "server \"{}\" already exists",
                     new_name
                 ));
             }
-            definition.name = match SqlName::parse(new_name) {
-                Ok(name) => name,
-                Err(error) => return sql_fail(error),
-            };
+            definition.name = target;
         }
         super::ast::AlterForeignServerAction::Definition { version, options } => {
             if let Some(version) = version {
@@ -4202,7 +4204,7 @@ fn mark_user_mapping_drop(
         crate::storage::foreign::ForeignObjectClass::Mapping,
         slot,
         txn.txid,
-    );
+    )?;
     if let Err(error) = txn.record_ddl(
         storage,
         super::txn::DdlUndo::UserMappingDropped(slot as u32),
@@ -4391,11 +4393,13 @@ fn mark_foreign_server_drop(
             }
         }
     }
-    storage.foreign_catalog_drop(
+    if let Err(error) = storage.foreign_catalog_drop(
         crate::storage::foreign::ForeignObjectClass::Server,
         slot,
         txn.txid,
-    );
+    ) {
+        return sql_fail(error);
+    }
     if let Err(error) = txn.record_ddl(
         storage,
         super::txn::DdlUndo::ForeignServerDropped(slot as u32),
@@ -4661,11 +4665,13 @@ fn drop_foreign_data_wrappers(
                 }
             }
         }
-        storage.foreign_catalog_drop(
+        if let Err(error) = storage.foreign_catalog_drop(
             crate::storage::foreign::ForeignObjectClass::Wrapper,
             slot,
             txn.txid,
-        );
+        ) {
+            return sql_fail(error);
+        }
         if let Err(error) = txn.record_ddl(
             storage,
             super::txn::DdlUndo::ForeignDataWrapperDropped(slot as u32),
@@ -106970,14 +106976,15 @@ fn alter_partition_attachment(
                 crate::sql::ast::PartitionDetachMode::Finalize,
                 crate::storage::PartitionAttachmentState::DetachPending,
             ) => {
-                if let Some(blocker) = storage.schema_lock_blocker(txn.txid) {
-                    if let Err(error) = storage.wait_for_schema_lock(txn.txid, blocker) {
-                        return sql_fail(error);
+                match storage.wait_for_schema_lock(txn.txid) {
+                    Ok(true) => {
+                        return sql_fail(sql_err!(
+                            sqlstate::INTERNAL_LOCK_WAIT,
+                            "partition detach is waiting for concurrent transactions"
+                        ));
                     }
-                    return sql_fail(sql_err!(
-                        sqlstate::INTERNAL_LOCK_WAIT,
-                        "partition detach is waiting for concurrent transactions"
-                    ));
+                    Ok(false) => {}
+                    Err(error) => return sql_fail(error),
                 }
                 finish_detach(&mut new_def, true);
             }

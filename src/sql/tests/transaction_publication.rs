@@ -13,6 +13,62 @@ const CHANGE: &str = "BEGIN; SELECT pg_current_xact_id(); \
     CREATE INDEX publication_order_amount ON publication_orders(amount)";
 
 #[test]
+fn foreign_catalog_conflicts_wake_on_savepoint_rollback() {
+    let config = test_config("foreign-catalog-lock-release");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut writer = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(11);
+    let mut reader = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(22);
+    writer.success(
+        &mut engine,
+        "CREATE FOREIGN DATA WRAPPER lock_wait_fdw;
+         CREATE FOREIGN DATA WRAPPER parent_wait_fdw;
+         CREATE SERVER server_to_rename FOREIGN DATA WRAPPER lock_wait_fdw;
+         CREATE SERVER server_to_drop FOREIGN DATA WRAPPER lock_wait_fdw",
+        true,
+    );
+    writer.success(&mut engine, "BEGIN", true);
+    for (held, waiting) in [
+        (
+            "CREATE SERVER new_server FOREIGN DATA WRAPPER lock_wait_fdw",
+            "CREATE SERVER new_server FOREIGN DATA WRAPPER lock_wait_fdw",
+        ),
+        (
+            "CREATE SERVER reserved_name FOREIGN DATA WRAPPER lock_wait_fdw",
+            "ALTER SERVER server_to_rename RENAME TO reserved_name",
+        ),
+        ("DROP SERVER server_to_drop", "DROP SERVER server_to_drop"),
+        (
+            "CREATE SERVER pending_child FOREIGN DATA WRAPPER parent_wait_fdw",
+            "DROP FOREIGN DATA WRAPPER parent_wait_fdw",
+        ),
+    ] {
+        writer.success(&mut engine, "SAVEPOINT catalog_change", true);
+        writer.success(&mut engine, held, true);
+        assert!(
+            matches!(
+                reader.execute_status(&mut engine, waiting, true),
+                ExecutionStatus::Blocked {
+                    wait: StatementWait::Lock,
+                    ..
+                }
+            ),
+            "{waiting} must wait for {held}"
+        );
+        assert!(!engine.lock_wait_ready(22));
+        assert_eq!(
+            data_rows(&writer.success(&mut engine, "SELECT pg_blocking_pids(22)", true)),
+            ["{11}"]
+        );
+        writer.success(&mut engine, "ROLLBACK TO SAVEPOINT catalog_change", true);
+        assert!(engine.lock_wait_ready(22));
+        reader.success(&mut engine, waiting, true);
+        writer.success(&mut engine, "RELEASE SAVEPOINT catalog_change", true);
+    }
+    writer.success(&mut engine, "COMMIT", true);
+}
+
+#[test]
 fn rollback_wakes_a_relation_wait_registered_after_snapshot_release() {
     let config = test_config("rollback-lock-release");
     let mut budget = test_engine_budget(&config, 1 << 29);
@@ -54,9 +110,8 @@ fn rollback_wakes_a_relation_wait_registered_after_snapshot_release() {
     crate::mem::guard::forbid_alloc(|| engine.rollback_txn(&mut writer.transaction, &writer.guc));
     engine.test_publisher().publication_observer = None;
     assert_ne!(engine.lock_generation(), generation);
-    assert_eq!(
-        engine.statement_wait_generation(StatementWait::Lock, reader.connection_id),
-        0,
+    assert!(
+        engine.lock_wait_ready(reader.connection_id),
         "rollback must remove the wait edge for the holder's backend"
     );
     reader.success(&mut engine, "SELECT id FROM rollback_gate; COMMIT", true);
@@ -318,10 +373,7 @@ fn transaction_admission_fast_path_yields_before_effects_and_resumes_once() {
         }
     );
     assert!(reader.send.readable().is_empty());
-    assert_eq!(
-        engine.statement_wait_generation(StatementWait::Lock, reader.connection_id),
-        engine.lock_generation()
-    );
+    assert!(!engine.lock_wait_ready(reader.connection_id));
     assert_eq!(reader.transaction.command_id(), command + 1);
     assert!(reader.transaction.suspended_statement_context().is_some());
     assert_eq!(query::statement_deadline(), 0);
@@ -333,9 +385,8 @@ fn transaction_admission_fast_path_yields_before_effects_and_resumes_once() {
         0
     );
     installing.complete();
-    assert_eq!(
-        engine.statement_wait_generation(StatementWait::Lock, reader.connection_id),
-        0,
+    assert!(
+        engine.lock_wait_ready(reader.connection_id),
         "release before reactor parking must force an immediate retry"
     );
     assert_eq!(

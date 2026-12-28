@@ -14224,15 +14224,21 @@ impl Engine {
         self.advance_cache_capacity_generation();
     }
 
-    pub(crate) fn statement_wait_generation(&self, wait: StatementWait, connection: i32) -> u64 {
+    pub(crate) fn statement_wait_generation(&self, wait: StatementWait) -> u64 {
         match wait {
-            StatementWait::Lock => self.shared.storage.lock_wait_generation(connection),
-            StatementWait::ObjectIo => self.lock_generation(),
             StatementWait::CacheCapacity => self.cache_capacity_generation(),
-            StatementWait::ClientOutput | StatementWait::Timer | StatementWait::ExclusiveStep => 0,
             StatementWait::ReplicationSlot => self.shared.storage.replication_slot_releases(),
             StatementWait::CommitSlot => self.commit_slot_releases(),
+            StatementWait::Lock
+            | StatementWait::ObjectIo
+            | StatementWait::ClientOutput
+            | StatementWait::Timer
+            | StatementWait::ExclusiveStep => 0,
         }
+    }
+
+    pub(crate) fn lock_wait_ready(&self, connection: i32) -> bool {
+        self.shared.storage.lock_wait_ready(connection)
     }
 
     fn wait_for_cache_capacity(
@@ -20758,7 +20764,21 @@ impl Engine {
             // A rejected shape owns no retained reader or arena description.
             unsafe { arena.rewind_to(mark) };
         }
-        self.execute_select_attempts(
+        let read_checkpoint = if level == StatementLevel::TopLevel && self.block_reads.is_some() {
+            match self
+                .shared
+                .storage
+                .checkpoint_sequential_reads(txn.txid, arena)
+            {
+                Ok(checkpoint) => Some(checkpoint),
+                Err(error) => return Ok(Err(error)),
+            }
+        } else {
+            None
+        };
+        let effect_epoch = query::statement_effect_epoch();
+        let transaction = txn.txid;
+        let outcome = self.execute_select_attempts(
             statement,
             arena,
             params,
@@ -20768,7 +20788,18 @@ impl Engine {
             cursors,
             guc,
             responder,
-        )
+        );
+        if let Some(checkpoint) = read_checkpoint
+            && matches!(&outcome, Ok(Err(error)) if error.sqlstate == sqlstate::INTERNAL_IO_WAIT)
+            && transaction == txn.txid
+            && effect_epoch == query::statement_effect_epoch()
+        {
+            // These scans will start again at the retained statement snapshot.
+            self.shared
+                .storage
+                .rewind_sequential_reads(transaction, checkpoint);
+        }
+        outcome
     }
 
     /// Runs a read-only SELECT in attempts: an attempt that stops for a
@@ -35160,6 +35191,7 @@ fn rollback_catalog_change(storage: &Storage, undo: DdlUndo, txid: u32) {
             storage.restore_comment_identity_pending(slot as usize, prior);
         }
     }
+    storage.wake_transaction_waiters(txid);
 }
 
 fn rollback_transaction_overlays(storage: &Storage, txn: &TxnState) {

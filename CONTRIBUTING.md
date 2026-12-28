@@ -197,7 +197,7 @@ they add no callable functions.
 
 | Workflow | File | Gates |
 |---|---|---|
-| CI | `ci.yml` | Formatting and type checks; architecture, bug, docs, vendor, fixture-number, timeout and duplicate guards; tool tests; Linux amd64 build and Clippy; 12 library shards (`tools/test-lib-shard.sh N-of-12`); native build, two library test suite builds with their partition guard, test (call contracts and boundaries in separate jobs) and lint on Linux arm64 and macOS arm64; macOS mutex ThreadSanitizer gate; Miri ownership (`memory-sql`, `sql-exec`, `storage`, `storage-definitions`); object-store qualification; storage VOPR; release install; performance smoke; embedded capacity |
+| CI | `ci.yml` | Formatting and type checks; architecture, bug, docs, vendor, fixture-number, timeout and duplicate guards; tool tests; Linux amd64 build and Clippy; 12 library shards (`tools/test-lib-shard.sh N-of-12`); native build, two library test suite builds with their partition guard, test (call contracts and boundaries in separate jobs) and lint on Linux arm64 and macOS arm64; macOS mutex ThreadSanitizer gate; Miri ownership (`memory-sql`, `sql-exec`, `storage`, `storage-definitions`, `storage-waits`); object-store qualification; storage VOPR; release install; performance smoke; embedded capacity |
 | Differential | `differential.yml` | One release binary, then sharded PostgreSQL comparisons, vendored SQLLogicTest and regression slices, generated queries and external execution paths (`tests/external/ci_diff.sh`) |
 | Drivers | `drivers.yml` | pgJDBC, pgx, node-postgres, psycopg2, and SQLAlchemy/Alembic with both psycopg2 and psycopg 3, against PostgreSQL and pos3ql (`tests/external/ci_drivers.sh`) |
 | coverage | `coverage.yml` | Instrumented library and external shards (`tools/coverage.sh`), crash torture, worker reload and cold recovery in both transaction modes, merged 70% line floor (`tools/coverage-merge.py 70`) |
@@ -271,13 +271,12 @@ temporary validation workflows before the final head.
 
 ### Miri ownership
 
-`tools/test-miri-ownership.sh LOG GROUP` runs one of four groups:
-`memory-sql`, `sql-exec`, `storage` and `storage-definitions`. A proof belongs
-to the group of its longest matching module prefix in
-`tools/miri-ownership-manifest.py`; move slow modules into their own group
-when one approaches the 15-minute job budget. The `miri-ownership` Cargo feature omits unrelated
-test modules under Miri only, so interpreter startup does not compile
-irrelevant fixtures; native builds keep the full test set.
+`tools/test-miri-ownership.sh LOG GROUP` runs one of five groups
+(`memory-sql`, `sql-exec`, `storage`, `storage-definitions`, and `storage-waits`).
+A proof belongs to the group of its longest matching module prefix in
+`tools/miri-ownership-manifest.py`. Move slow modules into their own group
+when they approach the 15-minute job budget. The `miri-ownership` Cargo feature
+excludes unrelated fixtures from Miri startup. Native builds keep the full test set.
 
 - List every case by its full Rust name in `tools/miri-ownership-tests.txt`;
   each belongs to exactly one group and its module stays enabled in ownership

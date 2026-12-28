@@ -18157,7 +18157,17 @@ pub(crate) fn foreign_statement_context_workspace_bytes(config: &Config) -> usiz
 struct ActiveTransactionIdentity {
     transaction_id: u32,
     connection_id: Option<i32>,
+    wait_release_generation: u64,
     assigned: bool,
+}
+
+impl ActiveTransactionIdentity {
+    fn wait_owner(self) -> crate::sql::lock::WaitOwner {
+        self.connection_id.map_or_else(
+            || crate::sql::lock::prepared_wait_owner(self.transaction_id),
+            crate::sql::lock::connection_wait_owner,
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -18177,6 +18187,16 @@ impl TransactionIdentityState {
     /// PostgreSQL reserves identities 0-2 (invalid, bootstrap, frozen), which
     /// always read as committed; ordinary transactions start at 3.
     const FIRST_NORMAL: u64 = 3;
+
+    fn wait_owner(&self, transaction_id: u32) -> crate::sql::lock::WaitOwner {
+        self.active
+            .iter()
+            .find(|identity| identity.transaction_id == transaction_id)
+            .map_or_else(
+                || crate::sql::lock::prepared_wait_owner(transaction_id),
+                |identity| identity.wait_owner(),
+            )
+    }
 
     fn next(&self) -> Result<u32, SqlError> {
         self.latest
@@ -18221,6 +18241,7 @@ impl TransactionIdentityState {
             .push(ActiveTransactionIdentity {
                 transaction_id,
                 connection_id: (connection_id > 0).then_some(connection_id),
+                wait_release_generation: 0,
                 assigned: false,
             })
             .expect("transaction identity capacity was checked under its guard");
@@ -18497,6 +18518,15 @@ pub(crate) struct RelationTransactionStatistics {
     pre_truncate_n_tup_ins: u64,
     pre_truncate_n_tup_upd: u64,
     pre_truncate_n_tup_del: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SequentialReadCheckpoint {
+    relation: SelectedRelation,
+    nest_level: usize,
+    scans: u64,
+    last_scan: Option<i64>,
+    tuples: u64,
 }
 
 impl RelationTransactionStatistics {
@@ -21339,6 +21369,57 @@ impl Storage {
         Ok(())
     }
 
+    /// Captures the transaction's sequential read counters before an
+    /// executor attempt that may have to start its scans again.
+    pub(crate) fn checkpoint_sequential_reads<'a>(
+        &self,
+        txid: u32,
+        arena: &'a Arena,
+    ) -> Result<&'a [SequentialReadCheckpoint], SqlError> {
+        let cumulative = self.cumulative_statistics();
+        let mut entries = cumulative
+            .relation_transactions
+            .iter()
+            .filter(|entry| entry.txid == txid && (entry.seq_scan != 0 || entry.seq_tup_read != 0));
+        let len = entries.clone().count();
+        arena
+            .alloc_slice_with(len, |_| {
+                let entry = entries.next().expect("counted under the statistics guard");
+                SequentialReadCheckpoint {
+                    relation: entry.relation,
+                    nest_level: entry.nest_level,
+                    scans: entry.seq_scan,
+                    last_scan: entry.last_seq_scan,
+                    tuples: entry.seq_tup_read,
+                }
+            })
+            .map(|entries| &*entries)
+            .map_err(|error| sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "{}", error))
+    }
+
+    pub(crate) fn rewind_sequential_reads(
+        &self,
+        txid: u32,
+        checkpoint: &[SequentialReadCheckpoint],
+    ) {
+        let mut cumulative = self.cumulative_statistics();
+        for entry in cumulative
+            .relation_transactions
+            .iter_mut()
+            .filter(|entry| entry.txid == txid)
+        {
+            let saved = checkpoint.iter().find(|saved| {
+                saved.relation == entry.relation && saved.nest_level == entry.nest_level
+            });
+            let (scans, last_scan, tuples) = saved.map_or((0, None, 0), |saved| {
+                (saved.scans, saved.last_scan, saved.tuples)
+            });
+            entry.seq_scan = scans;
+            entry.last_seq_scan = last_scan;
+            entry.seq_tup_read = tuples;
+        }
+    }
+
     fn record_relation_write(
         &self,
         txid: u32,
@@ -23050,7 +23131,6 @@ impl Storage {
         if let Some(owner) =
             catalog.parent_reference_owner(class, parent, current_database(), transaction)?
         {
-            drop(catalog);
             return Err(self.catalog_ddl_wait_error(transaction, owner, "foreign catalog parent"));
         }
         Ok(catalog)
@@ -23485,12 +23565,9 @@ impl Storage {
         txid: u32,
     ) -> Result<usize, SqlError> {
         let ownership = self.initial_ownership(txid)?;
-        let created_at = self
-            .catalog_sequence
-            .next_bounded(MAX_CATALOG_CREATION, "catalog object")?;
         let slot = self.foreign_catalog().create_wrapper(
             current_database(),
-            created_at,
+            self,
             definition,
             ownership,
             txid,
@@ -23513,11 +23590,7 @@ impl Storage {
             usize::from(definition.wrapper),
             txid,
         )?;
-        let created_at = self
-            .catalog_sequence
-            .next_bounded(MAX_CATALOG_CREATION, "catalog object")?;
-        let slot =
-            catalog.create_server(current_database(), created_at, definition, ownership, txid)?;
+        let slot = catalog.create_server(current_database(), self, definition, ownership, txid)?;
         drop(catalog);
         self.clear_object_acl_entries(AccessObject {
             class: AccessClass::ForeignServer,
@@ -23539,10 +23612,7 @@ impl Storage {
             usize::from(definition.server),
             txid,
         )?;
-        let created_at = self
-            .catalog_sequence
-            .next_bounded(MAX_CATALOG_CREATION, "catalog object")?;
-        catalog.create_mapping(current_database(), created_at, definition, txid)
+        catalog.create_mapping(current_database(), self, definition, txid)
     }
 
     pub(crate) fn create_foreign_table_binding(
@@ -23556,10 +23626,7 @@ impl Storage {
             usize::from(definition.server),
             txid,
         )?;
-        let created_at = self
-            .catalog_sequence
-            .next_bounded(MAX_CATALOG_CREATION, "catalog object")?;
-        catalog.create_table(current_database(), created_at, definition, ownership, txid)
+        catalog.create_table(current_database(), self, definition, ownership, txid)
     }
 
     pub(crate) fn alter_foreign_wrapper(
@@ -23571,7 +23638,8 @@ impl Storage {
         Option<foreign::PendingForeignDefinition<foreign::ForeignDataWrapperDefinition>>,
         SqlError,
     > {
-        self.foreign_catalog().alter_wrapper(slot, definition, txid)
+        self.foreign_catalog()
+            .alter_wrapper(slot, definition, txid, self)
     }
 
     pub(crate) fn alter_foreign_server(
@@ -23586,7 +23654,7 @@ impl Storage {
             usize::from(definition.wrapper),
             txid,
         )?
-        .alter_server(slot, definition, txid)
+        .alter_server(slot, definition, txid, self)
     }
 
     pub(crate) fn alter_foreign_user_mapping(
@@ -23604,7 +23672,7 @@ impl Storage {
             usize::from(definition.server),
             txid,
         )?
-        .alter_mapping(slot, definition, txid)
+        .alter_mapping(slot, definition, txid, self)
     }
 
     pub(crate) fn alter_foreign_table_binding(
@@ -23619,7 +23687,7 @@ impl Storage {
             usize::from(definition.server),
             txid,
         )?
-        .alter_table(slot, definition, txid)
+        .alter_table(slot, definition, txid, self)
     }
 
     pub(crate) fn foreign_catalog_commit_create(
@@ -23635,7 +23703,7 @@ impl Storage {
         class: foreign::ForeignObjectClass,
         slot: usize,
     ) {
-        self.foreign_catalog().rollback_create(class, slot);
+        self.foreign_catalog().rollback_create(class, slot, self);
     }
 
     pub(crate) fn foreign_catalog_drop(
@@ -23643,8 +23711,8 @@ impl Storage {
         class: foreign::ForeignObjectClass,
         slot: usize,
         txid: u32,
-    ) {
-        self.foreign_catalog().stage_drop(class, slot, txid);
+    ) -> Result<(), SqlError> {
+        self.foreign_catalog().stage_drop(class, slot, txid, self)
     }
 
     pub(crate) fn foreign_catalog_commit_drop(
@@ -23688,7 +23756,8 @@ impl Storage {
         slot: usize,
         txid: u32,
     ) {
-        self.foreign_catalog().rollback_drop(class, slot, txid);
+        self.foreign_catalog()
+            .rollback_drop(class, slot, txid, self);
     }
 
     pub(crate) fn foreign_catalog_commit_alter(
@@ -23705,7 +23774,8 @@ impl Storage {
         slot: usize,
         prior: Option<foreign::PendingForeignDefinition<foreign::ForeignDataWrapperDefinition>>,
     ) {
-        self.foreign_catalog().rollback_wrapper_alter(slot, prior);
+        self.foreign_catalog()
+            .rollback_wrapper_alter(slot, prior, self);
     }
 
     pub(crate) fn rollback_foreign_server_alter(
@@ -23713,7 +23783,8 @@ impl Storage {
         slot: usize,
         prior: Option<foreign::PendingForeignDefinition<foreign::ForeignServerDefinition>>,
     ) {
-        self.foreign_catalog().rollback_server_alter(slot, prior);
+        self.foreign_catalog()
+            .rollback_server_alter(slot, prior, self);
     }
 
     pub(crate) fn rollback_foreign_mapping_alter(
@@ -23721,7 +23792,8 @@ impl Storage {
         slot: usize,
         prior: Option<foreign::PendingForeignDefinition<foreign::UserMappingDefinition>>,
     ) {
-        self.foreign_catalog().rollback_mapping_alter(slot, prior);
+        self.foreign_catalog()
+            .rollback_mapping_alter(slot, prior, self);
     }
 
     pub(crate) fn rollback_foreign_table_alter(
@@ -23729,7 +23801,8 @@ impl Storage {
         slot: usize,
         prior: Option<foreign::PendingForeignDefinition<foreign::ForeignTableDefinition>>,
     ) {
-        self.foreign_catalog().rollback_table_alter(slot, prior);
+        self.foreign_catalog()
+            .rollback_table_alter(slot, prior, self);
     }
 
     pub(crate) fn foreign_catalog_owner_to(
@@ -23755,7 +23828,9 @@ impl Storage {
                 "current role is not present in the role catalog"
             ));
         }
-        self.foreign_catalog().stage_owner(class, slot, owner, txid)
+        self.foreign_catalog()
+            .stage_owner(class, slot, owner, txid)
+            .map_err(|blocker| self.catalog_ddl_wait_error(txid, blocker, "foreign catalog object"))
     }
 
     pub(crate) fn commit_foreign_catalog_owner(
@@ -23773,7 +23848,8 @@ impl Storage {
         slot: usize,
         prior: Option<PendingOwnership>,
     ) {
-        self.foreign_catalog().rollback_owner(class, slot, prior);
+        self.foreign_catalog()
+            .rollback_owner(class, slot, prior, self);
     }
 
     pub(crate) fn empty_stored_query_dependencies(
@@ -31996,7 +32072,7 @@ impl Storage {
                 foreign::ForeignObjectClass::Server
             };
             self.foreign_catalog()
-                .rollback_owner(class, usize::from(object.slot), prior);
+                .rollback_owner(class, usize::from(object.slot), prior, self);
             return;
         }
         if object.class == AccessClass::Routine {
@@ -56611,14 +56687,17 @@ impl Storage {
         holders: &[u32],
         next: &mut usize,
     ) -> Result<(), SqlError> {
+        let identities = self.transaction_identity_state();
+        let waiter = identities.wait_owner(transaction);
         while let Some(&holder) = holders.get(*next) {
-            if self
-                .transaction_identity_state()
+            if let Some(blocker) = identities
                 .active
                 .iter()
-                .any(|identity| identity.transaction_id == holder)
+                .find(|identity| identity.transaction_id == holder)
             {
-                self.wait_for_transaction(transaction, holder)?;
+                self.lock_state()
+                    .row
+                    .wait_for(waiter, blocker.wait_owner())?;
                 return Err(sql_err!(
                     sqlstate::INTERNAL_LOCK_WAIT,
                     "concurrent index command is waiting for an earlier transaction"
@@ -57898,33 +57977,20 @@ impl Storage {
     }
 
     fn transaction_wait_owner(&self, transaction_id: u32) -> crate::sql::lock::WaitOwner {
-        self.transaction_identity_state()
-            .active
-            .iter()
-            .find(|identity| identity.transaction_id == transaction_id)
-            .and_then(|identity| identity.connection_id)
-            .map(crate::sql::lock::connection_wait_owner)
-            .unwrap_or_else(|| crate::sql::lock::prepared_wait_owner(transaction_id))
+        self.transaction_identity_state().wait_owner(transaction_id)
     }
 
     pub(crate) fn prepare_transaction_locks(&self, transaction_id: u32) {
         let prepared_owner = crate::sql::lock::prepared_wait_owner(transaction_id);
-        let prior_owner = {
-            let mut identities = self.transaction_identity_state();
-            let Some(identity) = identities
-                .active
-                .iter_mut()
-                .find(|identity| identity.transaction_id == transaction_id)
-            else {
-                return;
-            };
-            let prior = identity
-                .connection_id
-                .map(crate::sql::lock::connection_wait_owner)
-                .unwrap_or(prepared_owner);
-            identity.connection_id = None;
-            prior
+        let mut identities = self.transaction_identity_state();
+        let Some(identity) = identities
+            .active
+            .iter_mut()
+            .find(|identity| identity.transaction_id == transaction_id)
+        else {
+            return;
         };
+        let prior_owner = identity.wait_owner();
         if prior_owner == prepared_owner {
             return;
         }
@@ -57939,7 +58005,8 @@ impl Storage {
         // Incoming edges identify a backend, not an individual held resource.
         // Its session locks stay with that backend after PREPARE; wake waiters
         // to resolve the holder again before detaching transaction locks.
-        locks.row.resource_released(prior_owner);
+        identity.connection_id = None;
+        identity.wait_release_generation = locks.row.observed_resource_released(prior_owner);
         locks.row.rebind_wait_owner(prior_owner, prepared_owner);
         locks
             .advisory
@@ -58025,16 +58092,20 @@ impl Storage {
 
     pub(crate) fn finish_transaction_identity(&self, transaction_id: u32, committed: bool) {
         let mut identities = self.transaction_identity_state();
-        let assigned = identities
+        let Some(index) = identities
             .active
             .iter()
             .position(|identity| identity.transaction_id == transaction_id)
-            .map(|index| identities.active.swap_remove(index).assigned)
-            .unwrap_or(false);
-        if !assigned {
+        else {
             return;
+        };
+        let identity = identities.active.swap_remove(index);
+        if identity.assigned {
+            Self::record_transaction_status(&mut identities, u64::from(transaction_id), committed);
         }
-        Self::record_transaction_status(&mut identities, u64::from(transaction_id), committed);
+        self.lock_state()
+            .row
+            .resource_released(identity.wait_owner());
     }
 
     fn record_transaction_status(
@@ -58998,10 +59069,10 @@ impl Storage {
         self.lock_state().row.generation()
     }
 
-    pub(crate) fn lock_wait_generation(&self, connection: i32) -> u64 {
+    pub(crate) fn lock_wait_ready(&self, connection: i32) -> bool {
         self.lock_state()
             .row
-            .wait_generation(crate::sql::lock::connection_wait_owner(connection))
+            .wait_ready(crate::sql::lock::connection_wait_owner(connection))
     }
 
     pub(crate) fn begin_serializable(&self, txid: u32) -> Result<(), SqlError> {
@@ -59068,6 +59139,15 @@ impl Storage {
         let own_wait_owner = self.transaction_wait_owner(txid);
         let snapshots = self.snapshot_state();
         let locks = self.lock_state();
+        Self::select_schema_lock_blocker(txid, own_wait_owner, &snapshots, &locks)
+    }
+
+    fn select_schema_lock_blocker(
+        txid: u32,
+        own_wait_owner: crate::sql::lock::WaitOwner,
+        snapshots: &SnapshotState,
+        locks: &LockState,
+    ) -> Option<SchemaLockBlocker> {
         snapshots
             .active
             .iter()
@@ -59103,30 +59183,58 @@ impl Storage {
             })
     }
 
-    pub(crate) fn wait_for_schema_lock(
-        &self,
-        waiter: u32,
-        blocker: SchemaLockBlocker,
-    ) -> Result<(), SqlError> {
-        let waiter = self.transaction_wait_owner(waiter);
+    pub(crate) fn wait_for_schema_lock(&self, transaction: u32) -> Result<bool, SqlError> {
+        let identities = self.transaction_identity_state();
+        let waiter = identities.wait_owner(transaction);
+        let snapshots = self.snapshot_state();
+        let mut locks = self.lock_state();
+        let Some(blocker) =
+            Self::select_schema_lock_blocker(transaction, waiter, &snapshots, &locks)
+        else {
+            return Ok(false);
+        };
         let blocker = match blocker {
-            SchemaLockBlocker::Transaction(transaction) => self.transaction_wait_owner(transaction),
+            SchemaLockBlocker::Transaction(transaction) => identities.wait_owner(transaction),
             SchemaLockBlocker::Connection(connection) => {
                 crate::sql::lock::connection_wait_owner(connection)
             }
         };
-        self.lock_state().row.wait_for(waiter, blocker)
+        locks.row.wait_for(waiter, blocker)?;
+        Ok(true)
     }
 
     pub(crate) fn wake_transaction_waiters(&self, transaction: u32) {
-        let owner = self.transaction_wait_owner(transaction);
-        self.lock_state().row.resource_released(owner);
+        let mut identities = self.transaction_identity_state();
+        let identity = identities
+            .active
+            .iter_mut()
+            .find(|identity| identity.transaction_id == transaction);
+        let owner = identity.as_deref().map_or_else(
+            || crate::sql::lock::prepared_wait_owner(transaction),
+            |identity| identity.wait_owner(),
+        );
+        let generation = self.lock_state().row.observed_resource_released(owner);
+        if let Some(identity) = identity {
+            identity.wait_release_generation = generation;
+        }
     }
 
     pub(crate) fn wait_for_transaction(&self, waiter: u32, blocker: u32) -> Result<(), SqlError> {
-        let waiter = self.transaction_wait_owner(waiter);
-        let blocker = self.transaction_wait_owner(blocker);
-        self.lock_state().row.wait_for(waiter, blocker)
+        let identities = self.transaction_identity_state();
+        let waiter = identities.wait_owner(waiter);
+        let identity = identities
+            .active
+            .iter()
+            .find(|identity| identity.transaction_id == blocker);
+        let owner = identity.map_or_else(
+            || crate::sql::lock::prepared_wait_owner(blocker),
+            |identity| identity.wait_owner(),
+        );
+        self.lock_state().row.wait_for_observed(
+            waiter,
+            owner,
+            identity.map(|identity| identity.wait_release_generation),
+        )
     }
 
     fn catalog_ddl_wait_error(&self, waiter: u32, blocker: u32, name: &str) -> SqlError {

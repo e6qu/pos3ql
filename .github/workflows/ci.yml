@@ -482,7 +482,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [memory-sql, sql-exec, storage, storage-definitions]
+        group: [memory-sql, sql-exec, storage, storage-definitions, storage-waits]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly

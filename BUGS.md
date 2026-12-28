@@ -67,6 +67,22 @@ barrier, before waiting for another socket event.
 Transaction cleanup releases locks before removing their backend identity.
 The rollback fixture registers a second waiter after snapshot cleanup and
 verifies that the final lock release removes its wait edge.
+Lock retries follow the wait edge recorded for each backend. A regression
+keeps a lock waiter parked across an unrelated commit. The registration
+fixture covers a release before wait registration, and the row rewind
+fixture covers a pending image removed while its writer keeps the row lock.
+The COPY index fixture observes the lock wait while the observer commits
+its reads, then verifies that COPY stays on shared workers. A retired
+blocker and a change to the observed writer's pending image invalidate
+registration. Releases by unrelated transactions leave it valid.
+Concurrent index and partition detach waits register before snapshot or
+transaction cleanup can retire their blocker.
+Foreign catalog fixtures verify the blocker for conflicting creates,
+renames and drops, including a drop with a pending dependent server.
+Rewinding a savepoint wakes those waiters while the outer transaction continues.
+The forced-spill partition fixture checks sequential scan and tuple counts
+across cold-read retries. The attempted counts are restored before a
+read-only SELECT starts the scan again.
 The writer fixture checks the wait edge with `pg_blocking_pids` inside one
 read committed observer transaction, avoiding a publication wakeup on
 each sample. The socket read's hang detector covers progress after the

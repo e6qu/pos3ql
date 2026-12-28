@@ -3923,7 +3923,7 @@ impl TxnState {
             && let Some((binding, _)) = storage.foreign_table(table, self.txid)
         {
             let class = crate::storage::foreign::ForeignObjectClass::Table;
-            storage.foreign_catalog_drop(class, binding, self.txid);
+            storage.foreign_catalog_drop(class, binding, self.txid)?;
             if let Err(error) =
                 self.record_ddl(storage, DdlUndo::ForeignTableDropped(binding as u32))
             {

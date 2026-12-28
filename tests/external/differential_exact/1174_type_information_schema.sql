@@ -74,6 +74,10 @@ SELECT object_type, split_part(object_name, '_', 1), collection_type_identifier,
 RESET ROLE;
 
 SET ROLE type_info_observer;
+SELECT has_type_privilege(0::oid, 'USAGE') IS NULL AS missing_type;
+SELECT has_type_privilege('information_schema.sql_identifier'::regtype, 'USAGE') AS builtin_domain;
+SELECT domain_name FROM information_schema.domains
+ WHERE domain_schema = 'information_schema' ORDER BY domain_name;
 SELECT count(*) FROM information_schema.attributes WHERE udt_schema = 'type_info';
 SELECT count(*) FROM information_schema.user_defined_types
  WHERE user_defined_type_schema = 'type_info';

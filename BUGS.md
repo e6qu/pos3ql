@@ -10,6 +10,8 @@ original positions after a drop, array elements across tables, domains and
 routine signatures, column-only grants, inherited type access and rollback.
 The domains view applies type usage grants and reports the declared base type.
 The domain usage view checks ownership of the base type.
+The type privilege check finds built-in types in the type catalog, including
+information schema domains that do not appear in routine signatures.
 The foreign-data catalog fixture checks private helper access, column-level
 option visibility, `PUBLIC` mapping options for server owners and their
 members, and the catalog state before and after a rollback. The forced-spill

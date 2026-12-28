@@ -5,6 +5,9 @@ Track unfinished release work in [PLAN.md](PLAN.md). The
 [verification guide](CONTRIBUTING.md#verification) lists the worker and
 recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
+The foreign-data catalog fixture checks private helper access, column-level
+option visibility, `PUBLIC` mapping options for server owners and their
+members, and the catalog state before and after a rollback.
 The driver harness reports a server startup or reference connection failure
 before running the client suites. The Npgsql fixture checks connector reuse
 and session reset, including reuse after prepared commands, binary COPY and

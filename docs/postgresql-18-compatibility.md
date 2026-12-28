@@ -104,9 +104,15 @@ PostgreSQL's message boundaries for both rows and empty results.
   `role_udt_grants`, `routine_column_usage`, `routine_routine_usage`,
   `routine_sequence_usage`, `routine_table_usage`, `transforms`,
   `triggered_update_columns`, `triggers`, `udt_privileges`,
-  `user_defined_types`, `view_routine_usage` or the `_pg_foreign_*` and
-  `_pg_user_mappings` views fails with `0A000` (`reading information_schema
+  `user_defined_types` or `view_routine_usage` fails with `0A000` (`reading information_schema
   relation "triggers" is not implemented`).
+- The five foreign-data helper views in `information_schema` use the
+  catalog's read permissions. Public metadata applies the caller's role and
+  column grants. For example, `information_schema.column_options` shows the
+  options on a column with a `SELECT` grant even when the caller has no table
+  grant. `pg_user_mappings` and `information_schema.user_mapping_options`
+  return `NULL` for option values the caller cannot read, and direct access
+  to `pg_user_mapping` requires catalog read privileges.
 - Built-in conversions and the rules of system views cannot be changed:
   `ALTER CONVERSION utf8_to_iso_8859_1 RENAME TO u` and `DROP RULE
   pg_settings_u ON pg_settings` fail with `0A000`, as do `CREATE RULE` and

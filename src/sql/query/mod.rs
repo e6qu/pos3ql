@@ -9846,9 +9846,16 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                     .is_some_and(|owner| {
                         self.storage.role_has_privileges_of(role, owner, self.txid)
                     });
+                let can_read = public_select
+                    || super::catalog::foreign_information::private_relation(schema, name)
+                        && super::catalog::foreign_information::privileged_reader(
+                            self.storage,
+                            role,
+                            self.txid,
+                        );
                 return privilege_query(
                     privileges,
-                    if public_select {
+                    if can_read {
                         crate::storage::PrivilegeSet::SELECT
                     } else {
                         crate::storage::PrivilegeSet::NONE

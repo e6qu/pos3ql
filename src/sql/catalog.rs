@@ -109,6 +109,8 @@ pub(crate) mod deparse;
 pub(crate) mod dependencies;
 #[path = "catalog_expressions.rs"]
 pub(crate) mod expressions;
+#[path = "catalog_foreign_information.rs"]
+pub(crate) mod foreign_information;
 #[path = "catalog_information.rs"]
 mod information;
 #[path = "catalog_privileges.rs"]
@@ -7766,6 +7768,19 @@ pub(crate) fn synthesize_current<'a>(
     arena: &'a Arena,
 ) -> Result<SynthTable<'a>, SqlError> {
     let info = qualifier == Some("information_schema");
+    let namespace = if info {
+        "information_schema"
+    } else {
+        "pg_catalog"
+    };
+    if foreign_information::private_relation(namespace, name) {
+        foreign_information::require_private_read(
+            storage,
+            txid,
+            if info { "view" } else { "table" },
+            name,
+        )?;
+    }
     let table = match (info, name) {
         (false, "pg_class") => pg_class(storage, txid, purpose, arena),
         (false, "pg_attribute") => pg_attribute(storage, txid, purpose, arena),
@@ -8073,15 +8088,64 @@ pub(crate) fn synthesize_current<'a>(
         (false, "pg_timezone_names") => pg_timezone_names(arena),
         (true, "tables") => information::tables(storage, txid, views::Read::Current, arena),
         (true, "columns") => information::columns_view(storage, txid, views::Read::Current, arena),
-        (true, "column_options") => info_column_options(storage, txid, arena),
-        (true, "foreign_data_wrapper_options") => {
-            info_foreign_data_wrapper_options(storage, txid, arena)
+        (true, "_pg_foreign_table_columns") => {
+            foreign_information::columns(storage, txid, true, arena)
         }
-        (true, "foreign_data_wrappers") => info_foreign_data_wrappers(storage, txid, arena),
-        (true, "foreign_server_options") => info_foreign_server_options(storage, txid, arena),
-        (true, "foreign_servers") => info_foreign_servers(storage, txid, arena),
-        (true, "foreign_table_options") => info_foreign_table_options(storage, txid, arena),
-        (true, "foreign_tables") => info_foreign_tables(storage, txid, arena),
+        (true, "column_options") => foreign_information::columns(storage, txid, false, arena),
+        (true, "_pg_foreign_data_wrappers") => foreign_information::wrappers(
+            storage,
+            txid,
+            foreign_information::Projection::Helper,
+            arena,
+        ),
+        (true, "foreign_data_wrapper_options") => foreign_information::wrappers(
+            storage,
+            txid,
+            foreign_information::Projection::Options,
+            arena,
+        ),
+        (true, "foreign_data_wrappers") => foreign_information::wrappers(
+            storage,
+            txid,
+            foreign_information::Projection::Summary,
+            arena,
+        ),
+        (true, "_pg_foreign_servers") => foreign_information::servers(
+            storage,
+            txid,
+            foreign_information::Projection::Helper,
+            arena,
+        ),
+        (true, "foreign_server_options") => foreign_information::servers(
+            storage,
+            txid,
+            foreign_information::Projection::Options,
+            arena,
+        ),
+        (true, "foreign_servers") => foreign_information::servers(
+            storage,
+            txid,
+            foreign_information::Projection::Summary,
+            arena,
+        ),
+        (true, "_pg_foreign_tables") => foreign_information::tables(
+            storage,
+            txid,
+            foreign_information::Projection::Helper,
+            arena,
+        ),
+        (true, "foreign_table_options") => foreign_information::tables(
+            storage,
+            txid,
+            foreign_information::Projection::Options,
+            arena,
+        ),
+        (true, "foreign_tables") => foreign_information::tables(
+            storage,
+            txid,
+            foreign_information::Projection::Summary,
+            arena,
+        ),
         (true, "schemata") => information::schemata(storage, txid, views::Read::Current, arena),
         (true, "table_constraints") => {
             constraints::tables(storage, txid, views::Read::Current, arena)
@@ -8205,8 +8269,24 @@ pub(crate) fn synthesize_current<'a>(
             information::ViewUsage::Columns,
             arena,
         ),
-        (true, "user_mapping_options") => info_user_mapping_options(storage, txid, arena),
-        (true, "user_mappings") => info_user_mappings(storage, txid, arena),
+        (true, "_pg_user_mappings") => foreign_information::mappings(
+            storage,
+            txid,
+            foreign_information::Projection::Helper,
+            arena,
+        ),
+        (true, "user_mapping_options") => foreign_information::mappings(
+            storage,
+            txid,
+            foreign_information::Projection::Options,
+            arena,
+        ),
+        (true, "user_mappings") => foreign_information::mappings(
+            storage,
+            txid,
+            foreign_information::Projection::Summary,
+            arena,
+        ),
         _ if !info && catalog_relation(name).is_some() => Err(sql_err!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "reading catalog relation \"{}\" is not implemented",
@@ -8462,6 +8542,18 @@ fn foreign_options_datum<'a>(
     })
 }
 
+fn foreign_column_options_datum<'a>(
+    options: &crate::storage::foreign::ForeignColumnOptions,
+    column: u16,
+    arena: &'a Arena,
+) -> Result<Datum<'a>, SqlError> {
+    let mut column_options = crate::storage::foreign::ForeignOptions::EMPTY;
+    for option in options.options_for(column) {
+        column_options.restore_option(option.name.as_str(), option.value.as_str())?;
+    }
+    foreign_options_datum(&column_options, arena)
+}
+
 fn column_statistics_options_datum<'a>(
     options: crate::sql::ast::ColumnStatisticsOptions,
     arena: &'a Arena,
@@ -8616,11 +8708,7 @@ fn pg_user_mapping<'a>(
                 Datum::Int4(entry.oid()),
                 Datum::Int4(user),
                 Datum::Int4(storage.foreign_server_entry(mapping.server as usize).oid()),
-                if foreign_mapping_options_visible(storage, mapping, txid) {
-                    foreign_options_datum(&mapping.options, arena)?
-                } else {
-                    Datum::Null
-                },
+                foreign_options_datum(&mapping.options, arena)?,
             ],
             arena,
         )?;
@@ -8649,7 +8737,7 @@ fn pg_user_mappings<'a>(
                 )
             })?;
         let (user, user_name) = match mapping.user {
-            crate::storage::foreign::ForeignMappingUser::Public => (0, text("PUBLIC", arena)?),
+            crate::storage::foreign::ForeignMappingUser::Public => (0, text("public", arena)?),
             crate::storage::foreign::ForeignMappingUser::Role(role) => (
                 storage.role_oid(role as usize),
                 text(storage.role_name(role as usize, txid).as_str(), arena)?,
@@ -8662,7 +8750,7 @@ fn pg_user_mappings<'a>(
                 text(server.name.as_str(), arena)?,
                 Datum::Int4(user),
                 user_name,
-                if foreign_mapping_options_visible(storage, mapping, txid) {
+                if foreign_information::mapping_options_visible(storage, mapping, txid) {
                     foreign_options_datum(&mapping.options, arena)?
                 } else {
                     Datum::Null
@@ -8672,69 +8760,6 @@ fn pg_user_mappings<'a>(
         )?;
     }
     finish(definition, rows, arena)
-}
-
-fn foreign_object_visible(
-    storage: &Storage,
-    class: crate::storage::AccessClass,
-    slot: usize,
-    txid: u32,
-) -> bool {
-    storage.current_role_slot(txid).is_some_and(|role| {
-        storage.has_object_privilege(
-            crate::storage::AccessObject {
-                class,
-                slot: slot as u16,
-            },
-            role,
-            crate::storage::PrivilegeSet::USAGE,
-            txid,
-        )
-    })
-}
-
-fn foreign_table_visible(storage: &Storage, slot: usize, txid: u32) -> bool {
-    let Some(role) = storage.current_role_slot(txid) else {
-        return false;
-    };
-    let object = crate::storage::AccessObject {
-        class: crate::storage::AccessClass::Table,
-        slot: slot as u16,
-    };
-    [
-        crate::storage::PrivilegeSet::SELECT,
-        crate::storage::PrivilegeSet::INSERT,
-        crate::storage::PrivilegeSet::UPDATE,
-        crate::storage::PrivilegeSet::DELETE,
-        crate::storage::PrivilegeSet::TRUNCATE,
-        crate::storage::PrivilegeSet::REFERENCES,
-        crate::storage::PrivilegeSet::TRIGGER,
-        crate::storage::PrivilegeSet::MAINTAIN,
-    ]
-    .into_iter()
-    .any(|privilege| storage.has_object_privilege(object, role, privilege, txid))
-}
-
-fn foreign_mapping_options_visible(
-    storage: &Storage,
-    mapping: &crate::storage::foreign::UserMappingDefinition,
-    txid: u32,
-) -> bool {
-    let Some(current) = storage.current_role_slot(txid) else {
-        return false;
-    };
-    if storage.role(current).attributes_to(txid).superuser {
-        return true;
-    }
-    let server = crate::storage::AccessObject {
-        class: crate::storage::AccessClass::ForeignServer,
-        slot: mapping.server,
-    };
-    if storage.object_owner(server, txid) == current {
-        return true;
-    }
-    matches!(mapping.user, crate::storage::foreign::ForeignMappingUser::Role(role) if role as usize == current)
-        && storage.has_object_privilege(server, current, crate::storage::PrivilegeSet::USAGE, txid)
 }
 
 const PG_DATABASE_OWNER_OID: i32 = crate::storage::PredefinedRole::DatabaseOwner.oid();
@@ -25431,11 +25456,7 @@ fn pg_attribute<'a>(
                 return Err(catalog_capacity_exceeded("pg_attribute"));
             }
             let foreign_column_options = if let Some((_, binding)) = &foreign_binding {
-                let mut options = crate::storage::foreign::ForeignOptions::EMPTY;
-                for option in binding.column_options.options_for(i as u16) {
-                    options.restore_option(option.name.as_str(), option.value.as_str())?;
-                }
-                foreign_options_datum(&options, arena)?
+                foreign_column_options_datum(&binding.column_options, i as u16, arena)?
             } else {
                 Datum::Null
             };
@@ -32417,426 +32438,6 @@ fn pg_sequence<'a>(
         n += 1;
     }
     finish(def, &out[..n], arena)
-}
-
-fn info_foreign_data_wrappers<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require("foreign_data_wrappers", true);
-    let capacity = storage.foreign_wrappers(txid).count();
-    let rows = arena
-        .alloc_slice_with(capacity, |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let catalog = storage.current_database_name(txid);
-    let mut count = 0;
-    for (slot, entry) in storage.foreign_wrappers(txid) {
-        if !foreign_object_visible(
-            storage,
-            crate::storage::AccessClass::ForeignDataWrapper,
-            slot,
-            txid,
-        ) {
-            continue;
-        }
-        let wrapper = entry.definition_for(txid);
-        rows[count] = row(
-            &[
-                text(catalog.as_str(), arena)?,
-                text(wrapper.name.as_str(), arena)?,
-                owner_name(
-                    storage,
-                    crate::storage::AccessClass::ForeignDataWrapper,
-                    slot,
-                    txid,
-                    arena,
-                )?,
-                Datum::Null,
-                match wrapper.handler {
-                    crate::storage::foreign::ForeignDataHandler::None => Datum::Null,
-                    crate::storage::foreign::ForeignDataHandler::Postgres { .. } => {
-                        text("c", arena)?
-                    }
-                },
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    finish(definition, &rows[..count], arena)
-}
-
-fn info_foreign_data_wrapper_options<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require("foreign_data_wrapper_options", true);
-    let capacity = storage
-        .foreign_wrappers(txid)
-        .map(|(_, entry)| entry.definition_for(txid).options.entries().len())
-        .sum();
-    let rows = arena
-        .alloc_slice_with(capacity, |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let catalog = storage.current_database_name(txid);
-    let mut count = 0;
-    for (slot, entry) in storage.foreign_wrappers(txid) {
-        if !foreign_object_visible(
-            storage,
-            crate::storage::AccessClass::ForeignDataWrapper,
-            slot,
-            txid,
-        ) {
-            continue;
-        }
-        let wrapper = entry.definition_for(txid);
-        for option in wrapper.options.entries() {
-            rows[count] = row(
-                &[
-                    text(catalog.as_str(), arena)?,
-                    text(wrapper.name.as_str(), arena)?,
-                    text(option.name.as_str(), arena)?,
-                    text(option.value.as_str(), arena)?,
-                ],
-                arena,
-            )?;
-            count += 1;
-        }
-    }
-    finish(definition, &rows[..count], arena)
-}
-
-fn info_foreign_servers<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require("foreign_servers", true);
-    let capacity = storage.foreign_servers(txid).count();
-    let rows = arena
-        .alloc_slice_with(capacity, |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let catalog = storage.current_database_name(txid);
-    let mut count = 0;
-    for (slot, entry) in storage.foreign_servers(txid) {
-        if !foreign_object_visible(
-            storage,
-            crate::storage::AccessClass::ForeignServer,
-            slot,
-            txid,
-        ) {
-            continue;
-        }
-        let server = entry.definition_for(txid);
-        let wrapper = storage
-            .foreign_wrapper_by_slot(server.wrapper as usize, txid)
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "foreign server references a missing foreign-data wrapper"
-                )
-            })?;
-        rows[count] = row(
-            &[
-                text(catalog.as_str(), arena)?,
-                text(server.name.as_str(), arena)?,
-                text(catalog.as_str(), arena)?,
-                text(wrapper.name.as_str(), arena)?,
-                server
-                    .server_type
-                    .map_or(Ok(Datum::Null), |value| text(value.as_str(), arena))?,
-                server
-                    .version
-                    .map_or(Ok(Datum::Null), |value| text(value.as_str(), arena))?,
-                owner_name(
-                    storage,
-                    crate::storage::AccessClass::ForeignServer,
-                    slot,
-                    txid,
-                    arena,
-                )?,
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    finish(definition, &rows[..count], arena)
-}
-
-fn info_foreign_server_options<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require("foreign_server_options", true);
-    let capacity = storage
-        .foreign_servers(txid)
-        .map(|(_, entry)| entry.definition_for(txid).options.entries().len())
-        .sum();
-    let rows = arena
-        .alloc_slice_with(capacity, |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let catalog = storage.current_database_name(txid);
-    let mut count = 0;
-    for (slot, entry) in storage.foreign_servers(txid) {
-        if !foreign_object_visible(
-            storage,
-            crate::storage::AccessClass::ForeignServer,
-            slot,
-            txid,
-        ) {
-            continue;
-        }
-        let server = entry.definition_for(txid);
-        for option in server.options.entries() {
-            rows[count] = row(
-                &[
-                    text(catalog.as_str(), arena)?,
-                    text(server.name.as_str(), arena)?,
-                    text(option.name.as_str(), arena)?,
-                    text(option.value.as_str(), arena)?,
-                ],
-                arena,
-            )?;
-            count += 1;
-        }
-    }
-    finish(definition, &rows[..count], arena)
-}
-
-fn info_foreign_tables<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require("foreign_tables", true);
-    let capacity = storage.foreign_tables(txid).count();
-    let rows = arena
-        .alloc_slice_with(capacity, |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let catalog = storage.current_database_name(txid);
-    let mut count = 0;
-    for (_, entry) in storage.foreign_tables(txid) {
-        let foreign = entry.definition_for(txid);
-        if !foreign_table_visible(storage, foreign.table as usize, txid) {
-            continue;
-        }
-        let table = storage.table_def(foreign.table as usize, txid);
-        let server = storage
-            .foreign_server_by_slot(foreign.server as usize, txid)
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "foreign table references a missing foreign server"
-                )
-            })?;
-        rows[count] = row(
-            &[
-                text(catalog.as_str(), arena)?,
-                text(table.schema.as_str(), arena)?,
-                text(table.name.as_str(), arena)?,
-                text(catalog.as_str(), arena)?,
-                text(server.name.as_str(), arena)?,
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    finish(definition, &rows[..count], arena)
-}
-
-fn info_foreign_table_options<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require("foreign_table_options", true);
-    let capacity = storage
-        .foreign_tables(txid)
-        .map(|(_, entry)| entry.definition_for(txid).options.entries().len())
-        .sum();
-    let rows = arena
-        .alloc_slice_with(capacity, |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let catalog = storage.current_database_name(txid);
-    let mut count = 0;
-    for (_, entry) in storage.foreign_tables(txid) {
-        let foreign = entry.definition_for(txid);
-        if !foreign_table_visible(storage, foreign.table as usize, txid) {
-            continue;
-        }
-        let table = storage.table_def(foreign.table as usize, txid);
-        for option in foreign.options.entries() {
-            rows[count] = row(
-                &[
-                    text(catalog.as_str(), arena)?,
-                    text(table.schema.as_str(), arena)?,
-                    text(table.name.as_str(), arena)?,
-                    text(option.name.as_str(), arena)?,
-                    text(option.value.as_str(), arena)?,
-                ],
-                arena,
-            )?;
-            count += 1;
-        }
-    }
-    finish(definition, &rows[..count], arena)
-}
-
-fn info_column_options<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require("column_options", true);
-    let capacity = storage
-        .foreign_tables(txid)
-        .map(|(_, entry)| entry.definition_for(txid).column_options.entries().len())
-        .sum();
-    let rows = arena
-        .alloc_slice_with(capacity, |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let catalog = storage.current_database_name(txid);
-    let mut count = 0;
-    for (_, entry) in storage.foreign_tables(txid) {
-        let foreign = entry.definition_for(txid);
-        if !foreign_table_visible(storage, foreign.table as usize, txid) {
-            continue;
-        }
-        let table = storage.table_def(foreign.table as usize, txid);
-        for option in foreign.column_options.entries() {
-            let column = table.columns.get(option.column as usize).ok_or_else(|| {
-                sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "foreign column option references a missing column"
-                )
-            })?;
-            rows[count] = row(
-                &[
-                    text(catalog.as_str(), arena)?,
-                    text(table.schema.as_str(), arena)?,
-                    text(table.name.as_str(), arena)?,
-                    text(column.name.as_str(), arena)?,
-                    text(option.option.name.as_str(), arena)?,
-                    text(option.option.value.as_str(), arena)?,
-                ],
-                arena,
-            )?;
-            count += 1;
-        }
-    }
-    finish(definition, &rows[..count], arena)
-}
-
-fn info_user_mappings<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require("user_mappings", true);
-    let capacity = storage.foreign_user_mappings(txid).count();
-    let rows = arena
-        .alloc_slice_with(capacity, |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let catalog = storage.current_database_name(txid);
-    let mut count = 0;
-    for (_, entry) in storage.foreign_user_mappings(txid) {
-        let mapping = entry.definition_for(txid);
-        if !foreign_object_visible(
-            storage,
-            crate::storage::AccessClass::ForeignServer,
-            mapping.server as usize,
-            txid,
-        ) {
-            continue;
-        }
-        let server = storage
-            .foreign_server_by_slot(mapping.server as usize, txid)
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "user mapping references a missing foreign server"
-                )
-            })?;
-        let authorization = match mapping.user {
-            crate::storage::foreign::ForeignMappingUser::Public => text("PUBLIC", arena)?,
-            crate::storage::foreign::ForeignMappingUser::Role(role) => {
-                text(storage.role_name(role as usize, txid).as_str(), arena)?
-            }
-        };
-        rows[count] = row(
-            &[
-                authorization,
-                text(catalog.as_str(), arena)?,
-                text(server.name.as_str(), arena)?,
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    finish(definition, &rows[..count], arena)
-}
-
-fn info_user_mapping_options<'a>(
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require("user_mapping_options", true);
-    let capacity = storage
-        .foreign_user_mappings(txid)
-        .map(|(_, entry)| entry.definition_for(txid).options.entries().len())
-        .sum();
-    let rows = arena
-        .alloc_slice_with(capacity, |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let catalog = storage.current_database_name(txid);
-    let mut count = 0;
-    for (_, entry) in storage.foreign_user_mappings(txid) {
-        let mapping = entry.definition_for(txid);
-        if !foreign_object_visible(
-            storage,
-            crate::storage::AccessClass::ForeignServer,
-            mapping.server as usize,
-            txid,
-        ) {
-            continue;
-        }
-        let server = storage
-            .foreign_server_by_slot(mapping.server as usize, txid)
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "user mapping references a missing foreign server"
-                )
-            })?;
-        for option in mapping.options.entries() {
-            let authorization = match mapping.user {
-                crate::storage::foreign::ForeignMappingUser::Public => text("PUBLIC", arena)?,
-                crate::storage::foreign::ForeignMappingUser::Role(role) => {
-                    text(storage.role_name(role as usize, txid).as_str(), arena)?
-                }
-            };
-            rows[count] = row(
-                &[
-                    authorization,
-                    text(catalog.as_str(), arena)?,
-                    text(server.name.as_str(), arena)?,
-                    text(option.name.as_str(), arena)?,
-                    if foreign_mapping_options_visible(storage, mapping, txid) {
-                        text(option.value.as_str(), arena)?
-                    } else {
-                        Datum::Null
-                    },
-                ],
-                arena,
-            )?;
-            count += 1;
-        }
-    }
-    finish(definition, &rows[..count], arena)
 }
 
 fn routine_specific_name(name: &str, oid: u32) -> crate::util::StackStr<63> {

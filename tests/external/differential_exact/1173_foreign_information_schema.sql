@@ -3,7 +3,9 @@ CREATE ROLE metadata_owner;
 CREATE ROLE metadata_reader;
 CREATE ROLE metadata_member;
 CREATE ROLE metadata_maintainer;
+CREATE ROLE metadata_catalog_reader;
 GRANT metadata_owner TO metadata_member;
+GRANT pg_read_all_data TO metadata_catalog_reader;
 CREATE FOREIGN DATA WRAPPER metadata_wrapper NO HANDLER NO VALIDATOR OPTIONS (label 'wrapper');
 GRANT USAGE ON FOREIGN DATA WRAPPER metadata_wrapper TO metadata_owner;
 CREATE SCHEMA metadata AUTHORIZATION metadata_owner;
@@ -70,6 +72,13 @@ RESET ROLE;
 SET ROLE metadata_maintainer;
 SELECT count(*) FROM information_schema.foreign_tables WHERE foreign_table_schema = 'metadata';
 RESET ROLE;
+SET ROLE metadata_catalog_reader;
+SELECT has_table_privilege('pg_user_mapping', 'SELECT'),
+       has_table_privilege('information_schema._pg_foreign_table_columns', 'SELECT');
+SELECT count(*) FROM pg_user_mapping m JOIN pg_foreign_server s ON s.oid = m.umserver
+ WHERE s.srvname = 'metadata_server';
+SELECT count(*) FROM information_schema._pg_foreign_table_columns WHERE nspname = 'metadata';
+RESET ROLE;
 
 BEGIN;
 ALTER SERVER metadata_server OPTIONS (SET label 'changed');
@@ -81,3 +90,11 @@ ROLLBACK;
 SELECT srvoptions FROM information_schema._pg_foreign_servers WHERE foreign_server_name = 'metadata_server';
 SELECT attname, attfdwoptions FROM information_schema._pg_foreign_table_columns
  WHERE nspname = 'metadata' AND relname = 'sample' ORDER BY attname;
+
+DROP FOREIGN TABLE metadata.sample;
+DROP USER MAPPING FOR metadata_reader SERVER metadata_server;
+DROP USER MAPPING FOR PUBLIC SERVER metadata_server;
+DROP SERVER metadata_server;
+DROP FOREIGN DATA WRAPPER metadata_wrapper;
+DROP SCHEMA metadata;
+DROP ROLE metadata_reader, metadata_member, metadata_maintainer, metadata_catalog_reader, metadata_owner;

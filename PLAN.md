@@ -107,7 +107,7 @@ checklists below track the work within each bundle.
 |---|---|
 | 1. Executor and worker progress | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. [#821](https://github.com/e6qu/pos3ql/pull/821) landed wide retained joins and commit resume improvements. [#830](https://github.com/e6qu/pos3ql/pull/830) moved SQL dispatch off the socket reactor so it can keep serving other sessions. [#831](https://github.com/e6qu/pos3ql/pull/831) tied lock retries to the registered blocker. See the remaining [worker](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [resume](#pause-and-resume-the-remaining-paths) checks. |
 | 2. Capacity and overload | Transactions and concurrent workloads stay within the startup budget. Overload releases state, reports named errors and leaves capacity for commit, rollback, required reads and cleanup. See [fixed capacity](#share-fixed-capacity-by-demand). |
-| 3. PostgreSQL application compatibility | PostgreSQL results, errors and effects match on the audited surface. Unsupported features return documented errors. The client, migration, dump and restore, differential and regression suites pass on every native target. See [public behavior](#match-postgresql-at-the-public-interface) and [feature gaps](#implement-refused-features). |
+| 3. PostgreSQL application compatibility | PostgreSQL results, errors and effects match on the audited surface. Unsupported features return documented errors. The client, migration, dump and restore, differential and regression suites pass on every native target. [#832](https://github.com/e6qu/pos3ql/pull/832) added Npgsql coverage and fixed binary COPY output. See [public behavior](#match-postgresql-at-the-public-interface) and [feature gaps](#implement-refused-features). |
 | 4. Durability, recovery and failover | After the active server and its disk are discarded, a replacement recovers acknowledged commits in both transaction modes. Real clients reconnect to the replacement, and an isolated former publisher cannot continue writing. See [production qualification](#qualify-production-deployment). |
 | 5. Object-store performance and release qualification | Plan choice uses measured object-store costs. Repeated separate-host runs publish the tested data sizes, workloads, latency, throughput, memory, object request cost and recovery time against both PostgreSQL controls. See [object-store planning](#plan-queries-for-object-storage) and [production qualification](#qualify-production-deployment). |
 
@@ -635,7 +635,10 @@ behavior.
   reaching typed tables (`CREATE TABLE t OF c`): refused with `0A000` today.
 - [ ] Partition keys that are expressions or carry `COLLATE`; `HASH` keys of
   other types.
-- [ ] `CHECK ... NO INHERIT`; exclusion element operator class options.
+- [x] `CHECK ... NO INHERIT` stays on the declaring table, including when
+  a check is added with `NOT VALID`. Fixtures 296 and 742 cover inheritance
+  and merging, and the journal and checkpoint retain the flag.
+- [ ] Exclusion element operator class options.
 - [ ] `COPY FROM` into a view with an `INSTEAD OF INSERT` trigger; a refused
   `COPY FROM` into a view or sequence validates its options first.
 - [ ] `COPY` to or from a server file or program, `COPY ... FREEZE`, and
@@ -658,8 +661,10 @@ behavior.
   `data_type_privileges`, `element_types`, `role_udt_grants`,
   `routine_column_usage`, `routine_routine_usage`, `routine_sequence_usage`,
   `routine_table_usage`, `transforms`, `triggered_update_columns`, `triggers`,
-  `udt_privileges`, `user_defined_types`, `view_routine_usage` and the five
-  `_pg_foreign_*`/`_pg_user_mappings` views.
+  `udt_privileges`, `user_defined_types` and `view_routine_usage`.
+- [x] Read the five `information_schema` foreign-data helper views. Their
+  public projections use PostgreSQL's role and column visibility rules, and
+  the private relations check access before reading mapping options.
 - [ ] `VERBOSE` reports of a built-in or TOAST relation and of a
   database-wide `VACUUM` or `ANALYZE` (`0A000` today: pos3ql derives the
   built-in catalogs when read and has no figures to report for them).

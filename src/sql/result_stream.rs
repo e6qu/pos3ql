@@ -426,7 +426,12 @@ impl Engine {
                 for (name, column) in names.iter_mut().zip(&columns[..count]) {
                     *name = column.name;
                 }
-                let format = exec::copy_fmt_for_columns(&names[..count], &statement.options)?;
+                let format = exec::copy_fmt_for_columns(
+                    &self.shared.storage,
+                    txid,
+                    &columns[..count],
+                    &statement.options,
+                )?;
                 copy_format = Some((format, names, count));
                 text
             } else {

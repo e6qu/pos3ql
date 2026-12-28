@@ -87480,12 +87480,12 @@ fn wire_to_sql(_: crate::pg::wire::WireFull) -> SqlError {
     )
 }
 
-/// Resolves COPY format options for a `COPY (query) TO STDOUT`, whose columns
-/// are the query's output columns (named for `FORCE_QUOTE` and the header),
-/// with no backing table. Mirrors [`CopyFmt::resolve`] but resolves the
-/// `force_*` column lists against the output column names.
+/// Resolves COPY output options and checks the query's binary output types
+/// before opening the COPY exchange, even when the query returns no rows.
 pub(crate) fn copy_fmt_for_columns(
-    names: &[&str],
+    storage: &Storage,
+    txid: u32,
+    columns: &[crate::sql::types::ColDesc<'_>],
     options: &crate::sql::ast::CopyOptions,
 ) -> Result<CopyFmt, SqlError> {
     use core::fmt::Write as _;
@@ -87499,24 +87499,50 @@ pub(crate) fn copy_fmt_for_columns(
         ));
     }
     let mask = |cols: &[&str]| -> Result<ColumnSet, SqlError> {
-        let mut columns = ColumnSet::EMPTY;
+        let mut masked = ColumnSet::EMPTY;
         for name in cols {
-            let Some(index) = names.iter().position(|n| n.eq_ignore_ascii_case(name)) else {
+            let Some(index) = columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(name))
+            else {
                 return Err(sql_err!(
                     sqlstate::UNDEFINED_COLUMN,
                     "column \"{}\" does not exist",
                     name
                 ));
             };
-            columns.insert(index);
+            masked.insert(index);
         }
-        Ok(columns)
+        Ok(masked)
     };
+    let force_quote = mask(options.force_quote)?;
+    let binary = options.is_binary();
+    if binary {
+        for column in columns {
+            match binary_output_capability(storage, column.type_oid, txid) {
+                BinaryOutputCapability::Supported
+                | BinaryOutputCapability::MissingAclItemElementSend => {}
+                BinaryOutputCapability::MissingAclItemSend => {
+                    return Err(sql_err!(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        "no binary output function available for type aclitem"
+                    ));
+                }
+                BinaryOutputCapability::Unsupported => {
+                    return Err(sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "COPY BINARY cannot send a column of type oid {}",
+                        column.type_oid
+                    ));
+                }
+            }
+        }
+    }
     let delimiter = options.delimiter_byte();
     let quote = options.quote_byte();
     Ok(CopyFmt {
         csv: options.is_csv(),
-        binary: options.is_binary(),
+        binary,
         delimiter,
         quote,
         escape: options.escape_byte(),
@@ -87524,7 +87550,7 @@ pub(crate) fn copy_fmt_for_columns(
         null,
         default: None,
         force_quote_all: options.force_quote_all,
-        force_quote: mask(options.force_quote)?,
+        force_quote,
         force_not_null: ColumnSet::EMPTY,
         force_null: ColumnSet::EMPTY,
     })
@@ -87589,28 +87615,7 @@ fn copy_out_rows(
     for (i, c) in columns[..n].iter().enumerate() {
         names[i] = c.name;
     }
-    let fmt = copy_fmt_for_columns(&names[..n], options)?;
-    if fmt.binary {
-        for c in &columns[..n] {
-            match binary_output_capability(storage, c.type_oid, txid) {
-                BinaryOutputCapability::Supported
-                | BinaryOutputCapability::MissingAclItemElementSend => {}
-                BinaryOutputCapability::MissingAclItemSend => {
-                    return Err(sql_err!(
-                        sqlstate::UNDEFINED_FUNCTION,
-                        "no binary output function available for type aclitem"
-                    ));
-                }
-                BinaryOutputCapability::Unsupported => {
-                    return Err(sql_err!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "COPY BINARY cannot send a column of type oid {}",
-                        c.type_oid
-                    ));
-                }
-            }
-        }
-    }
+    let fmt = copy_fmt_for_columns(storage, txid, &columns[..n], options)?;
     begin_copy_out(&fmt, &names[..n], responder).map_err(&mut wire)?;
     let sel = crate::sql::parser::parse_query(sql, arena)?;
     let sel = super::query::expand_outer_query_stars(sel, storage, txid, arena)?;

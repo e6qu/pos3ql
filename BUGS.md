@@ -10,7 +10,8 @@ before running the client suites. The Npgsql fixture checks connector reuse
 and session reset, including reuse after prepared commands, binary COPY and
 recovery from a statement error inside a transaction. Binary COPY framing
 tests check that streams and spooled results put the file header in the same
-message as the first row or, for an empty export, the trailer.
+message as the first row or, for an empty export, the trailer. Streaming
+validates binary output types even when the query returns no rows.
 Worker coverage includes identity resets at commit, role renames across
 connections, and snapshot imports in implicit transaction blocks. The SQL
 fixtures check diagnostics against behavior verified on PostgreSQL 18.7.

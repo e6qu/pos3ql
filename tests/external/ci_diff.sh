@@ -929,17 +929,23 @@ else
 fi
 foreign_hidden=$(capture psql -h 127.0.0.1 -p "$P3_PORT" -U "$PGUSER" -d postgres \
   -X -Atq -v ON_ERROR_STOP=1 \
-  -c 'SET ROLE pos3ql_fdw_observer; SELECT bool_and(umoptions IS NULL) FROM pg_user_mapping' \
- )
+  -c "SET ROLE pos3ql_fdw_observer; SELECT bool_and(umoptions IS NULL) \
+      FROM pg_user_mappings WHERE srvname = 'reference_server'")
+foreign_mapping_denied=$(capture psql -h 127.0.0.1 -p "$P3_PORT" -U "$PGUSER" -d postgres \
+  -X -Atq -v ON_ERROR_STOP=1 -v VERBOSITY=verbose \
+  -c 'SET ROLE pos3ql_fdw_observer; SELECT count(*) FROM pg_user_mapping')
 if [[ $foreign_privilege_setup_status -eq 0 && "$foreign_allowed" == $'1\n2\n3\n4\n6\n7' \
       && $foreign_denied_status -ne 0 && $foreign_merge_denied_status -ne 0 \
-      && "$foreign_hidden" == t ]]; then
-  ok "foreign scans and MERGE enforce privileges and hide other mappings"
+      && "$foreign_hidden" == t \
+      && "$foreign_mapping_denied" == *'42501: permission denied for table pg_user_mapping'* ]] \
+    && capture_failed "$foreign_mapping_denied"; then
+  ok "foreign scans, MERGE and user-mapping metadata enforce privileges"
 else
   bad "foreign scan and mapping privilege behavior"
   cat "$WORK/foreign_privilege_setup.out" "$WORK/foreign_privilege_denied.out" \
     "$WORK/foreign_merge_privilege_denied.out"
-  printf 'allowed:\n%s\nhidden:\n%s\n' "$foreign_allowed" "$foreign_hidden"
+  printf 'allowed:\n%s\nhidden:\n%s\nprivate mapping:\n%s\n' \
+    "$foreign_allowed" "$foreign_hidden" "$foreign_mapping_denied"
 fi
 restart_p3 || exit 1
 foreign_recovered=$(capture psql -h 127.0.0.1 -p "$P3_PORT" -U "$PGUSER" -d postgres \

@@ -9187,7 +9187,7 @@ fn foreign_catalog_is_synchronized_and_startup_bounded() {
         (foreign::ForeignObjectClass::Server, server),
         (foreign::ForeignObjectClass::Wrapper, wrapper),
     ] {
-        storage.foreign_catalog_drop(class, slot, 10);
+        storage.foreign_catalog_drop(class, slot, 10).unwrap();
         storage.foreign_catalog_commit_drop(class, slot);
     }
     let empty = storage.foreign_wrapper_entry(wrapper);
@@ -9211,7 +9211,9 @@ fn foreign_catalog_is_synchronized_and_startup_bounded() {
     assert_eq!(empty.ddl_state, CatalogDdlState::Absent);
 
     let dropped = storage.foreign_wrapper(wrapper_names[1], 0).unwrap().0;
-    storage.foreign_catalog_drop(foreign::ForeignObjectClass::Wrapper, dropped, 11);
+    storage
+        .foreign_catalog_drop(foreign::ForeignObjectClass::Wrapper, dropped, 11)
+        .unwrap();
     let replacement = storage
         .create_foreign_wrapper(
             foreign::ForeignDataWrapperDefinition {

@@ -73,6 +73,9 @@ fixture covers a release before wait registration, and the row rewind
 fixture covers a pending image removed while its writer keeps the row lock.
 Concurrent index and partition detach waits register before snapshot or
 transaction cleanup can retire their blocker.
+Foreign catalog fixtures verify the blocker for conflicting creates,
+renames and drops, including a drop with a pending dependent server.
+Rewinding a savepoint wakes those waiters while the outer transaction continues.
 The forced-spill partition fixture checks sequential scan and tuple counts
 across cold-read retries. The attempted counts are restored before a
 read-only SELECT starts the scan again.

@@ -13,6 +13,62 @@ const CHANGE: &str = "BEGIN; SELECT pg_current_xact_id(); \
     CREATE INDEX publication_order_amount ON publication_orders(amount)";
 
 #[test]
+fn foreign_catalog_conflicts_wake_on_savepoint_rollback() {
+    let config = test_config("foreign-catalog-lock-release");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut writer = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(11);
+    let mut reader = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(22);
+    writer.success(
+        &mut engine,
+        "CREATE FOREIGN DATA WRAPPER lock_wait_fdw;
+         CREATE FOREIGN DATA WRAPPER parent_wait_fdw;
+         CREATE SERVER server_to_rename FOREIGN DATA WRAPPER lock_wait_fdw;
+         CREATE SERVER server_to_drop FOREIGN DATA WRAPPER lock_wait_fdw",
+        true,
+    );
+    writer.success(&mut engine, "BEGIN", true);
+    for (held, waiting) in [
+        (
+            "CREATE SERVER new_server FOREIGN DATA WRAPPER lock_wait_fdw",
+            "CREATE SERVER new_server FOREIGN DATA WRAPPER lock_wait_fdw",
+        ),
+        (
+            "CREATE SERVER reserved_name FOREIGN DATA WRAPPER lock_wait_fdw",
+            "ALTER SERVER server_to_rename RENAME TO reserved_name",
+        ),
+        ("DROP SERVER server_to_drop", "DROP SERVER server_to_drop"),
+        (
+            "CREATE SERVER pending_child FOREIGN DATA WRAPPER parent_wait_fdw",
+            "DROP FOREIGN DATA WRAPPER parent_wait_fdw",
+        ),
+    ] {
+        writer.success(&mut engine, "SAVEPOINT catalog_change", true);
+        writer.success(&mut engine, held, true);
+        assert!(
+            matches!(
+                reader.execute_status(&mut engine, waiting, true),
+                ExecutionStatus::Blocked {
+                    wait: StatementWait::Lock,
+                    ..
+                }
+            ),
+            "{waiting} must wait for {held}"
+        );
+        assert!(!engine.lock_wait_ready(22));
+        assert_eq!(
+            data_rows(&writer.success(&mut engine, "SELECT pg_blocking_pids(22)", true)),
+            ["{11}"]
+        );
+        writer.success(&mut engine, "ROLLBACK TO SAVEPOINT catalog_change", true);
+        assert!(engine.lock_wait_ready(22));
+        reader.success(&mut engine, waiting, true);
+        writer.success(&mut engine, "RELEASE SAVEPOINT catalog_change", true);
+    }
+    writer.success(&mut engine, "COMMIT", true);
+}
+
+#[test]
 fn rollback_wakes_a_relation_wait_registered_after_snapshot_release() {
     let config = test_config("rollback-lock-release");
     let mut budget = test_engine_budget(&config, 1 << 29);

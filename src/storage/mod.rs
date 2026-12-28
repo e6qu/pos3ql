@@ -23129,7 +23129,6 @@ impl Storage {
         if let Some(owner) =
             catalog.parent_reference_owner(class, parent, current_database(), transaction)?
         {
-            drop(catalog);
             return Err(self.catalog_ddl_wait_error(transaction, owner, "foreign catalog parent"));
         }
         Ok(catalog)
@@ -23564,12 +23563,9 @@ impl Storage {
         txid: u32,
     ) -> Result<usize, SqlError> {
         let ownership = self.initial_ownership(txid)?;
-        let created_at = self
-            .catalog_sequence
-            .next_bounded(MAX_CATALOG_CREATION, "catalog object")?;
         let slot = self.foreign_catalog().create_wrapper(
             current_database(),
-            created_at,
+            self,
             definition,
             ownership,
             txid,
@@ -23592,11 +23588,7 @@ impl Storage {
             usize::from(definition.wrapper),
             txid,
         )?;
-        let created_at = self
-            .catalog_sequence
-            .next_bounded(MAX_CATALOG_CREATION, "catalog object")?;
-        let slot =
-            catalog.create_server(current_database(), created_at, definition, ownership, txid)?;
+        let slot = catalog.create_server(current_database(), self, definition, ownership, txid)?;
         drop(catalog);
         self.clear_object_acl_entries(AccessObject {
             class: AccessClass::ForeignServer,
@@ -23618,10 +23610,7 @@ impl Storage {
             usize::from(definition.server),
             txid,
         )?;
-        let created_at = self
-            .catalog_sequence
-            .next_bounded(MAX_CATALOG_CREATION, "catalog object")?;
-        catalog.create_mapping(current_database(), created_at, definition, txid)
+        catalog.create_mapping(current_database(), self, definition, txid)
     }
 
     pub(crate) fn create_foreign_table_binding(
@@ -23635,10 +23624,7 @@ impl Storage {
             usize::from(definition.server),
             txid,
         )?;
-        let created_at = self
-            .catalog_sequence
-            .next_bounded(MAX_CATALOG_CREATION, "catalog object")?;
-        catalog.create_table(current_database(), created_at, definition, ownership, txid)
+        catalog.create_table(current_database(), self, definition, ownership, txid)
     }
 
     pub(crate) fn alter_foreign_wrapper(
@@ -23650,7 +23636,8 @@ impl Storage {
         Option<foreign::PendingForeignDefinition<foreign::ForeignDataWrapperDefinition>>,
         SqlError,
     > {
-        self.foreign_catalog().alter_wrapper(slot, definition, txid)
+        self.foreign_catalog()
+            .alter_wrapper(slot, definition, txid, self)
     }
 
     pub(crate) fn alter_foreign_server(
@@ -23665,7 +23652,7 @@ impl Storage {
             usize::from(definition.wrapper),
             txid,
         )?
-        .alter_server(slot, definition, txid)
+        .alter_server(slot, definition, txid, self)
     }
 
     pub(crate) fn alter_foreign_user_mapping(
@@ -23683,7 +23670,7 @@ impl Storage {
             usize::from(definition.server),
             txid,
         )?
-        .alter_mapping(slot, definition, txid)
+        .alter_mapping(slot, definition, txid, self)
     }
 
     pub(crate) fn alter_foreign_table_binding(
@@ -23698,7 +23685,7 @@ impl Storage {
             usize::from(definition.server),
             txid,
         )?
-        .alter_table(slot, definition, txid)
+        .alter_table(slot, definition, txid, self)
     }
 
     pub(crate) fn foreign_catalog_commit_create(
@@ -23714,7 +23701,7 @@ impl Storage {
         class: foreign::ForeignObjectClass,
         slot: usize,
     ) {
-        self.foreign_catalog().rollback_create(class, slot);
+        self.foreign_catalog().rollback_create(class, slot, self);
     }
 
     pub(crate) fn foreign_catalog_drop(
@@ -23722,8 +23709,8 @@ impl Storage {
         class: foreign::ForeignObjectClass,
         slot: usize,
         txid: u32,
-    ) {
-        self.foreign_catalog().stage_drop(class, slot, txid);
+    ) -> Result<(), SqlError> {
+        self.foreign_catalog().stage_drop(class, slot, txid, self)
     }
 
     pub(crate) fn foreign_catalog_commit_drop(
@@ -23767,7 +23754,8 @@ impl Storage {
         slot: usize,
         txid: u32,
     ) {
-        self.foreign_catalog().rollback_drop(class, slot, txid);
+        self.foreign_catalog()
+            .rollback_drop(class, slot, txid, self);
     }
 
     pub(crate) fn foreign_catalog_commit_alter(
@@ -23784,7 +23772,8 @@ impl Storage {
         slot: usize,
         prior: Option<foreign::PendingForeignDefinition<foreign::ForeignDataWrapperDefinition>>,
     ) {
-        self.foreign_catalog().rollback_wrapper_alter(slot, prior);
+        self.foreign_catalog()
+            .rollback_wrapper_alter(slot, prior, self);
     }
 
     pub(crate) fn rollback_foreign_server_alter(
@@ -23792,7 +23781,8 @@ impl Storage {
         slot: usize,
         prior: Option<foreign::PendingForeignDefinition<foreign::ForeignServerDefinition>>,
     ) {
-        self.foreign_catalog().rollback_server_alter(slot, prior);
+        self.foreign_catalog()
+            .rollback_server_alter(slot, prior, self);
     }
 
     pub(crate) fn rollback_foreign_mapping_alter(
@@ -23800,7 +23790,8 @@ impl Storage {
         slot: usize,
         prior: Option<foreign::PendingForeignDefinition<foreign::UserMappingDefinition>>,
     ) {
-        self.foreign_catalog().rollback_mapping_alter(slot, prior);
+        self.foreign_catalog()
+            .rollback_mapping_alter(slot, prior, self);
     }
 
     pub(crate) fn rollback_foreign_table_alter(
@@ -23808,7 +23799,8 @@ impl Storage {
         slot: usize,
         prior: Option<foreign::PendingForeignDefinition<foreign::ForeignTableDefinition>>,
     ) {
-        self.foreign_catalog().rollback_table_alter(slot, prior);
+        self.foreign_catalog()
+            .rollback_table_alter(slot, prior, self);
     }
 
     pub(crate) fn foreign_catalog_owner_to(
@@ -23834,7 +23826,9 @@ impl Storage {
                 "current role is not present in the role catalog"
             ));
         }
-        self.foreign_catalog().stage_owner(class, slot, owner, txid)
+        self.foreign_catalog()
+            .stage_owner(class, slot, owner, txid)
+            .map_err(|blocker| self.catalog_ddl_wait_error(txid, blocker, "foreign catalog object"))
     }
 
     pub(crate) fn commit_foreign_catalog_owner(
@@ -23852,7 +23846,8 @@ impl Storage {
         slot: usize,
         prior: Option<PendingOwnership>,
     ) {
-        self.foreign_catalog().rollback_owner(class, slot, prior);
+        self.foreign_catalog()
+            .rollback_owner(class, slot, prior, self);
     }
 
     pub(crate) fn empty_stored_query_dependencies(
@@ -32075,7 +32070,7 @@ impl Storage {
                 foreign::ForeignObjectClass::Server
             };
             self.foreign_catalog()
-                .rollback_owner(class, usize::from(object.slot), prior);
+                .rollback_owner(class, usize::from(object.slot), prior, self);
             return;
         }
         if object.class == AccessClass::Routine {

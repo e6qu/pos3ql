@@ -18518,6 +18518,15 @@ pub(crate) struct RelationTransactionStatistics {
     pre_truncate_n_tup_del: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SequentialReadCheckpoint {
+    relation: SelectedRelation,
+    nest_level: usize,
+    scans: u64,
+    last_scan: Option<i64>,
+    tuples: u64,
+}
+
 impl RelationTransactionStatistics {
     const fn new(txid: u32, relation: SelectedRelation, nest_level: usize) -> Self {
         Self {
@@ -21356,6 +21365,57 @@ impl Storage {
         }
         index.record_tuple();
         Ok(())
+    }
+
+    /// Captures the transaction's sequential read counters before an
+    /// executor attempt that may have to start its scans again.
+    pub(crate) fn checkpoint_sequential_reads<'a>(
+        &self,
+        txid: u32,
+        arena: &'a Arena,
+    ) -> Result<&'a [SequentialReadCheckpoint], SqlError> {
+        let cumulative = self.cumulative_statistics();
+        let mut entries = cumulative
+            .relation_transactions
+            .iter()
+            .filter(|entry| entry.txid == txid && (entry.seq_scan != 0 || entry.seq_tup_read != 0));
+        let len = entries.clone().count();
+        arena
+            .alloc_slice_with(len, |_| {
+                let entry = entries.next().expect("counted under the statistics guard");
+                SequentialReadCheckpoint {
+                    relation: entry.relation,
+                    nest_level: entry.nest_level,
+                    scans: entry.seq_scan,
+                    last_scan: entry.last_seq_scan,
+                    tuples: entry.seq_tup_read,
+                }
+            })
+            .map(|entries| &*entries)
+            .map_err(|error| sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "{}", error))
+    }
+
+    pub(crate) fn rewind_sequential_reads(
+        &self,
+        txid: u32,
+        checkpoint: &[SequentialReadCheckpoint],
+    ) {
+        let mut cumulative = self.cumulative_statistics();
+        for entry in cumulative
+            .relation_transactions
+            .iter_mut()
+            .filter(|entry| entry.txid == txid)
+        {
+            let saved = checkpoint.iter().find(|saved| {
+                saved.relation == entry.relation && saved.nest_level == entry.nest_level
+            });
+            let (scans, last_scan, tuples) = saved.map_or((0, None, 0), |saved| {
+                (saved.scans, saved.last_scan, saved.tuples)
+            });
+            entry.seq_scan = scans;
+            entry.last_seq_scan = last_scan;
+            entry.seq_tup_read = tuples;
+        }
     }
 
     fn record_relation_write(

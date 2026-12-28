@@ -73,6 +73,9 @@ fixture covers a release before wait registration, and the row rewind
 fixture covers a pending image removed while its writer keeps the row lock.
 Concurrent index and partition detach waits register before snapshot or
 transaction cleanup can retire their blocker.
+The forced-spill partition fixture checks sequential scan and tuple counts
+across cold-read retries. The attempted counts are restored before a
+read-only SELECT starts the scan again.
 The writer fixture checks the wait edge with `pg_blocking_pids` inside one
 read committed observer transaction, avoiding a publication wakeup on
 each sample. The socket read's hang detector covers progress after the

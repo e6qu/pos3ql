@@ -305,8 +305,7 @@ To compare the two:
   jar structure on download and cache restore. Change version, checksum, source
   and cache key together.
 - The Npgsql fixture targets .NET 10. Its project pins the NuGet versions and
-  SHA-512 hashes in
-  [packages.lock.json](tests/external/drivers/npgsql/packages.lock.json).
+  SHA-512 hashes in `tests/external/drivers/npgsql/packages.lock.json`.
   The driver harness restores in locked mode from the public NuGet feed,
   builds once, and retains the restore and build log, SDK version, and
   both server transcripts. [Npgsql 10.0.4 on NuGet](https://www.nuget.org/packages/Npgsql/10.0.4)

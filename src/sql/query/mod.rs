@@ -468,6 +468,7 @@ pub(crate) use dependencies::collect_routine_parameter_defaults;
 pub(crate) use dependencies::collect_routine_signature_row_types;
 pub(crate) use dependencies::collect_runtime_expression;
 pub(crate) use dependencies::collect_runtime_statement;
+pub(crate) use dependencies::visit_expression_routines;
 pub(crate) use dependencies::{
     dml_join_scope, for_each_dml_assignment, require_dml_builtin_execute, undefined_set_target,
     validate_dml_assignment_casts, visit_dml_assignment_types, visit_projection_types,

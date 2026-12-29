@@ -1010,6 +1010,7 @@ pub(super) fn sequences<'a>(
 pub(super) enum ViewUsage {
     Tables,
     Columns,
+    Routines,
 }
 
 pub(super) fn view_usage<'a>(
@@ -1036,10 +1037,14 @@ pub(super) fn view_usage<'a>(
             "deptype",
         ],
     );
+    let reference_class = match usage {
+        ViewUsage::Tables | ViewUsage::Columns => super::PG_CLASS_OID,
+        ViewUsage::Routines => super::PG_PROC_OID,
+    };
     let dependencies = Index::new(dependencies, arena, |values| {
         Ok(
-            if integer(values[object_class])? == 2618
-                && integer(values[target_class])? == super::PG_CLASS_OID
+            if integer(values[object_class])? == super::PG_REWRITE_OID
+                && integer(values[target_class])? == reference_class
             {
                 Some((integer(values[object])? as u32, 0))
             } else {
@@ -1048,18 +1053,23 @@ pub(super) fn view_usage<'a>(
         )
     })?;
     let attributes = match usage {
-        ViewUsage::Tables => None,
-        ViewUsage::Columns => {
-            let attributes = read.base(storage, Base::Attribute, transaction, arena)?;
-            let [relation, number] = columns(&attributes, ["attrelid", "attnum"]);
-            Some(Index::new(attributes, arena, |values| {
-                Ok(Some((
-                    integer(values[relation])? as u32,
-                    integer(values[number])?,
-                )))
-            })?)
-        }
+        ViewUsage::Tables | ViewUsage::Routines => None,
+        ViewUsage::Columns => Some(Index::attributes(
+            read.base(storage, Base::Attribute, transaction, arena)?,
+            arena,
+        )?),
     };
+    let procedures = match usage {
+        ViewUsage::Routines => Some(Index::oid(
+            read.base(storage, Base::Procedure, transaction, arena)?,
+            arena,
+        )?),
+        ViewUsage::Tables | ViewUsage::Columns => None,
+    };
+    let procedures = procedures
+        .as_ref()
+        .map(|procedures| NamespaceJoin::new(procedures, &namespaces, "pronamespace"))
+        .transpose()?;
     let [class_kind, namespace, name, owner] = columns(
         &classes.table,
         ["relkind", "relnamespace", "relname", "relowner"],
@@ -1068,7 +1078,7 @@ pub(super) fn view_usage<'a>(
     let database = text(storage.current_database_name(transaction).as_str(), arena)?;
     let mut output = Output::new(arena);
     for dependent in dependencies.table.rows {
-        if integer(dependent[object_class])? != 2618
+        if integer(dependent[object_class])? != super::PG_REWRITE_OID
             || integer(dependent[target_class])? != super::PG_CLASS_OID
             || character(dependent[kind])? != b'i'
         {
@@ -1081,6 +1091,27 @@ pub(super) fn view_usage<'a>(
             }
             for reference in dependencies.matching((integer(dependent[object])? as u32, 0)) {
                 let table_oid = integer(reference[target])?;
+                if let Some(procedures) = &procedures {
+                    for (procedure, procedure_namespace) in
+                        procedures.joined(Some((table_oid as u32, 0)))
+                    {
+                        if !owner_is_enabled(storage, transaction, procedure.integer("proowner")?) {
+                            continue;
+                        }
+                        for view_names in namespaces.matching((integer(view[namespace])? as u32, 0))
+                        {
+                            output.push(&[
+                                database,
+                                view_names[namespace_name],
+                                view[name],
+                                database,
+                                procedure_namespace.get("nspname")?,
+                                super::routines::specific_name(procedure, arena)?,
+                            ])?;
+                        }
+                    }
+                    continue;
+                }
                 if table_oid == view_oid {
                     continue;
                 }
@@ -1131,6 +1162,7 @@ pub(super) fn view_usage<'a>(
     output.finish_distinct_names(match usage {
         ViewUsage::Tables => "view_table_usage",
         ViewUsage::Columns => "view_column_usage",
+        ViewUsage::Routines => "view_routine_usage",
     })
 }
 

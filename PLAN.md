@@ -107,7 +107,7 @@ checklists below track the work within each bundle.
 |---|---|
 | 1. Executor and worker progress | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. [#821](https://github.com/e6qu/pos3ql/pull/821) landed wide retained joins and commit resume improvements. [#830](https://github.com/e6qu/pos3ql/pull/830) moved SQL dispatch off the socket reactor so it can keep serving other sessions. [#831](https://github.com/e6qu/pos3ql/pull/831) tied lock retries to the registered blocker. See the remaining [worker](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [resume](#pause-and-resume-the-remaining-paths) checks. |
 | 2. Capacity and overload | Transactions and concurrent workloads stay within the startup budget. Overload releases state, reports named errors and leaves capacity for commit, rollback, required reads and cleanup. See [fixed capacity](#share-fixed-capacity-by-demand). |
-| 3. PostgreSQL application compatibility | PostgreSQL results, errors and effects match on the audited surface. Unsupported features return documented errors. The client, migration, dump and restore, differential and regression suites pass on every native target. [#832](https://github.com/e6qu/pos3ql/pull/832) added Npgsql coverage and fixed binary COPY output. [#833](https://github.com/e6qu/pos3ql/pull/833) completed foreign-data catalog views and fixed scan counts on cold-read retries. See [public behavior](#match-postgresql-at-the-public-interface) and [feature gaps](#implement-refused-features). |
+| 3. PostgreSQL application compatibility | PostgreSQL results, errors and effects match on the audited surface. Unsupported features return documented errors. The client, migration, dump and restore, differential and regression suites pass on every native target. [#832](https://github.com/e6qu/pos3ql/pull/832) added Npgsql coverage and fixed binary COPY output. [#833](https://github.com/e6qu/pos3ql/pull/833) completed foreign-data catalog views and fixed scan counts on cold-read retries. [#834](https://github.com/e6qu/pos3ql/pull/834) added the type and character-set views. All 65 information schema views can now be read. See [public behavior](#match-postgresql-at-the-public-interface) and [feature gaps](#implement-refused-features). |
 | 4. Durability, recovery and failover | After the active server and its disk are discarded, a replacement recovers acknowledged commits in both transaction modes. Real clients reconnect to the replacement, and an isolated former publisher cannot continue writing. See [production qualification](#qualify-production-deployment). |
 | 5. Object-store performance and release qualification | Plan choice uses measured object-store costs. Repeated separate-host runs publish the tested data sizes, workloads, latency, throughput, memory, object request cost and recovery time against both PostgreSQL controls. See [object-store planning](#plan-queries-for-object-storage) and [production qualification](#qualify-production-deployment). |
 
@@ -622,8 +622,8 @@ behavior.
 **Schema objects**
 
 - [ ] Bind statistics expressions, trigger `WHEN` conditions and domain
-  constraints to the objects they name, so renaming or moving a named routine
-  or type, or renaming an enum value they cast to, works.
+  constraint types and operators to the objects they name. Domain checks
+  already retain routine identities and enum values through renames.
 - [ ] Renaming a column a rule action names without `NEW.`/`OLD.`.
 - [ ] Deparse subqueries, named-argument calls, `$n` and array constructors in
   stored expressions; non-`SELECT` statements of `BEGIN ATOMIC` bodies; policy
@@ -656,11 +656,10 @@ behavior.
   need a durable record of changed built-in rows; `0A000` today. `pg_class` and the other system catalogs
   refuse rules as PostgreSQL does (`42501`), and a view's `_RETURN` rule gives
   `2BP01`.
-- [ ] information_schema views pos3ql lists in the catalogs but does not read
-  (`0A000`): `check_constraint_routine_usage`, `column_column_usage`,
-  `routine_column_usage`, `routine_routine_usage`, `routine_sequence_usage`,
-  `routine_table_usage`, `transforms`, `triggered_update_columns`, `triggers`,
-  and `view_routine_usage`.
+- [x] Read all 65 `information_schema` views. Fixture 1175 covers the final
+  ten views, including dependencies of parsed routine bodies and generated
+  columns, trigger order and visibility, and the empty transforms view.
+  Transform DDL still returns `0A000` because it requires language type hooks.
 - [x] Read the seven `information_schema` views for composite types, type
   descriptors, array elements, type grants and character sets. The existing
   domains view applies type usage grants and reads the declared base type.

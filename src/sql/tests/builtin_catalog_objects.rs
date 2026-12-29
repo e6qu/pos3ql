@@ -219,15 +219,24 @@ fn information_schema_relations_are_catalog_relations() {
         ),
         ["1664"]
     );
-    // A view pos3ql does not synthesize yet is refused, not missing.
-    assert_eq!(
-        error_sqlstates(&run_with(
-            &mut engine,
-            &mut budget,
-            "SELECT * FROM information_schema.triggers"
-        )),
-        ["0A000"]
+    let views = rows(
+        &mut engine,
+        &mut budget,
+        "SELECT viewname FROM pg_views WHERE schemaname = 'information_schema' ORDER BY viewname",
     );
+    assert_eq!(views.len(), 65);
+    for view in views {
+        assert_eq!(
+            rows(
+                &mut engine,
+                &mut budget,
+                &format!("SELECT count(*) FROM information_schema.\"{view}\"")
+            )
+            .len(),
+            1,
+            "{view}"
+        );
+    }
 }
 
 #[test]

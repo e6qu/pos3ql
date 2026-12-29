@@ -328,10 +328,10 @@ fn table_needs_typed_journal<B: DefinitionBacking>(def: &TableDefinition<B>) -> 
 fn domain_needs_typed_journal(def: &crate::storage::DomainDef) -> bool {
     def.default_expr
         .is_some_and(|source| crate::sql::enum_values::checks::is_bound(source.as_str()))
-        || def
-            .checks()
-            .iter()
-            .any(|check| crate::sql::enum_values::checks::is_bound(check.expression.as_str()))
+        || def.checks().iter().any(|check| {
+            crate::sql::domain_check::split(check.expression.as_str())
+                .is_ok_and(|(_, source)| crate::sql::enum_values::checks::is_bound(source))
+        })
         || (def.base_user_type.is_some() && matches!(def.base, ColType::Array(_)))
 }
 

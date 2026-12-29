@@ -622,8 +622,8 @@ behavior.
 **Schema objects**
 
 - [ ] Bind statistics expressions, trigger `WHEN` conditions and domain
-  constraints to the objects they name, so renaming or moving a named routine
-  or type, or renaming an enum value they cast to, works.
+  constraint types and operators to the objects they name. Domain checks
+  already retain routine identities and enum values through renames.
 - [ ] Renaming a column a rule action names without `NEW.`/`OLD.`.
 - [ ] Deparse subqueries, named-argument calls, `$n` and array constructors in
   stored expressions; non-`SELECT` statements of `BEGIN ATOMIC` bodies; policy

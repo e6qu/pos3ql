@@ -679,6 +679,13 @@ pub(crate) fn validate_domain_check<'a>(
         arena,
     )?;
     let expression = crate::sql::parser::parse_expr(source, arena)?;
+    let expression = crate::sql::domain_check::bind_calls(
+        check.expression.as_str(),
+        expression,
+        storage,
+        txid,
+        arena,
+    )?;
     if matches!(
         eval_full(expression, arena, params, &context, &hooks)
             .map_err(SqlError::input_expression_failure)?,

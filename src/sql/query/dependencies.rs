@@ -626,6 +626,70 @@ pub(crate) fn collect_runtime_expression(
     expand_runtime_view_dependencies(storage, txid, dependencies)
 }
 
+/// Finds the user routine at each call site of a standalone expression.
+pub(crate) fn visit_expression_routines(
+    expression: &Expr<'_>,
+    storage: &Storage,
+    txid: u32,
+    columns: &dyn ColTypeResolver,
+    arena: &Arena,
+    mut visit: impl FnMut(usize, i32) -> Result<(), SqlError>,
+) -> Result<(), SqlError> {
+    let resolver = DependencyTypes {
+        hidden: None,
+        merge_condition: false,
+        scope: None,
+        excluded: None,
+        transition: Some(columns),
+        storage,
+        txid,
+        returning_output: None,
+        arena,
+    };
+    let mut dependencies = storage.empty_stored_query_dependencies(arena)?;
+    let mut ordinal = 0;
+    let mut result = Ok(());
+    crate::sql::ast::rewrite_expression::<crate::mem::arena::ArenaFull>(
+        expression,
+        arena,
+        &mut |node| {
+            if let Expr::Call {
+                kind: crate::sql::ast::CallKind::Routine,
+                name,
+                args,
+                argument_names,
+                variadic,
+                ..
+            } = node
+                && result.is_ok()
+            {
+                let mut unresolved = None;
+                result = record_routine_call(
+                    crate::sql::ast::CallKind::Routine,
+                    name,
+                    args,
+                    argument_names,
+                    *variadic,
+                    storage,
+                    txid,
+                    &resolver,
+                    &mut dependencies,
+                    &mut unresolved,
+                )
+                .and_then(|oid| match (oid, unresolved) {
+                    (_, Some(error)) => Err(error),
+                    (Some(oid), None) => visit(ordinal, oid),
+                    (None, None) => Ok(()),
+                });
+                ordinal += 1;
+            }
+            Ok(None)
+        },
+    )
+    .map_err(|_| super::arena_full())?;
+    result
+}
+
 fn expand_runtime_view_dependencies(
     storage: &Storage,
     txid: u32,
@@ -4891,12 +4955,12 @@ fn record_routine_call(
     resolver: &DependencyTypes<'_, '_, '_>,
     dependencies: &mut StoredQueryDependencies,
     unresolved: &mut Option<SqlError>,
-) -> Result<(), SqlError> {
+) -> Result<Option<i32>, SqlError> {
     if kind == crate::sql::ast::CallKind::SqlSyntax {
-        return Ok(());
+        return Ok(None);
     }
     if !storage.has_callable_candidate(name, args.len(), txid) {
-        return Ok(());
+        return Ok(None);
     }
     if args.len() > crate::storage::MAX_ROUTINE_ARGUMENTS {
         return Err(sql_err!(
@@ -4919,7 +4983,7 @@ fn record_routine_call(
                     table
                 ));
             }
-            return Ok(());
+            return Ok(None);
         }
         match crate::sql::exec::infer_routine_argument_oid(argument, resolver) {
             Ok(oid) => *slot = oid,
@@ -4932,7 +4996,7 @@ fn record_routine_call(
                 if unresolved.is_none() {
                     *unresolved = Some(error);
                 }
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => return Err(error),
         }
@@ -4947,7 +5011,7 @@ fn record_routine_call(
         crate::storage::RoutineCallKind::Function,
     ) {
         crate::storage::RoutineCallSelection::Stored(slot) => slot,
-        crate::storage::RoutineCallSelection::Builtin { .. } => return Ok(()),
+        crate::storage::RoutineCallSelection::Builtin { .. } => return Ok(None),
         selection @ (crate::storage::RoutineCallSelection::Ambiguous
         | crate::storage::RoutineCallSelection::Absent) => {
             let failure = if matches!(selection, crate::storage::RoutineCallSelection::Absent) {
@@ -5024,17 +5088,19 @@ fn record_routine_call(
     let (referenced_schema, referenced_name) = name
         .split_once('.')
         .map_or(("", name), |(schema, name)| (schema, name));
+    let oid = crate::storage::routine_oid(&routine);
     dependencies.push(StoredQueryDependency {
         class: DependencyClass::Routine,
         slot: slot as u16,
-        identity: StoredDependencyIdentity::RoutineOid(crate::storage::routine_oid(&routine)),
+        identity: StoredDependencyIdentity::RoutineOid(oid),
         referenced_columns: crate::storage::ColumnSet::EMPTY,
         written_columns: crate::storage::ColumnSet::EMPTY,
         schema: routine.schema_for(txid),
         name: routine.name_for(txid),
         referenced_schema: SqlName::parse(referenced_schema)?,
         referenced_name: SqlName::parse(referenced_name)?,
-    })
+    })?;
+    Ok(Some(oid))
 }
 
 fn record_operator_call(
@@ -5322,6 +5388,7 @@ fn collect_routine_dependencies_with_resolver(
             dependencies,
             unresolved,
         )
+        .map(|_| ())
     }
 
     for item in select.items {

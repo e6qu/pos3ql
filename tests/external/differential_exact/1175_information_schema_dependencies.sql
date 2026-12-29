@@ -105,18 +105,24 @@ RESET ROLE;
 
 CREATE FUNCTION dependency_info.domain_check(n integer) RETURNS boolean
  LANGUAGE sql IMMUTABLE RETURN n >= 0;
+CREATE FUNCTION dependency_info.domain_check(n text) RETURNS boolean
+ LANGUAGE sql IMMUTABLE RETURN length(n) > 0;
+SET search_path = dependency_info;
 ALTER DOMAIN dependency_info.nonnegative
- ADD CONSTRAINT added_check CHECK (dependency_info.domain_check(VALUE));
+ ADD CONSTRAINT added_check CHECK (domain_check(VALUE) AND domain_check(VALUE::text));
+RESET search_path;
 ALTER FUNCTION dependency_info.domain_check(integer) RENAME TO renamed_check;
+SELECT 4::dependency_info.nonnegative;
 SELECT constraint_name, split_part(specific_name, '_', 1)
   FROM information_schema.check_constraint_routine_usage
- WHERE constraint_schema = 'dependency_info' AND constraint_name = 'added_check';
+ WHERE constraint_schema = 'dependency_info' AND constraint_name = 'added_check'
+ ORDER BY 1, 2;
 BEGIN;
 DROP FUNCTION dependency_info.renamed_check(integer) CASCADE;
 SELECT count(*) FROM information_schema.check_constraint_routine_usage
  WHERE constraint_schema = 'dependency_info' AND constraint_name = 'added_check';
 ROLLBACK;
-SELECT constraint_name FROM information_schema.check_constraint_routine_usage
+SELECT count(*) FROM information_schema.check_constraint_routine_usage
  WHERE constraint_schema = 'dependency_info' AND constraint_name = 'added_check';
 
 BEGIN;
@@ -135,6 +141,7 @@ DROP TABLE dependency_info.children, dependency_info.records;
 DROP FUNCTION dependency_info.audit();
 DROP DOMAIN dependency_info.nonnegative;
 DROP FUNCTION dependency_info.renamed_check(integer);
+DROP FUNCTION dependency_info.domain_check(text);
 DROP FUNCTION dependency_info.inc(integer);
 DROP SEQUENCE dependency_info.serials;
 DROP SCHEMA dependency_info;

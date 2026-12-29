@@ -17436,7 +17436,20 @@ pub fn constraint_def_text<'a>(
                 arena,
                 dependencies: None,
             };
-            match deparse::deparse(&context, expression, deparse::Destination::Condition, arena)? {
+            let parsed = super::parser::parse_expr(expression, arena)?;
+            let parsed = super::domain_check::bind_calls(
+                check.expression.as_str(),
+                parsed,
+                storage,
+                txid,
+                arena,
+            )?;
+            match deparse::deparse_expression(
+                &context,
+                parsed,
+                deparse::Destination::Condition,
+                arena,
+            )? {
                 Some(deparsed) => {
                     let _ = write!(rendered, "CHECK ({deparsed})");
                 }

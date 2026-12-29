@@ -11,6 +11,7 @@ two overloads after a change to the search path and a routine rename and move.
 `DROP FUNCTION` and `DROP OWNED` with `CASCADE` remove the check until rollback.
 The recovery suite checks domain routine and enum bindings after schema and
 routine renames in journal replay and checkpoint recovery.
+The catalog regression reads each of the 65 listed information schema views.
 It also checks trigger order, transition tables, column grants, role
 inheritance, masking of trigger conditions, and rollback of a trigger drop.
 The type information schema fixture checks composite attributes and their

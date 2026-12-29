@@ -56,6 +56,11 @@ GRANT UPDATE (amount) ON dependency_info.records TO dependency_writer;
 SELECT constraint_name, split_part(specific_name, '_', 1) AS routine
   FROM information_schema.check_constraint_routine_usage
  WHERE constraint_schema = 'dependency_info' ORDER BY 1, 2;
+SELECT c.conname, d.refclassid::regclass::text, d.deptype, count(*)
+  FROM pg_constraint c JOIN pg_depend d
+    ON d.classid = 'pg_constraint'::regclass AND d.objid = c.oid
+ WHERE c.contypid = 'dependency_info.nonnegative'::regtype
+ GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 SELECT table_name, column_name, dependent_column FROM information_schema.column_column_usage
  WHERE table_schema = 'dependency_info' ORDER BY 1, 2, 3;
 SELECT routine_name, table_name, column_name FROM information_schema.routine_column_usage

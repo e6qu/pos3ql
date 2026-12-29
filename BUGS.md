@@ -9,6 +9,7 @@ The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call
 two overloads after a change to the search path and a routine rename and move.
 `DROP FUNCTION` and `DROP OWNED` with `CASCADE` remove the check until rollback.
+Each domain check has one ownership edge and one edge per referenced routine.
 The recovery suite checks domain routine and enum bindings after schema and
 routine renames in journal replay and checkpoint recovery.
 The catalog regression reads each of the 65 listed information schema views.

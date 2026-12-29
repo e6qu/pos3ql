@@ -370,28 +370,11 @@ pub(crate) fn for_each_dependency(
             continue;
         }
         let type_oid = domain_oid(storage, domain_slot, txid);
+        // The constraint catalog already emits each check's ownership edge.
         for check in domain.checks() {
-            push!(
-                PG_CONSTRAINT_OID,
-                check.oid(),
-                PG_TYPE_OID,
-                type_oid,
-                0,
-                "a"
-            )?;
             crate::sql::domain_check::for_each_routine(check.expression.as_str(), |routine| {
                 push!(PG_CONSTRAINT_OID, check.oid(), PG_PROC_OID, routine, 0, "n")
             })?;
-        }
-        if domain.not_null {
-            push!(
-                PG_CONSTRAINT_OID,
-                domain.not_null_constraint_oid(),
-                PG_TYPE_OID,
-                type_oid,
-                0,
-                "a"
-            )?;
         }
         let typed_base = || {
             use crate::sql::types::{ArrElem, oid};

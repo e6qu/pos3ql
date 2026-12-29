@@ -16872,34 +16872,7 @@ fn drop_owned_objects(
         {
             continue;
         }
-        let routine = storage.routine(slot);
-        let mut signature = [0_u8; ROUTINE_SIGNATURE_WAL_BYTES];
-        let signature = match encode_routine_signature(routine.arguments(), &mut signature) {
-            Ok(signature) => signature,
-            Err(error) => return sql_fail(error),
-        };
-        let lsn = storage.bump_lsn();
-        if let Err(error) = wal.stage_reserved(
-            txn.txid,
-            lsn,
-            &WalOp::DropRoutine {
-                identity: storage.routine_position(slot),
-                schema: routine.schema_for(txn.txid).as_str(),
-                name: routine.name_for(txn.txid).as_str(),
-                argument_signature: signature,
-            },
-        ) {
-            return sql_fail(error);
-        }
-        let target = match storage.prepare_routine_edit(slot, txn.txid) {
-            Ok(target) => target,
-            Err(error) => return sql_fail(error),
-        };
-        let change = match storage.drop_routine(target, txn.txid) {
-            Ok(change) => change,
-            Err(error) => return sql_fail(error),
-        };
-        if let Err(error) = txn.record_routine_change(storage, change) {
+        if let Err(error) = stage_routine_drop(storage, wal, txn, slot) {
             return sql_fail(error);
         }
     }
@@ -59534,11 +59507,6 @@ pub(crate) fn drop_routine(
                 return sql_fail(error);
             }
             let support_oid = crate::storage::routine_oid(&routine);
-            if cascade
-                && let Err(error) = drop_domain_checks_using_routine(storage, wal, txn, support_oid)
-            {
-                return sql_fail(error);
-            }
             // A wrapper whose handler or validator this routine is goes with
             // it; the dependency report already refused it without CASCADE.
             loop {
@@ -59649,43 +59617,7 @@ pub(crate) fn drop_routine(
                 ) {
                     return sql_fail(error);
                 }
-                let definition = storage.routine_for(dependent, txn.txid);
-                if let Err(error) = drop_domain_checks_using_routine(
-                    storage,
-                    wal,
-                    txn,
-                    crate::storage::routine_oid(&definition),
-                ) {
-                    return sql_fail(error);
-                }
-                let mut signature = [0_u8; ROUTINE_SIGNATURE_WAL_BYTES];
-                let signature =
-                    match encode_routine_signature(definition.arguments(), &mut signature) {
-                        Ok(signature) => signature,
-                        Err(error) => return sql_fail(error),
-                    };
-                let lsn = storage.bump_lsn();
-                if let Err(error) = wal.stage_reserved(
-                    txn.txid,
-                    lsn,
-                    &WalOp::DropRoutine {
-                        identity: storage.routine_position(dependent),
-                        schema: definition.schema_for(txn.txid).as_str(),
-                        name: definition.name_for(txn.txid).as_str(),
-                        argument_signature: signature,
-                    },
-                ) {
-                    return sql_fail(error);
-                }
-                let target = match storage.prepare_routine_edit(dependent, txn.txid) {
-                    Ok(target) => target,
-                    Err(error) => return sql_fail(error),
-                };
-                let change = match storage.drop_routine(target, txn.txid) {
-                    Ok(change) => change,
-                    Err(error) => return sql_fail(error),
-                };
-                if let Err(error) = txn.record_routine_change(storage, change) {
+                if let Err(error) = stage_routine_drop(storage, wal, txn, dependent) {
                     return sql_fail(error);
                 }
             }
@@ -59757,33 +59689,7 @@ pub(crate) fn drop_routine(
                     return sql_fail(error);
                 }
             }
-            let lsn = storage.bump_lsn();
-            let mut signature = [0_u8; ROUTINE_SIGNATURE_WAL_BYTES];
-            let signature = match encode_routine_signature(routine.arguments(), &mut signature) {
-                Ok(signature) => signature,
-                Err(error) => return sql_fail(error),
-            };
-            if let Err(error) = wal.stage_reserved(
-                txn.txid,
-                lsn,
-                &WalOp::DropRoutine {
-                    identity: storage.routine_position(slot),
-                    schema: routine.schema_for(txn.txid).as_str(),
-                    name: routine.name_for(txn.txid).as_str(),
-                    argument_signature: signature,
-                },
-            ) {
-                return sql_fail(error);
-            }
-            let target = match storage.prepare_routine_edit(slot, txn.txid) {
-                Ok(target) => target,
-                Err(error) => return sql_fail(error),
-            };
-            let change = match storage.drop_routine(target, txn.txid) {
-                Ok(change) => change,
-                Err(error) => return sql_fail(error),
-            };
-            if let Err(error) = txn.record_routine_change(storage, change) {
+            if let Err(error) = stage_routine_drop(storage, wal, txn, slot) {
                 return sql_fail(error);
             }
         }
@@ -68233,22 +68139,7 @@ fn drop_type_dependent_routines(
             crate::storage::routine_oid(&routine),
             arena,
         )?;
-        let mut signature = [0_u8; ROUTINE_SIGNATURE_WAL_BYTES];
-        let signature = encode_routine_signature(routine.arguments(), &mut signature)?;
-        let lsn = storage.bump_lsn();
-        wal.stage_reserved(
-            txn.txid,
-            lsn,
-            &WalOp::DropRoutine {
-                identity: storage.routine_position(slot),
-                schema: routine.schema_for(txn.txid).as_str(),
-                name: routine.name_for(txn.txid).as_str(),
-                argument_signature: signature,
-            },
-        )?;
-        let change =
-            storage.drop_routine(storage.prepare_routine_edit(slot, txn.txid)?, txn.txid)?;
-        txn.record_routine_change(storage, change)?;
+        stage_routine_drop(storage, wal, txn, slot)?;
     }
     Ok(())
 }
@@ -72402,6 +72293,33 @@ fn drop_routine_stored_dependents(
     )
 }
 
+/// Stages the routine deletion and its domain constraints after the dependency
+/// report has admitted the drop.
+fn stage_routine_drop(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    slot: usize,
+) -> Result<(), SqlError> {
+    let routine = storage.routine_for(slot, txn.txid);
+    drop_domain_checks_using_routine(storage, wal, txn, crate::storage::routine_oid(&routine))?;
+    let mut signature = [0_u8; ROUTINE_SIGNATURE_WAL_BYTES];
+    let argument_signature = encode_routine_signature(routine.arguments(), &mut signature)?;
+    let lsn = storage.bump_lsn();
+    wal.stage_reserved(
+        txn.txid,
+        lsn,
+        &WalOp::DropRoutine {
+            identity: storage.routine_position(slot),
+            schema: routine.schema_for(txn.txid).as_str(),
+            name: routine.name_for(txn.txid).as_str(),
+            argument_signature,
+        },
+    )?;
+    let change = storage.drop_routine(storage.prepare_routine_edit(slot, txn.txid)?, txn.txid)?;
+    txn.record_routine_change(storage, change)
+}
+
 fn drop_domain_checks_using_routine(
     storage: &Storage,
     wal: &Wal,
@@ -72596,24 +72514,7 @@ fn drop_selected_stored_queries_with_columns(
         if !routines[slot] || storage.routine_identity_for(slot, txn.txid).is_none() {
             continue;
         }
-        let routine = storage.routine_for(slot, txn.txid);
-        drop_domain_checks_using_routine(storage, wal, txn, crate::storage::routine_oid(&routine))?;
-        let mut signature = [0_u8; ROUTINE_SIGNATURE_WAL_BYTES];
-        let signature = encode_routine_signature(routine.arguments(), &mut signature)?;
-        let lsn = storage.bump_lsn();
-        wal.stage_reserved(
-            txn.txid,
-            lsn,
-            &WalOp::DropRoutine {
-                identity: storage.routine_position(slot),
-                schema: routine.schema_for(txn.txid).as_str(),
-                name: routine.name_for(txn.txid).as_str(),
-                argument_signature: signature,
-            },
-        )?;
-        let change =
-            storage.drop_routine(storage.prepare_routine_edit(slot, txn.txid)?, txn.txid)?;
-        txn.record_routine_change(storage, change)?;
+        stage_routine_drop(storage, wal, txn, slot)?;
     }
     Ok(())
 }

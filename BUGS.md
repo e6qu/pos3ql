@@ -7,8 +7,8 @@ recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call
-two overloads after a change to the search path and a routine rename, and
-that a cascading drop removes the check until rollback.
+two overloads after a change to the search path and a routine rename.
+`DROP FUNCTION` and `DROP OWNED` with `CASCADE` remove the check until rollback.
 It also checks trigger order, transition tables, column grants, role
 inheritance, masking of trigger conditions, and rollback of a trigger drop.
 The type information schema fixture checks composite attributes and their

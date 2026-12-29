@@ -3,6 +3,7 @@ CREATE ROLE dependency_owner;
 CREATE ROLE dependency_member;
 CREATE ROLE dependency_reader;
 CREATE ROLE dependency_writer;
+CREATE ROLE dependency_routine_owner;
 GRANT dependency_owner TO dependency_member;
 GRANT USAGE ON SCHEMA dependency_info TO PUBLIC;
 
@@ -112,13 +113,22 @@ ALTER DOMAIN dependency_info.nonnegative
  ADD CONSTRAINT added_check CHECK (domain_check(VALUE) AND domain_check(VALUE::text));
 RESET search_path;
 ALTER FUNCTION dependency_info.domain_check(integer) RENAME TO renamed_check;
+ALTER FUNCTION dependency_info.renamed_check(integer) OWNER TO dependency_routine_owner;
 SELECT 4::dependency_info.nonnegative;
+SELECT pg_get_constraintdef(oid) LIKE '%renamed_check%'
+  FROM pg_constraint WHERE contypid = 'dependency_info.nonnegative'::regtype
+    AND conname = 'added_check';
 SELECT constraint_name, split_part(specific_name, '_', 1)
   FROM information_schema.check_constraint_routine_usage
  WHERE constraint_schema = 'dependency_info' AND constraint_name = 'added_check'
  ORDER BY 1, 2;
 BEGIN;
 DROP FUNCTION dependency_info.renamed_check(integer) CASCADE;
+SELECT count(*) FROM information_schema.check_constraint_routine_usage
+ WHERE constraint_schema = 'dependency_info' AND constraint_name = 'added_check';
+ROLLBACK;
+BEGIN;
+DROP OWNED BY dependency_routine_owner CASCADE;
 SELECT count(*) FROM information_schema.check_constraint_routine_usage
  WHERE constraint_schema = 'dependency_info' AND constraint_name = 'added_check';
 ROLLBACK;
@@ -145,4 +155,5 @@ DROP FUNCTION dependency_info.domain_check(text);
 DROP FUNCTION dependency_info.inc(integer);
 DROP SEQUENCE dependency_info.serials;
 DROP SCHEMA dependency_info;
-DROP ROLE dependency_member, dependency_owner, dependency_reader, dependency_writer;
+DROP ROLE dependency_member, dependency_owner, dependency_reader, dependency_writer,
+ dependency_routine_owner;

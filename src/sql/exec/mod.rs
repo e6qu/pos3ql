@@ -48413,6 +48413,33 @@ pub fn drop_event_trigger(
     sql_ok()
 }
 
+/// Trigger definitions stay stable while a conflicting relation lock is held.
+fn lock_trigger_relation(
+    storage: &Storage,
+    txid: u32,
+    target: crate::storage::TriggerTarget,
+    mode: crate::sql::ast::TableLockMode,
+    recurse: bool,
+) -> Result<(), SqlError> {
+    storage.lock_object(txid, target.into(), mode, false)?;
+    if recurse
+        && let crate::storage::TriggerTarget::Table(table) = target
+        && storage
+            .table_def(usize::from(table), txid)
+            .partition
+            .is_partitioned()
+    {
+        for descendant in 0..storage.table_count() {
+            if storage.table_slot_visible_to(descendant, txid)
+                && storage.partition_descends_from(descendant, usize::from(table), txid)
+            {
+                storage.lock_table(txid, descendant, mode, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn create_trigger(
     storage: &Storage,
     wal: &Wal,
@@ -48541,6 +48568,15 @@ pub fn create_trigger(
             return sql_fail(missing_relation(storage, &trigger.table, txn.txid));
         }
     };
+    if let Err(error) = lock_trigger_relation(
+        storage,
+        txn.txid,
+        target,
+        crate::sql::ast::TableLockMode::ShareRowExclusive,
+        trigger.level == TriggerLevel::Row,
+    ) {
+        return sql_fail(error);
+    }
     let retained_table_definition;
     let target_definition = match target {
         crate::storage::TriggerTarget::Table(table) => {
@@ -49650,6 +49686,15 @@ pub fn drop_trigger(
             Ok(target) => target,
             Err(error) => return sql_fail(error),
         };
+    if let Err(error) = lock_trigger_relation(
+        storage,
+        txn.txid,
+        target,
+        crate::sql::ast::TableLockMode::AccessExclusive,
+        false,
+    ) {
+        return sql_fail(error);
+    }
     let Some(slot) = storage.trigger_slot_on(target, trigger.name, txn.txid) else {
         if let crate::storage::TriggerTarget::Table(table) = target
             && storage
@@ -49665,6 +49710,17 @@ pub fn drop_trigger(
         }
         return missing_trigger(trigger, if_exists, responder);
     };
+    if storage.trigger_to(slot, txn.txid).level == TriggerLevel::Row
+        && let Err(error) = lock_trigger_relation(
+            storage,
+            txn.txid,
+            target,
+            crate::sql::ast::TableLockMode::AccessExclusive,
+            true,
+        )
+    {
+        return sql_fail(error);
+    }
     if let Err(error) = storage.drop_trigger(slot, txn.txid) {
         return sql_fail(error);
     }
@@ -49803,6 +49859,17 @@ pub fn alter_trigger(
             Ok(target) => target,
             Err(error) => return sql_fail(error),
         };
+    if matches!(action, super::ast::AlterTriggerAction::Rename(_))
+        && let Err(error) = lock_trigger_relation(
+            storage,
+            txn.txid,
+            target,
+            crate::sql::ast::TableLockMode::AccessExclusive,
+            true,
+        )
+    {
+        return sql_fail(error);
+    }
     let Some(slot) = storage.trigger_slot_on(target, identity.name, txn.txid) else {
         if let crate::storage::TriggerTarget::Table(table) = target
             && storage
@@ -72553,6 +72620,13 @@ fn drop_trigger_with_undo(
     slot: usize,
     trigger: crate::storage::TriggerDef,
 ) -> Result<(), SqlError> {
+    lock_trigger_relation(
+        storage,
+        txn.txid,
+        trigger.target,
+        crate::sql::ast::TableLockMode::AccessExclusive,
+        trigger.level == TriggerLevel::Row,
+    )?;
     if !storage.access_object_is_temporary(trigger.target.access_object(), txn.txid) {
         let (target, schema, relation) = match trigger.target {
             crate::storage::TriggerTarget::Table(table) => {

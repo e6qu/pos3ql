@@ -78,6 +78,8 @@ ran cannot be reissued by a row retry. Temporary COPY fixtures cover
 order, defaults, filtering, trigger return values, column grants, rollback
 and validation before copy-in. The binary differential sends the same data
 to a view on both servers and checks the stored rows and command count.
+It checks that creating, renaming or dropping a trigger, including through a
+routine drop, waits for the COPY transaction's relation lock.
 
 Reactor fixtures cover an owned worker dispatch alongside new PostgreSQL
 and HTTP connections, a concurrent commit, database-local notifications,

@@ -1493,7 +1493,8 @@ Text, CSV and binary inputs use the view's column types and defaults.
 An optional WHERE condition evaluates the loaded values, including defaults,
 before calling the row triggers. COPY counts each row passing the filter,
 including a row whose trigger returns NULL. Statement triggers fire even
-when zero rows pass.
+when zero rows pass. Creating, renaming or dropping a trigger waits while
+the COPY transaction holds its write lock on the view.
 
 Server file paths and `PROGRAM` targets return `0A000`. The client can read
 or write its own files with psql's `\copy` or send data using its driver's

@@ -644,7 +644,9 @@ behavior.
   Text, CSV and binary inputs apply view defaults and the WHERE condition
   before row triggers. Stored views, materialized views and sequences check
   the column list, privileges and column options before any wrong-type
-  refusal. Fixture 1176 and the binary COPY differential cover both paths.
+  refusal. Trigger creation, renaming and dropping wait on the relation lock
+  held by a running COPY. Fixture 1176 and the binary COPY differential cover
+  these behaviors.
 - [x] Record server files, server programs, freezing and non-UTF8 input or
   output in the [COPY compatibility limits](docs/postgresql-18-compatibility.md#copy-and-generated-columns).
 - [ ] Built-in objects that PostgreSQL lets a superuser change: `ALTER

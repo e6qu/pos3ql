@@ -464,7 +464,7 @@ def main():
     # Send the same PostgreSQL binary data to a view in both engines.
     # An omitted column uses its view default before WHERE is evaluated.
     data = dump_query(pg, "SELECT id FROM (VALUES (1), (2)) AS source(id) ORDER BY id")
-    for c in (pg, p3):
+    for c, port in ((pg, args.pg), (p3, args.p3)):
         c.execute("""
             CREATE TABLE cb_view_rows (id integer, label text);
             CREATE VIEW cb_input AS SELECT id, label FROM cb_view_rows;
@@ -477,10 +477,27 @@ def main():
             CREATE TRIGGER cb_insert INSTEAD OF INSERT ON cb_input
                 FOR EACH ROW EXECUTE FUNCTION cb_write_view()
         """)
-        with c.cursor() as cur:
+        with c.cursor() as cur, connect(args.host, port) as ddl:
+            ddl.execute("SET statement_timeout = '5s'")
+            ddl.execute("SET lock_timeout = '300ms'")
             with cur.copy(
                 "COPY cb_input (id) FROM STDIN (FORMAT binary) WHERE id = 2 AND label = 'copied'"
             ) as cp:
+                for statement in (
+                    "CREATE TRIGGER cb_second INSTEAD OF INSERT ON cb_input "
+                    "FOR EACH ROW EXECUTE FUNCTION cb_write_view()",
+                    "ALTER TRIGGER cb_insert ON cb_input RENAME TO cb_renamed",
+                    "DROP TRIGGER cb_insert ON cb_input",
+                    "DROP FUNCTION cb_write_view() CASCADE",
+                ):
+                    try:
+                        with ddl.transaction(force_rollback=True):
+                            ddl.execute(statement)
+                    except psycopg.errors.LockNotAvailable:
+                        pass
+                    else:
+                        fails += 1
+                        print("DIVERGENCE: trigger DDL bypassed the COPY relation lock: " + statement)
                 cp.write(data)
             affected = cur.rowcount
         loaded = c.execute("SELECT id, label FROM cb_view_rows ORDER BY id").fetchall()

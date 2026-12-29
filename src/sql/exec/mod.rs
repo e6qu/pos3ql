@@ -59534,6 +59534,11 @@ pub(crate) fn drop_routine(
                 return sql_fail(error);
             }
             let support_oid = crate::storage::routine_oid(&routine);
+            if cascade
+                && let Err(error) = drop_domain_checks_using_routine(storage, wal, txn, support_oid)
+            {
+                return sql_fail(error);
+            }
             // A wrapper whose handler or validator this routine is goes with
             // it; the dependency report already refused it without CASCADE.
             loop {
@@ -59645,6 +59650,14 @@ pub(crate) fn drop_routine(
                     return sql_fail(error);
                 }
                 let definition = storage.routine_for(dependent, txn.txid);
+                if let Err(error) = drop_domain_checks_using_routine(
+                    storage,
+                    wal,
+                    txn,
+                    crate::storage::routine_oid(&definition),
+                ) {
+                    return sql_fail(error);
+                }
                 let mut signature = [0_u8; ROUTINE_SIGNATURE_WAL_BYTES];
                 let signature =
                     match encode_routine_signature(definition.arguments(), &mut signature) {
@@ -67621,12 +67634,11 @@ fn build_domain_spec(
             // Domain constraints are never inherited.
             no_inherit: false,
             local: true,
-            expression: super::enum_values::checks::bind::<{ crate::storage::CHECK_SQL_MAX }>(
+            expression: super::domain_check::bind(
                 domain_text::<{ crate::storage::CHECK_SQL_MAX }>(c.expression)?.as_str(),
                 base,
                 storage,
                 txid,
-                false,
                 arena,
             )?,
             validation: match c.validation {
@@ -68908,14 +68920,7 @@ pub fn alter_domain(
                 check.expression,
             )
             .and_then(|source| {
-                super::enum_values::checks::bind(
-                    source.as_str(),
-                    spec.base,
-                    storage,
-                    txn.txid,
-                    false,
-                    arena,
-                )
+                super::domain_check::bind(source.as_str(), spec.base, storage, txn.txid, arena)
             }) {
                 Ok(t) => t,
                 Err(e) => return sql_fail(e),
@@ -72397,6 +72402,68 @@ fn drop_routine_stored_dependents(
     )
 }
 
+fn drop_domain_checks_using_routine(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    routine: i32,
+) -> Result<(), SqlError> {
+    for slot in 0..storage.domain_count() {
+        if !storage.domain_slot_visible_to(slot, txn.txid) {
+            continue;
+        }
+        let current = storage.domain_for(slot, txn.txid);
+        let mut checks =
+            [crate::storage::CheckConstraint::EMPTY; crate::storage::MAX_DOMAIN_CHECKS];
+        let mut n_checks = 0;
+        for check in current.checks() {
+            let mut depends = false;
+            super::domain_check::for_each_routine(check.expression.as_str(), |oid| {
+                depends |= oid == routine;
+                Ok(())
+            })?;
+            if !depends {
+                checks[n_checks] = *check;
+                n_checks += 1;
+            }
+        }
+        if n_checks == current.n_checks {
+            continue;
+        }
+        let (_, target) = storage.prepare_domain_edit(slot, txn.txid)?;
+        let spec = crate::storage::DomainSpec {
+            base_domain: current.base_domain,
+            base_user_type: current.base_user_type,
+            base: current.base,
+            base_type_mod: current.base_type_mod,
+            collation: current.collation,
+            not_null: current.not_null,
+            not_null_name: current.not_null_name,
+            not_null_identity: current.not_null_identity,
+            default_expr: current.default_expr,
+            default_inputs: current.default_inputs,
+            checks,
+            n_checks,
+        };
+        let prior = storage.stage_domain_alter(target, spec, txn.txid)?;
+        let lsn = storage.bump_lsn();
+        let result = wal
+            .stage_reserved(
+                txn.txid,
+                lsn,
+                &WalOp::CreateDomain(slot as u16, &storage.domain_for(slot, txn.txid)),
+            )
+            .and_then(|()| {
+                txn.record_ddl(storage, super::txn::DdlUndo::DomainAltered(prior.clone()))
+            });
+        if let Err(error) = result {
+            storage.rollback_domain_alter(prior);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drop_selected_stored_queries(
     storage: &Storage,
@@ -72530,6 +72597,7 @@ fn drop_selected_stored_queries_with_columns(
             continue;
         }
         let routine = storage.routine_for(slot, txn.txid);
+        drop_domain_checks_using_routine(storage, wal, txn, crate::storage::routine_oid(&routine))?;
         let mut signature = [0_u8; ROUTINE_SIGNATURE_WAL_BYTES];
         let signature = encode_routine_signature(routine.arguments(), &mut signature)?;
         let lsn = storage.bump_lsn();
@@ -74706,15 +74774,17 @@ fn rewrite_composite_dependent_domains(
             n_checks: current.n_checks,
         };
         let mut changed = false;
-        let columns = DomainValueCols(composite_slot);
+        let columns = DomainValueCols(ColType::Composite(Some(composite_slot)));
         for check in spec.checks.iter_mut().take(spec.n_checks) {
-            let rewritten = rewrite_typed_composite_field_selectors(
-                check.expression.as_str(),
+            let (prefix, expression) = super::domain_check::split(check.expression.as_str())?;
+            let rewritten = rewrite_typed_composite_field_selectors::<CHECK_SQL_MAX>(
+                expression,
                 &columns,
                 composite_slot,
                 rename,
                 arena,
             )?;
+            let rewritten = super::domain_check::with_expression(prefix, rewritten.as_str())?;
             if rewritten != check.expression {
                 check.expression = rewritten;
                 changed = true;
@@ -75151,12 +75221,12 @@ fn domain_composite_base(
     None
 }
 
-struct DomainValueCols(crate::storage::TypeCreation);
+pub(crate) struct DomainValueCols(pub(crate) ColType);
 
 impl ColTypeResolver for DomainValueCols {
     fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<ColType, SqlError> {
         if qualifier.is_none() && name.eq_ignore_ascii_case("value") {
-            Ok(ColType::Composite(Some(self.0)))
+            Ok(self.0)
         } else {
             Err(sql_err!(
                 sqlstate::UNDEFINED_COLUMN,

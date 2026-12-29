@@ -47,6 +47,23 @@ impl<'a> Index<'a> {
         })
     }
 
+    pub(super) fn attributes(table: SynthTable<'a>, arena: &'a Arena) -> Result<Self, SqlError> {
+        let [relation, number] = columns(&table, ["attrelid", "attnum"]);
+        Self::new(table, arena, move |values| {
+            Ok(Some((
+                integer(values[relation])? as u32,
+                integer(values[number])?,
+            )))
+        })
+    }
+
+    pub(super) fn matching_rows(&self, key: Key) -> impl Iterator<Item = CatalogRow<'a>> + '_ {
+        self.matching(key).map(|values| CatalogRow {
+            definition: self.table.def,
+            values,
+        })
+    }
+
     pub(super) fn matching(&self, key: Key) -> impl Iterator<Item = &'a [Datum<'a>]> + '_ {
         let begin = self
             .entries

@@ -5,6 +5,10 @@ Track unfinished release work in [PLAN.md](PLAN.md). The
 [verification guide](CONTRIBUTING.md#verification) lists the worker and
 recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
+The dependency information schema fixture checks routine, view, constraint
+and generated-column references, including routines named by domain checks.
+It also checks trigger order, transition tables, column grants, role
+inheritance, masking of trigger conditions, and rollback of a trigger drop.
 The type information schema fixture checks composite attributes and their
 original positions after a drop, array elements across tables, domains and
 routine signatures, column-only grants, inherited type access and rollback.

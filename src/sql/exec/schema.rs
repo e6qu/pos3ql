@@ -98,14 +98,20 @@ pub(crate) fn rename(
             )?;
         }
         for check in spec.checks.iter_mut().take(spec.n_checks) {
-            changed |= rename_schema_qualified_sql(
-                &mut check.expression,
+            let (prefix, expression) = crate::sql::domain_check::split(check.expression.as_str())?;
+            let mut expression = crate::util::StackStr::<CHECK_SQL_MAX>::from_str(expression);
+            if rename_schema_qualified_sql(
+                &mut expression,
                 &mut [],
                 old,
                 name,
                 crate::sql::parser::StoredSqlKind::Expression,
                 arena,
-            )?;
+            )? {
+                check.expression =
+                    crate::sql::domain_check::with_expression(prefix, expression.as_str())?;
+                changed = true;
+            }
         }
         if changed {
             let (_, target) = storage.prepare_domain_edit(slot, txn.txid)?;

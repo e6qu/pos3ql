@@ -107,6 +107,8 @@ mod constraints;
 pub(crate) mod deparse;
 #[path = "catalog_dependencies.rs"]
 pub(crate) mod dependencies;
+#[path = "catalog_dependency_information.rs"]
+mod dependency_information;
 #[path = "catalog_expressions.rs"]
 pub(crate) mod expressions;
 #[path = "catalog_foreign_information.rs"]
@@ -117,6 +119,8 @@ mod information;
 mod privileges;
 #[path = "catalog_routines.rs"]
 mod routines;
+#[path = "catalog_trigger_information.rs"]
+mod trigger_information;
 #[path = "catalog_type_information.rs"]
 mod type_information;
 
@@ -7487,6 +7491,11 @@ pub(crate) fn synthesize<'a>(
         return toast_table(name, arena);
     }
     if qualifier == Some("information_schema") {
+        if let Some(report) =
+            dependency_information::read_report(storage, txid, views::Read::Statement, name, arena)
+        {
+            return report;
+        }
         match name {
             "schemata" => {
                 return information::schemata(storage, txid, views::Read::Statement, arena);
@@ -7840,6 +7849,12 @@ pub(crate) fn synthesize_current<'a>(
             if info { "view" } else { "table" },
             name,
         )?;
+    }
+    if info
+        && let Some(report) =
+            dependency_information::read_report(storage, txid, views::Read::Current, name, arena)
+    {
+        return report;
     }
     let table = match (info, name) {
         (false, "pg_class") => pg_class(storage, txid, purpose, arena),
@@ -17397,7 +17412,7 @@ pub fn constraint_def_text<'a>(
             }
             let mut rendered = StackStr::<1024>::new();
             use core::fmt::Write as _;
-            let expression = super::enum_values::checks::resolve(
+            let expression = super::domain_check::resolve(
                 check.expression.as_str(),
                 domain.base,
                 storage,
@@ -24330,7 +24345,7 @@ fn pg_constraint_values<'a>(
                     Datum::Null,
                     Datum::Null,
                     text(
-                        super::enum_values::checks::resolve(
+                        super::domain_check::resolve(
                             check.expression.as_str(),
                             domain.base,
                             storage,

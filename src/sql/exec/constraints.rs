@@ -671,7 +671,7 @@ pub(crate) fn validate_domain_check<'a>(
         sequences,
         ..crate::sql::eval::NO_HOOKS
     };
-    let source = crate::sql::enum_values::checks::resolve(
+    let source = crate::sql::domain_check::resolve(
         check.expression.as_str(),
         domain.base,
         storage,

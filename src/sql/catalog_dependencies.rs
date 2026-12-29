@@ -369,6 +369,30 @@ pub(crate) fn for_each_dependency(
         if !storage.domain_slot_visible_to(domain_slot, txid) {
             continue;
         }
+        let type_oid = domain_oid(storage, domain_slot, txid);
+        for check in domain.checks() {
+            push!(
+                PG_CONSTRAINT_OID,
+                check.oid(),
+                PG_TYPE_OID,
+                type_oid,
+                0,
+                "a"
+            )?;
+            crate::sql::domain_check::for_each_routine(check.expression.as_str(), |routine| {
+                push!(PG_CONSTRAINT_OID, check.oid(), PG_PROC_OID, routine, 0, "n")
+            })?;
+        }
+        if domain.not_null {
+            push!(
+                PG_CONSTRAINT_OID,
+                domain.not_null_constraint_oid(),
+                PG_TYPE_OID,
+                type_oid,
+                0,
+                "a"
+            )?;
+        }
         let typed_base = || {
             use crate::sql::types::{ArrElem, oid};
             match domain.base {
@@ -387,19 +411,12 @@ pub(crate) fn for_each_dependency(
             user_type_oid(storage, txid, domain.base, domain.base_user_type).or_else(typed_base)
         };
         if let Some(referenced_type) = referenced_type {
-            push!(
-                PG_TYPE_OID,
-                domain_oid(storage, domain_slot, txid),
-                PG_TYPE_OID,
-                referenced_type,
-                0,
-                "n",
-            )?;
+            push!(PG_TYPE_OID, type_oid, PG_TYPE_OID, referenced_type, 0, "n",)?;
         }
         // `GenerateTypeDependencies` records the collation of the domain and
         // of its array type.
         for type_oid in [
-            domain_oid(storage, domain_slot, txid),
+            type_oid,
             crate::sql::types::oid::domain_array_oid(domain.creation()),
         ] {
             collation_edge(

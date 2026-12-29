@@ -98,12 +98,13 @@ PostgreSQL's message boundaries for both rows and empty results.
   gives `13381` and `pg_get_viewdef` prints the shipped definition. The four
   tables hold PostgreSQL's rows, except that `sql_implementation_info`'s
   `COLLATING SEQUENCE` names pos3ql's database-default collation
-  (`database_collation_locale`), as initdb records its locale there. Reading
-  `check_constraint_routine_usage`, `column_column_usage`,
-  `routine_column_usage`, `routine_routine_usage`,
-  `routine_sequence_usage`, `routine_table_usage`, `transforms`,
-  `triggered_update_columns`, `triggers` or `view_routine_usage` fails with `0A000` (`reading information_schema
-  relation "triggers" is not implemented`).
+  (`database_collation_locale`), as initdb records its locale there. All 65
+  views can be queried. The routine usage views show dependencies recorded
+  by parsed SQL bodies such as `BEGIN ATOMIC`. Quoted SQL bodies defer name
+  resolution until execution. The trigger views apply PostgreSQL's role and
+  column grants, and show `WHEN` conditions only to roles with owner access.
+  `transforms` returns zero rows. Transform DDL fails with `0A000` because
+  pos3ql does not host procedural-language type hooks.
 - `information_schema.attributes` and `user_defined_types` list standalone
   composite types visible to the caller. `udt_privileges` and `role_udt_grants`
   show type usage grants. To find the element type of an array column, match

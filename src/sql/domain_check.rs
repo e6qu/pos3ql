@@ -78,6 +78,30 @@ pub(crate) fn with_expression(
     Ok(stored)
 }
 
+pub(crate) fn rename_schema(
+    source: &mut StackStr<CHECK_SQL_MAX>,
+    old: crate::storage::SqlName,
+    new: crate::storage::SqlName,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
+    let (_, expression) = split(source.as_str())?;
+    let expression = super::enum_values::checks::check_sql_source(expression);
+    let prefix = &source.as_str()[..source.len() - expression.len()];
+    let mut rewritten = StackStr::<CHECK_SQL_MAX>::from_str(expression);
+    let changed = crate::storage::rename_schema_qualified_sql(
+        &mut rewritten,
+        &mut [],
+        old,
+        new,
+        super::parser::StoredSqlKind::Expression,
+        arena,
+    )?;
+    if changed {
+        *source = with_expression(prefix, rewritten.as_str())?;
+    }
+    Ok(changed)
+}
+
 pub(crate) fn for_each_routine(
     source: &str,
     mut visit: impl FnMut(i32) -> Result<(), SqlError>,

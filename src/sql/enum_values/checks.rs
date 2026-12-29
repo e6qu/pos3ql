@@ -17,6 +17,10 @@ pub(crate) fn is_bound(source: &str) -> bool {
     source.starts_with(HEADER)
 }
 
+pub(crate) fn check_sql_source(source: &str) -> &str {
+    source.strip_prefix(HEADER).unwrap_or(source)
+}
+
 pub(crate) fn bind<const N: usize>(
     source: &str,
     base: ColType,

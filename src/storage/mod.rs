@@ -36421,23 +36421,26 @@ impl Storage {
                 )?;
             }
             for check in definition.checks.iter_mut().take(definition.n_checks) {
-                rename_schema_qualified_sql(
-                    &mut check.expression,
-                    &mut [],
-                    prior,
-                    name,
-                    crate::sql::parser::StoredSqlKind::Expression,
-                    arena,
-                )?;
+                crate::sql::domain_check::rename_schema(&mut check.expression, prior, name, arena)?;
             }
             if let Some(pending) = &mut definition.pending_definition {
                 if let Some(identity) = &mut pending.identity {
                     rename_schema_name(&mut identity.schema, prior, name);
                 }
+                rename_user_type_schema(&mut pending.spec.base_domain, prior, name);
+                rename_user_type_schema(&mut pending.spec.base_user_type, prior, name);
                 if let Some(default) = &mut pending.spec.default_expr {
                     crate::sql::enum_values::checks::rename_default_schema(
                         default,
                         &mut [],
+                        prior,
+                        name,
+                        arena,
+                    )?;
+                }
+                for check in pending.spec.checks.iter_mut().take(pending.spec.n_checks) {
+                    crate::sql::domain_check::rename_schema(
+                        &mut check.expression,
                         prior,
                         name,
                         arena,

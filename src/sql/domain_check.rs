@@ -7,7 +7,9 @@ use crate::sql::ast::{CallKind, Expr};
 use crate::sql::eval::{SqlError, sqlstate};
 use crate::sql::types::ColType;
 use crate::sql_err;
-use crate::storage::{CHECK_SQL_MAX, FIRST_NORMAL_OBJECT_ID, Storage};
+use crate::storage::{
+    CHECK_SQL_MAX, CheckConstraint, DEFAULT_EXPR_MAX, FIRST_NORMAL_OBJECT_ID, SqlName, Storage,
+};
 use crate::util::StackStr;
 
 const HEADER: &str = "pos3ql-domain-check-v1\n";
@@ -78,10 +80,28 @@ pub(crate) fn with_expression(
     Ok(stored)
 }
 
-pub(crate) fn rename_schema(
+pub(crate) fn rename_schema_expressions(
+    default: &mut Option<StackStr<DEFAULT_EXPR_MAX>>,
+    checks: &mut [CheckConstraint],
+    old: SqlName,
+    new: SqlName,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
+    let mut changed = false;
+    if let Some(default) = default {
+        changed |=
+            super::enum_values::checks::rename_default_schema(default, &mut [], old, new, arena)?;
+    }
+    for check in checks {
+        changed |= rename_check_schema(&mut check.expression, old, new, arena)?;
+    }
+    Ok(changed)
+}
+
+fn rename_check_schema(
     source: &mut StackStr<CHECK_SQL_MAX>,
-    old: crate::storage::SqlName,
-    new: crate::storage::SqlName,
+    old: SqlName,
+    new: SqlName,
     arena: &Arena,
 ) -> Result<bool, SqlError> {
     let (_, expression) = split(source.as_str())?;

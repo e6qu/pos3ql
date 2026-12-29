@@ -87,19 +87,13 @@ pub(crate) fn rename(
         };
         let mut changed = rename_user_type_schema(&mut spec.base_domain, old, name);
         changed |= rename_user_type_schema(&mut spec.base_user_type, old, name);
-        if let Some(default) = &mut spec.default_expr {
-            changed |= crate::sql::enum_values::checks::rename_default_schema(
-                default,
-                &mut [],
-                old,
-                name,
-                arena,
-            )?;
-        }
-        for check in spec.checks.iter_mut().take(spec.n_checks) {
-            changed |=
-                crate::sql::domain_check::rename_schema(&mut check.expression, old, name, arena)?;
-        }
+        changed |= crate::sql::domain_check::rename_schema_expressions(
+            &mut spec.default_expr,
+            &mut spec.checks[..spec.n_checks],
+            old,
+            name,
+            arena,
+        )?;
         if changed {
             let (_, target) = storage.prepare_domain_edit(slot, txn.txid)?;
             let change = storage.stage_domain_alter(target, spec, txn.txid)?;

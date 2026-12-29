@@ -36185,7 +36185,7 @@ impl Storage {
                     .map_err(|error| sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "{}", error))?;
             }
         }
-        for (_, definition) in (DomainIter {
+        for (_, mut definition) in (DomainIter {
             catalog: &self.type_catalog,
             next_slot: 0,
         })
@@ -36193,25 +36193,19 @@ impl Storage {
             definition.database == current_database()
                 && definition.ddl_state != CatalogDdlState::Absent
         }) {
-            if let Some(default) = definition.default_expr {
-                let mut default = default;
-                rename_schema_qualified_sql(
-                    &mut default,
-                    &mut [],
+            crate::sql::domain_check::rename_schema_expressions(
+                &mut definition.default_expr,
+                &mut definition.checks[..definition.n_checks],
+                prior,
+                name,
+                arena,
+            )?;
+            if let Some(pending) = &mut definition.pending_definition {
+                crate::sql::domain_check::rename_schema_expressions(
+                    &mut pending.spec.default_expr,
+                    &mut pending.spec.checks[..pending.spec.n_checks],
                     prior,
                     name,
-                    crate::sql::parser::StoredSqlKind::Expression,
-                    arena,
-                )?;
-            }
-            for check in definition.checks.iter().take(definition.n_checks) {
-                let mut expression = check.expression;
-                rename_schema_qualified_sql(
-                    &mut expression,
-                    &mut [],
-                    prior,
-                    name,
-                    crate::sql::parser::StoredSqlKind::Expression,
                     arena,
                 )?;
             }
@@ -36411,41 +36405,26 @@ impl Storage {
             rename_schema_name(&mut definition.schema, prior, name);
             rename_user_type_schema(&mut definition.base_domain, prior, name);
             rename_user_type_schema(&mut definition.base_user_type, prior, name);
-            if let Some(default) = &mut definition.default_expr {
-                crate::sql::enum_values::checks::rename_default_schema(
-                    default,
-                    &mut [],
-                    prior,
-                    name,
-                    arena,
-                )?;
-            }
-            for check in definition.checks.iter_mut().take(definition.n_checks) {
-                crate::sql::domain_check::rename_schema(&mut check.expression, prior, name, arena)?;
-            }
+            crate::sql::domain_check::rename_schema_expressions(
+                &mut definition.default_expr,
+                &mut definition.checks[..definition.n_checks],
+                prior,
+                name,
+                arena,
+            )?;
             if let Some(pending) = &mut definition.pending_definition {
                 if let Some(identity) = &mut pending.identity {
                     rename_schema_name(&mut identity.schema, prior, name);
                 }
                 rename_user_type_schema(&mut pending.spec.base_domain, prior, name);
                 rename_user_type_schema(&mut pending.spec.base_user_type, prior, name);
-                if let Some(default) = &mut pending.spec.default_expr {
-                    crate::sql::enum_values::checks::rename_default_schema(
-                        default,
-                        &mut [],
-                        prior,
-                        name,
-                        arena,
-                    )?;
-                }
-                for check in pending.spec.checks.iter_mut().take(pending.spec.n_checks) {
-                    crate::sql::domain_check::rename_schema(
-                        &mut check.expression,
-                        prior,
-                        name,
-                        arena,
-                    )?;
-                }
+                crate::sql::domain_check::rename_schema_expressions(
+                    &mut pending.spec.default_expr,
+                    &mut pending.spec.checks[..pending.spec.n_checks],
+                    prior,
+                    name,
+                    arena,
+                )?;
             }
         }
         for definition in type_catalog.enums.iter_mut().filter(|definition| {

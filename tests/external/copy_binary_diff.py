@@ -461,6 +461,34 @@ def main():
         print("  PostgreSQL: %r" % (pg_reference_rows,))
         print("  pos3ql:     %r" % (p3_reference_rows,))
 
+    # Send the same PostgreSQL binary data to a view in both engines.
+    # An omitted column uses its view default before WHERE is evaluated.
+    data = dump_query(pg, "SELECT id FROM (VALUES (1), (2)) AS source(id) ORDER BY id")
+    for c in (pg, p3):
+        c.execute("""
+            CREATE TABLE cb_view_rows (id integer, label text);
+            CREATE VIEW cb_input AS SELECT id, label FROM cb_view_rows;
+            ALTER VIEW cb_input ALTER COLUMN label SET DEFAULT 'copied';
+            CREATE FUNCTION cb_write_view() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO cb_view_rows VALUES (NEW.id, NEW.label);
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER cb_insert INSTEAD OF INSERT ON cb_input
+                FOR EACH ROW EXECUTE FUNCTION cb_write_view()
+        """)
+        with c.cursor() as cur:
+            with cur.copy(
+                "COPY cb_input (id) FROM STDIN (FORMAT binary) WHERE id = 2 AND label = 'copied'"
+            ) as cp:
+                cp.write(data)
+            affected = cur.rowcount
+        loaded = c.execute("SELECT id, label FROM cb_view_rows ORDER BY id").fetchall()
+        if affected != 1 or loaded != [(2, "copied")]:
+            fails += 1
+            print("DIVERGENCE: binary COPY into a view reported %r and loaded %r" % (affected, loaded))
+        c.execute("DROP VIEW cb_input; DROP TABLE cb_view_rows; DROP FUNCTION cb_write_view()")
+
     print("copy-binary: %d check(s) failed" % fails)
     sys.exit(1 if fails else 0)
 

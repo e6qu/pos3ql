@@ -12,9 +12,10 @@ two overloads after a change to the search path and a routine rename and move.
 Each domain check has one ownership edge and one edge per referenced routine.
 The recovery suite checks domain routine and enum bindings after schema and
 routine renames in journal replay and checkpoint recovery.
-The catalog regression reads each of the 65 listed information schema views.
-It also checks trigger order, transition tables, column grants, role
-inheritance, masking of trigger conditions, and rollback of a trigger drop.
+The trigger information schema fixture checks trigger order, transition
+tables, column grants, inherited roles, masked conditions and rollback of a
+trigger drop. The catalog regression reads each of the 65 listed information
+schema views.
 The type information schema fixture checks composite attributes and their
 original positions after a drop, array elements across tables, domains and
 routine signatures, column-only grants, inherited type access and rollback.
@@ -73,7 +74,10 @@ that waits for an exclusive worker reuses sequence values already taken.
 Foreign COPY fixtures check the local-to-remote worker handoff at a
 partition change, a full window and CopyDone. A remote INSERT that already
 ran cannot be reissued by a row retry. Temporary COPY fixtures cover
-`ON COMMIT DELETE ROWS`.
+`ON COMMIT DELETE ROWS`. View COPY fixtures check statement and row trigger
+order, defaults, filtering, trigger return values, column grants, rollback
+and validation before copy-in. The binary differential sends the same data
+to a view on both servers and checks the stored rows and command count.
 
 Reactor fixtures cover an owned worker dispatch alongside new PostgreSQL
 and HTTP connections, a concurrent commit, database-local notifications,

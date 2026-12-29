@@ -1,7 +1,7 @@
 //! Stored expressions that keep routine and type names as SQL text without a
-//! captured binding (statistics expressions, trigger conditions and domain
-//! constraints) would be left unresolvable by renaming or moving a routine or
-//! type they name, so the rename is refused. CHECK and exclusion constraints,
+//! captured binding (such as statistics expressions and trigger conditions)
+//! would be left unresolvable by renaming or moving a routine or type they
+//! name, so the rename is refused. Table CHECK and exclusion constraints,
 //! column defaults and generation expressions, and index keys and predicates
 //! are bound to what they name and refuse only enum label renames, whose
 //! spellings stay text.
@@ -233,14 +233,18 @@ impl Storage {
             if !domain.visible_to(txid) {
                 continue;
             }
-            let default = domain.default_expr.as_ref().map(|text| text.as_str());
-            for text in default.into_iter().chain(
-                domain
-                    .checks()
-                    .iter()
-                    .map(|check| check.expression.as_str()),
-            ) {
-                if target.named_by(text, arena)? {
+            if let Some(default) = &domain.default_expr
+                && target.named_by(default.as_str(), arena)?
+            {
+                return refuse("type", domain.name.as_str());
+            }
+            for check in domain.checks() {
+                let (bindings, expression) =
+                    crate::sql::domain_check::split(check.expression.as_str())?;
+                if matches!(target, StoredTextName::Routine { .. }) && !bindings.is_empty() {
+                    continue;
+                }
+                if target.named_by(expression, arena)? {
                     return refuse("type", domain.name.as_str());
                 }
             }

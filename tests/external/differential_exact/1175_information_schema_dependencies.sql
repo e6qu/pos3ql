@@ -108,14 +108,16 @@ CREATE FUNCTION dependency_info.domain_check(n integer) RETURNS boolean
  LANGUAGE sql IMMUTABLE RETURN n >= 0;
 CREATE FUNCTION dependency_info.domain_check(n text) RETURNS boolean
  LANGUAGE sql IMMUTABLE RETURN length(n) > 0;
+CREATE SCHEMA dependency_moved;
 SET search_path = dependency_info;
 ALTER DOMAIN dependency_info.nonnegative
  ADD CONSTRAINT added_check CHECK (domain_check(VALUE) AND domain_check(VALUE::text));
 RESET search_path;
 ALTER FUNCTION dependency_info.domain_check(integer) RENAME TO renamed_check;
-ALTER FUNCTION dependency_info.renamed_check(integer) OWNER TO dependency_routine_owner;
+ALTER FUNCTION dependency_info.renamed_check(integer) SET SCHEMA dependency_moved;
+ALTER FUNCTION dependency_moved.renamed_check(integer) OWNER TO dependency_routine_owner;
 SELECT 4::dependency_info.nonnegative;
-SELECT pg_get_constraintdef(oid) LIKE '%renamed_check%'
+SELECT pg_get_constraintdef(oid) LIKE '%dependency_moved.renamed_check%'
   FROM pg_constraint WHERE contypid = 'dependency_info.nonnegative'::regtype
     AND conname = 'added_check';
 SELECT constraint_name, split_part(specific_name, '_', 1)
@@ -123,7 +125,7 @@ SELECT constraint_name, split_part(specific_name, '_', 1)
  WHERE constraint_schema = 'dependency_info' AND constraint_name = 'added_check'
  ORDER BY 1, 2;
 BEGIN;
-DROP FUNCTION dependency_info.renamed_check(integer) CASCADE;
+DROP FUNCTION dependency_moved.renamed_check(integer) CASCADE;
 SELECT count(*) FROM information_schema.check_constraint_routine_usage
  WHERE constraint_schema = 'dependency_info' AND constraint_name = 'added_check';
 ROLLBACK;
@@ -150,10 +152,11 @@ DROP FUNCTION dependency_info.bound(), dependency_info.unbound();
 DROP TABLE dependency_info.children, dependency_info.records;
 DROP FUNCTION dependency_info.audit();
 DROP DOMAIN dependency_info.nonnegative;
-DROP FUNCTION dependency_info.renamed_check(integer);
+DROP FUNCTION dependency_moved.renamed_check(integer);
 DROP FUNCTION dependency_info.domain_check(text);
 DROP FUNCTION dependency_info.inc(integer);
 DROP SEQUENCE dependency_info.serials;
+DROP SCHEMA dependency_moved;
 DROP SCHEMA dependency_info;
 DROP ROLE dependency_member, dependency_owner, dependency_reader, dependency_writer,
  dependency_routine_owner;

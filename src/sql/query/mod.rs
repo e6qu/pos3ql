@@ -10228,7 +10228,6 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         target: super::eval::PrivilegeObject<'_>,
         privileges: &str,
     ) -> Result<Option<bool>, SqlError> {
-        use super::types::oid;
         use crate::storage::{AccessClass, AccessObject, PrivilegeSet};
         let role = match privilege_role(self.storage, role, self.txid) {
             Some(role) => role,
@@ -10320,14 +10319,24 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                     return Ok(None);
                 }
                 self.storage.object_owner(object, self.txid)
-            } else if type_oid < oid::FIRST_DOMAIN
-                && super::catalog::intrinsic_type_name(type_oid).is_some()
-            {
-                self.storage
-                    .role_slot_by_oid(10, self.txid)
-                    .expect("bootstrap type owner exists")
             } else {
-                return Ok(None);
+                let builtins = super::catalog::builtin_type_rows();
+                let owner = if let Ok(index) = builtins.binary_search_by_key(&type_oid, |ty| ty.oid)
+                {
+                    builtins[index].owner
+                } else if super::information_schema_domains::InformationSchemaDomain::from_oid(
+                    type_oid,
+                )
+                .is_some()
+                    || super::catalog::information_schema_row_type(type_oid).is_some()
+                {
+                    10
+                } else {
+                    return Ok(None);
+                };
+                self.storage
+                    .role_slot_by_oid(owner, self.txid)
+                    .expect("built-in type owner exists")
             }
         };
         let owned = self.storage.role_has_privileges_of(role, owner, self.txid);

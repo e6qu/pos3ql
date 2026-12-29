@@ -219,6 +219,84 @@ pub(super) fn routines<'a>(
     )
 }
 
+pub(super) fn types<'a>(
+    storage: &Storage,
+    transaction: u32,
+    read: Read,
+    visibility: Visibility,
+    arena: &'a Arena,
+) -> Result<SynthTable<'a>, SqlError> {
+    let types = read.base(storage, Base::Type, transaction, arena)?;
+    let namespaces = Index::oid(
+        read.base(storage, Base::Namespace, transaction, arena)?,
+        arena,
+    )?;
+    let roles = Roles::new(storage, transaction, read, arena)?;
+    let catalog = crate::sql::query::storage_catalog(storage, arena, transaction);
+    let database = text(storage.current_database_name(transaction).as_str(), arena)?;
+    let mut output = Output::new(arena);
+    for values in types.rows {
+        let ty = CatalogRow {
+            definition: types.def,
+            values,
+        };
+        if ty.character("typtype")? != b'c' {
+            continue;
+        }
+        let owner = ty.integer("typowner")? as u32;
+        let grants = acl(
+            ty.get("typacl")?,
+            DefaultObject::Type,
+            owner,
+            storage,
+            transaction,
+            arena,
+        )?;
+        for index in 0..crate::sql::acl::explode_count(grants)? {
+            let grant = crate::sql::acl::explode_at(grants, index, &catalog, arena)?
+                .expect("counted ACL privilege");
+            if grant.privilege != "USAGE"
+                || !roles.visible(grant, Visibility::Accessible)
+                || !roles.visible(grant, visibility)
+            {
+                continue;
+            }
+            let grantable = text(
+                if roles.grantable(grant, owner) {
+                    "YES"
+                } else {
+                    "NO"
+                },
+                arena,
+            )?;
+            for values in namespaces.matching((ty.integer("typnamespace")? as u32, 0)) {
+                let namespace = CatalogRow {
+                    definition: namespaces.table.def,
+                    values,
+                };
+                for (grantor, grantee) in roles.names(grant) {
+                    output.push(&[
+                        grantor,
+                        grantee,
+                        database,
+                        namespace.get("nspname")?,
+                        ty.get("typname")?,
+                        text("TYPE USAGE", arena)?,
+                        grantable,
+                    ])?;
+                }
+            }
+        }
+    }
+    output.finish(
+        match visibility {
+            Visibility::Accessible => "udt_privileges",
+            Visibility::EnabledRoles => "role_udt_grants",
+        },
+        true,
+    )
+}
+
 pub(super) fn tables<'a>(
     storage: &Storage,
     transaction: u32,

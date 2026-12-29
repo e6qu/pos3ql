@@ -9,7 +9,7 @@ use crate::sql::eval::{CatalogAccess, PrivilegeObject};
 use crate::sql_err;
 use core::fmt::Write;
 
-fn accessible(
+pub(super) fn accessible(
     storage: &Storage,
     transaction: u32,
     procedure: CatalogRow<'_>,
@@ -27,12 +27,29 @@ fn accessible(
     )
 }
 
-fn specific_name<'a>(procedure: CatalogRow<'_>, arena: &'a Arena) -> Result<Datum<'a>, SqlError> {
+pub(super) fn specific_name<'a>(
+    procedure: CatalogRow<'_>,
+    arena: &'a Arena,
+) -> Result<Datum<'a>, SqlError> {
     let name = super::routine_specific_name(
         procedure.string("proname")?,
         procedure.integer("oid")? as u32,
     );
     text(name.as_str(), arena)
+}
+
+pub(super) fn argument_types<'a>(
+    procedure: CatalogRow<'a>,
+    arena: &'a Arena,
+) -> Result<&'a [i32], SqlError> {
+    procedure.integers(
+        if procedure.get("proallargtypes")?.is_null() {
+            "proargtypes"
+        } else {
+            "proallargtypes"
+        },
+        arena,
+    )
 }
 
 fn data_type<'a>(
@@ -317,14 +334,7 @@ pub(super) fn parameters<'a>(
         if !accessible(storage, transaction, procedure, arena)? {
             continue;
         }
-        let arguments = procedure.integers(
-            if procedure.get("proallargtypes")?.is_null() {
-                "proargtypes"
-            } else {
-                "proallargtypes"
-            },
-            arena,
-        )?;
+        let arguments = argument_types(procedure, arena)?;
         let owned = super::information::owner_is_enabled(
             storage,
             transaction,

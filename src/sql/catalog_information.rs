@@ -6,7 +6,7 @@ use super::view_rows::{
 };
 use super::views::{Base, Read, columns};
 use super::{Arena, Datum, SqlError, Storage, SynthTable, arena_full, text};
-use crate::sql::eval::{CatalogAccess, PrivilegeRelation, sqlstate};
+use crate::sql::eval::{CatalogAccess, PrivilegeObject, PrivilegeRelation, sqlstate};
 use crate::{sql_err, stack_format};
 
 pub(super) struct ScalarMetadata {
@@ -97,6 +97,35 @@ pub(super) fn owner_is_enabled(storage: &Storage, transaction: u32, owner: i32) 
     }
     role_slot(storage, transaction, owner)
         .is_some_and(|owner| storage.role_is_enabled(owner as u16, transaction))
+}
+
+pub(super) fn type_is_visible(
+    storage: &Storage,
+    transaction: u32,
+    catalog: &impl CatalogAccess,
+    owner: i32,
+    oid: i32,
+) -> Result<bool, SqlError> {
+    Ok(owner_is_enabled(storage, transaction, owner)
+        || catalog.has_type_privilege(None, PrivilegeObject::Oid(oid), "USAGE")? == Some(true))
+}
+
+pub(super) fn table_column_is_visible(
+    storage: &Storage,
+    transaction: u32,
+    catalog: &impl CatalogAccess,
+    class: CatalogRow<'_>,
+    number: i16,
+) -> Result<bool, SqlError> {
+    Ok(
+        owner_is_enabled(storage, transaction, class.integer("relowner")?)
+            || catalog.has_column_privilege(
+                None,
+                PrivilegeRelation::Oid(class.integer("oid")?),
+                crate::sql::eval::PrivilegeColumn::Number(number),
+                "SELECT, INSERT, UPDATE, REFERENCES",
+            )? == Some(true),
+    )
 }
 
 pub(super) fn role_slot(storage: &Storage, transaction: u32, oid: i32) -> Option<usize> {
@@ -430,7 +459,7 @@ struct ColumnVersion<'a> {
     updatable: bool,
 }
 
-fn data_type<'a>(
+pub(super) fn data_type<'a>(
     ty: CatalogRow<'a>,
     namespace: CatalogRow<'a>,
     arena: &'a Arena,
@@ -680,14 +709,7 @@ pub(super) fn columns_view<'a>(
                 continue;
             }
             let relation_identity = PrivilegeRelation::Oid(relation);
-            let visible = owner_is_enabled(storage, transaction, class.integer("relowner")?)
-                || catalog.has_column_privilege(
-                    None,
-                    relation_identity,
-                    crate::sql::eval::PrivilegeColumn::Number(number),
-                    "SELECT, INSERT, UPDATE, REFERENCES",
-                )? == Some(true);
-            if !visible {
+            if !table_column_is_visible(storage, transaction, &catalog, class, number)? {
                 continue;
             }
             let updatable = matches!(kind, b'r' | b'p')

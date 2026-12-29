@@ -99,13 +99,20 @@ PostgreSQL's message boundaries for both rows and empty results.
   tables hold PostgreSQL's rows, except that `sql_implementation_info`'s
   `COLLATING SEQUENCE` names pos3ql's database-default collation
   (`database_collation_locale`), as initdb records its locale there. Reading
-  `attributes`, `character_sets`, `check_constraint_routine_usage`,
-  `column_column_usage`, `data_type_privileges`, `element_types`,
-  `role_udt_grants`, `routine_column_usage`, `routine_routine_usage`,
+  `check_constraint_routine_usage`, `column_column_usage`,
+  `routine_column_usage`, `routine_routine_usage`,
   `routine_sequence_usage`, `routine_table_usage`, `transforms`,
-  `triggered_update_columns`, `triggers`, `udt_privileges`,
-  `user_defined_types` or `view_routine_usage` fails with `0A000` (`reading information_schema
+  `triggered_update_columns`, `triggers` or `view_routine_usage` fails with `0A000` (`reading information_schema
   relation "triggers" is not implemented`).
+- `information_schema.attributes` and `user_defined_types` list standalone
+  composite types visible to the caller. `udt_privileges` and `role_udt_grants`
+  show type usage grants. To find the element type of an array column, match
+  the catalog, schema, table name and `dtd_identifier` from `columns` with
+  `element_types`'s object names and `collection_type_identifier`, using
+  `object_type = 'TABLE'`. The same view describes array-valued composite
+  attributes, domain bases, routine parameters and function results.
+  `character_sets` reports the current database's encoding and any matching
+  named default collation.
 - The five foreign-data helper views in `information_schema` use the
   catalog's read permissions. Public metadata applies the caller's role and
   column grants. For example, `information_schema.column_options` shows the

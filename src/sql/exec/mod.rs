@@ -47400,26 +47400,23 @@ fn execute_queued_firing<'a>(
     };
     let trigger = context.storage().trigger(usize::from(trigger_slot));
     let rows = write_completion::queued_transition_rows(context, &trigger, firing, own)?;
-    if !firing.statement {
-        return execute_deferred_trigger_event(
-            context,
-            firing.index,
-            trigger_slot,
-            firing.table,
-            rows,
-        );
+    if let write_completion::QueuedFiringKind::Row(table) = firing.kind {
+        return execute_deferred_trigger_event(context, firing.index, trigger_slot, table, rows);
     }
     // Its WHEN condition passed when it was queued.
     context.txn.fire_trigger_event(firing.index)?;
     if let crate::storage::TriggerFunction::Builtin(builtin) = trigger.function {
         return fire_builtin_trigger(builtin, &trigger, firing.event, None, None).map(|_| ());
     }
-    let definition = (*context
-        .storage()
-        .table_def(usize::from(firing.table), context.txn.txid))
-    .clone();
-    let relation = crate::storage::RelationDefinition::from_definition(&definition);
-    let target = crate::storage::TriggerTarget::Table(firing.table);
+    let target = firing.kind.target();
+    let definitions = context.storage().table_definition_images();
+    let relation = write_completion::firing_relation(
+        &definitions,
+        context.storage(),
+        target,
+        context.txn.txid,
+        context.arena,
+    )?;
     let mut context = context.for_trigger();
     let mut statement_firing = prepare_trigger_firing(
         &mut context,
@@ -47643,16 +47640,10 @@ pub(crate) fn fire_constraint_triggers(
         }
         let (trigger_slot, table) = match event.kind {
             crate::sql::txn::DeferredTriggerKind::Transition { .. } => continue,
-            crate::sql::txn::DeferredTriggerKind::AfterRow {
-                trigger_slot,
-                effective_table,
-                ..
-            }
+            kind @ (crate::sql::txn::DeferredTriggerKind::AfterRow { trigger_slot, .. }
             | crate::sql::txn::DeferredTriggerKind::AfterStatement {
-                trigger_slot,
-                effective_table,
-                ..
-            } => match boundary {
+                trigger_slot, ..
+            }) => match boundary {
                 TriggerQueueBoundary::Constraints(_) => continue,
                 // A referential action this boundary ran queued them.
                 TriggerQueueBoundary::Statement => {
@@ -47661,12 +47652,18 @@ pub(crate) fn fire_constraint_triggers(
                         write_completion::QueuedFiring {
                             index,
                             trigger_slot: Some(trigger_slot),
-                            table: effective_table,
                             event: event.event,
-                            statement: matches!(
-                                event.kind,
-                                crate::sql::txn::DeferredTriggerKind::AfterStatement { .. }
-                            ),
+                            kind: match kind {
+                                crate::sql::txn::DeferredTriggerKind::AfterRow {
+                                    effective_table,
+                                    ..
+                                } => write_completion::QueuedFiringKind::Row(effective_table),
+                                crate::sql::txn::DeferredTriggerKind::AfterStatement {
+                                    target,
+                                    ..
+                                } => write_completion::QueuedFiringKind::Statement(target),
+                                _ => unreachable!(),
+                            },
                         },
                         None,
                     )?;

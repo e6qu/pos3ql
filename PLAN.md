@@ -645,8 +645,9 @@ behavior.
   before row triggers. Stored views, materialized views and sequences check
   the column list, privileges and column options before any wrong-type
   refusal. Trigger creation, renaming and dropping wait on the relation lock
-  held by a running COPY. Fixture 1176 and the binary COPY differential cover
-  these behaviors.
+  held by a running COPY. View statement triggers use the same resumable
+  completion as table triggers. Fixture 1176, the binary COPY differential
+  and the worker lock-wait test cover these behaviors.
 - [x] Record server files, server programs, freezing and non-UTF8 input or
   output in the [COPY compatibility limits](docs/postgresql-18-compatibility.md#copy-and-generated-columns).
 - [ ] Built-in objects that PostgreSQL lets a superuser change: `ALTER

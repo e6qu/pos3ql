@@ -7381,6 +7381,50 @@ mod tests {
     }
 
     #[test]
+    fn copy_view_resumes_after_statement_triggers_without_replaying_them() {
+        let (_server, address, _) = start_four_worker_server("copy-view-trigger-wait", |_| {});
+        let mut observer = TestClient::connect(address);
+        let mut blocker = TestClient::connect(address);
+        let mut loader = TestClient::connect(address);
+        observer
+            .query(
+                "CREATE TABLE copy_rows (id int PRIMARY KEY); \
+                 CREATE VIEW copy_input AS SELECT id FROM copy_rows; \
+                 CREATE TABLE copy_gate (id int PRIMARY KEY, n int); \
+                 INSERT INTO copy_gate VALUES (1, 0); \
+                 CREATE SEQUENCE copy_firings; \
+                 CREATE FUNCTION copy_row() RETURNS trigger LANGUAGE plpgsql AS \
+                   'BEGIN INSERT INTO copy_rows VALUES (NEW.id); RETURN NULL; END'; \
+                 CREATE FUNCTION copy_record_firing() RETURNS trigger LANGUAGE plpgsql AS \
+                   'BEGIN PERFORM nextval(''copy_firings''); RETURN NULL; END'; \
+                 CREATE FUNCTION copy_wait_and_count() RETURNS trigger LANGUAGE plpgsql AS \
+                   'BEGIN PERFORM nextval(''copy_firings''); \
+                    UPDATE copy_gate SET n = n + 1 WHERE id = 1; RETURN NULL; END'; \
+                 CREATE TRIGGER copy_row INSTEAD OF INSERT ON copy_input \
+                   FOR EACH ROW EXECUTE FUNCTION copy_row(); \
+                 CREATE TRIGGER first_after AFTER INSERT ON copy_input \
+                   FOR EACH STATEMENT EXECUTE FUNCTION copy_record_firing(); \
+                 CREATE TRIGGER second_after AFTER INSERT ON copy_input \
+                   FOR EACH STATEMENT EXECUTE FUNCTION copy_wait_and_count()",
+            )
+            .unwrap();
+        blocker
+            .query("BEGIN; SELECT id FROM copy_gate WHERE id = 1 FOR UPDATE")
+            .unwrap();
+        loader.begin_copy_in("COPY copy_input FROM STDIN", false);
+        loader.send_copy_input(b"1\n2\n", 2, false);
+        await_lock_waiters(&mut observer, 1);
+        assert_eq!(observer.value("SELECT last_value FROM copy_firings"), "2");
+        assert_eq!(observer.value("SELECT count(*) FROM copy_rows"), "0");
+
+        blocker.query("ROLLBACK").unwrap();
+        loader.read_until_ready().unwrap();
+        assert_eq!(observer.value("SELECT count(*) FROM copy_rows"), "2");
+        assert_eq!(observer.value("SELECT n FROM copy_gate"), "1");
+        assert_eq!(observer.value("SELECT last_value FROM copy_firings"), "2");
+    }
+
+    #[test]
     fn foreign_copy_buffers_on_shared_workers_before_sending_each_window() {
         use std::io::Write;
 

@@ -1036,10 +1036,10 @@ pub(crate) enum DeferredTriggerKind {
         written: u32,
     },
     /// An AFTER STATEMENT trigger, queued after the rows of the statement
-    /// that changed `effective_table`.
+    /// that changed its table or view.
     AfterStatement {
         trigger_slot: u16,
-        effective_table: u16,
+        target: crate::storage::TriggerTarget,
         trigger_depth: u16,
         command: u32,
     },
@@ -1076,7 +1076,7 @@ struct StatementTableEvents {
     serial: u64,
     depth: u16,
     command: u32,
-    table: u16,
+    target: crate::storage::TriggerTarget,
     event: u8,
     before_fired: bool,
     after: Option<(u64, u64)>,
@@ -1091,7 +1091,7 @@ impl StatementTableEvents {
         serial: 0,
         depth: 0,
         command: 0,
-        table: 0,
+        target: crate::storage::TriggerTarget::Table(0),
         event: 0,
         before_fired: false,
         after: None,
@@ -3169,7 +3169,7 @@ impl TxnState {
     /// depth) are dropped first.
     fn statement_table_events(
         &mut self,
-        table: u16,
+        target: crate::storage::TriggerTarget,
         event: u8,
     ) -> Result<&mut StatementTableEvents, SqlError> {
         let (depth, command) = self.after_event_owner();
@@ -3186,7 +3186,7 @@ impl TxnState {
         if let Some(index) = self.statement_tables[..kept].iter().position(|entry| {
             entry.depth == depth
                 && entry.command == command
-                && entry.table == table
+                && entry.target == target
                 && entry.event == event
         }) {
             return Ok(&mut self.statement_tables[index]);
@@ -3203,7 +3203,7 @@ impl TxnState {
             serial: self.statement_table_serial,
             depth,
             command,
-            table,
+            target,
             event,
             before_fired: false,
             after: None,
@@ -3220,7 +3220,8 @@ impl TxnState {
         table: u16,
         event: u8,
     ) -> Result<bool, SqlError> {
-        let entry = self.statement_table_events(table, event)?;
+        let entry =
+            self.statement_table_events(crate::storage::TriggerTarget::Table(table), event)?;
         Ok(!core::mem::replace(&mut entry.before_fired, true))
     }
 
@@ -3231,7 +3232,8 @@ impl TxnState {
         table: u16,
         event: u8,
     ) -> Result<(), SqlError> {
-        self.statement_table_events(table, event)?.before_fired = false;
+        self.statement_table_events(crate::storage::TriggerTarget::Table(table), event)?
+            .before_fired = false;
         Ok(())
     }
 
@@ -3242,11 +3244,11 @@ impl TxnState {
     /// where the new ones start.
     pub(crate) fn begin_after_statement_triggers(
         &mut self,
-        table: u16,
+        target: crate::storage::TriggerTarget,
         event: u8,
     ) -> Result<u64, SqlError> {
         let (trigger_depth, command) = self.after_event_owner();
-        if let Some((start, end)) = self.statement_table_events(table, event)?.after {
+        if let Some((start, end)) = self.statement_table_events(target, event)?.after {
             let mut id = start;
             while id < end && id < self.trigger_events.end() {
                 let (queued, next, fired) = self.trigger_events.event(id)?;
@@ -3255,11 +3257,11 @@ impl TxnState {
                     && matches!(
                         queued.kind,
                         DeferredTriggerKind::AfterStatement {
-                            effective_table,
+                            target: queued_target,
                             trigger_depth: depth,
                             command: queued_by,
                             ..
-                        } if effective_table == table
+                        } if queued_target == target
                             && depth == trigger_depth
                             && queued_by == command
                     )
@@ -3276,7 +3278,7 @@ impl TxnState {
     pub(crate) fn queue_after_statement_trigger(
         &mut self,
         trigger_slot: u16,
-        table: u16,
+        target: crate::storage::TriggerTarget,
         event: u8,
         updated_columns: ColumnSet,
     ) -> Result<(), SqlError> {
@@ -3284,7 +3286,7 @@ impl TxnState {
         self.queue_trigger_event(
             DeferredTriggerKind::AfterStatement {
                 trigger_slot,
-                effective_table: table,
+                target,
                 trigger_depth,
                 command,
             },
@@ -3299,12 +3301,12 @@ impl TxnState {
     /// later change of `table` for `event` replaces.
     pub(crate) fn finish_after_statement_triggers(
         &mut self,
-        table: u16,
+        target: crate::storage::TriggerTarget,
         event: u8,
         start: u64,
     ) -> Result<(), SqlError> {
         let end = self.trigger_events.end();
-        self.statement_table_events(table, event)?.after = (end > start).then_some((start, end));
+        self.statement_table_events(target, event)?.after = (end > start).then_some((start, end));
         Ok(())
     }
 
@@ -4268,14 +4270,15 @@ mod tests {
         let mut budget = Budget::new(TxnState::budget_bytes(8) + 4096);
         let mut txn = TxnState::new(&mut budget, 8).unwrap();
         txn.test_set_command_id(5);
+        let target = crate::storage::TriggerTarget::Table(3);
         let delete = crate::sql::ast::TriggerEvents::DELETE;
         // The outer statement fires its BEFORE STATEMENT trigger once.
         assert!(txn.claim_before_statement(3, delete).unwrap());
         assert!(!txn.claim_before_statement(3, delete).unwrap());
-        let start = txn.begin_after_statement_triggers(3, delete).unwrap();
-        txn.queue_after_statement_trigger(1, 3, delete, ColumnSet::EMPTY)
+        let start = txn.begin_after_statement_triggers(target, delete).unwrap();
+        txn.queue_after_statement_trigger(1, target, delete, ColumnSet::EMPTY)
             .unwrap();
-        txn.finish_after_statement_triggers(3, delete, start)
+        txn.finish_after_statement_triggers(target, delete, start)
             .unwrap();
         // A referential action's write one level down belongs to it.
         let owner = AfterEventOwner {
@@ -4292,11 +4295,11 @@ mod tests {
         assert!(!txn.claim_before_statement(3, delete).unwrap());
         assert!(txn.claim_before_statement(4, delete).unwrap());
         // Its change of the same table replaces the queued trigger.
-        let start = txn.begin_after_statement_triggers(3, delete).unwrap();
+        let start = txn.begin_after_statement_triggers(target, delete).unwrap();
         assert!(txn.trigger_events.is_fired(0).unwrap());
-        txn.queue_after_statement_trigger(1, 3, delete, ColumnSet::EMPTY)
+        txn.queue_after_statement_trigger(1, target, delete, ColumnSet::EMPTY)
             .unwrap();
-        txn.finish_after_statement_triggers(3, delete, start)
+        txn.finish_after_statement_triggers(target, delete, start)
             .unwrap();
         txn.queue_transition_row(3, delete, Some(b"row"), None)
             .unwrap();
@@ -4308,7 +4311,7 @@ mod tests {
             queued.kind,
             DeferredTriggerKind::AfterStatement {
                 trigger_slot: 1,
-                effective_table: 3,
+                target: crate::storage::TriggerTarget::Table(3),
                 trigger_depth: 0,
                 command: 5,
             }

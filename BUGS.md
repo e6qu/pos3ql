@@ -79,7 +79,9 @@ order, defaults, filtering, trigger return values, column grants, rollback
 and validation before copy-in. The binary differential sends the same data
 to a view on both servers and checks the stored rows and command count.
 It checks that creating, renaming or dropping a trigger, including through a
-routine drop, waits for the COPY transaction's relation lock.
+routine drop, waits for the COPY transaction's relation lock. The worker
+test checks that COPY into a view resumes a blocked AFTER statement trigger
+and preserves the rows and sequence calls already completed.
 
 Reactor fixtures cover an owned worker dispatch alongside new PostgreSQL
 and HTTP connections, a concurrent commit, database-local notifications,

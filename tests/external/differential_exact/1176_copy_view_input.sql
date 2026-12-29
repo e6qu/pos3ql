@@ -14,9 +14,9 @@ COPY copy_view_refused (id) FROM STDIN (FORMAT csv, FORCE_NULL (label));
 \.
 COPY copy_view_snapshot (id) FROM STDIN (FORMAT csv, FORCE_NOT_NULL (label));
 \.
-COPY copy_view_sequence (last_value) FROM STDIN (FORMAT csv, FORCE_NULL (is_called));
+COPY copy_view_sequence (last_value) FROM STDIN (FORMAT csv, FORCE_NULL (is_called, log_cnt));
 \.
-COPY copy_view_refused FROM STDIN WHERE missing = 1;
+COPY copy_view_refused (invalid_target) FROM STDIN WHERE missing = 1;
 \.
 COPY copy_view_sequence FROM STDIN WHERE missing = 1;
 \.

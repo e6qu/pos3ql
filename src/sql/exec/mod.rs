@@ -83290,9 +83290,8 @@ struct CopyFilter {
     source: StackStr<CHECK_SQL_MAX>,
 }
 
-/// The only two successful COPY-row outcomes. Keeping filtering distinct from
-/// storage prevents the wire command tag from counting rows COPY WHERE did
-/// not insert.
+/// Only rows that pass COPY WHERE contribute to the command count. A view
+/// row contributes even when its trigger returns NULL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyRowOutcome {
     Stored,
@@ -83740,22 +83739,24 @@ impl CopyFmt {
         }
         let mask = |names: &[&str], option: &str| -> Result<ColumnSet, SqlError> {
             let mut columns = ColumnSet::EMPTY;
+            let mut unreferenced = None;
             for name in names {
                 let index = copy_named_column(def, name)?;
                 if columns.contains(index) {
                     return Err(copy_duplicate_column(name));
                 }
                 columns.insert(index);
-            }
-            for index in 0..def.n_columns {
-                if columns.contains(index) && !targets.contains(index) {
-                    return Err(sql_err!(
-                        sqlstate::INVALID_COLUMN_REFERENCE,
-                        "{} column \"{}\" not referenced by COPY",
-                        option,
-                        def.columns()[index].name.as_str()
-                    ));
+                if !targets.contains(index) && unreferenced.is_none() {
+                    unreferenced = Some(name);
                 }
+            }
+            if let Some(name) = unreferenced {
+                return Err(sql_err!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "{} column \"{}\" not referenced by COPY",
+                    option,
+                    name
+                ));
             }
             Ok(columns)
         };
@@ -83821,8 +83822,8 @@ pub fn copy_begin(
     };
     let definitions = storage.table_definition_images();
     let def = definitions.definition(storage, table_index, txid)?;
-    let targets = copy_target_columns(def, statement.columns)?;
     let (filter, read) = CopyFilter::resolve(statement, def, storage, txid, arena)?;
+    let targets = copy_target_columns(def, statement.columns)?;
     require_table_column_privilege(
         storage,
         table_index,
@@ -84241,8 +84242,8 @@ fn copy_special_input(
             return Ok(None);
         }
     };
-    let targets = copy_target_columns(&definition, statement.columns)?;
     let (filter, read) = CopyFilter::resolve(statement, &definition, storage, txid, arena)?;
+    let targets = copy_target_columns(&definition, statement.columns)?;
     match target {
         CopyTarget::View(slot) => {
             let slot = usize::from(slot);

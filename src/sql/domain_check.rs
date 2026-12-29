@@ -34,7 +34,7 @@ pub(crate) fn bind(
             txid,
             &super::exec::DomainValueCols(base),
             arena,
-            |position, oid| write!(sites, "{position}:{oid} ").map_err(full),
+            |position, oid| write!(sites, "{position}:{oid} ").map_err(|_| full()),
         )?;
         if sites.is_empty() {
             return Ok(source);
@@ -70,8 +70,8 @@ pub(crate) fn with_expression(
     expression: &str,
 ) -> Result<StackStr<CHECK_SQL_MAX>, SqlError> {
     let mut stored = StackStr::new();
-    stored.write_str(prefix).map_err(full)?;
-    stored.write_str(expression).map_err(full)?;
+    stored.write_str(prefix).map_err(|_| full())?;
+    stored.write_str(expression).map_err(|_| full())?;
     if stored.is_truncated() {
         return Err(full());
     }

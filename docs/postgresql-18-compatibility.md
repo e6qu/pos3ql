@@ -1964,6 +1964,7 @@ why none of these numbers is a throughput rate.
 | Wire and SQL `PREPARE`/`EXECUTE` parameters | 65,535 | PostgreSQL's |
 | Array elements | 65,535 | named error |
 | Constraints per table kind; CHECKs per domain | 64; 64 | `54000` |
+| Stored domain CHECK expression including routine and enum bindings | 512 bytes | `54000` |
 | LIST partition bounds, inheritance parents, trigger arguments, routine configuration entries | 64 each | named error |
 | Constraint and other catalog creation numbers (statistics, extensions, FDW objects, publications, subscriptions) | 1–9,999,999 | `54000` |
 | Stored default expression, including saved display text | 120 bytes | `54000` |

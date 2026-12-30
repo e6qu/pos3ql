@@ -47400,26 +47400,23 @@ fn execute_queued_firing<'a>(
     };
     let trigger = context.storage().trigger(usize::from(trigger_slot));
     let rows = write_completion::queued_transition_rows(context, &trigger, firing, own)?;
-    if !firing.statement {
-        return execute_deferred_trigger_event(
-            context,
-            firing.index,
-            trigger_slot,
-            firing.table,
-            rows,
-        );
+    if let write_completion::QueuedFiringKind::Row(table) = firing.kind {
+        return execute_deferred_trigger_event(context, firing.index, trigger_slot, table, rows);
     }
     // Its WHEN condition passed when it was queued.
     context.txn.fire_trigger_event(firing.index)?;
     if let crate::storage::TriggerFunction::Builtin(builtin) = trigger.function {
         return fire_builtin_trigger(builtin, &trigger, firing.event, None, None).map(|_| ());
     }
-    let definition = (*context
-        .storage()
-        .table_def(usize::from(firing.table), context.txn.txid))
-    .clone();
-    let relation = crate::storage::RelationDefinition::from_definition(&definition);
-    let target = crate::storage::TriggerTarget::Table(firing.table);
+    let target = firing.kind.target();
+    let definitions = context.storage().table_definition_images();
+    let relation = write_completion::firing_relation(
+        &definitions,
+        context.storage(),
+        target,
+        context.txn.txid,
+        context.arena,
+    )?;
     let mut context = context.for_trigger();
     let mut statement_firing = prepare_trigger_firing(
         &mut context,
@@ -47643,16 +47640,10 @@ pub(crate) fn fire_constraint_triggers(
         }
         let (trigger_slot, table) = match event.kind {
             crate::sql::txn::DeferredTriggerKind::Transition { .. } => continue,
-            crate::sql::txn::DeferredTriggerKind::AfterRow {
-                trigger_slot,
-                effective_table,
-                ..
-            }
+            kind @ (crate::sql::txn::DeferredTriggerKind::AfterRow { trigger_slot, .. }
             | crate::sql::txn::DeferredTriggerKind::AfterStatement {
-                trigger_slot,
-                effective_table,
-                ..
-            } => match boundary {
+                trigger_slot, ..
+            }) => match boundary {
                 TriggerQueueBoundary::Constraints(_) => continue,
                 // A referential action this boundary ran queued them.
                 TriggerQueueBoundary::Statement => {
@@ -47661,12 +47652,18 @@ pub(crate) fn fire_constraint_triggers(
                         write_completion::QueuedFiring {
                             index,
                             trigger_slot: Some(trigger_slot),
-                            table: effective_table,
                             event: event.event,
-                            statement: matches!(
-                                event.kind,
-                                crate::sql::txn::DeferredTriggerKind::AfterStatement { .. }
-                            ),
+                            kind: match kind {
+                                crate::sql::txn::DeferredTriggerKind::AfterRow {
+                                    effective_table,
+                                    ..
+                                } => write_completion::QueuedFiringKind::Row(effective_table),
+                                crate::sql::txn::DeferredTriggerKind::AfterStatement {
+                                    target,
+                                    ..
+                                } => write_completion::QueuedFiringKind::Statement(target),
+                                _ => unreachable!(),
+                            },
                         },
                         None,
                     )?;
@@ -48413,6 +48410,33 @@ pub fn drop_event_trigger(
     sql_ok()
 }
 
+/// Trigger definitions stay stable while a conflicting relation lock is held.
+fn lock_trigger_relation(
+    storage: &Storage,
+    txid: u32,
+    target: crate::storage::TriggerTarget,
+    mode: crate::sql::ast::TableLockMode,
+    recurse: bool,
+) -> Result<(), SqlError> {
+    storage.lock_object(txid, target.into(), mode, false)?;
+    if recurse
+        && let crate::storage::TriggerTarget::Table(table) = target
+        && storage
+            .table_def(usize::from(table), txid)
+            .partition
+            .is_partitioned()
+    {
+        for descendant in 0..storage.table_count() {
+            if storage.table_slot_visible_to(descendant, txid)
+                && storage.partition_descends_from(descendant, usize::from(table), txid)
+            {
+                storage.lock_table(txid, descendant, mode, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn create_trigger(
     storage: &Storage,
     wal: &Wal,
@@ -48541,6 +48565,15 @@ pub fn create_trigger(
             return sql_fail(missing_relation(storage, &trigger.table, txn.txid));
         }
     };
+    if let Err(error) = lock_trigger_relation(
+        storage,
+        txn.txid,
+        target,
+        crate::sql::ast::TableLockMode::ShareRowExclusive,
+        trigger.level == TriggerLevel::Row,
+    ) {
+        return sql_fail(error);
+    }
     let retained_table_definition;
     let target_definition = match target {
         crate::storage::TriggerTarget::Table(table) => {
@@ -49650,6 +49683,15 @@ pub fn drop_trigger(
             Ok(target) => target,
             Err(error) => return sql_fail(error),
         };
+    if let Err(error) = lock_trigger_relation(
+        storage,
+        txn.txid,
+        target,
+        crate::sql::ast::TableLockMode::AccessExclusive,
+        false,
+    ) {
+        return sql_fail(error);
+    }
     let Some(slot) = storage.trigger_slot_on(target, trigger.name, txn.txid) else {
         if let crate::storage::TriggerTarget::Table(table) = target
             && storage
@@ -49665,6 +49707,17 @@ pub fn drop_trigger(
         }
         return missing_trigger(trigger, if_exists, responder);
     };
+    if storage.trigger_to(slot, txn.txid).level == TriggerLevel::Row
+        && let Err(error) = lock_trigger_relation(
+            storage,
+            txn.txid,
+            target,
+            crate::sql::ast::TableLockMode::AccessExclusive,
+            true,
+        )
+    {
+        return sql_fail(error);
+    }
     if let Err(error) = storage.drop_trigger(slot, txn.txid) {
         return sql_fail(error);
     }
@@ -49803,6 +49856,17 @@ pub fn alter_trigger(
             Ok(target) => target,
             Err(error) => return sql_fail(error),
         };
+    if matches!(action, super::ast::AlterTriggerAction::Rename(_))
+        && let Err(error) = lock_trigger_relation(
+            storage,
+            txn.txid,
+            target,
+            crate::sql::ast::TableLockMode::AccessExclusive,
+            true,
+        )
+    {
+        return sql_fail(error);
+    }
     let Some(slot) = storage.trigger_slot_on(target, identity.name, txn.txid) else {
         if let crate::storage::TriggerTarget::Table(table) = target
             && storage
@@ -72553,6 +72617,13 @@ fn drop_trigger_with_undo(
     slot: usize,
     trigger: crate::storage::TriggerDef,
 ) -> Result<(), SqlError> {
+    lock_trigger_relation(
+        storage,
+        txn.txid,
+        trigger.target,
+        crate::sql::ast::TableLockMode::AccessExclusive,
+        trigger.level == TriggerLevel::Row,
+    )?;
     if !storage.access_object_is_temporary(trigger.target.access_object(), txn.txid) {
         let (target, schema, relation) = match trigger.target {
             crate::storage::TriggerTarget::Table(table) => {
@@ -83098,13 +83169,22 @@ fn cluster_tables(
     sql_ok()
 }
 
-/// COPY's per-statement setup: the resolved table and target columns, in
-/// COPY's column order. Held by the connection across CopyData messages.
+enum CopyTarget {
+    Table {
+        index: usize,
+        definitions: crate::storage::TableDefinitionImages,
+    },
+    View(u16),
+    Sequence,
+}
+
+/// COPY's resolved relation, columns and options. COPY FROM keeps this
+/// across CopyData messages, with its relation locked by the transaction.
 pub struct CopySetup {
     pub(super) clock: super::datetime::StatementClock,
     snapshot_lease: Mutex<Option<crate::storage::StatementSnapshotLease>>,
-    definitions: crate::storage::TableDefinitionImages,
-    pub table_index: usize,
+    target: CopyTarget,
+    relation: SqlName,
     pub txid: u32,
     pub targets: [usize; MAX_COLUMNS],
     pub n_targets: usize,
@@ -83118,12 +83198,108 @@ pub struct CopySetup {
     batch: Mutex<copy_batch::CopyBatch>,
 }
 
+#[derive(Clone, Copy)]
+enum CopyInput {
+    Table(crate::storage::TableDefinitionTarget),
+    View(u16),
+}
+
+impl From<CopyInput> for crate::storage::TriggerTarget {
+    fn from(target: CopyInput) -> Self {
+        match target {
+            CopyInput::Table(table) => table.table().into(),
+            CopyInput::View(view) => Self::View(view),
+        }
+    }
+}
+
 impl CopySetup {
-    /// A changed COPY target takes an exclusive step through rollback.
+    fn new(
+        target: CopyTarget,
+        relation: SqlName,
+        txid: u32,
+        (targets, n_targets, _): ([usize; MAX_COLUMNS], usize, ColumnSet),
+        fmt: CopyFmt,
+        filter: CopyFilter,
+        options: &crate::sql::ast::CopyOptions,
+    ) -> Self {
+        Self {
+            clock: super::datetime::statement_clock(),
+            snapshot_lease: Mutex::new(None),
+            target,
+            relation,
+            txid,
+            targets,
+            n_targets,
+            fmt,
+            on_error: options.on_error,
+            reject_limit: options.reject_limit,
+            log_verbosity: options.log_verbosity,
+            filter,
+            batch: Mutex::new(copy_batch::CopyBatch::new(
+                copy_batch::CopyInsertMethod::Single,
+            )),
+        }
+    }
+
+    pub(super) fn table_index(&self) -> Option<usize> {
+        match self.target {
+            CopyTarget::Table { index, .. } => Some(index),
+            CopyTarget::View(_) | CopyTarget::Sequence => None,
+        }
+    }
+
+    pub(super) fn refusal(&self, storage: &Storage, txid: u32) -> Option<CopyRefusal> {
+        match self.target {
+            CopyTarget::View(slot) => {
+                let target = crate::storage::TriggerTarget::View(slot);
+                let accepts_insert =
+                    storage
+                        .triggers_for_target(target, txid)
+                        .any(|(_, trigger)| {
+                            trigger.level == TriggerLevel::Row
+                                && trigger.timing == TriggerTiming::InsteadOf
+                                && trigger.events.contains(TriggerEvents::INSERT)
+                        });
+                (!accepts_insert).then_some(CopyRefusal::View(self.relation))
+            }
+            CopyTarget::Sequence => Some(CopyRefusal::Sequence(self.relation)),
+            CopyTarget::Table { index, .. } => storage
+                .matview_slot_for_table(index, txid)
+                .map(|_| CopyRefusal::MaterializedView(self.relation)),
+        }
+    }
+
+    fn input<'a>(
+        &'a self,
+        storage: &Storage,
+        txid: u32,
+        arena: &'a Arena,
+    ) -> Result<(CopyInput, crate::storage::TableDefView<'a>), SqlError> {
+        match &self.target {
+            CopyTarget::Table { index, definitions } => {
+                let (target, definition) = definitions.selection(storage, *index, txid)?;
+                Ok((CopyInput::Table(target), definition.borrowed()))
+            }
+            CopyTarget::View(slot) => Ok((
+                CopyInput::View(*slot),
+                view_trigger_definition(storage, usize::from(*slot), txid, arena)?,
+            )),
+            CopyTarget::Sequence => Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "COPY FROM sequence reached row execution"
+            )),
+        }
+    }
+
+    /// View callbacks can write arbitrary relations, so view COPY uses the
+    /// exclusive executor. A changed table definition also rolls back there.
     pub(super) fn can_share(&self, storage: &Storage, txn: &TxnState) -> bool {
-        self.definitions
-            .definition(storage, self.table_index, txn.txid)
-            .is_ok()
+        if let CopyTarget::Table { index, definitions } = &self.target {
+            definitions.definition(storage, *index, txn.txid).is_ok()
+        } else {
+            false
+        }
     }
 
     pub(crate) fn retain_snapshot(
@@ -83185,9 +83361,8 @@ struct CopyFilter {
     source: StackStr<CHECK_SQL_MAX>,
 }
 
-/// The only two successful COPY-row outcomes. Keeping filtering distinct from
-/// storage prevents the wire command tag from counting rows COPY WHERE did
-/// not insert.
+/// Only rows that pass COPY WHERE contribute to the command count. A view
+/// row contributes even when its trigger returns NULL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyRowOutcome {
     Stored,
@@ -83201,12 +83376,15 @@ impl CopyFilter {
         storage: &Storage,
         txid: u32,
         arena: &Arena,
-    ) -> Result<Self, SqlError> {
+    ) -> Result<(Self, ColumnSet), SqlError> {
         let Some(predicate) = statement.where_clause else {
-            return Ok(Self {
-                mode: CopyFilterMode::All,
-                source: StackStr::new(),
-            });
+            return Ok((
+                Self {
+                    mode: CopyFilterMode::All,
+                    source: StackStr::new(),
+                },
+                ColumnSet::EMPTY,
+            ));
         };
         if statement.to {
             return Err(sql_err!(
@@ -83277,10 +83455,17 @@ impl CopyFilter {
                 CHECK_SQL_MAX
             ));
         }
-        Ok(Self {
-            mode: CopyFilterMode::Predicate,
-            source,
-        })
+        Ok((
+            Self {
+                mode: CopyFilterMode::Predicate,
+                source,
+            },
+            if read.whole_row {
+                ColumnSet::all(def.n_columns)
+            } else {
+                read.read
+            },
+        ))
     }
 
     /// Whether the predicate calls a volatile function, `nextval` included.
@@ -83600,7 +83785,7 @@ pub struct CopyFmt {
 impl CopyFmt {
     fn resolve<Definition0: crate::storage::DefinitionBacking>(
         def: &crate::storage::TableDefinition<Definition0>,
-        table_name: &str,
+        targets: ColumnSet,
         options: &crate::sql::ast::CopyOptions,
     ) -> Result<CopyFmt, SqlError> {
         use core::fmt::Write as _;
@@ -83623,21 +83808,26 @@ impl CopyFmt {
                 "COPY DEFAULT string is too long"
             ));
         }
-        let mask = |names: &[&str]| -> Result<ColumnSet, SqlError> {
+        let mask = |names: &[&str], option: &str| -> Result<ColumnSet, SqlError> {
             let mut columns = ColumnSet::EMPTY;
+            let mut unreferenced = None;
             for name in names {
-                let Some(index) = def.column_index(name) else {
-                    return Err(crate::sql::error_position::at_reference(
-                        sql_err!(
-                            sqlstate::UNDEFINED_COLUMN,
-                            "column \"{}\" of relation \"{}\" does not exist",
-                            name,
-                            table_name
-                        ),
-                        name,
-                    ));
-                };
+                let index = copy_named_column(def, name)?;
+                if columns.contains(index) {
+                    return Err(copy_duplicate_column(name));
+                }
                 columns.insert(index);
+                if !targets.contains(index) && unreferenced.is_none() {
+                    unreferenced = Some(name);
+                }
+            }
+            if let Some(name) = unreferenced {
+                return Err(sql_err!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "{} column \"{}\" not referenced by COPY",
+                    option,
+                    name
+                ));
             }
             Ok(columns)
         };
@@ -83653,16 +83843,16 @@ impl CopyFmt {
             null,
             default,
             force_quote_all: options.force_quote_all,
-            force_quote: mask(options.force_quote)?,
+            force_quote: mask(options.force_quote, "FORCE_QUOTE")?,
             force_not_null: if options.force_not_null_all {
-                ColumnSet::all(def.n_columns)
+                targets
             } else {
-                mask(options.force_not_null)?
+                mask(options.force_not_null, "FORCE_NOT_NULL")?
             },
             force_null: if options.force_null_all {
-                ColumnSet::all(def.n_columns)
+                targets
             } else {
-                mask(options.force_null)?
+                mask(options.force_null, "FORCE_NULL")?
             },
         })
     }
@@ -83685,6 +83875,11 @@ pub fn copy_begin(
             "current role is not present in the role catalog"
         )
     })?;
+    if !statement.to
+        && let Some(setup) = copy_special_input(storage, statement, txid, arena, security_role)?
+    {
+        return Ok(setup);
+    }
     let table_index = if statement.to {
         copy_export_table(
             storage,
@@ -83698,56 +83893,8 @@ pub fn copy_begin(
     };
     let definitions = storage.table_definition_images();
     let def = definitions.definition(storage, table_index, txid)?;
-    let mut targets = [0usize; MAX_COLUMNS];
-    // COPY reads and writes no generated column: the default list omits
-    // them, and naming one is an error.
-    let n_targets = if statement.columns.is_empty() {
-        let mut count = 0;
-        for (index, column) in def.columns().iter().enumerate().take(def.n_columns) {
-            if !column.default.is_generated() {
-                targets[count] = index;
-                count += 1;
-            }
-        }
-        count
-    } else {
-        for (i, name) in statement.columns.iter().enumerate() {
-            let Some(col) = def.column_index(name) else {
-                return Err(crate::sql::error_position::at_reference(
-                    sql_err!(
-                        sqlstate::UNDEFINED_COLUMN,
-                        "column \"{}\" of relation \"{}\" does not exist",
-                        name,
-                        statement.table.name
-                    ),
-                    name,
-                ));
-            };
-            if def.columns()[col].default.is_generated() {
-                return Err(crate::sql::eval::with_detail(
-                    sql_err!(
-                        sqlstate::INVALID_COLUMN_REFERENCE,
-                        "column \"{}\" is a generated column",
-                        name
-                    ),
-                    format_args!("Generated columns cannot be used in COPY."),
-                ));
-            }
-            if targets[..i].contains(&col) {
-                return Err(sql_err!(
-                    sqlstate::DUPLICATE_COLUMN,
-                    "column \"{}\" specified more than once",
-                    name
-                ));
-            }
-            targets[i] = col;
-        }
-        statement.columns.len()
-    };
-    let mut target_columns = ColumnSet::EMPTY;
-    for &column in &targets[..n_targets] {
-        target_columns.insert(column);
-    }
+    let (filter, read) = CopyFilter::resolve(statement, def, storage, txid, arena)?;
+    let targets = copy_target_columns(def, statement.columns)?;
     require_table_column_privilege(
         storage,
         table_index,
@@ -83756,9 +83903,18 @@ pub fn copy_begin(
         } else {
             crate::storage::PrivilegeSet::INSERT
         },
-        target_columns,
+        targets.2,
         txid,
     )?;
+    if !read.is_empty() {
+        require_table_column_privilege(
+            storage,
+            table_index,
+            crate::storage::PrivilegeSet::SELECT,
+            read,
+            txid,
+        )?;
+    }
     // `DoCopy`: policies cannot filter COPY FROM's rows.
     if !statement.to && storage.row_security_applies(table_index, security_role, txid) {
         if !crate::sql::guc::active_row_security() {
@@ -83816,26 +83972,88 @@ pub fn copy_begin(
             ));
         }
     }
-    let opts = &statement.options;
-    let fmt = CopyFmt::resolve(def, statement.table.name, opts)?;
-    let filter = CopyFilter::resolve(statement, def, storage, txid, arena)?;
-    Ok(CopySetup {
-        clock: super::datetime::statement_clock(),
-        snapshot_lease: Mutex::new(None),
-        batch: Mutex::new(copy_batch::CopyBatch::new(
-            copy_batch::CopyInsertMethod::Single,
-        )),
-        definitions,
-        table_index,
+    let fmt = CopyFmt::resolve(def, targets.2, &statement.options)?;
+    let relation = def.name;
+    Ok(CopySetup::new(
+        CopyTarget::Table {
+            index: table_index,
+            definitions,
+        },
+        relation,
         txid,
         targets,
-        n_targets,
         fmt,
-        on_error: opts.on_error,
-        reject_limit: opts.reject_limit,
-        log_verbosity: opts.log_verbosity,
         filter,
-    })
+        &statement.options,
+    ))
+}
+
+fn copy_named_column(
+    definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    name: &str,
+) -> Result<usize, SqlError> {
+    let index = definition.column_index(name).ok_or_else(|| {
+        sql_err!(
+            sqlstate::UNDEFINED_COLUMN,
+            "column \"{}\" of relation \"{}\" does not exist",
+            name,
+            definition.name.as_str()
+        )
+    })?;
+    if definition.columns()[index].default.is_generated() {
+        return Err(crate::sql::eval::with_detail(
+            sql_err!(
+                sqlstate::INVALID_COLUMN_REFERENCE,
+                "column \"{}\" is a generated column",
+                name
+            ),
+            format_args!("Generated columns cannot be used in COPY."),
+        ));
+    }
+    Ok(index)
+}
+
+fn copy_duplicate_column(name: &str) -> SqlError {
+    sql_err!(
+        sqlstate::DUPLICATE_COLUMN,
+        "column \"{}\" specified more than once",
+        name
+    )
+}
+
+fn copy_target_columns(
+    definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    written: &[&str],
+) -> Result<([usize; MAX_COLUMNS], usize, ColumnSet), SqlError> {
+    let mut targets = [0; MAX_COLUMNS];
+    let mut columns = ColumnSet::EMPTY;
+    let mut count = 0;
+    if written.is_empty() {
+        for (index, column) in definition.columns().iter().enumerate() {
+            if !column.default.is_generated() {
+                targets[count] = index;
+                columns.insert(index);
+                count += 1;
+            }
+        }
+    } else {
+        for name in written {
+            let index = copy_named_column(definition, name).map_err(|error| {
+                if error.sqlstate == sqlstate::UNDEFINED_COLUMN {
+                    crate::sql::error_position::at_reference(error, name)
+                } else {
+                    error
+                }
+            })?;
+            if columns.contains(index) {
+                return Err(copy_duplicate_column(name));
+            }
+            targets[count] = index;
+            columns.insert(index);
+            count += 1;
+        }
+    }
+    Ok((targets, count, columns))
 }
 
 fn copy_export_table(
@@ -83997,23 +84215,16 @@ impl CopyRefusal {
 
 /// A refused COPY FROM, after the checks PostgreSQL makes before copy-in:
 /// the relation opens, the role may insert, and the column list resolves.
-pub struct RefusedCopyIn {
-    pub refusal: CopyRefusal,
-    pub n_targets: usize,
-    pub binary: bool,
-}
-
-/// COPY FROM into a view or sequence. `None` leaves every other relation to
-/// [`copy_begin`]; an index fails here as PostgreSQL's open does.
-pub fn copy_from_refusal(
+/// Resolves the non-table COPY FROM targets. Refused targets still run
+/// relation-level analysis before opening the COPY exchange.
+fn copy_special_input(
     storage: &Storage,
     statement: &crate::sql::ast::CopyStmt,
     txid: u32,
-) -> Result<Option<RefusedCopyIn>, SqlError> {
-    use crate::storage::StoredRelKind;
-    if statement.to {
-        return Ok(None);
-    }
+    arena: &Arena,
+    role: usize,
+) -> Result<Option<CopySetup>, SqlError> {
+    use crate::storage::{ObjectLockTarget, PrivilegeSet, StoredRelKind};
     let name = &statement.table;
     let Some((schema, kind)) = storage.classify_relation(name.schema, name.name, txid) else {
         use crate::sql::catalog::RelationKind as Kind;
@@ -84039,13 +84250,8 @@ pub fn copy_from_refusal(
             ),
         });
     };
-    let role = storage.current_role_slot(txid).ok_or_else(|| {
-        sql_err!(
-            sqlstate::INSUFFICIENT_PRIVILEGE,
-            "current role is not present in the role catalog"
-        )
-    })?;
-    let (refusal, columns): (CopyRefusal, &[&str]) = match kind {
+    let sequence_columns;
+    let (target, definition) = match kind {
         StoredRelKind::Index => return Err(copy_index_error(name.name)),
         StoredRelKind::View => {
             let object = storage
@@ -84057,43 +84263,81 @@ pub fn copy_from_refusal(
                 )
                 .ok_or_else(|| missing_relation(storage, name, txid))?;
             let slot = usize::from(object.slot);
-            require_view_privilege_as(
+            let created_at = storage.view(slot).created_at;
+            storage.lock_object(
+                txid,
+                ObjectLockTarget::View(slot),
+                crate::sql::ast::TableLockMode::RowExclusive,
+                false,
+            )?;
+            if !storage.view_slot_visible_to(slot, txid)
+                || storage.view(slot).created_at != created_at
+            {
+                return Err(missing_relation(storage, name, txid));
+            }
+            (
+                CopyTarget::View(object.slot),
+                view_trigger_definition(storage, slot, txid, arena)?,
+            )
+        }
+        StoredRelKind::Sequence => {
+            sequence_columns = [
+                ColumnMeta {
+                    name: SqlName::parse("last_value")?,
+                    ctype: ColType::Int8,
+                    ..ColumnMeta::EMPTY
+                },
+                ColumnMeta {
+                    name: SqlName::parse("log_cnt")?,
+                    ctype: ColType::Int8,
+                    ..ColumnMeta::EMPTY
+                },
+                ColumnMeta {
+                    name: SqlName::parse("is_called")?,
+                    ctype: ColType::Bool,
+                    ..ColumnMeta::EMPTY
+                },
+            ];
+            (
+                CopyTarget::Sequence,
+                crate::storage::TableDefView {
+                    schema,
+                    name: SqlName::parse(name.name)?,
+                    n_columns: sequence_columns.len(),
+                    columns: &sequence_columns,
+                    ..crate::storage::TableDefView::empty()
+                },
+            )
+        }
+        StoredRelKind::Table | StoredRelKind::ForeignTable | StoredRelKind::Matview => {
+            return Ok(None);
+        }
+    };
+    let (filter, read) = CopyFilter::resolve(statement, &definition, storage, txid, arena)?;
+    let targets = copy_target_columns(&definition, statement.columns)?;
+    match target {
+        CopyTarget::View(slot) => {
+            let slot = usize::from(slot);
+            require_view_column_privilege_as(
                 storage,
                 slot,
-                crate::storage::PrivilegeSet::INSERT,
+                PrivilegeSet::INSERT,
+                targets.2,
                 role,
                 txid,
             )?;
-            let target = crate::storage::TriggerTarget::View(object.slot);
-            if storage
-                .triggers_for_target(target, txid)
-                .any(|(_, trigger)| {
-                    matches!(trigger.timing, crate::sql::ast::TriggerTiming::InsteadOf)
-                        && trigger
-                            .events
-                            .contains(crate::sql::ast::TriggerEvents::INSERT)
-                })
-            {
-                return Err(sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "COPY FROM through a view's INSTEAD OF INSERT trigger is not supported"
-                ));
+            if !read.is_empty() {
+                require_view_column_privilege_as(
+                    storage,
+                    slot,
+                    PrivilegeSet::SELECT,
+                    read,
+                    role,
+                    txid,
+                )?;
             }
-            let view = storage.view(slot);
-            let names = view.columns_for(txid).names();
-            let n_targets = copy_refused_targets(
-                statement.columns,
-                name.name,
-                |column| names.iter().any(|candidate| candidate.as_str() == column),
-                names.len(),
-            )?;
-            return Ok(Some(RefusedCopyIn {
-                refusal: CopyRefusal::View(view.name),
-                n_targets,
-                binary: statement.options.format == crate::sql::ast::CopyFormat::Binary,
-            }));
         }
-        StoredRelKind::Sequence => {
+        CopyTarget::Sequence => {
             // A sequence's privileges do not include INSERT.
             if !storage.role(role).attributes_to(txid).superuser {
                 return Err(sql_err!(
@@ -84102,49 +84346,19 @@ pub fn copy_from_refusal(
                     name.name
                 ));
             }
-            (
-                CopyRefusal::Sequence(SqlName::parse(name.name)?),
-                &["last_value", "log_cnt", "is_called"],
-            )
         }
-        StoredRelKind::Table | StoredRelKind::ForeignTable | StoredRelKind::Matview => {
-            return Ok(None);
-        }
-    };
-    let n_targets = copy_refused_targets(
-        statement.columns,
-        name.name,
-        |column| columns.contains(&column),
-        columns.len(),
-    )?;
-    Ok(Some(RefusedCopyIn {
-        refusal,
-        n_targets,
-        binary: statement.options.format == crate::sql::ast::CopyFormat::Binary,
-    }))
-}
-
-fn copy_refused_targets(
-    written: &[&str],
-    relation: &str,
-    exists: impl Fn(&str) -> bool,
-    all: usize,
-) -> Result<usize, SqlError> {
-    for column in written {
-        if !exists(column) {
-            return Err(sql_err!(
-                sqlstate::UNDEFINED_COLUMN,
-                "column \"{}\" of relation \"{}\" does not exist",
-                column,
-                relation
-            ));
-        }
+        CopyTarget::Table { .. } => unreachable!(),
     }
-    Ok(if written.is_empty() {
-        all
-    } else {
-        written.len()
-    })
+    let fmt = CopyFmt::resolve(&definition, targets.2, &statement.options)?;
+    Ok(Some(CopySetup::new(
+        target,
+        definition.name,
+        txid,
+        targets,
+        fmt,
+        filter,
+        &statement.options,
+    )))
 }
 
 pub(crate) fn subscription_copy_setup(
@@ -84200,8 +84414,11 @@ pub(crate) fn subscription_copy_setup(
         batch: Mutex::new(copy_batch::CopyBatch::new(
             copy_batch::CopyInsertMethod::Single,
         )),
-        definitions,
-        table_index,
+        relation: definition.name,
+        target: CopyTarget::Table {
+            index: table_index,
+            definitions,
+        },
         txid,
         targets,
         n_targets: columns.len(),
@@ -84248,19 +84465,33 @@ pub(crate) fn copy_statement_begin(
     let shared = std::sync::Arc::clone(&engine.shared);
     let storage = &shared.storage;
     let _files = setup.restore_snapshot(storage)?;
-    let definition = setup
-        .definitions
-        .definition(storage, setup.table_index, txn.txid)?;
-    let method = copy_insert_method(storage, setup, definition, txn, arena)?;
-    *setup.batch.lock().unwrap() = copy_batch::CopyBatch::new(method);
-    fire_statement_triggers(
-        engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder),
-        setup.table_index,
-        definition,
-        TriggerEvents::INSERT,
-        true,
-        ColumnSet::EMPTY,
-    )
+    let (target, definition) = setup.input(storage, txn.txid, arena)?;
+    let mut context = engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder);
+    match target {
+        CopyInput::Table(table) => {
+            let table = table.table();
+            let method =
+                copy_insert_method(storage, setup, table, &definition, context.txn, arena)?;
+            *setup.batch.lock().unwrap() = copy_batch::CopyBatch::new(method);
+            fire_statement_triggers(
+                context,
+                table,
+                &definition,
+                TriggerEvents::INSERT,
+                true,
+                ColumnSet::EMPTY,
+            )
+        }
+        CopyInput::View(slot) => fire_statement_triggers_with_rows(
+            &mut context,
+            crate::storage::TriggerTarget::View(slot),
+            &definition,
+            TriggerEvents::INSERT,
+            true,
+            ColumnSet::EMPTY,
+            None,
+        ),
+    }
 }
 
 /// Writes out the rows COPY FROM still buffers at the end of its data,
@@ -84273,17 +84504,18 @@ pub(crate) fn copy_flush(
     inserted: &mut CopyTransitionRows,
 ) -> Result<(), SqlError> {
     let _files = setup.restore_snapshot(storage)?;
-    let definition = setup
-        .definitions
-        .definition(storage, setup.table_index, txn.txid)?;
+    let CopyTarget::Table { index, definitions } = &setup.target else {
+        return Ok(());
+    };
+    definitions.definition(storage, *index, txn.txid)?;
     let mut batch = setup.batch.lock().unwrap();
     batch.require_flush_worker(!inserted.foreign.is_empty())?;
     let flushed = batch.finish();
     drop(batch);
     if let Err(failure) = flushed {
-        return Err(failure.raise(definition.name.as_str(), setup.fmt.binary));
+        return Err(failure.raise(setup.relation.as_str(), setup.fmt.binary));
     }
-    send_copy_foreign_rows(storage, setup.table_index, txn.txid, inserted, arena)
+    send_copy_foreign_rows(storage, *index, txn.txid, inserted, arena)
 }
 
 /// Fires COPY FROM's AFTER row and statement triggers, with its transition
@@ -84306,20 +84538,21 @@ pub(crate) fn copy_after_triggers(
 ) -> Result<(), SqlError> {
     let shared = std::sync::Arc::clone(&engine.shared);
     let storage = &shared.storage;
-    let definition = setup
-        .definitions
-        .definition(storage, setup.table_index, txn.txid)?;
+    let (target, definition) = setup.input(storage, txn.txid, arena)?;
     let replication_role = crate::sql::guc::active_session_replication_role()?;
-    let mut transition_capture = if transition_capture_required(
-        storage,
-        setup.table_index,
-        txn.txid,
-        replication_role,
-        TriggerEvents::INSERT,
-    ) {
-        Some(TransitionCapture::new(arena))
-    } else {
-        None
+    let mut transition_capture = match target {
+        CopyInput::Table(table)
+            if transition_capture_required(
+                storage,
+                table.table(),
+                txn.txid,
+                replication_role,
+                TriggerEvents::INSERT,
+            ) =>
+        {
+            Some(TransitionCapture::new(arena))
+        }
+        _ => None,
     };
     if let Some(capture) = transition_capture.as_mut() {
         let mut schema = [ColType::Bool; MAX_COLUMNS];
@@ -84335,7 +84568,7 @@ pub(crate) fn copy_after_triggers(
         updated: None,
         deleted: None,
     };
-    let target = setup.table_index.into();
+    let target = target.into();
     let context = engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder);
     if let Some(rows_loaded) = row_count {
         // The connection's COPY tag follows statement completion and, for
@@ -84347,7 +84580,7 @@ pub(crate) fn copy_after_triggers(
         .finish(
             context,
             target,
-            definition,
+            &definition,
             rows,
             write_completion::CompletionReply::CountOnly,
             write_completion::RowPhaseEnd::Exhausted,
@@ -84362,7 +84595,7 @@ pub(crate) fn copy_after_triggers(
     fire_after_triggers_with_rows(
         context,
         target,
-        definition,
+        &definition,
         TriggerEvents::INSERT,
         ColumnSet::EMPTY,
         rows,
@@ -84379,7 +84612,9 @@ pub(crate) fn copy_match_header<'a>(
     frame: &crate::sql::error_context::CopyFrame<'a>,
     arena: &Arena,
 ) -> Result<(), SqlError> {
-    name_copy_frame(frame, storage, setup, setup.txid);
+    frame
+        .relation
+        .set(StackStr::from_str(setup.relation.as_str()));
     frame.text.set(core::str::from_utf8(line).ok());
     crate::sql::error_context::within(frame, || {
         copy_match_header_in_frame(storage, setup, line, arena)
@@ -84393,7 +84628,7 @@ fn copy_match_header_in_frame(
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let _files = setup.restore_snapshot(storage)?;
-    let def = storage.table_def(setup.table_index, setup.txid);
+    let (_, def) = setup.input(storage, setup.txid, arena)?;
     let mut fields: [Option<&str>; MAX_COLUMNS] = [None; MAX_COLUMNS];
     let count = if setup.fmt.csv {
         crate::sql::copy::decode_row_csv(
@@ -84471,7 +84706,9 @@ pub(crate) fn copy_row<'a>(
     responder: &mut Responder,
     inserted: &mut CopyTransitionRows,
 ) -> Result<CopyRowOutcome, SqlError> {
-    name_copy_frame(frame, storage, setup, txn.txid);
+    frame
+        .relation
+        .set(StackStr::from_str(setup.relation.as_str()));
     frame.text.set(core::str::from_utf8(line).ok());
     setup.batch.lock().unwrap().begin_row();
     let outcome = crate::sql::error_context::within(frame, || {
@@ -84497,6 +84734,9 @@ fn finish_copy_row_window(
     inserted: &mut CopyTransitionRows,
     arena: &Arena,
 ) -> Result<CopyRowOutcome, SqlError> {
+    let Some(table) = setup.table_index() else {
+        return outcome;
+    };
     let mut batch = setup.batch.lock().unwrap();
     let before = batch.flushes();
     let flushed = match batch.take_failure() {
@@ -84511,14 +84751,10 @@ fn finish_copy_row_window(
     };
     let wrote = batch.flushes() != before;
     drop(batch);
-    let outcome = flushed.map_err(|failure| {
-        failure.raise(
-            storage.table_def(setup.table_index, txid).name.as_str(),
-            setup.fmt.binary,
-        )
-    })?;
+    let outcome =
+        flushed.map_err(|failure| failure.raise(setup.relation.as_str(), setup.fmt.binary))?;
     if wrote {
-        send_copy_foreign_rows(storage, setup.table_index, txid, inserted, arena)?;
+        send_copy_foreign_rows(storage, table, txid, inserted, arena)?;
     }
     Ok(outcome)
 }
@@ -84598,17 +84834,6 @@ fn send_copy_foreign_rows(
     result
 }
 
-fn name_copy_frame(
-    frame: &crate::sql::error_context::CopyFrame<'_>,
-    storage: &Storage,
-    setup: &CopySetup,
-    txid: u32,
-) {
-    frame.relation.set(StackStr::from_str(
-        storage.table_def(setup.table_index, txid).name.as_str(),
-    ));
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "COPY rows share the bounded statement trigger capture with INSERT execution"
@@ -84627,15 +84852,22 @@ fn copy_row_in_frame<'a>(
     let seq_session = services.seq_session;
     let coercion_txid = txn.txid;
     let _files = setup.restore_snapshot(storage)?;
-    let (write_target, def) = setup
-        .definitions
-        .selection(storage, setup.table_index, txn.txid)?;
+    let (target, def) = setup.input(storage, txn.txid, arena)?;
     let mut fields: [Option<&str>; MAX_COLUMNS] = [None; MAX_COLUMNS];
     let mut defaulted = [false; MAX_COLUMNS];
     let fmt = &setup.fmt;
     let accept_default = |i: usize| {
-        let column = &def.columns()[setup.targets[i]];
-        if column.auto_increment || column.default.expression().is_some() {
+        let index = setup.targets[i];
+        let column = &def.columns()[index];
+        let has_default = match target {
+            CopyInput::Table(_) => column.auto_increment || column.default.expression().is_some(),
+            CopyInput::View(slot) => storage
+                .view(usize::from(slot))
+                .columns_for(txn.txid)
+                .default_at_ref(index)
+                .is_some(),
+        };
+        if has_default {
             return Ok(());
         }
         Err(crate::sql::eval::with_detail(
@@ -84678,9 +84910,6 @@ fn copy_row_in_frame<'a>(
             &mut defaulted[..setup.n_targets],
         )?
     };
-    let checks = parse_checks(def, storage, txn.txid, arena)?;
-    let default_exprs = parse_defaults(def, arena, storage, txn.txid)?;
-    let generated_exprs = parse_generated(def, arena, storage, txn.txid)?;
     let mut values = [Datum::Null; MAX_COLUMNS];
     let mut explicit = [false; MAX_COLUMNS];
     for (i, field) in fields.iter().enumerate().take(setup.n_targets) {
@@ -84729,60 +84958,9 @@ fn copy_row_in_frame<'a>(
         frame.column.set(None);
         explicit[col_index] = !use_default;
     }
-    fill_omitted_defaults(
-        storage,
-        txn.txid,
-        seq_session,
-        def,
-        &default_exprs,
-        &mut values,
+    finish_decoded_copy_row(
+        storage, txn, services, setup, arena, responder, inserted, frame, target, &def, values,
         &explicit,
-        arena,
-    )?;
-    check_default_domains(
-        storage,
-        txn.txid,
-        seq_session,
-        def,
-        &default_exprs,
-        &values,
-        &explicit,
-        arena,
-    )?;
-    fill_auto_increment(
-        storage,
-        setup.table_index,
-        def,
-        &mut values,
-        &explicit,
-        seq_session,
-        txn.txid,
-    )?;
-    if !setup.filter.accepts(
-        storage,
-        txn.txid,
-        seq_session,
-        def,
-        &values[..def.n_columns],
-        arena,
-    )? {
-        return Ok(CopyRowOutcome::Filtered);
-    }
-    finish_copy_row(
-        frame,
-        storage,
-        txn,
-        services,
-        responder,
-        inserted,
-        write_target,
-        &setup.batch,
-        def,
-        &checks,
-        &generated_exprs,
-        &mut values,
-        copy_columns(setup),
-        arena,
     )
 }
 
@@ -84805,7 +84983,9 @@ pub(crate) fn copy_row_binary<'a>(
     responder: &mut Responder,
     inserted: &mut CopyTransitionRows,
 ) -> Result<CopyRowOutcome, SqlError> {
-    name_copy_frame(frame, storage, setup, txn.txid);
+    frame
+        .relation
+        .set(StackStr::from_str(setup.relation.as_str()));
     setup.batch.lock().unwrap().begin_row();
     let outcome = crate::sql::error_context::within(frame, || {
         copy_row_binary_in_frame(
@@ -84834,9 +85014,7 @@ fn copy_row_binary_in_frame<'a>(
     let seq_session = services.seq_session;
     let coercion_txid = txn.txid;
     let _files = setup.restore_snapshot(storage)?;
-    let (write_target, def) = setup
-        .definitions
-        .selection(storage, setup.table_index, txn.txid)?;
+    let (target, def) = setup.input(storage, txn.txid, arena)?;
     let malformed = || sql_err!(sqlstate::BAD_COPY_FILE_FORMAT, "invalid COPY binary row");
     let mut reader = crate::pg::wire::MsgIn::new(row);
     let count = reader.i16().map_err(|_| malformed())?;
@@ -84848,9 +85026,6 @@ fn copy_row_binary_in_frame<'a>(
             setup.n_targets
         ));
     }
-    let checks = parse_checks(def, storage, txn.txid, arena)?;
-    let default_exprs = parse_defaults(def, arena, storage, txn.txid)?;
-    let generated_exprs = parse_generated(def, arena, storage, txn.txid)?;
     let mut values = [Datum::Null; MAX_COLUMNS];
     let mut explicit = [false; MAX_COLUMNS];
     for &col_index in &setup.targets[..setup.n_targets] {
@@ -84912,61 +85087,135 @@ fn copy_row_binary_in_frame<'a>(
     if !reader.done() {
         return Err(malformed());
     }
-    fill_omitted_defaults(
-        storage,
-        txn.txid,
-        seq_session,
-        def,
-        &default_exprs,
-        &mut values,
+    finish_decoded_copy_row(
+        storage, txn, services, setup, arena, responder, inserted, frame, target, &def, values,
         &explicit,
-        arena,
-    )?;
-    check_default_domains(
-        storage,
-        txn.txid,
-        seq_session,
-        def,
-        &default_exprs,
-        &values,
-        &explicit,
-        arena,
-    )?;
-    fill_auto_increment(
-        storage,
-        setup.table_index,
-        def,
-        &mut values,
-        &explicit,
-        seq_session,
-        txn.txid,
-    )?;
-    if !setup.filter.accepts(
-        storage,
-        txn.txid,
-        seq_session,
-        def,
-        &values[..def.n_columns],
-        arena,
-    )? {
-        return Ok(CopyRowOutcome::Filtered);
-    }
-    finish_copy_row(
-        frame,
-        storage,
-        txn,
-        services,
-        responder,
-        inserted,
-        write_target,
-        &setup.batch,
-        def,
-        &checks,
-        &generated_exprs,
-        &mut values,
-        copy_columns(setup),
-        arena,
     )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a decoded COPY row shares the trigger and storage context"
+)]
+fn finish_decoded_copy_row<'a>(
+    storage: &Storage,
+    txn: &mut TxnState,
+    services: &mut TriggerServices<'_>,
+    setup: &CopySetup,
+    arena: &'a Arena,
+    responder: &mut Responder,
+    inserted: &mut CopyTransitionRows,
+    frame: &crate::sql::error_context::CopyFrame<'_>,
+    target: CopyInput,
+    definition: &'a crate::storage::TableDefView<'_>,
+    mut values: [Datum<'a>; MAX_COLUMNS],
+    explicit: &[bool; MAX_COLUMNS],
+) -> Result<CopyRowOutcome, SqlError> {
+    let seq_session = services.seq_session;
+    let txid = txn.txid;
+    let accepts = |row: &[Datum]| {
+        setup
+            .filter
+            .accepts(storage, txid, seq_session, definition, row, arena)
+    };
+    match target {
+        CopyInput::Table(table) => {
+            let checks = parse_checks(definition, storage, txid, arena)?;
+            let defaults = parse_defaults(definition, arena, storage, txid)?;
+            let generated = parse_generated(definition, arena, storage, txid)?;
+            fill_omitted_defaults(
+                storage,
+                txid,
+                seq_session,
+                definition,
+                &defaults,
+                &mut values,
+                explicit,
+                arena,
+            )?;
+            check_default_domains(
+                storage,
+                txid,
+                seq_session,
+                definition,
+                &defaults,
+                &values,
+                explicit,
+                arena,
+            )?;
+            fill_auto_increment(
+                storage,
+                table.table(),
+                definition,
+                &mut values,
+                explicit,
+                seq_session,
+                txid,
+            )?;
+            if !accepts(&values[..definition.n_columns])? {
+                return Ok(CopyRowOutcome::Filtered);
+            }
+            finish_copy_row(
+                frame,
+                storage,
+                txn,
+                services,
+                responder,
+                inserted,
+                table,
+                &setup.batch,
+                definition,
+                &checks,
+                &generated,
+                &mut values,
+                copy_columns(setup),
+                arena,
+            )
+        }
+        CopyInput::View(slot) => {
+            if explicit[..definition.n_columns].contains(&false) {
+                let defaults = instead_of_view_defaults(
+                    storage,
+                    usize::from(slot),
+                    definition,
+                    &[],
+                    txid,
+                    arena,
+                )?;
+                let expressions =
+                    parse_view_defaults(Some(defaults), definition, arena, storage, txid)?;
+                fill_instead_of_view_defaults(
+                    &mut values,
+                    explicit,
+                    storage,
+                    txid,
+                    seq_session,
+                    defaults,
+                    definition,
+                    &expressions,
+                    arena,
+                )?;
+            }
+            let row = &mut values[..definition.n_columns];
+            if !accepts(row)? {
+                return Ok(CopyRowOutcome::Filtered);
+            }
+            // CopyFrom counts the row even if the INSTEAD OF trigger returns NULL.
+            fire_view_row_trigger(
+                storage,
+                txn,
+                arena,
+                services,
+                responder,
+                crate::storage::TriggerTarget::View(slot),
+                definition,
+                TriggerEvents::INSERT,
+                None,
+                Some(row),
+            )?;
+            Ok(CopyRowOutcome::Stored)
+        }
+    }
 }
 
 /// PostgreSQL's choice of COPY FROM insert method (`CopyFrom`): rows are
@@ -84977,12 +85226,12 @@ fn copy_row_binary_in_frame<'a>(
 fn copy_insert_method<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
     setup: &CopySetup,
+    table: usize,
     definition: &crate::storage::TableDefinition<Definition0>,
     txn: &TxnState,
     arena: &Arena,
 ) -> Result<copy_batch::CopyInsertMethod, SqlError> {
     use copy_batch::CopyInsertMethod;
-    let table = setup.table_index;
     let partitioned = definition.partition.is_partitioned();
     if (definition.kind == crate::storage::TableKind::Foreign
         && !foreign_copy_batches(storage, table, txn.txid)?)
@@ -87289,9 +87538,13 @@ pub(crate) fn copy_select_text<'a>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<&'a str, SqlError> {
-    let def = setup
-        .definitions
-        .definition(storage, setup.table_index, txid)?;
+    let CopyTarget::Table { index, definitions } = &setup.target else {
+        return Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "COPY export has no table definition"
+        ));
+    };
+    let def = definitions.definition(storage, *index, txid)?;
     let relation = crate::storage::RelationDefinition::from_definition(def);
     let schema = super::eval::quote_ident_str(relation.schema.as_str(), arena)?;
     let table = super::eval::quote_ident_str(relation.name.as_str(), arena)?;
@@ -87472,16 +87725,16 @@ pub(crate) fn copy_fmt_for_columns(
     let mask = |cols: &[&str]| -> Result<ColumnSet, SqlError> {
         let mut masked = ColumnSet::EMPTY;
         for name in cols {
-            let Some(index) = columns
-                .iter()
-                .position(|column| column.name.eq_ignore_ascii_case(name))
-            else {
+            let Some(index) = columns.iter().position(|column| column.name == *name) else {
                 return Err(sql_err!(
                     sqlstate::UNDEFINED_COLUMN,
                     "column \"{}\" does not exist",
                     name
                 ));
             };
+            if masked.contains(index) {
+                return Err(copy_duplicate_column(name));
+            }
             masked.insert(index);
         }
         Ok(masked)
@@ -94506,7 +94759,7 @@ fn rule_view_defaults<'a, Definition0: crate::storage::DefinitionBacking>(
 fn instead_of_view_defaults<'a>(
     storage: &Storage,
     view_slot: usize,
-    definition: &crate::storage::TableDefView<'a>,
+    definition: &crate::storage::TableDefView<'_>,
     above: &'a [ViewInsertDefaults<'a>],
     txid: u32,
     arena: &'a Arena,

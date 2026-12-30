@@ -26,7 +26,7 @@ use crate::sql::txn::{
     ConstraintIdentity, DeferredTriggerEvent, DeferredTriggerKind, DeferredTriggerTuple, KeyCheck,
 };
 use crate::sql_err;
-use crate::storage::{ColumnSet, SqlName};
+use crate::storage::{ColumnSet, SqlName, TriggerTarget};
 
 /// One page of the event log, in memory and in the spill file.
 pub(crate) const TRIGGER_EVENT_PAGE_BYTES: usize = 64 * 1024;
@@ -686,17 +686,23 @@ fn encode_header(
             command,
         ),
         DeferredTriggerKind::AfterStatement {
-            effective_table,
+            target,
             trigger_depth,
             command,
             ..
-        } => (
-            KIND_AFTER_STATEMENT,
-            0,
-            trigger_depth,
-            effective_table,
-            command,
-        ),
+        } => {
+            let (relation_kind, slot) = match target {
+                TriggerTarget::Table(slot) => (0, slot),
+                TriggerTarget::View(slot) => (1, slot),
+            };
+            (
+                KIND_AFTER_STATEMENT,
+                relation_kind,
+                trigger_depth,
+                slot,
+                command,
+            )
+        }
         DeferredTriggerKind::Transition {
             effective_table,
             trigger_depth,
@@ -768,7 +774,11 @@ fn decode_header(id: u64, header: &[u8]) -> Result<(DeferredTriggerEvent, u32, b
         },
         KIND_AFTER_STATEMENT => DeferredTriggerKind::AfterStatement {
             trigger_slot: take_u16(header, &mut at)?,
-            effective_table,
+            target: match check {
+                0 => TriggerTarget::Table(effective_table),
+                1 => TriggerTarget::View(effective_table),
+                _ => return Err(corrupt()),
+            },
             trigger_depth,
             command,
         },
@@ -865,7 +875,7 @@ mod tests {
         let statement = DeferredTriggerEvent {
             kind: DeferredTriggerKind::AfterStatement {
                 trigger_slot: 9,
-                effective_table: 4,
+                target: TriggerTarget::View(4),
                 trigger_depth: 2,
                 command: 11,
             },

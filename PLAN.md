@@ -640,11 +640,16 @@ behavior.
   a check is added with `NOT VALID`. Fixtures 296 and 742 cover inheritance
   and merging, and the journal and checkpoint retain the flag.
 - [ ] Exclusion element operator class options.
-- [ ] `COPY FROM` into a view with an `INSTEAD OF INSERT` trigger; a refused
-  `COPY FROM` into a view or sequence validates its options first.
-- [ ] `COPY` to or from a server file or program, `COPY ... FREEZE`, and
-  `ENCODING` other than UTF8: implement, or record each as an architecture
-  boundary in the compatibility guide.
+- [x] `COPY FROM STDIN` into a view with an `INSTEAD OF INSERT` trigger.
+  Text, CSV and binary inputs apply view defaults and the WHERE condition
+  before row triggers. Stored views, materialized views and sequences check
+  the column list, privileges and column options before any wrong-type
+  refusal. Trigger creation, renaming and dropping wait on the relation lock
+  held by a running COPY. View statement triggers use the same resumable
+  completion as table triggers. Fixture 1176, the binary COPY differential
+  and the worker lock-wait test cover these behaviors.
+- [x] Record server files, server programs, freezing and non-UTF8 input or
+  output in the [COPY compatibility limits](docs/postgresql-18-compatibility.md#copy-and-generated-columns).
 - [ ] Built-in objects that PostgreSQL lets a superuser change: `ALTER
   CONVERSION` of a built-in conversion (rename, owner, schema), and `CREATE
   RULE`, `ALTER RULE ... RENAME` and `DROP RULE` (`pg_settings_u`,

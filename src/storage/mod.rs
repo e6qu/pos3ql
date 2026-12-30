@@ -17596,6 +17596,15 @@ impl From<RuleTarget> for ObjectLockTarget {
     }
 }
 
+impl From<TriggerTarget> for ObjectLockTarget {
+    fn from(target: TriggerTarget) -> Self {
+        match target {
+            TriggerTarget::Table(slot) => Self::Table(usize::from(slot)),
+            TriggerTarget::View(slot) => Self::View(usize::from(slot)),
+        }
+    }
+}
+
 fn object_lock_modes_conflict(left: u8, right: u8) -> bool {
     for left_index in 0..8 {
         if left & (1 << left_index) == 0 {

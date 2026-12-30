@@ -29684,20 +29684,6 @@ impl Engine {
                         Err(e) => Err(e),
                     });
                 }
-                // PostgreSQL enters copy-in before it refuses these targets.
-                let refused = match exec::copy_from_refusal(&self.shared.storage, c, txn.txid) {
-                    Ok(refused) => refused,
-                    Err(error) => return Ok(Err(error)),
-                };
-                if let Some(refused) = refused {
-                    if let Err(error) = self.ensure_txn(txn, txn.mode, guc) {
-                        return Ok(Err(error));
-                    }
-                    responder.copy_in_response(refused.n_targets, refused.binary)?;
-                    self.pending_copy_refusal =
-                        Some((refused.refusal, query::statement_deadline()));
-                    return Ok(Ok(()));
-                }
                 let mut setup = match exec::copy_begin(&self.shared.storage, c, txn.txid, arena) {
                     Ok(s) => s,
                     Err(e) => return Ok(Err(e)),
@@ -29707,10 +29693,8 @@ impl Engine {
                 } else {
                     ast::TableLockMode::RowExclusive
                 };
-                if let Err(error) =
-                    self.shared
-                        .storage
-                        .lock_table(txn.txid, setup.table_index, mode, false)
+                if let Some(table) = setup.table_index()
+                    && let Err(error) = self.shared.storage.lock_table(txn.txid, table, mode, false)
                 {
                     return Ok(Err(error));
                 }
@@ -29752,22 +29736,10 @@ impl Engine {
                     if let Err(error) = self.ensure_txn(txn, txn.mode, guc) {
                         return Ok(Err(error));
                     }
-                    if self
-                        .shared
-                        .storage
-                        .matview_slot_for_table(setup.table_index, txn.txid)
-                        .is_some()
-                    {
-                        let name = self
-                            .shared
-                            .storage
-                            .table_def(setup.table_index, txn.txid)
-                            .name;
+                    // PostgreSQL enters copy-in before refusing these relations.
+                    if let Some(refusal) = setup.refusal(&self.shared.storage, txn.txid) {
                         responder.copy_in_response(setup.n_targets, setup.fmt.binary)?;
-                        self.pending_copy_refusal = Some((
-                            exec::CopyRefusal::MaterializedView(name),
-                            query::statement_deadline(),
-                        ));
+                        self.pending_copy_refusal = Some((refusal, query::statement_deadline()));
                         return Ok(Ok(()));
                     }
                     if let Err(error) =

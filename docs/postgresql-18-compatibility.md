@@ -319,13 +319,14 @@ PostgreSQL's message boundaries for both rows and empty results.
   omitted column's default calls a volatile function other than `nextval`, or
   `WHERE` is volatile. `COPY FROM` into a table whose row-level security
   policies apply to the user fails with `0A000`, as in PostgreSQL.
-- `COPY` into a view, materialized view or sequence is refused with `42809`
-  only after the server has started reading the client's data, as PostgreSQL
-  does, so `psql` reports it at the end of the data. Privileges and the column
-  list are checked first. `COPY` of an index fails at once with `cannot open
-  relation`. `COPY ... TO` of a view, foreign or partitioned table hints at the
-  `COPY (SELECT ...) TO` form. Once a `COPY FROM` has failed, the client's
-  `CopyFail` ends it with that error rather than a second one.
+- `COPY FROM STDIN` accepts a view with an `INSTEAD OF INSERT` row trigger.
+  A stored view without such a trigger, a materialized view or a sequence
+  returns `42809` after the COPY exchange begins. Column names, privileges,
+  the WHERE condition and column options are checked first. `COPY` of an
+  index fails immediately with `cannot open relation`. `COPY ... TO` of a
+  view, foreign or partitioned table hints at the `COPY (SELECT ...) TO`
+  form. After a COPY failure, the client's `CopyFail` ends it with that
+  error.
 - An untyped string literal is converted with its target type's input routine
   while the statement is analysed, as PostgreSQL does, so it fails even when no
   row evaluates it: `SELECT nextval('missing') FROM empty_table`,
@@ -1485,6 +1486,24 @@ views, foreign and catalog tables need the query form (`COPY (SELECT id,
 status FROM orders ORDER BY id) TO STDOUT (FORMAT csv)`). A large `COPY ... TO
 STDOUT` from one table or a streamable query resumes row by row like a large
 `SELECT`.
+
+To load a view with an `INSTEAD OF INSERT` row trigger, use
+`COPY order_intake (id, status) FROM STDIN (FORMAT csv, HEADER MATCH)`.
+Text, CSV and binary inputs use the view's column types and defaults.
+An optional WHERE condition evaluates the loaded values, including defaults,
+before calling the row triggers. COPY counts each row passing the filter,
+including a row whose trigger returns NULL. Statement triggers fire even
+when zero rows pass. Creating, renaming or dropping a trigger waits while
+the COPY transaction holds its write lock on the view.
+
+Server file paths and `PROGRAM` targets return `0A000`. The client can read
+or write its own files with psql's `\copy` or send data using its driver's
+COPY API. `COPY FROM ... (FREEZE true)` returns `0A000`. Freezing tuples as
+they load is a PostgreSQL heap operation, and pos3ql stores rows and their
+transaction state in its own object-storage format. COPY supports UTF8.
+A recognized non-UTF8 `ENCODING` returns `0A000`, so convert input to UTF8
+on the client before sending it. See [PostgreSQL 18 COPY](https://www.postgresql.org/docs/18/sql-copy.html)
+for the reference syntax.
 
 `COPY FROM` statement triggers with `REFERENCING NEW TABLE AS inserted_rows`
 see the values saved after `BEFORE` triggers and generated columns. These rows

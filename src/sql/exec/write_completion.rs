@@ -50,6 +50,21 @@ pub(super) enum CompletionReply {
     CountOnly,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum QueuedFiringKind {
+    Row(u16),
+    Statement(crate::storage::TriggerTarget),
+}
+
+impl QueuedFiringKind {
+    pub(super) fn target(self) -> crate::storage::TriggerTarget {
+        match self {
+            Self::Row(table) => crate::storage::TriggerTarget::Table(table),
+            Self::Statement(target) => target,
+        }
+    }
+}
+
 /// The next event belongs to this statement's trigger depth. Its completion
 /// marker is installed by the firing, before recursive trigger SQL can run.
 #[derive(Clone, Copy)]
@@ -57,10 +72,34 @@ pub(super) struct QueuedFiring {
     pub(super) index: u64,
     /// The trigger to run, or `None` for a foreign key check.
     pub(super) trigger_slot: Option<u16>,
-    pub(super) table: u16,
     pub(super) event: u8,
-    /// An AFTER STATEMENT trigger rather than a row event.
-    pub(super) statement: bool,
+    pub(super) kind: QueuedFiringKind,
+}
+
+pub(super) fn firing_relation<'a>(
+    images: &'a crate::storage::TableDefinitionImages,
+    storage: &Storage,
+    target: crate::storage::TriggerTarget,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<crate::storage::RelationDefinition<'a>, SqlError> {
+    match target {
+        crate::storage::TriggerTarget::Table(slot) => {
+            let definition = images.definition(storage, usize::from(slot), txid)?;
+            Ok(crate::storage::RelationDefinition::from_definition(
+                definition,
+            ))
+        }
+        crate::storage::TriggerTarget::View(slot) => {
+            let definition = view_trigger_definition(storage, usize::from(slot), txid, arena)?;
+            Ok(crate::storage::RelationDefinition {
+                schema: definition.schema,
+                name: definition.name,
+                n_columns: definition.n_columns,
+                columns: definition.columns,
+            })
+        }
+    }
 }
 
 pub(super) struct AfterRowCursor {
@@ -102,15 +141,15 @@ impl AfterRowCursor {
                     trigger_depth,
                     command,
                 } if trigger_depth == self.depth && command == self.command => {
-                    Some((Some(trigger_slot), effective_table, false))
+                    Some((Some(trigger_slot), QueuedFiringKind::Row(effective_table)))
                 }
                 crate::sql::txn::DeferredTriggerKind::AfterStatement {
                     trigger_slot,
-                    effective_table,
+                    target,
                     trigger_depth,
                     command,
                 } if trigger_depth == self.depth && command == self.command => {
-                    Some((Some(trigger_slot), effective_table, true))
+                    Some((Some(trigger_slot), QueuedFiringKind::Statement(target)))
                 }
                 crate::sql::txn::DeferredTriggerKind::KeyCheck {
                     identity,
@@ -135,7 +174,7 @@ impl AfterRowCursor {
                         }
                         Some(crate::sql::ast::ConstraintMode::Deferred) => None,
                         Some(crate::sql::ast::ConstraintMode::Immediate) => {
-                            Some((None, effective_table, false))
+                            Some((None, QueuedFiringKind::Row(effective_table)))
                         }
                     }
                 }
@@ -160,20 +199,19 @@ impl AfterRowCursor {
                     } else if let crate::sql::txn::ConstraintIdentity::Trigger { slot, .. } =
                         identity
                     {
-                        Some((Some(slot), effective_table, false))
+                        Some((Some(slot), QueuedFiringKind::Row(effective_table)))
                     } else {
                         None
                     }
                 }
                 _ => None,
             };
-            if let Some((trigger_slot, table, statement)) = selected {
+            if let Some((trigger_slot, kind)) = selected {
                 return Ok(Some(QueuedFiring {
                     index,
                     trigger_slot,
-                    table,
                     event: event.event,
-                    statement,
+                    kind,
                 }));
             }
         }
@@ -243,11 +281,6 @@ enum AfterPhase {
     Rows(AfterRowCursor),
     Reply,
     Replied,
-}
-
-#[derive(Clone, Copy)]
-enum AfterFiring {
-    Row(QueuedFiring),
 }
 
 struct CompletionCursor {
@@ -391,7 +424,7 @@ impl PendingNestedWrite {
 
 struct WriteCompletionState {
     cursor: CompletionCursor,
-    selected: Option<AfterFiring>,
+    selected: Option<QueuedFiring>,
     firing: Option<trigger_firing::SuspendedTriggerFiring>,
     /// The selected referential action's progress across a wait, leased
     /// only while such an action waits.
@@ -415,7 +448,7 @@ struct WriteCompletionState {
 impl SuspendedWriteCompletion {
     fn capture(
         cursor: CompletionCursor,
-        selected: AfterFiring,
+        selected: QueuedFiring,
         context: &mut TriggerExecContext<'_, '_, '_>,
         target: crate::storage::TriggerTarget,
         transitions: TransitionRowSets<'_>,
@@ -430,11 +463,9 @@ impl SuspendedWriteCompletion {
         let mut row_cursor =
             AfterRowCursor::new(context.txn.trigger_depth(), context.txn.command_id());
         while let Some(firing) = row_cursor.next(context)? {
-            definitions.definition(
-                context.storage(),
-                usize::from(firing.table),
-                context.txn.txid,
-            )?;
+            if let crate::storage::TriggerTarget::Table(slot) = firing.kind.target() {
+                definitions.definition(context.storage(), usize::from(slot), context.txn.txid)?;
+            }
         }
         let transitions = transition_rows::SavedTransitionRowSets::capture(
             transitions,
@@ -663,50 +694,42 @@ fn run_selected_firing<'run>(
     definitions: &'run crate::storage::TableDefinitionImages,
     target: crate::storage::TriggerTarget,
     transitions: TransitionRowSets<'run>,
-    selected: AfterFiring,
+    selected: QueuedFiring,
     action: &mut constraints::ReferentialActionProgress,
 ) -> Result<Option<(trigger_firing::SuspendedTriggerFiring, SqlError)>, SqlError> {
     let mut context = context.for_trigger();
-    let selected = match selected {
-        AfterFiring::Row(QueuedFiring {
-            index,
-            trigger_slot: None,
-            ..
-        }) => {
-            constraints::fire_queued_key_check_event(&mut context, index, action)?;
-            return Ok(None);
-        }
-        AfterFiring::Row(selected) => selected,
+    let Some(trigger_slot) = selected.trigger_slot else {
+        constraints::fire_queued_key_check_event(&mut context, selected.index, action)?;
+        return Ok(None);
     };
     let (event, _, _) = context.txn.trigger_event(selected.index)?;
-    let definition = definitions.definition(
+    let relation_target = selected.kind.target();
+    let relation = firing_relation(
+        definitions,
         context.storage(),
-        usize::from(selected.table),
+        relation_target,
         context.txn.txid,
+        context.arena,
     )?;
-    let relation = crate::storage::RelationDefinition::from_definition(definition);
-    let trigger_slot = selected
-        .trigger_slot
-        .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "a trigger event lost its trigger"))?;
     let trigger = context.storage().trigger(usize::from(trigger_slot));
-    let own = (target == crate::storage::TriggerTarget::Table(selected.table))
+    let own = (target == relation_target)
         .then(|| transitions.for_event(event.event))
         .flatten();
     let rows = queued_transition_rows(&mut context, &trigger, selected, own)?;
-    let (old, new) = if selected.statement {
+    let (old, new) = if matches!(selected.kind, QueuedFiringKind::Statement(_)) {
         (None, None)
     } else {
         let mut schema = [ColType::Bool; MAX_COLUMNS];
-        definition.schema(&mut schema);
+        relation.schema(&mut schema);
         let mut decode = |tuple| -> Result<Option<&'run mut [Datum<'run>]>, SqlError> {
             let Some(tuple) = tuple else {
                 return Ok(None);
             };
-            let schema = &schema[..definition.n_columns];
+            let schema = &schema[..relation.n_columns];
             let bytes = context.txn.trigger_event_tuple(tuple, context.arena)?;
             let values = context
                 .arena
-                .alloc_slice_with(definition.n_columns, |_| Datum::Null)
+                .alloc_slice_with(relation.n_columns, |_| Datum::Null)
                 .map_err(|_| super::super::query::arena_full_pub())?;
             rowenc::decode(bytes, schema, values)?;
             Ok(Some(values))
@@ -728,7 +751,7 @@ fn run_selected_firing<'run>(
         &mut context,
         &trigger,
         TriggerRelationIdentity {
-            target: crate::storage::TriggerTarget::Table(selected.table),
+            target: relation_target,
             schema: relation.schema,
             name: relation.name,
         },
@@ -768,6 +791,12 @@ pub(super) fn queued_transition_rows<'a>(
     ) {
         return Ok(own);
     }
+    let crate::storage::TriggerTarget::Table(table) = firing.kind.target() else {
+        return Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "a view trigger has transition tables"
+        ));
+    };
     // A trigger declaring transition tables sees them even when no row of
     // its table changed (a referential action that matched nothing).
     let empty = TransitionRows { old: &[], new: &[] };
@@ -783,7 +812,7 @@ pub(super) fn queued_transition_rows<'a>(
                 effective_table,
                 trigger_depth,
                 command: queued_by,
-            } if effective_table == firing.table
+            } if effective_table == table
                 && trigger_depth == depth
                 && queued_by == command
         ) && event == firing.event
@@ -850,12 +879,12 @@ impl CompletionCursor {
     fn next(
         &mut self,
         context: &mut TriggerExecContext<'_, '_, '_>,
-    ) -> Result<Option<AfterFiring>, SqlError> {
+    ) -> Result<Option<QueuedFiring>, SqlError> {
         loop {
             match &mut self.phase {
                 AfterPhase::Rows(cursor) => {
                     if let Some(firing) = cursor.next(context)? {
-                        return Ok(Some(AfterFiring::Row(firing)));
+                        return Ok(Some(firing));
                     }
                     self.phase = AfterPhase::Reply;
                 }
@@ -919,7 +948,7 @@ impl WriteCompletion {
         }
     }
 
-    /// Queues the AFTER STATEMENT triggers of `table` for this write's
+    /// Queues the AFTER STATEMENT triggers of `target` for this write's
     /// operations after its row events, with their `WHEN` conditions
     /// evaluated now, as PostgreSQL's `AfterTriggerSaveEvent` does. A write
     /// whose AFTER events another statement fires also queues its transition
@@ -927,17 +956,19 @@ impl WriteCompletion {
     fn queue_statement_events<Definition: crate::storage::DefinitionBacking>(
         &self,
         context: &mut TriggerExecContext<'_, '_, '_>,
-        table: u16,
+        target: crate::storage::TriggerTarget,
         definition: &crate::storage::TableDefinition<Definition>,
         transitions: TransitionRowSets<'_>,
         deferred: bool,
         end: RowPhaseEnd,
     ) -> Result<(), SqlError> {
         context.txn.queue_all_pending_row_events()?;
-        let target = crate::storage::TriggerTarget::Table(table);
         let relation = crate::storage::RelationDefinition::from_definition(definition);
         for (event, columns) in self.events().into_iter().flatten() {
-            if deferred && let Some(rows) = transitions.for_event(event) {
+            if deferred
+                && let Some(rows) = transitions.for_event(event)
+                && let crate::storage::TriggerTarget::Table(table) = target
+            {
                 for index in 0..rows.old.len().max(rows.new.len()) {
                     context.txn.queue_transition_row(
                         table,
@@ -952,18 +983,18 @@ impl WriteCompletion {
             {
                 continue;
             }
-            let start = context.txn.begin_after_statement_triggers(table, event)?;
+            let start = context.txn.begin_after_statement_triggers(target, event)?;
             let mut cursor = StatementTriggerCursor::new();
             while let Some((slot, trigger)) = cursor.next(context, target, event, false, columns)? {
                 if row_trigger_when_passes(context, &trigger, relation, None, None)? {
                     context
                         .txn
-                        .queue_after_statement_trigger(slot, table, event, columns)?;
+                        .queue_after_statement_trigger(slot, target, event, columns)?;
                 }
             }
             context
                 .txn
-                .finish_after_statement_triggers(table, event, start)?;
+                .finish_after_statement_triggers(target, event, start)?;
         }
         Ok(())
     }
@@ -984,15 +1015,14 @@ impl WriteCompletion {
         // belong to.
         let deferred = context.txn.defers_after_events()
             || context.txn.with_sub_statement == Some((depth, command));
-        let crate::storage::TriggerTarget::Table(table) = target else {
-            return sql_fail(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "a write completion targets a view"
-            ));
-        };
-        if let Err(error) =
-            self.queue_statement_events(&mut context, table, definition, transitions, deferred, end)
-        {
+        if let Err(error) = self.queue_statement_events(
+            &mut context,
+            target,
+            definition,
+            transitions,
+            deferred,
+            end,
+        ) {
             return sql_fail(error);
         }
         let boundary = context
@@ -1039,15 +1069,10 @@ impl WriteCompletion {
                 Ok(None) => break,
                 Err(error) => return sql_fail(error),
             };
-            let result = match firing {
-                AfterFiring::Row(firing) => {
-                    let own = (target == crate::storage::TriggerTarget::Table(firing.table))
-                        .then(|| transitions.for_event(firing.event))
-                        .flatten();
-                    execute_queued_firing(&mut context, firing, own)
-                }
-            };
-            if let Err(error) = result {
+            let own = (target == firing.kind.target())
+                .then(|| transitions.for_event(firing.event))
+                .flatten();
+            if let Err(error) = execute_queued_firing(&mut context, firing, own) {
                 return sql_fail(error);
             }
         }

@@ -8548,20 +8548,13 @@ fn next_auto_value<'x>(
 /// so a row an earlier arbiter finds in conflict is skipped or updated, and
 /// any other row fails. An arbiter keeps only the indexes before its first
 /// deferrable one, which it names.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the fixed arbiter array is bounded and cannot allocate after startup"
-)]
-pub(crate) enum Arbiter {
+pub(crate) enum Arbiter<'a> {
     Any(Option<DeferrableArbiter>),
     /// `ON CONSTRAINT` naming an immediate exclusion constraint (DO NOTHING
     /// only), by position in the definition's exclusions.
     Exclusion(usize),
-    Keys(KeyArbiters),
+    Keys(KeyArbiters<'a>),
 }
-
-/// The most unique indexes one `ON CONFLICT` target infers.
-const MAX_KEY_ARBITERS: usize = 8;
 
 /// The first deferrable index among an arbiter's indexes in OID order: a
 /// row no earlier arbiter index finds in conflict fails there.
@@ -8651,89 +8644,66 @@ impl InferredKey {
 /// All keys the target infers. Execution stops at the first deferrable key,
 /// while EXPLAIN lists the full set.
 #[derive(Clone, Copy)]
-pub(crate) struct KeyArbiters {
-    keys: [Option<InferredKey>; MAX_KEY_ARBITERS],
+pub(crate) struct KeyArbiters<'a> {
+    keys: &'a [InferredKey],
 }
 
-impl KeyArbiters {
-    const fn empty() -> Self {
-        Self {
-            keys: [None; MAX_KEY_ARBITERS],
-        }
+impl<'a> KeyArbiters<'a> {
+    fn single(key: InferredKey, arena: &'a Arena) -> Result<Self, SqlError> {
+        let keys = arena
+            .alloc_slice_copy(&[key])
+            .map_err(|_| super::eval::arena_full())?;
+        Ok(Self { keys })
     }
 
-    fn single(key: InferredKey) -> Self {
-        let mut keys = [None; MAX_KEY_ARBITERS];
-        keys[0] = Some(key);
+    fn in_oid_order(keys: &'a mut [InferredKey]) -> Self {
+        keys.sort_unstable_by_key(|key| key.oid());
         Self { keys }
     }
 
-    fn one(key: KeyArbiter) -> Self {
-        Self::single(InferredKey::Immediate(key))
-    }
-
-    fn deferrable(oid: i32, name: SqlName) -> Self {
-        Self::single(InferredKey::Deferrable(DeferrableArbiter { oid, name }))
-    }
-
     fn first_deferrable(&self) -> Option<DeferrableArbiter> {
-        self.keys
-            .iter()
-            .flatten()
-            .filter_map(|key| match key {
-                InferredKey::Deferrable(key) => Some(*key),
-                InferredKey::Immediate(_) => None,
-            })
-            .min_by_key(|key| key.oid)
-    }
-
-    fn push(&mut self, key: InferredKey) -> Result<(), SqlError> {
-        if self
-            .keys
-            .iter()
-            .flatten()
-            .any(|present| present.oid() == key.oid())
-        {
-            return Ok(());
-        }
-        let free = self
-            .keys
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "ON CONFLICT target infers more than {} unique indexes",
-                    MAX_KEY_ARBITERS
-                )
-            })?;
-        *free = Some(key);
-        Ok(())
-    }
-
-    fn immediate(&self) -> impl Iterator<Item = &KeyArbiter> {
-        self.keys.iter().flatten().filter_map(|key| match key {
-            InferredKey::Immediate(key) => Some(key),
-            InferredKey::Deferrable(_) => None,
+        self.keys.iter().find_map(|key| match key {
+            InferredKey::Deferrable(key) => Some(*key),
+            InferredKey::Immediate(_) => None,
         })
+    }
+
+    fn index(&self, oid: i32) -> Option<InferredKey> {
+        let position = self.keys.binary_search_by_key(&oid, |key| key.oid()).ok()?;
+        Some(self.keys[position])
     }
 
     /// The order comes from the logical relation. Partition clones have
     /// different OIDs, so prune before mapping their keys.
-    fn before_deferrable(mut self) -> Self {
-        let first = self.first_deferrable();
-        for candidate in &mut self.keys {
-            if matches!(candidate, Some(InferredKey::Immediate(key))
-                if !DeferrableArbiter::precedes(first, key.oid))
-            {
-                *candidate = None;
-            }
+    fn before_deferrable(self) -> Self {
+        let Some(position) = self
+            .keys
+            .iter()
+            .position(|key| matches!(key, InferredKey::Deferrable(_)))
+        else {
+            return self;
+        };
+        Self {
+            keys: &self.keys[..=position],
         }
-        self
     }
 }
 
-impl Arbiter {
+fn push_inferred_key(
+    keys: &mut crate::mem::arena::ArenaList<'_, InferredKey>,
+    key: InferredKey,
+) -> Result<(), SqlError> {
+    if !keys
+        .borrowed_slice()
+        .iter()
+        .any(|present| present.oid() == key.oid())
+    {
+        keys.push(key).map_err(|_| super::eval::arena_full())?;
+    }
+    Ok(())
+}
+
+impl<'a> Arbiter<'a> {
     fn for_physical<
         Definition0: crate::storage::DefinitionBacking,
         Definition1: crate::storage::DefinitionBacking,
@@ -8743,6 +8713,7 @@ impl Arbiter {
         logical: &crate::storage::TableDefinition<Definition0>,
         physical: &crate::storage::TableDefinition<Definition1>,
         txid: u32,
+        arena: &'a Arena,
     ) -> Result<Self, SqlError> {
         Ok(match self {
             // A partition checks its own indexes, in their OID order.
@@ -8768,27 +8739,25 @@ impl Arbiter {
             }
             // A partition arbitrates on its clones of the inferred keys.
             Self::Keys(arbiters) => {
-                let mut mapped = arbiters
-                    .first_deferrable()
-                    .map_or_else(KeyArbiters::empty, |key| {
-                        KeyArbiters::deferrable(key.oid, key.name)
-                    });
-                for key in arbiters.immediate() {
+                let mapped = arena
+                    .alloc_slice_copy(arbiters.keys)
+                    .map_err(|_| super::eval::arena_full())?;
+                for candidate in mapped.iter_mut() {
+                    let InferredKey::Immediate(key) = candidate else {
+                        continue;
+                    };
                     let columns = remap_columns(physical, logical, &key.columns[..key.n_columns])?;
-                    mapped.push(InferredKey::Immediate(KeyArbiter {
-                        oid: partition_key_oid(
-                            storage,
-                            logical,
-                            physical,
-                            key,
-                            &columns[..key.n_columns],
-                            txid,
-                        )?,
-                        columns,
-                        ..*key
-                    }))?;
+                    key.oid = partition_key_oid(
+                        storage,
+                        logical,
+                        physical,
+                        key,
+                        &columns[..key.n_columns],
+                        txid,
+                    )?;
+                    key.columns = columns;
                 }
-                Self::Keys(mapped)
+                Self::Keys(KeyArbiters::in_oid_order(mapped))
             }
         })
     }
@@ -8992,7 +8961,7 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
     alias: Option<&str>,
     txid: u32,
     arena: &'a Arena,
-) -> Result<KeyArbiters, SqlError> {
+) -> Result<KeyArbiters<'a>, SqlError> {
     use super::query::index_paths::arbiter::{InferencePredicate, bind_target_expression};
 
     let key = |oid: i32, keys: &[u16], nulls_not_distinct: bool| {
@@ -9131,7 +9100,7 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
             "ON CONFLICT target has too many columns"
         ));
     }
-    let mut arbiters = KeyArbiters::empty();
+    let mut arbiters = crate::mem::arena::ArenaList::new(arena);
     if target_keys.iter().all(|key| key.column().is_some()) {
         let plain_matches = |keys: &[u16]| {
             arbiter_keys_match(
@@ -9154,11 +9123,14 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
         };
         for (column, metadata) in def.columns().iter().enumerate() {
             if metadata.unique && plain_matches(&[column as u16]) {
-                arbiters.push(InferredKey::Immediate(key(
-                    arbiter_oid(def.column_index_identity(column)),
-                    &[column as u16],
-                    false,
-                )))?;
+                push_inferred_key(
+                    &mut arbiters,
+                    InferredKey::Immediate(key(
+                        arbiter_oid(def.column_index_identity(column)),
+                        &[column as u16],
+                        false,
+                    )),
+                )?;
             }
         }
         for unique in def.uniques() {
@@ -9174,7 +9146,7 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
             } else {
                 InferredKey::Immediate(key(oid, unique.columns(), unique.kind.nulls_not_distinct()))
             };
-            arbiters.push(candidate)?;
+            push_inferred_key(&mut arbiters, candidate)?;
         }
     }
     let match_classes = target_keys
@@ -9282,9 +9254,12 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
                 name: index.name,
             })
         };
-        arbiters.push(candidate)?;
+        push_inferred_key(&mut arbiters, candidate)?;
     }
-    Ok(arbiters)
+    let keys = arbiters
+        .into_mut_slice()
+        .map_err(|_| super::eval::arena_full())?;
+    Ok(KeyArbiters::in_oid_order(keys))
 }
 
 /// Resolves `ON CONSTRAINT name` to the named UNIQUE/PRIMARY KEY; a
@@ -9293,17 +9268,20 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
 fn arbiter_by_name<Definition0: crate::storage::DefinitionBacking>(
     def: &crate::storage::TableDefinition<Definition0>,
     name: &str,
-) -> Option<KeyArbiters> {
+) -> Option<InferredKey> {
     let mut cols = [0u16; crate::storage::MAX_INDEX_COLS];
     for uk in def.uniques() {
         if uk.name.as_str() == name {
             let oid = arbiter_oid(uk.index_identity);
             if uk.timing.is_deferrable() {
-                return Some(KeyArbiters::deferrable(oid, uk.name));
+                return Some(InferredKey::Deferrable(DeferrableArbiter {
+                    oid,
+                    name: uk.name,
+                }));
             }
             let n = uk.n_cols;
             cols[..n].copy_from_slice(uk.columns());
-            return Some(KeyArbiters::one(KeyArbiter {
+            return Some(InferredKey::Immediate(KeyArbiter {
                 oid,
                 columns: cols,
                 n_columns: n,
@@ -9318,7 +9296,7 @@ fn arbiter_by_name<Definition0: crate::storage::DefinitionBacking>(
                 .is_some_and(|stored| stored.as_str() == name)
         {
             cols[0] = i as u16;
-            return Some(KeyArbiters::one(KeyArbiter {
+            return Some(InferredKey::Immediate(KeyArbiter {
                 oid: arbiter_oid(def.column_index_identity(i)),
                 columns: cols,
                 n_columns: 1,
@@ -9413,7 +9391,7 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
     alias: Option<&str>,
     txid: u32,
     arena: &'a Arena,
-) -> Result<Arbiter, SqlError> {
+) -> Result<Arbiter<'a>, SqlError> {
     if let Some(assignments) = oc.update {
         for (name, expression) in assignments {
             let column = def.column_index(name).ok_or_else(|| {
@@ -9430,7 +9408,7 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
     }
     if !oc.target.is_empty() {
         let arbiters = inferred_arbiters(storage, def, oc, alias, txid, arena)?;
-        if arbiters.keys.iter().all(Option::is_none) {
+        if arbiters.keys.is_empty() {
             return Err(sql_err!(
                 sqlstate::INVALID_COLUMN_REFERENCE,
                 "there is no unique or exclusion constraint matching the ON CONFLICT specification"
@@ -9452,15 +9430,16 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
                 ));
             }
             if exclusion.timing.is_deferrable() {
-                return Ok(Arbiter::Keys(KeyArbiters::deferrable(
-                    arbiter_oid(exclusion.index_identity),
-                    exclusion.name,
-                )));
+                let key = InferredKey::Deferrable(DeferrableArbiter {
+                    oid: arbiter_oid(exclusion.index_identity),
+                    name: exclusion.name,
+                });
+                return Ok(Arbiter::Keys(KeyArbiters::single(key, arena)?));
             }
             return Ok(Arbiter::Exclusion(position));
         }
-        if let Some(arbiters) = arbiter_by_name(def, cname) {
-            return Ok(Arbiter::Keys(arbiters));
+        if let Some(key) = arbiter_by_name(def, cname) {
+            return Ok(Arbiter::Keys(KeyArbiters::single(key, arena)?));
         }
         return Err(sql_err!(
             sqlstate::UNDEFINED_OBJECT,
@@ -9480,14 +9459,14 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
     Ok(Arbiter::Any(first_deferrable_index(storage, def, txid)))
 }
 
-impl Arbiter {
+impl Arbiter<'_> {
     pub(crate) fn explains_index(&self, definition: &crate::storage::TableDef, oid: i32) -> bool {
         match self {
             Self::Any(_) => false,
             Self::Exclusion(position) => {
                 arbiter_oid(definition.exclusions()[*position].index_identity) == oid
             }
-            Self::Keys(keys) => keys.keys.iter().flatten().any(|key| key.oid() == oid),
+            Self::Keys(keys) => keys.index(oid).is_some(),
         }
     }
 
@@ -9535,7 +9514,7 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
     table_index: usize,
     def: &crate::storage::TableDefinition<Definition0>,
     values: &[Datum<'a>],
-    arbiter: &Arbiter,
+    arbiter: &Arbiter<'_>,
     txid: u32,
     arena: &'a Arena,
 ) -> Result<Option<ConflictRow<'a>>, SqlError> {
@@ -9585,7 +9564,7 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
     let arbitrates = |oid: i32, deferrable: bool| match arbiter {
         Arbiter::Any(first) => !deferrable && DeferrableArbiter::precedes(*first, oid),
         Arbiter::Exclusion(_) => false,
-        Arbiter::Keys(arbiters) => arbiters.immediate().any(|key| key.oid == oid),
+        Arbiter::Keys(arbiters) => matches!(arbiters.index(oid), Some(InferredKey::Immediate(_))),
     };
     let mut flow = ControlFlow::Continue(());
     constraints::for_each_row_key(storage, def, txid, &mut |key| {
@@ -10009,7 +9988,7 @@ fn handle_conflict<
     on_conflict: &Option<super::ast::OnConflict<'a>>,
     inserted: ColumnSet,
     alias: Option<&'a str>,
-    arbiter: &Arbiter,
+    arbiter: &Arbiter<'_>,
     checks: &ParsedChecks,
     view_check: Option<ViewCheck<'a>>,
     row_security_using: Option<super::query::RowSecurityPlan<'a>>,
@@ -94382,7 +94361,7 @@ fn finish_insert_row<'a, 'outer, 'snapshot, Definition0: crate::storage::Definit
     values: &mut [Datum<'a>; MAX_COLUMNS],
     generated: &constraints::ParsedDefaults<'a>,
     statement: &Insert<'a>,
-    arbiter: &Arbiter,
+    arbiter: &Arbiter<'a>,
     checks: &ParsedChecks<'a>,
     insert_check: Option<super::query::RowSecurityPlan<'a>>,
     view_check: Option<ViewCheck<'a>>,
@@ -94483,11 +94462,16 @@ where
             // A partition arbitrates on its own indexes, even with the
             // parent's column layout.
             let arbiter = if table_index != logical_table_index {
-                leaf_arbiter =
-                    match arbiter.for_physical(storage, logical_definition, definition, txn.txid) {
-                        Ok(arbiter) => arbiter,
-                        Err(error) => return Ok(Err(error)),
-                    };
+                leaf_arbiter = match arbiter.for_physical(
+                    storage,
+                    logical_definition,
+                    definition,
+                    txn.txid,
+                    arena,
+                ) {
+                    Ok(arbiter) => arbiter,
+                    Err(error) => return Ok(Err(error)),
+                };
                 &leaf_arbiter
             } else {
                 arbiter

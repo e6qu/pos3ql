@@ -1294,6 +1294,8 @@ when both are written. Operator classes with the same operator family and
 input type match. An operator family is the catalog group that defines
 comparison for related types. `ON CONSTRAINT` requires SELECT on the
 constraint's key columns.
+Inference uses all matching indexes in the statement arena. On a partitioned
+table the write uses their attached indexes on each affected leaf.
 
 UPDATE, DELETE, MERGE, `ON CONFLICT` and validation keep the selected row
 values; if the table or its definition changed before the write is installed,

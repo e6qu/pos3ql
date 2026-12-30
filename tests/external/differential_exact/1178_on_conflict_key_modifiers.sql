@@ -104,3 +104,30 @@ INSERT INTO conflict_exclusion VALUES (1, 'A')
 RESET ROLE;
 DROP TABLE conflict_keys, conflict_exclusion;
 DROP ROLE conflict_loader;
+
+-- A candidate can belong only to the last of the inferred indexes. Check
+-- that both leaf tables reach it and EXPLAIN lists every name in full.
+CREATE TABLE many_arbiters (id int, flag int, mark int) PARTITION BY RANGE (id);
+CREATE TABLE many_arbiters_first PARTITION OF many_arbiters FOR VALUES FROM (0) TO (10);
+CREATE TABLE many_arbiters_second PARTITION OF many_arbiters FOR VALUES FROM (10) TO (20);
+CREATE UNIQUE INDEX many_arbiter_one_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 1;
+CREATE UNIQUE INDEX many_arbiter_two_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 2;
+CREATE UNIQUE INDEX many_arbiter_three_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 3;
+CREATE UNIQUE INDEX many_arbiter_four_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 4;
+CREATE UNIQUE INDEX many_arbiter_five_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 5;
+CREATE UNIQUE INDEX many_arbiter_six_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 6;
+CREATE UNIQUE INDEX many_arbiter_seven_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 7;
+CREATE UNIQUE INDEX many_arbiter_eight_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 8;
+CREATE UNIQUE INDEX many_arbiter_nine_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 9;
+CREATE UNIQUE INDEX many_arbiter_ten_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 10;
+CREATE UNIQUE INDEX many_arbiter_eleven_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 11;
+CREATE UNIQUE INDEX many_arbiter_twelve_with_a_long_name_for_the_conflict_plan ON many_arbiters (id) WHERE flag <= 12;
+EXPLAIN (COSTS OFF) INSERT INTO many_arbiters VALUES (1, 12, 1)
+  ON CONFLICT (id) WHERE flag = 0 DO NOTHING;
+EXPLAIN (COSTS OFF, FORMAT JSON) INSERT INTO many_arbiters VALUES (1, 12, 1)
+  ON CONFLICT (id) WHERE flag = 0 DO NOTHING;
+INSERT INTO many_arbiters VALUES (1, 12, 1), (11, 12, 11)
+  ON CONFLICT (id) WHERE flag = 0 DO NOTHING;
+INSERT INTO many_arbiters VALUES (1, 12, 2), (11, 12, 12)
+  ON CONFLICT (id) WHERE flag = 0 DO UPDATE SET mark = excluded.mark RETURNING id, mark;
+DROP TABLE many_arbiters;

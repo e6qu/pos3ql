@@ -604,7 +604,8 @@ behavior.
   columns or expressions. A collation and class written together must match
   the same index key. Names are resolved in the current search path, and the
   match uses the operator family and input type. Fixture 1178 also covers
-  named constraint SELECT grants and invalid target expressions.
+  named constraint SELECT grants, invalid target expressions, and inference
+  of twelve parent indexes when a row conflicts only on the last leaf index.
 
 **Rows, records and routines**
 

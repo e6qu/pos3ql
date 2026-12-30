@@ -6,7 +6,7 @@
 
 use core::fmt::Write as _;
 
-use crate::mem::arena::Arena;
+use crate::mem::arena::{Arena, ArenaList};
 use crate::pg::respond::Responder;
 use crate::pg::wire::WireFull;
 use crate::sql::ast::{
@@ -599,26 +599,23 @@ pub(super) struct Plan<'a> {
     /// to use a disabled one.
     methods: crate::sql::guc::PlannerMethods,
     /// An `INSERT ... ON CONFLICT`'s resolution.
-    conflict: Option<&'a Conflict>,
+    conflict: Option<&'a Conflict<'a>>,
 }
-
-/// The most arbiter indexes an `ON CONFLICT` explains.
-const MAX_ARBITERS: usize = 8;
 
 /// An `INSERT ... ON CONFLICT`'s resolution (`show_modifytable_info`): its
 /// action and the unique indexes that arbitrate it, in OID order.
 #[derive(Clone, Copy)]
-struct Conflict {
+struct Conflict<'a> {
     update: bool,
-    arbiters: [StackStr<64>; MAX_ARBITERS],
-    count: usize,
+    arbiters: &'a [(i32, StackStr<64>)],
+    arbiter_line: Option<&'a str>,
     /// A `DO UPDATE ... WHERE`, as `show_upper_qual` prints it.
     filter: Option<StackStr<512>>,
 }
 
-impl Conflict {
+impl Conflict<'_> {
     fn arbiters(&self) -> impl Iterator<Item = &str> {
-        self.arbiters[..self.count].iter().map(StackStr::as_str)
+        self.arbiters.iter().map(|(_, name)| name.as_str())
     }
 
     /// The conflict's analyzed outcome: the rows the insertion path
@@ -14283,15 +14280,15 @@ fn write_initplans<'a, 'e>(
 /// a target whose plain columns are its key columns and whose expressions
 /// hold each of its key expressions; a partial one only when the target's
 /// `WHERE` implies its predicate.
-fn conflict_resolution(
+fn conflict_resolution<'a>(
     storage: &Storage,
     txid: u32,
     slot: usize,
     exposed: &str,
     on_conflict: &crate::sql::ast::OnConflict<'_>,
-    arbiter: &crate::sql::exec::Arbiter,
-    arena: &Arena,
-) -> Result<Conflict, SqlError> {
+    arbiter: &crate::sql::exec::Arbiter<'_>,
+    arena: &'a Arena,
+) -> Result<Conflict<'a>, SqlError> {
     let definition = storage.table_def(slot, txid);
     // Its columns and the proposed row's (`excluded`), each qualified; a
     // condition outside the deparser's coverage prints no `Conflict Filter`.
@@ -14322,36 +14319,38 @@ fn conflict_resolution(
         }
         None => None,
     };
-    let mut found = [(0i32, StackStr::<64>::new()); MAX_ARBITERS];
-    let mut count = 0;
-    let mut overflow = false;
+    let mut found = ArenaList::new(arena);
+    let mut result = Ok(());
     crate::sql::catalog::planner_indexes(storage, txid, slot, &mut |index| {
-        if arbiter.explains_index(&definition, index.oid) {
-            match found.get_mut(count) {
-                Some(entry) => *entry = (index.oid, index.name),
-                None => overflow = true,
-            }
-            count += 1;
+        if result.is_ok() && arbiter.explains_index(&definition, index.oid) {
+            result = found.push((index.oid, index.name));
         }
     });
     drop(definition);
-    if overflow {
-        return Err(sql_err!(
-            sqlstate::PROGRAM_LIMIT_EXCEEDED,
-            "EXPLAIN lists at most {} arbiter indexes",
-            MAX_ARBITERS
-        ));
-    }
-    let found = &mut found[..count];
+    result.map_err(|_| arena_full())?;
+    let found = found.into_mut_slice().map_err(|_| arena_full())?;
     found.sort_unstable_by_key(|&(oid, _)| oid as u32);
-    let mut arbiters = [StackStr::new(); MAX_ARBITERS];
-    for (arbiter, (_, name)) in arbiters.iter_mut().zip(found.iter()) {
-        *arbiter = *name;
-    }
+    let arbiter_line = if found.is_empty() {
+        None
+    } else {
+        let mut line = crate::mem::arena::ArenaString::new(arena);
+        write!(
+            line,
+            "{:width$}Conflict Arbiter Indexes: ",
+            "",
+            width = property_indent(0)
+        )
+        .map_err(|_| arena_full())?;
+        for (position, (_, name)) in found.iter().enumerate() {
+            let separator = if position == 0 { "" } else { ", " };
+            write!(line, "{separator}{}", name.as_str()).map_err(|_| arena_full())?;
+        }
+        Some(line.as_str())
+    };
     Ok(Conflict {
         update: on_conflict.update.is_some(),
-        arbiters,
-        count,
+        arbiters: found,
+        arbiter_line,
         filter,
     })
 }
@@ -17466,12 +17465,8 @@ fn write_tail_text<E>(
     if let Some(conflict) = plan.conflict {
         let action = if conflict.update { "UPDATE" } else { "NOTHING" };
         emit(line(format_args!("Conflict Resolution: {action}")).as_str())?;
-        if conflict.count > 0 {
-            let mut names = StackStr::<640>::new();
-            for (at, name) in conflict.arbiters().enumerate() {
-                let _ = write!(names, "{}{name}", if at == 0 { "" } else { ", " });
-            }
-            emit(line(format_args!("Conflict Arbiter Indexes: {}", names.as_str())).as_str())?;
+        if let Some(line) = conflict.arbiter_line {
+            emit(line)?;
         }
         if let Some(filter) = &conflict.filter {
             emit(line(format_args!("Conflict Filter: {}", filter.as_str())).as_str())?;
@@ -19057,7 +19052,7 @@ fn structured_node(
             "Conflict Resolution",
             if conflict.update { "UPDATE" } else { "NOTHING" },
         );
-        if conflict.count > 0 {
+        if !conflict.arbiters.is_empty() {
             document.list("Conflict Arbiter Indexes", conflict.arbiters());
         }
         if let Some(filter) = &conflict.filter {

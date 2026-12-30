@@ -8858,29 +8858,143 @@ fn partition_key_oid<
     oldest.ok_or_else(missing)
 }
 
-/// The unique keys an `ON CONFLICT (...) [WHERE ...]` target infers, as
-/// PostgreSQL's `infer_arbiter_indexes` does: each immediate unique
-/// constraint or index whose plain key columns are the target's columns and
-/// whose key expressions are the target's expressions, both as sets, a
-/// partial index only when the target's `WHERE` implies its predicate.
+#[derive(Clone, Copy)]
+enum ArbiterKeyExpression<'a> {
+    Column(u16),
+    Expression(&'a Expr<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct ArbiterKeyElement<'a> {
+    expression: ArbiterKeyExpression<'a>,
+    collation: Option<crate::sql::ast::Collation>,
+    operator_class: Option<(i32, i32)>,
+}
+
+impl ArbiterKeyElement<'_> {
+    fn same_expression(
+        self,
+        other: Self,
+        definition: crate::storage::RelationDefinition<'_>,
+    ) -> bool {
+        match (self.expression, other.expression) {
+            (ArbiterKeyExpression::Column(left), ArbiterKeyExpression::Column(right)) => {
+                left == right
+            }
+            (
+                ArbiterKeyExpression::Expression(stored),
+                ArbiterKeyExpression::Expression(target),
+            ) => super::query::index_paths::arbiter::same_expression(stored, target, definition),
+            _ => false,
+        }
+    }
+
+    fn column(self) -> Option<usize> {
+        match self.expression {
+            ArbiterKeyExpression::Column(column) => Some(usize::from(column)),
+            ArbiterKeyExpression::Expression(_) => None,
+        }
+    }
+}
+
+fn arbiter_keys_match<'a>(
+    target: &[ArbiterKeyElement<'a>],
+    mut stored: impl Iterator<Item = ArbiterKeyElement<'a>> + Clone,
+    definition: crate::storage::RelationDefinition<'_>,
+) -> bool {
+    // Both modifiers must match the same position, including when a key
+    // occurs at multiple positions in the index.
+    target.iter().all(|target| {
+        stored.clone().any(|key| {
+            target
+                .collation
+                .is_none_or(|value| key.collation == Some(value))
+                && target
+                    .operator_class
+                    .is_none_or(|value| key.operator_class == Some(value))
+                && key.same_expression(*target, definition)
+        })
+    }) && stored.all(|key| {
+        target
+            .iter()
+            .any(|target| key.same_expression(*target, definition))
+    })
+}
+
+/// Inference compares the family and input type, so two named operator
+/// classes with the same comparison contract can infer the same key.
+fn arbiter_operator_class(
+    written: crate::sql::ast::QualName<'_>,
+    storage: &Storage,
+    txid: u32,
+) -> Result<(i32, i32), SqlError> {
+    let builtin = || crate::sql::catalog::builtin_btree_class_by_name(written.name);
+    let user = |schema: &str| {
+        storage
+            .operator_class_slot_exact(schema, written.name, txid)
+            .map(|slot| arbiter_catalog_class(storage, slot, txid))
+    };
+    let class = match written.schema {
+        Some("pg_catalog") => builtin(),
+        Some(schema) => {
+            if !storage.namespace_exists(schema, txid) {
+                return Err(sql_err!(
+                    sqlstate::INVALID_SCHEMA_NAME,
+                    "schema \"{}\" does not exist",
+                    schema
+                ));
+            }
+            storage.require_schema_usage(schema, txid)?;
+            user(schema)
+        }
+        None => storage
+            .path()
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                crate::storage::PathEntry::Catalog => builtin(),
+                crate::storage::PathEntry::Schema(slot) => user(
+                    storage
+                        .schema_def_for(usize::from(*slot), txid)
+                        .name
+                        .as_str(),
+                ),
+                _ => None,
+            }),
+    };
+    class.ok_or_else(|| {
+        let name = match written.schema {
+            Some(schema) => crate::stack_format!(130, "{}.{}", schema, written.name),
+            None => crate::stack_format!(130, "{}", written.name),
+        };
+        sql_err!(
+            sqlstate::UNDEFINED_OBJECT,
+            "operator class \"{}\" does not exist for access method \"btree\"",
+            name.as_str()
+        )
+    })
+}
+
+fn arbiter_catalog_class(storage: &Storage, slot: usize, txid: u32) -> (i32, i32) {
+    let class = storage.operator_class_for(slot, txid);
+    let input = storage
+        .routine_type_oid(class.input.ctype, class.input.user_type, txid)
+        .expect("validated operator class input");
+    (class.family, input)
+}
+
+/// Finds all unique indexes whose key set and comparison metadata fit the
+/// conflict target. A partial index must also satisfy the predicate proof.
 fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
     def: &crate::storage::TableDefinition<Definition0>,
     oc: &super::ast::OnConflict<'a>,
-    columns: &[u16],
     alias: Option<&str>,
     txid: u32,
     arena: &'a Arena,
 ) -> Result<KeyArbiters, SqlError> {
-    use super::query::index_paths::arbiter::{
-        InferencePredicate, bind_target_routines, same_expression,
-    };
+    use super::query::index_paths::arbiter::{InferencePredicate, bind_target_expression};
 
-    let mut arbiters = KeyArbiters::empty();
-    let expression_targets = || oc.target.iter().filter(|target| target.column.is_none());
-    let same = |keys: &[u16]| {
-        keys.iter().all(|key| columns.contains(key)) && columns.iter().all(|key| keys.contains(key))
-    };
     let key = |oid: i32, keys: &[u16], nulls_not_distinct: bool| {
         let mut held = [0u16; crate::storage::MAX_INDEX_COLS];
         held[..keys.len()].copy_from_slice(keys);
@@ -8891,32 +9005,6 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
             nulls_not_distinct,
         }
     };
-    if expression_targets().next().is_none() {
-        for (column, metadata) in def.columns().iter().enumerate() {
-            if metadata.unique && same(&[column as u16]) {
-                arbiters.push(InferredKey::Immediate(key(
-                    arbiter_oid(def.column_index_identity(column)),
-                    &[column as u16],
-                    false,
-                )))?;
-            }
-        }
-        for unique in def.uniques() {
-            if !same(unique.columns()) {
-                continue;
-            }
-            let oid = arbiter_oid(unique.index_identity);
-            let candidate = if unique.timing.is_deferrable() {
-                InferredKey::Deferrable(DeferrableArbiter {
-                    oid,
-                    name: unique.name,
-                })
-            } else {
-                InferredKey::Immediate(key(oid, unique.columns(), unique.kind.nulls_not_distinct()))
-            };
-            arbiters.push(candidate)?;
-        }
-    }
     let definition = crate::storage::RelationDefinition::from_definition(def);
     let target_scope = CatalogCols {
         remote_ctid: false,
@@ -8933,26 +9021,88 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
     };
     let (target_keys, target_predicate) = crate::sql::error_position::with_analysis(|| {
         let mut keys = crate::mem::arena::ArenaList::new(arena);
-        for target in expression_targets() {
-            infer_type_res(target.expression, &target_scope)?;
-            keys.push(bind_target_routines(
-                target.expression,
-                &target_scope,
-                arena,
-            )?)
-            .map_err(|_| super::eval::arena_full())?;
-        }
-        if let Some(predicate) = oc.target_where {
-            if let Some(subquery) = predicate.first_subquery() {
-                return Err(crate::sql::error_position::at_node(
-                    sql_err!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "cannot use subquery in index predicate"
-                    ),
-                    subquery,
+        for target in oc.target {
+            let ordering_error = if target.ordering_specified {
+                Some("ASC/DESC is not allowed in ON CONFLICT clause")
+            } else if target.nulls_order_specified {
+                Some("NULLS FIRST/LAST is not allowed in ON CONFLICT clause")
+            } else {
+                None
+            };
+            if let Some(message) = ordering_error {
+                return Err(crate::sql::error_position::at_source_position(
+                    sql_err!(sqlstate::INVALID_COLUMN_REFERENCE, "{}", message),
+                    oc.target_position,
                 ));
             }
-            validate_arbiter_predicate(predicate)?;
+            let bound = bind_target_expression(target.expression, &target_scope, false, arena)?;
+            infer_type_res(bound, &target_scope).map_err(|error| {
+                if matches!(
+                    target.expression,
+                    Expr::Column {
+                        qualifier: None,
+                        ..
+                    }
+                ) {
+                    crate::sql::error_position::at_source_position(error, oc.target_position)
+                } else {
+                    error
+                }
+            })?;
+            let column = match target.expression {
+                Expr::Column { name, .. } | Expr::SchemaColumn { name, .. } => {
+                    def.column_index(name)
+                }
+                _ => None,
+            };
+            if matches!(target.expression, Expr::WholeRow(_))
+                || matches!(target.expression, Expr::Column { qualifier: None, name }
+                    if column.is_none() && *name == alias.unwrap_or(def.name.as_str()))
+            {
+                return Err(sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "whole row unique index inference specifications are not supported"
+                ));
+            }
+            let expression = if let Some(column) = column {
+                ArbiterKeyExpression::Column(column as u16)
+            } else {
+                ArbiterKeyExpression::Expression(bound)
+            };
+            let collation = target
+                .collation
+                .map(|collation| {
+                    ddl::resolve_parsed_collation(storage, txid, collation).map_err(|error| {
+                        match target.expression {
+                            Expr::Column {
+                                qualifier: None, ..
+                            } => crate::sql::error_position::at_source_position(
+                                error,
+                                oc.target_position,
+                            ),
+                            expression => {
+                                crate::sql::error_position::at_expression(error, expression)
+                            }
+                        }
+                    })
+                })
+                .transpose()?;
+            let operator_class = target
+                .operator_class
+                .map(|class| arbiter_operator_class(class, storage, txid))
+                .transpose()?;
+            keys.push(ArbiterKeyElement {
+                expression,
+                collation,
+                operator_class,
+            })
+            .map_err(|_| super::eval::arena_full())?;
+        }
+        let predicate = oc
+            .target_where
+            .map(|predicate| bind_target_expression(predicate, &target_scope, true, arena))
+            .transpose()?;
+        if let Some(predicate) = predicate {
             infer_type_res(predicate, &target_scope)?;
             super::query::check_literal_operands_typed(
                 predicate,
@@ -8966,27 +9116,84 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
                 arena,
             )?;
         }
-        let predicate = oc
-            .target_where
-            .map(|predicate| bind_target_routines(predicate, &target_scope, arena))
-            .transpose()?;
         Ok((
             keys.as_slice(),
             InferencePredicate::prepare(predicate, &target_scope, arena)?,
         ))
     })?;
+    let mut target_columns = ColumnSet::EMPTY;
+    for column in target_keys.iter().filter_map(|element| element.column()) {
+        target_columns.insert(column);
+    }
+    if target_columns.count_ones() as usize > crate::storage::MAX_INDEX_COLS {
+        return Err(sql_err!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "ON CONFLICT target has too many columns"
+        ));
+    }
+    let mut arbiters = KeyArbiters::empty();
+    if target_keys.iter().all(|key| key.column().is_some()) {
+        let plain_matches = |keys: &[u16]| {
+            arbiter_keys_match(
+                target_keys,
+                keys.iter().map(|&column| {
+                    let metadata = &def.columns()[usize::from(column)];
+                    ArbiterKeyElement {
+                        expression: ArbiterKeyExpression::Column(column),
+                        collation: Some(metadata.collation),
+                        operator_class: crate::sql::types::BtreeOperatorClass::for_type(
+                            metadata.ctype,
+                        )
+                        .and_then(|class| {
+                            crate::sql::catalog::builtin_operator_class_family(class.oid())
+                        }),
+                    }
+                }),
+                definition,
+            )
+        };
+        for (column, metadata) in def.columns().iter().enumerate() {
+            if metadata.unique && plain_matches(&[column as u16]) {
+                arbiters.push(InferredKey::Immediate(key(
+                    arbiter_oid(def.column_index_identity(column)),
+                    &[column as u16],
+                    false,
+                )))?;
+            }
+        }
+        for unique in def.uniques() {
+            if !plain_matches(unique.columns()) {
+                continue;
+            }
+            let oid = arbiter_oid(unique.index_identity);
+            let candidate = if unique.timing.is_deferrable() {
+                InferredKey::Deferrable(DeferrableArbiter {
+                    oid,
+                    name: unique.name,
+                })
+            } else {
+                InferredKey::Immediate(key(oid, unique.columns(), unique.kind.nulls_not_distinct()))
+            };
+            arbiters.push(candidate)?;
+        }
+    }
+    let match_classes = target_keys
+        .iter()
+        .any(|element| element.operator_class.is_some());
+    let has_expressions = target_keys.iter().any(|element| element.column().is_none());
     for index in storage.unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid) {
         let keys = &index.columns[..index.n_cols];
         let expressions = &index.expressions[..index.n_cols];
-        let plain_keys = keys
+        let mut index_columns = ColumnSet::EMPTY;
+        for (&column, _) in keys
             .iter()
             .zip(expressions)
             .filter(|(_, expression)| expression.is_none())
-            .map(|(&key, _)| key);
-        if !(plain_keys.clone().all(|key| columns.contains(&key))
-            && columns
-                .iter()
-                .all(|key| plain_keys.clone().any(|plain| plain == *key)))
+        {
+            index_columns.insert(usize::from(column));
+        }
+        if index_columns != target_columns
+            || has_expressions != expressions.iter().any(Option::is_some)
         {
             continue;
         }
@@ -8994,27 +9201,56 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
         let covers_target = (|| {
             let mut stored_keys = [None; crate::storage::MAX_INDEX_COLS];
             for (position, source) in expressions.iter().enumerate() {
-                if let Some(source) = source {
-                    stored_keys[position] = Some(expression_bindings::bound_index_expression(
+                let expression = if let Some(source) = source {
+                    ArbiterKeyExpression::Expression(expression_bindings::bound_index_expression(
                         source.as_str(),
                         storage,
                         &index,
                         crate::storage::ExpressionOwner::IndexKey(position as u8),
                         txid,
                         arena,
-                    )?);
-                }
+                    )?)
+                } else {
+                    ArbiterKeyExpression::Column(keys[position])
+                };
+                let operator_class = if match_classes {
+                    match index.resolved_operator_classes[position] {
+                        Some(crate::storage::IndexOperatorClass::Btree(class)) => {
+                            crate::sql::catalog::builtin_operator_class_family(class.oid())
+                        }
+                        Some(crate::storage::IndexOperatorClass::Catalog(oid)) => {
+                            let slot =
+                                storage
+                                    .operator_class_slot_by_oid(oid, txid)
+                                    .ok_or_else(|| {
+                                        sql_err!(
+                                            sqlstate::INTERNAL_ERROR,
+                                            "unique index operator class is unavailable"
+                                        )
+                                    })?;
+                            Some(arbiter_catalog_class(storage, slot, txid))
+                        }
+                        _ => {
+                            return Err(sql_err!(
+                                sqlstate::INTERNAL_ERROR,
+                                "unique index key has no btree operator class"
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                stored_keys[position] = Some(ArbiterKeyElement {
+                    expression,
+                    collation: Some(index.collations[position]),
+                    operator_class,
+                });
             }
-            let stored_keys = stored_keys.iter().flatten().copied();
-            if !target_keys.iter().all(|target| {
-                stored_keys
-                    .clone()
-                    .any(|stored| same_expression(stored, target, definition))
-            }) || !stored_keys.clone().all(|stored| {
-                target_keys
-                    .iter()
-                    .any(|target| same_expression(stored, target, definition))
-            }) {
+            if !arbiter_keys_match(
+                target_keys,
+                stored_keys.iter().flatten().copied(),
+                definition,
+            ) {
                 return Ok(false);
             }
             if let Some(source) = index.predicate {
@@ -9049,29 +9285,6 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
         arbiters.push(candidate)?;
     }
     Ok(arbiters)
-}
-
-fn validate_arbiter_predicate(expression: &Expr<'_>) -> Result<(), SqlError> {
-    let error = if expression.is_aggregate_use() {
-        Some((
-            sqlstate::GROUPING_ERROR,
-            "aggregate functions are not allowed in index predicates",
-        ))
-    } else if matches!(expression, Expr::Call { over: Some(_), .. }) {
-        Some((
-            sqlstate::WINDOWING_ERROR,
-            "window functions are not allowed in index predicates",
-        ))
-    } else {
-        None
-    };
-    if let Some((code, message)) = error {
-        return Err(crate::sql::error_position::at_expression(
-            sql_err!(code, "{}", message),
-            expression,
-        ));
-    }
-    super::query::walk_children(expression, &mut validate_arbiter_predicate)
 }
 
 /// Resolves `ON CONSTRAINT name` to the named UNIQUE/PRIMARY KEY; a
@@ -9135,8 +9348,7 @@ fn deferrable_arbiter<Definition0: crate::storage::DefinitionBacking>(
     )
 }
 
-/// The explicit conflict target, including its partial-index predicate,
-/// reads these columns for SELECT privilege checks.
+/// The columns required by an inference target or a named constraint.
 pub(super) fn arbiter_read_columns(
     conflict: &super::ast::OnConflict<'_>,
     definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
@@ -9146,6 +9358,40 @@ pub(super) fn arbiter_read_columns(
     arena: &Arena,
 ) -> Result<ColumnSet, SqlError> {
     let mut columns = ColumnSet::EMPTY;
+    if let Some(name) = conflict.constraint {
+        if let Some(unique) = definition
+            .uniques()
+            .iter()
+            .find(|unique| unique.name.as_str() == name)
+        {
+            for &column in unique.columns() {
+                columns.insert(usize::from(column));
+            }
+        } else if let Some(exclusion) = definition
+            .exclusions()
+            .iter()
+            .find(|exclusion| exclusion.name.as_str() == name)
+        {
+            for key in exclusion.elements() {
+                match key {
+                    crate::storage::ExclusionElement::Column(column) => {
+                        columns.insert(usize::from(column));
+                    }
+                    // The constraint represents an expression key with
+                    // attribute zero, the privilege marker for the whole row.
+                    crate::storage::ExclusionElement::Expression(_) => {
+                        return Ok(ColumnSet::all(definition.n_columns));
+                    }
+                }
+            }
+        } else if let Some(column) = (0..definition.n_columns).find(|&column| {
+            definition
+                .column_key_name(column)
+                .is_some_and(|key| key.as_str() == name)
+        }) {
+            columns.insert(column);
+        }
+    }
     for expression in conflict
         .target
         .iter()
@@ -9183,37 +9429,7 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
         }
     }
     if !oc.target.is_empty() {
-        let mut want = [0u16; crate::storage::MAX_INDEX_COLS];
-        let mut n = 0;
-        for target in oc.target {
-            let Some(name) = target.column else {
-                continue;
-            };
-            let Some(index) = def.column_index(name) else {
-                // `resolve_unique_index_expr` reads a plain column at the
-                // target's position.
-                return Err(crate::sql::error_position::at_source_position(
-                    sql_err!(
-                        sqlstate::UNDEFINED_COLUMN,
-                        "column \"{}\" does not exist",
-                        name
-                    ),
-                    oc.target_position,
-                ));
-            };
-            if want[..n].contains(&(index as u16)) {
-                continue;
-            }
-            if n == crate::storage::MAX_INDEX_COLS {
-                return Err(sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "ON CONFLICT target has too many columns"
-                ));
-            }
-            want[n] = index as u16;
-            n += 1;
-        }
-        let arbiters = inferred_arbiters(storage, def, oc, &want[..n], alias, txid, arena)?;
+        let arbiters = inferred_arbiters(storage, def, oc, alias, txid, arena)?;
         if arbiters.keys.iter().all(Option::is_none) {
             return Err(sql_err!(
                 sqlstate::INVALID_COLUMN_REFERENCE,

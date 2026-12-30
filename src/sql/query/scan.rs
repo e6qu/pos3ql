@@ -2333,6 +2333,25 @@ pub(super) fn index_expression_matches<'a, Resolve>(
 where
     Resolve: FnMut(&Expr<'a>) -> Option<usize>,
 {
+    index_expression_matches_with_call_names(
+        stored,
+        candidate,
+        definition,
+        resolve_candidate,
+        str::eq_ignore_ascii_case,
+    )
+}
+
+pub(super) fn index_expression_matches_with_call_names<'a, Resolve>(
+    stored: &Expr<'_>,
+    candidate: &Expr<'a>,
+    definition: crate::storage::RelationDefinition<'_>,
+    resolve_candidate: &mut Resolve,
+    same_call_name: fn(&str, &str) -> bool,
+) -> bool
+where
+    Resolve: FnMut(&Expr<'a>) -> Option<usize>,
+{
     if stored == candidate {
         return true;
     }
@@ -2343,7 +2362,13 @@ where
         ..
     } = candidate
     {
-        return index_expression_matches(stored, source, definition, resolve_candidate);
+        return index_expression_matches_with_call_names(
+            stored,
+            source,
+            definition,
+            resolve_candidate,
+            same_call_name,
+        );
     }
     match (stored, candidate) {
         (Expr::WholeRow(_), candidate) => resolve_candidate(candidate) == Some(WHOLE_ROW_KEY),
@@ -2366,7 +2391,13 @@ where
             },
         ) => {
             left_op == right_op
-                && index_expression_matches(left, right, definition, resolve_candidate)
+                && index_expression_matches_with_call_names(
+                    left,
+                    right,
+                    definition,
+                    resolve_candidate,
+                    same_call_name,
+                )
         }
         (
             Expr::Binary {
@@ -2383,8 +2414,20 @@ where
             },
         ) => {
             left_op == right_op
-                && index_expression_matches(left_lhs, right_lhs, definition, resolve_candidate)
-                && index_expression_matches(left_rhs, right_rhs, definition, resolve_candidate)
+                && index_expression_matches_with_call_names(
+                    left_lhs,
+                    right_lhs,
+                    definition,
+                    resolve_candidate,
+                    same_call_name,
+                )
+                && index_expression_matches_with_call_names(
+                    left_rhs,
+                    right_rhs,
+                    definition,
+                    resolve_candidate,
+                    same_call_name,
+                )
         }
         (
             Expr::Cast {
@@ -2402,7 +2445,13 @@ where
         ) => {
             left_mod == right_mod
                 && left_name.eq_ignore_ascii_case(right_name)
-                && index_expression_matches(left, right, definition, resolve_candidate)
+                && index_expression_matches_with_call_names(
+                    left,
+                    right,
+                    definition,
+                    resolve_candidate,
+                    same_call_name,
+                )
         }
         (
             Expr::Collate {
@@ -2417,7 +2466,13 @@ where
             },
         ) => {
             left_collation == right_collation
-                && index_expression_matches(left, right, definition, resolve_candidate)
+                && index_expression_matches_with_call_names(
+                    left,
+                    right,
+                    definition,
+                    resolve_candidate,
+                    same_call_name,
+                )
         }
         (
             Expr::IsNull {
@@ -2430,7 +2485,13 @@ where
             },
         ) => {
             left_negated == right_negated
-                && index_expression_matches(left, right, definition, resolve_candidate)
+                && index_expression_matches_with_call_names(
+                    left,
+                    right,
+                    definition,
+                    resolve_candidate,
+                    same_call_name,
+                )
         }
         (
             Expr::Call {
@@ -2467,7 +2528,7 @@ where
             left_kind == right_kind
                 && match (left_bound_oid, right_bound_oid) {
                     (Some(left), Some(right)) => left == right,
-                    (None, None) => left_name.eq_ignore_ascii_case(right_name),
+                    (None, None) => same_call_name(left_name, right_name),
                     _ => false,
                 }
                 && left_bound_strict == right_bound_strict
@@ -2480,7 +2541,13 @@ where
                 && left_filter == right_filter
                 && left_args.len() == right_args.len()
                 && left_args.iter().zip(*right_args).all(|(left, right)| {
-                    index_expression_matches(left, right, definition, resolve_candidate)
+                    index_expression_matches_with_call_names(
+                        left,
+                        right,
+                        definition,
+                        resolve_candidate,
+                        same_call_name,
+                    )
                 })
         }
         _ => false,

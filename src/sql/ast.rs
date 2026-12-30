@@ -5606,8 +5606,11 @@ pub struct OnConflict<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OnConflictTarget<'a> {
-    pub column: Option<&'a str>,
     pub expression: &'a Expr<'a>,
+    pub collation: Option<ParsedCollation<'a>>,
+    pub operator_class: Option<QualName<'a>>,
+    pub ordering_specified: bool,
+    pub nulls_order_specified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

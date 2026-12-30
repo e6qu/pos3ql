@@ -17136,6 +17136,12 @@ pub(crate) fn builtin_operator_class_family(oid: i32) -> Option<(i32, i32)> {
         .map(|class| (class.family_oid(), class.input_oid()))
 }
 
+pub(crate) fn builtin_btree_class_by_name(name: &str) -> Option<(i32, i32)> {
+    BUILTIN_TREE_HASH_CLASSES
+        .iter()
+        .find_map(|class| (class.1 == 403 && class.2 == name).then_some((class.3, class.4)))
+}
+
 /// A built-in binary operator's name, left and right operand types and
 /// commutator.
 pub(crate) fn builtin_binary_operator_row(oid: i32) -> Option<(&'static str, i32, i32, i32)> {

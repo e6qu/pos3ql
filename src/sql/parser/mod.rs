@@ -9727,18 +9727,38 @@ impl<'a> Parser<'a> {
         let target_position = crate::sql::ast::SourcePosition::new(Some(self.peek_at));
         if self.eat_op("(")? {
             loop {
-                let expression = self.expression(0)?;
+                let expression = self.index_element_key()?;
+                let collation = if self.eat_ident("collate")? {
+                    Some(self.collation_name()?)
+                } else {
+                    None
+                };
+                let operator_class = match self.peeked {
+                    Tok::Ident(word) if !matches!(word, "asc" | "desc" | "nulls") => {
+                        Some(self.qual_name("operator class")?)
+                    }
+                    Tok::QuotedIdent(_) => Some(self.qual_name("operator class")?),
+                    _ => None,
+                };
+                // Inference uses the class identity. Parameters tune the
+                // physical index and are only checked by CREATE INDEX.
+                if operator_class.is_some() && self.eat_op("(")? {
+                    self.written_reloptions()?;
+                    self.expect_op(")")?;
+                }
+                let ordering_specified = self.eat_ident("asc")? || self.eat_ident("desc")?;
+                let nulls_order_specified = self.eat_ident("nulls")?;
+                if nulls_order_specified && !self.eat_ident("first")? {
+                    self.expect_ident("last")?;
+                }
                 self.push(
                     &mut target,
                     crate::sql::ast::OnConflictTarget {
-                        column: match expression {
-                            Expr::Column {
-                                qualifier: None,
-                                name,
-                            } => Some(*name),
-                            _ => None,
-                        },
                         expression,
+                        collation,
+                        operator_class,
+                        ordering_specified,
+                        nulls_order_specified,
                     },
                 )?;
                 if !self.eat_op(",")? {

@@ -600,6 +600,11 @@ behavior.
   implicit casts, a qualified target column, unproved branches and analysis
   errors. Conflict keys and predicates use bound routine identities, including
   under search path changes and routine renames.
+- [x] Conflict targets can specify collations and operator classes on
+  columns or expressions. A collation and class written together must match
+  the same index key. Names are resolved in the current search path, and the
+  match uses the operator family and input type. Fixture 1178 also covers
+  named constraint SELECT grants and invalid target expressions.
 
 **Rows, records and routines**
 

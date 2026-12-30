@@ -1288,6 +1288,13 @@ key or predicate names a function, that function must match the one
 recorded when the index was created. EXPLAIN reports
 the indexes selected for execution. [PostgreSQL 18 INSERT](https://www.postgresql.org/docs/18/sql-insert.html)
 
+`ON CONFLICT (label COLLATE "C" text_pattern_ops)` limits inference to
+unique indexes with a matching `label` key. A key must satisfy both options
+when both are written. Operator classes with the same operator family and
+input type match. An operator family is the catalog group that defines
+comparison for related types. `ON CONSTRAINT` requires SELECT on the
+constraint's key columns.
+
 UPDATE, DELETE, MERGE, `ON CONFLICT` and validation keep the selected row
 values; if the table or its definition changed before the write is installed,
 the statement returns `40001`. A full rollback log rejects only the change it

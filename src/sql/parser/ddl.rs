@@ -9323,7 +9323,7 @@ impl<'a> Parser<'a> {
     /// The key of PostgreSQL's `index_elem` in `CREATE INDEX`: a column, a
     /// function call (`func_expr_windowless`) or a parenthesized expression;
     /// any other expression is a syntax error (`(a + 0)` needs parentheses).
-    fn index_element_key(&mut self) -> Result<&'a Expr<'a>, ParseError> {
+    pub(super) fn index_element_key(&mut self) -> Result<&'a Expr<'a>, ParseError> {
         if self.peeked == Tok::Op("(") {
             return self.prefix();
         }

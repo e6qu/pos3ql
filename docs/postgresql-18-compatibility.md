@@ -1283,7 +1283,9 @@ WHERE amount IN (10, 20) DO NOTHING` can infer a unique partial index on
 `order_id` with predicate `amount > 0`. Every arm of an OR must satisfy the
 predicate. PostgreSQL uses this condition to select the index and then
 checks its own predicate on each proposed row. Execution and EXPLAIN
-require SELECT on columns read by the target predicate. EXPLAIN reports
+require SELECT on columns read by the target predicate. When a conflict
+key or predicate names a function, that function must match the one
+recorded when the index was created. EXPLAIN reports
 the indexes selected for execution. [PostgreSQL 18 INSERT](https://www.postgresql.org/docs/18/sql-insert.html)
 
 UPDATE, DELETE, MERGE, `ON CONFLICT` and validation keep the selected row

@@ -2465,8 +2465,11 @@ where
             },
         ) => {
             left_kind == right_kind
-                && left_name.eq_ignore_ascii_case(right_name)
-                && left_bound_oid == right_bound_oid
+                && match (left_bound_oid, right_bound_oid) {
+                    (Some(left), Some(right)) => left == right,
+                    (None, None) => left_name.eq_ignore_ascii_case(right_name),
+                    _ => false,
+                }
                 && left_bound_strict == right_bound_strict
                 && left_argument_names == right_argument_names
                 && left_variadic == right_variadic

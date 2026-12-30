@@ -598,7 +598,8 @@ behavior.
   Execution and EXPLAIN use the same inferred indexes. Fixture 1177
   checks numeric, floating-point, date, timestamp and text comparisons,
   implicit casts, a qualified target column, unproved branches and analysis
-  errors.
+  errors. Conflict keys and predicates use bound routine identities, including
+  under search path changes and routine renames.
 
 **Rows, records and routines**
 

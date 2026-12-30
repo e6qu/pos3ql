@@ -103,3 +103,43 @@ EXPLAIN (COSTS OFF) INSERT INTO arbiter_access VALUES (1, 1) ON CONFLICT (id) WH
 RESET ROLE;
 DROP TABLE arbiter_access;
 DROP ROLE arbiter_loader;
+
+-- A routine's identity is part of both the index key and its predicate.
+CREATE SCHEMA arbiter_original;
+CREATE SCHEMA arbiter_shadow;
+CREATE FUNCTION arbiter_original.key_value(v int) RETURNS int LANGUAGE sql IMMUTABLE
+  SET search_path TO pg_catalog AS $$ SELECT v % 10 $$;
+CREATE FUNCTION arbiter_original.is_active(v int) RETURNS boolean LANGUAGE sql IMMUTABLE
+  SET search_path TO pg_catalog AS $$ SELECT v > 0 $$;
+CREATE FUNCTION arbiter_shadow.key_value(v int) RETURNS int LANGUAGE sql IMMUTABLE
+  SET search_path TO pg_catalog AS $$ SELECT v + 1 $$;
+CREATE FUNCTION arbiter_shadow.is_active(v int) RETURNS boolean LANGUAGE sql IMMUTABLE
+  SET search_path TO pg_catalog AS $$ SELECT v < 0 $$;
+CREATE TABLE arbiter_routines (id int, state int, mark int);
+SET search_path = arbiter_original, public;
+CREATE UNIQUE INDEX arbiter_routine_key ON arbiter_routines (key_value(id)) WHERE is_active(state);
+INSERT INTO arbiter_routines VALUES (11, 1, 0);
+
+SET search_path = arbiter_shadow, public;
+INSERT INTO arbiter_routines VALUES (21, 1, 1)
+  ON CONFLICT (key_value(id)) WHERE arbiter_original.is_active(state) DO NOTHING;
+INSERT INTO arbiter_routines VALUES (21, 1, 1)
+  ON CONFLICT (arbiter_original.key_value(id)) WHERE is_active(state) DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_routines AS proposed VALUES (21, 1, 1)
+  ON CONFLICT (arbiter_original.key_value(proposed.id))
+  WHERE arbiter_original.is_active(proposed.state) DO NOTHING;
+INSERT INTO arbiter_routines AS proposed VALUES (21, 1, 1)
+  ON CONFLICT (arbiter_original.key_value(proposed.id))
+  WHERE arbiter_original.is_active(proposed.state)
+  DO UPDATE SET mark = excluded.mark RETURNING id, mark;
+
+ALTER FUNCTION arbiter_original.key_value(int) RENAME TO new_key;
+ALTER FUNCTION arbiter_original.is_active(int) RENAME TO new_predicate;
+INSERT INTO arbiter_routines VALUES (31, 1, 2)
+  ON CONFLICT (arbiter_original.new_key(id)) WHERE arbiter_original.new_predicate(state)
+  DO UPDATE SET mark = excluded.mark RETURNING id, mark;
+RESET search_path;
+DROP TABLE arbiter_routines;
+DROP FUNCTION arbiter_shadow.key_value(int), arbiter_shadow.is_active(int);
+DROP FUNCTION arbiter_original.new_key(int), arbiter_original.new_predicate(int);
+DROP SCHEMA arbiter_shadow, arbiter_original;

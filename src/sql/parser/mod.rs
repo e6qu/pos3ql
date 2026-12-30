@@ -9727,9 +9727,7 @@ impl<'a> Parser<'a> {
         let target_position = crate::sql::ast::SourcePosition::new(Some(self.peek_at));
         if self.eat_op("(")? {
             loop {
-                let start = self.peek_at;
                 let expression = self.expression(0)?;
-                let expression_text = self.text[start..self.peek_at].trim_end();
                 self.push(
                     &mut target,
                     crate::sql::ast::OnConflictTarget {
@@ -9741,7 +9739,6 @@ impl<'a> Parser<'a> {
                             _ => None,
                         },
                         expression,
-                        expression_text,
                     },
                 )?;
                 if !self.eat_op(",")? {

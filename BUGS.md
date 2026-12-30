@@ -43,6 +43,10 @@ validates binary output types even when the query returns no rows.
 Worker coverage includes identity resets at commit, role renames across
 connections, and snapshot imports in implicit transaction blocks. The SQL
 fixtures check diagnostics against behavior verified on PostgreSQL 18.7.
+The conflict inference fixture checks that a stored expression key and
+predicate still match after their routines are renamed. A same-named
+routine selected on the search path must fail inference. The binding probe
+also checks the number of routine calls during DO NOTHING and DO UPDATE.
 Transaction fixtures also cover ordered options, local defaults, and the
 restrictions on changing transaction options after a query or inside a
 savepoint. Worker fixtures also cover resuming a blocked `COPY FROM STDIN`

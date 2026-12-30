@@ -8858,14 +8858,6 @@ fn partition_key_oid<
     oldest.ok_or_else(missing)
 }
 
-fn same_index_expression(stored: &str, target: &str) -> bool {
-    let target = target.trim();
-    stored == target
-        || (target.starts_with('(')
-            && target.ends_with(')')
-            && stored == target[1..target.len() - 1].trim())
-}
-
 /// The unique keys an `ON CONFLICT (...) [WHERE ...]` target infers, as
 /// PostgreSQL's `infer_arbiter_indexes` does: each immediate unique
 /// constraint or index whose plain key columns are the target's columns and
@@ -8880,6 +8872,10 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<KeyArbiters, SqlError> {
+    use super::query::index_paths::arbiter::{
+        InferencePredicate, bind_target_routines, same_expression,
+    };
+
     let mut arbiters = KeyArbiters::empty();
     let expression_targets = || oc.target.iter().filter(|target| target.column.is_none());
     let same = |keys: &[u16]| {
@@ -8921,11 +8917,10 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
             arbiters.push(candidate)?;
         }
     }
-    use super::query::index_paths::arbiter::InferencePredicate;
-    let definition = Some(crate::storage::RelationDefinition::from_definition(def));
+    let definition = crate::storage::RelationDefinition::from_definition(def);
     let target_scope = CatalogCols {
         remote_ctid: false,
-        definition,
+        definition: Some(definition),
         alias,
         output_aliases: &[],
         storage,
@@ -8936,7 +8931,17 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
         alias: None,
         ..target_scope
     };
-    let target = crate::sql::error_position::with_analysis(|| {
+    let (target_keys, target_predicate) = crate::sql::error_position::with_analysis(|| {
+        let mut keys = crate::mem::arena::ArenaList::new(arena);
+        for target in expression_targets() {
+            infer_type_res(target.expression, &target_scope)?;
+            keys.push(bind_target_routines(
+                target.expression,
+                &target_scope,
+                arena,
+            )?)
+            .map_err(|_| super::eval::arena_full())?;
+        }
         if let Some(predicate) = oc.target_where {
             if let Some(subquery) = predicate.first_subquery() {
                 return Err(crate::sql::error_position::at_node(
@@ -8961,7 +8966,14 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
                 arena,
             )?;
         }
-        InferencePredicate::prepare(oc.target_where, &target_scope, arena)
+        let predicate = oc
+            .target_where
+            .map(|predicate| bind_target_routines(predicate, &target_scope, arena))
+            .transpose()?;
+        Ok((
+            keys.as_slice(),
+            InferencePredicate::prepare(predicate, &target_scope, arena)?,
+        ))
     })?;
     for index in storage.unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid) {
         let keys = &index.columns[..index.n_cols];
@@ -8978,21 +8990,34 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
         {
             continue;
         }
-        let covered = expression_targets().all(|target| {
-            expressions
-                .iter()
-                .flatten()
-                .any(|stored| same_index_expression(stored.as_str(), target.expression_text))
-        }) && expressions.iter().flatten().all(|stored| {
-            expression_targets()
-                .any(|target| same_index_expression(stored.as_str(), target.expression_text))
-        });
-        if !covered {
-            continue;
-        }
-        if let Some(source) = index.predicate {
-            let mark = arena.mark();
-            let proved = (|| {
+        let mark = arena.mark();
+        let covers_target = (|| {
+            let mut stored_keys = [None; crate::storage::MAX_INDEX_COLS];
+            for (position, source) in expressions.iter().enumerate() {
+                if let Some(source) = source {
+                    stored_keys[position] = Some(expression_bindings::bound_index_expression(
+                        source.as_str(),
+                        storage,
+                        &index,
+                        crate::storage::ExpressionOwner::IndexKey(position as u8),
+                        txid,
+                        arena,
+                    )?);
+                }
+            }
+            let stored_keys = stored_keys.iter().flatten().copied();
+            if !target_keys.iter().all(|target| {
+                stored_keys
+                    .clone()
+                    .any(|stored| same_expression(stored, target, definition))
+            }) || !stored_keys.clone().all(|stored| {
+                target_keys
+                    .iter()
+                    .any(|target| same_expression(stored, target, definition))
+            }) {
+                return Ok(false);
+            }
+            if let Some(source) = index.predicate {
                 let stored = expression_bindings::bound_index_expression(
                     source.as_str(),
                     storage,
@@ -9002,14 +9027,15 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
                     arena,
                 )?;
                 let required = InferencePredicate::prepare_stored(stored, &stored_scope, arena)?;
-                target.implies(required, &stored_scope, arena)
-            })();
-            // The proof keeps only its verdict. The prepared target
-            // precedes the mark and remains live for the other indexes.
-            unsafe { arena.rewind_to(mark) };
-            if !proved? {
-                continue;
+                return target_predicate.implies(required, &stored_scope, arena);
             }
+            Ok(true)
+        })();
+        // The proof retains only its verdict. The bound target precedes
+        // the mark and remains live for the other indexes.
+        unsafe { arena.rewind_to(mark) };
+        if !covers_target? {
+            continue;
         }
         let oid = index.relation_oid();
         let candidate = if index.mutable_for(txid).immediate {

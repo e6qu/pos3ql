@@ -2,15 +2,107 @@
 //! expressions, so inference never substitutes selectivity estimates for
 //! constants or uses the row proposed by INSERT.
 
-use crate::mem::arena::{Arena, ArenaList};
-use crate::sql::ast::{BinaryOp, Collation, Expr, UnaryOp};
-use crate::sql::eval::{self, SqlError};
-use crate::sql::exec::{CatalogCols, RowCtx, infer_type_res};
+use crate::mem::arena::{Arena, ArenaFull, ArenaList};
+use crate::sql::ast::{BinaryOp, CallKind, Collation, Expr, UnaryOp, rewrite_expression};
+use crate::sql::eval::{self, CatalogAccess, RoutineCallTarget, SqlError};
+use crate::sql::exec::{CatalogCols, RowCtx, infer_routine_argument_oid, infer_type_res};
 use crate::sql::types::{ArrElem, BtreeOperatorClass, ColType, Datum};
 use crate::storage::RelationDefinition;
 
 use super::Comparison;
 use super::predicate::{self, ProofNode};
+
+/// Gives target calls the same routine identities as the stored index
+/// expressions. Resolve each call in the statement's typed relation scope.
+pub(crate) fn bind_target_routines<'a>(
+    expression: &'a Expr<'a>,
+    scope: &CatalogCols<'_>,
+    arena: &'a Arena,
+) -> Result<&'a Expr<'a>, SqlError> {
+    struct BindError(SqlError);
+    impl From<ArenaFull> for BindError {
+        fn from(_: ArenaFull) -> Self {
+            Self(eval::arena_full())
+        }
+    }
+
+    fn bind<'a>(
+        node: &'a Expr<'a>,
+        scope: &CatalogCols<'_>,
+        catalog: &dyn CatalogAccess,
+        arena: &'a Arena,
+    ) -> Result<Option<&'a Expr<'a>>, BindError> {
+        let Expr::Call {
+            kind: CallKind::Routine,
+            bound_oid: None,
+            name,
+            args,
+            argument_names,
+            variadic,
+            ..
+        } = *node
+        else {
+            return Ok(None);
+        };
+        let mut types = [0; crate::storage::MAX_ROUTINE_ARGUMENTS];
+        let Some(types) = types.get_mut(..args.len()) else {
+            return Ok(None);
+        };
+        for (output, arg) in types.iter_mut().zip(args) {
+            *output = infer_routine_argument_oid(arg, scope).map_err(BindError)?;
+        }
+        let Some(RoutineCallTarget::Stored { oid, .. }) = catalog
+            .resolve_routine_call(
+                name,
+                CallKind::Routine,
+                None,
+                argument_names,
+                variadic,
+                types,
+            )
+            .map_err(BindError)?
+        else {
+            return Ok(None);
+        };
+        let args = crate::sql::ast::rewrite_expressions(
+            args,
+            arena,
+            &mut |child| bind(child, scope, catalog, arena),
+            &mut false,
+        )?;
+        let mut call = *node;
+        if let Expr::Call {
+            args: inputs,
+            bound_oid,
+            ..
+        } = &mut call
+        {
+            *inputs = args;
+            *bound_oid = Some(oid);
+        }
+        Ok(Some(arena.alloc(call)?))
+    }
+
+    let catalog = super::super::storage_catalog(scope.storage, arena, scope.txid);
+    rewrite_expression(expression, arena, &mut |node| {
+        bind(node, scope, &catalog, arena)
+    })
+    .map_err(|BindError(error)| error)
+}
+
+pub(crate) fn same_expression(
+    stored: &Expr<'_>,
+    target: &Expr<'_>,
+    definition: RelationDefinition<'_>,
+) -> bool {
+    let mut resolve = |expression: &Expr<'_>| match expression {
+        Expr::Column { name, .. } | Expr::SchemaColumn { name, .. } => {
+            definition.column_index(name)
+        }
+        _ => None,
+    };
+    super::super::scan::index_expression_matches(stored, target, definition, &mut resolve)
+}
 
 #[derive(Clone, Copy)]
 enum Condition<'a> {
@@ -578,13 +670,7 @@ impl<'a> Conditions<'a, '_> {
 
     fn same(&self, left: &Expr<'_>, right: &Expr<'_>) -> bool {
         let definition = self.scope.definition.unwrap_or(RelationDefinition::EMPTY);
-        let mut resolve = |expression: &Expr<'_>| match expression {
-            Expr::Column { name, .. } | Expr::SchemaColumn { name, .. } => {
-                definition.column_index(name)
-            }
-            _ => None,
-        };
-        super::super::scan::index_expression_matches(left, right, definition, &mut resolve)
+        same_expression(left, right, definition)
     }
 
     fn atom_proves(

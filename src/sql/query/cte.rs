@@ -10151,7 +10151,6 @@ fn subst_on_conflict_targets<'a>(
             .push(OnConflictTarget {
                 column: target.column,
                 expression: subst_expr(target.expression, context, arena)?,
-                expression_text: target.expression_text,
             })
             .map_err(|_| arena_full())?;
     }

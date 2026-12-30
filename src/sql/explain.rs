@@ -14289,6 +14289,7 @@ fn conflict_resolution(
     slot: usize,
     exposed: &str,
     on_conflict: &crate::sql::ast::OnConflict<'_>,
+    arbiter: &crate::sql::exec::Arbiter,
     arena: &Arena,
 ) -> Result<Conflict, SqlError> {
     let definition = storage.table_def(slot, txid);
@@ -14321,141 +14322,11 @@ fn conflict_resolution(
         }
         None => None,
     };
-    // The target's plain columns, as a set: an index arbitrates when its
-    // plain key columns are the same set.
-    let mut wanted = [usize::MAX; crate::storage::MAX_INDEX_COLS];
-    let mut wanted_count = 0;
-    let mut wanted_overflow = false;
-    for target in on_conflict.target {
-        let Some(column) = target.column.and_then(|name| definition.column_index(name)) else {
-            continue;
-        };
-        if wanted[..wanted_count].contains(&column) {
-            continue;
-        }
-        match wanted.get_mut(wanted_count) {
-            Some(slot) => *slot = column,
-            None => wanted_overflow = true,
-        }
-        wanted_count += 1;
-    }
-    let wanted = &wanted[..wanted_count.min(wanted.len())];
-    let (schema, table) = (definition.schema, definition.name);
-    // The key expressions and predicate of each unique index, by name.
-    let stored = |name: &str| {
-        storage
-            .unique_indexes_for(schema.as_str(), table.as_str(), txid)
-            .find(|index| index.name.as_str() == name)
-    };
     let mut found = [(0i32, StackStr::<64>::new()); MAX_ARBITERS];
     let mut count = 0;
     let mut overflow = false;
-    let mut failure = None;
     crate::sql::catalog::planner_indexes(storage, txid, slot, &mut |index| {
-        if failure.is_some() {
-            return;
-        }
-        let keys = &index.columns[..index.n_cols];
-        let plain = || {
-            keys.iter()
-                .zip(&index.expression_keys)
-                .filter(|(_, expression)| !**expression)
-                .map(|(&column, _)| usize::from(column))
-        };
-        let same_columns = !wanted_overflow
-            && plain().all(|column| wanted.contains(&column))
-            && wanted
-                .iter()
-                .all(|column| plain().any(|key| key == *column));
-        let arbitrates = match on_conflict.constraint {
-            Some(name) => index.name.as_str() == name,
-            None if on_conflict.target.is_empty()
-                || !index.unique
-                || !index.immediate
-                || !same_columns =>
-            {
-                false
-            }
-            None => {
-                let held = (index.partial
-                    || index.expression_keys[..index.n_cols].iter().any(|&key| key))
-                .then(|| stored(index.name.as_str()));
-                match held {
-                    None => !on_conflict
-                        .target
-                        .iter()
-                        .any(|target| target.column.is_none()),
-                    Some(None) => false,
-                    Some(Some(held)) => {
-                        let expressions = &held.expressions[..held.n_cols];
-                        // Each target expression is a key expression, and
-                        // each key expression is in the target.
-                        let covered = on_conflict
-                            .target
-                            .iter()
-                            .filter(|target| target.column.is_none())
-                            .all(|target| {
-                                expressions.iter().flatten().any(|stored| {
-                                    crate::sql::exec::same_index_expression(
-                                        stored.as_str(),
-                                        target.expression_text,
-                                    )
-                                })
-                            })
-                            && expressions.iter().flatten().all(|stored| {
-                                on_conflict.target.iter().any(|target| {
-                                    target.column.is_none()
-                                        && crate::sql::exec::same_index_expression(
-                                            stored.as_str(),
-                                            target.expression_text,
-                                        )
-                                })
-                            });
-                        covered
-                            && match (held.predicate, on_conflict.target_where) {
-                                (None, _) => true,
-                                (Some(_), None) => false,
-                                (Some(source), Some(target_where)) => {
-                                    match arena
-                                        .alloc_str(source.as_str())
-                                        .map_err(|_| arena_full())
-                                        .and_then(|text| {
-                                            crate::sql::parser::parse_expr(text, arena).map_err(
-                                                |_| {
-                                                    sql_err!(
-                                                        sqlstate::INTERNAL_ERROR,
-                                                        "stored index predicate does not parse"
-                                                    )
-                                                },
-                                            )
-                                        }) {
-                                        Ok(predicate) => {
-                                            let mut resolve =
-                                                |expression: &Expr<'_>| match expression {
-                                                    Expr::Column { name, .. } => {
-                                                        definition.column_index(name)
-                                                    }
-                                                    _ => None,
-                                                };
-                                            query::predicate_is_implied(
-                                                predicate,
-                                                &[Some(target_where)],
-                                                &definition,
-                                                &mut resolve,
-                                            )
-                                        }
-                                        Err(error) => {
-                                            failure = Some(error);
-                                            false
-                                        }
-                                    }
-                                }
-                            }
-                    }
-                }
-            }
-        };
-        if arbitrates {
+        if arbiter.explains_index(&definition, index.oid) {
             match found.get_mut(count) {
                 Some(entry) => *entry = (index.oid, index.name),
                 None => overflow = true,
@@ -14464,9 +14335,6 @@ fn conflict_resolution(
         }
     });
     drop(definition);
-    if let Some(error) = failure {
-        return Err(error);
-    }
     if overflow {
         return Err(sql_err!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -14589,19 +14457,42 @@ fn plan_write<'a>(
         && let Some(slot) = relation_slot(storage, txid, target.schema, target.name)
     {
         // The analysis and planning errors of the arbiter the write uses.
-        crate::sql::exec::resolve_arbiter(
-            storage,
-            &*storage.table_def(slot, txid),
-            on_conflict,
-            txid,
-            arena,
-        )?;
+        let (arbiter, read) = {
+            let definition = storage.table_def(slot, txid);
+            let arbiter = crate::sql::exec::resolve_arbiter(
+                storage,
+                &definition,
+                on_conflict,
+                alias,
+                txid,
+                arena,
+            )?;
+            let read = crate::sql::exec::arbiter_read_columns(
+                on_conflict,
+                &definition,
+                alias,
+                storage,
+                txid,
+                arena,
+            )?;
+            (arbiter, read)
+        };
+        if !read.is_empty() {
+            crate::sql::exec::require_table_column_privilege(
+                storage,
+                slot,
+                crate::storage::PrivilegeSet::SELECT,
+                read,
+                txid,
+            )?;
+        }
         let conflict = conflict_resolution(
             storage,
             txid,
             slot,
             alias.unwrap_or(target.name),
             on_conflict,
+            &arbiter,
             arena,
         )?;
         plan.conflict = Some(&*arena.alloc(conflict).map_err(|_| arena_full())?);

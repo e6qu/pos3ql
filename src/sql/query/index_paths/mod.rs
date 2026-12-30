@@ -28,6 +28,7 @@ use super::scope::{QueryScope, ResolvedColumn};
 
 pub(super) mod aggregate;
 mod append;
+pub(crate) mod arbiter;
 mod clauses;
 mod expressions;
 mod extended;
@@ -767,6 +768,17 @@ impl Comparison {
             Self::Ge => Self::Le,
             Self::Gt => Self::Lt,
             other => other,
+        }
+    }
+
+    fn negated(self) -> Self {
+        match self {
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Ge => Self::Lt,
+            Self::Gt => Self::Le,
         }
     }
 

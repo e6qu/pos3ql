@@ -133,13 +133,19 @@ fn float_to_numeric<'a>(
     Numeric::parse(decimal.as_str(), arena)
 }
 
-fn date_to_timestamp(date: i32) -> Result<i64, SqlError> {
+pub(crate) fn date_to_timestamp(date: i32) -> Result<i64, SqlError> {
     match date {
         crate::sql::datetime::DATE_INFINITY => Ok(crate::sql::datetime::TIMESTAMP_INFINITY),
         crate::sql::datetime::DATE_NEG_INFINITY => Ok(crate::sql::datetime::TIMESTAMP_NEG_INFINITY),
         finite => i64::from(finite)
             .checked_mul(MICROS_PER_DAY)
-            .ok_or_else(|| overflow("timestamp")),
+            .filter(|&value| crate::sql::datetime_input::finite_timestamp_is_valid(value))
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::DATETIME_FIELD_OVERFLOW,
+                    "date out of range for timestamp"
+                )
+            }),
     }
 }
 

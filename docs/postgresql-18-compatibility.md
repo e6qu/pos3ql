@@ -1126,6 +1126,10 @@ PostgreSQL's message boundaries for both rows and empty results.
   ([PostgreSQL rules](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/variable.c#L251),
   [bounds](https://github.com/postgres/postgres/blob/REL_18_6/src/timezone/localtime.c#L667)).
   `NaN` returns `0A000`.
+- A finite date beyond the timestamp range sorts between finite timestamps
+  and positive infinity. A conversion that requires that date to fit a
+  timestamp fails with `22008` (`date out of range for timestamp`).
+
 - Date and time input decodes text as PostgreSQL 18.6 does
   ([`datetime.c`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/datetime.c)).
   Numbers read in the `DateStyle` field order: `'05/01/2024'::date` is May 1
@@ -1272,6 +1276,17 @@ execute MERGE on relation "orders_archive"`). Without `ORDER BY`, reads and
 default partition last, a `NULL`-only list partition after the other list
 partitions, hash partitions by modulus and remainder), inheritance children
 level by level in creation order.
+
+For a partial unique index, the `WHERE` inside the `ON CONFLICT` target
+must imply the index's predicate. For example, `ON CONFLICT (order_id)
+WHERE amount IN (10, 20) DO NOTHING` can infer a unique partial index on
+`order_id` with predicate `amount > 0`. Every arm of an OR must satisfy the
+predicate. PostgreSQL uses this condition to select the index and then
+checks its own predicate on each proposed row. Execution and EXPLAIN
+require SELECT on columns read by the target predicate. When a conflict
+key or predicate names a function, that function must match the one
+recorded when the index was created. EXPLAIN reports
+the indexes selected for execution. [PostgreSQL 18 INSERT](https://www.postgresql.org/docs/18/sql-insert.html)
 
 UPDATE, DELETE, MERGE, `ON CONFLICT` and validation keep the selected row
 values; if the table or its definition changed before the write is installed,

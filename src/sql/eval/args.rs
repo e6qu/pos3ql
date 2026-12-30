@@ -417,22 +417,27 @@ pub(crate) fn datum_numeric<'a>(
     }
 }
 
-/// Text form of a datum for concat-family functions.
-/// A date/time value as microseconds for OVERLAPS comparison, or None for NULL
-/// or a non-temporal value.
-pub(crate) fn overlaps_micros(d: &Datum) -> Option<i64> {
-    match d {
-        Datum::Date(days) => Some(*days as i64 * 86_400_000_000),
+/// A date/time value as microseconds for OVERLAPS comparison, or None for
+/// NULL or a non-temporal value.
+pub(crate) fn overlaps_micros(d: &Datum) -> Result<Option<i64>, SqlError> {
+    Ok(match d {
+        Datum::Date(days) => Some(super::cast::date_to_timestamp(*days)?),
         Datum::Timestamp(v) | Datum::Timestamptz(v) | Datum::Time(v) => Some(*v),
         _ => None,
-    }
+    })
 }
 
 /// The end microseconds of an OVERLAPS pair whose start is `start`: either the
 /// end value directly, or `start` advanced by an interval end.
-pub(crate) fn overlaps_end_micros(start: &Datum, end: &Datum) -> Option<i64> {
+pub(crate) fn overlaps_end_micros(start: &Datum, end: &Datum) -> Result<Option<i64>, SqlError> {
     if let Datum::Interval(iv) = end {
-        return overlaps_micros(start).map(|s| crate::sql::datetime::add_interval(s, *iv));
+        return overlaps_micros(start)?
+            .map(|start| {
+                crate::sql::datetime::checked_add_interval(start, *iv).ok_or_else(|| {
+                    sql_err!(sqlstate::DATETIME_FIELD_OVERFLOW, "timestamp out of range")
+                })
+            })
+            .transpose();
     }
     overlaps_micros(end)
 }

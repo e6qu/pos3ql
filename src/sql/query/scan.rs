@@ -2202,7 +2202,12 @@ where
             continue;
         }
         let key_matches = match expression {
-            Some(stored) => index_expression_matches(stored, left, definition, resolve_candidate),
+            Some(stored) => index_expression_matches(
+                stored,
+                left,
+                crate::storage::RelationDefinition::from_definition(definition),
+                resolve_candidate,
+            ),
             None => resolve_candidate(left) == Some(index.columns[position] as usize),
         };
         if key_matches {
@@ -2319,10 +2324,10 @@ fn scope_whole_row(scope: &QueryScope<'_>, table: usize, expression: &Expr<'_>) 
         .then_some(WHOLE_ROW_KEY)
 }
 
-fn index_expression_matches<'a, Resolve>(
+pub(super) fn index_expression_matches<'a, Resolve>(
     stored: &Expr<'_>,
     candidate: &Expr<'a>,
-    definition: &TableDef,
+    definition: crate::storage::RelationDefinition<'_>,
     resolve_candidate: &mut Resolve,
 ) -> bool
 where
@@ -2342,9 +2347,12 @@ where
     }
     match (stored, candidate) {
         (Expr::WholeRow(_), candidate) => resolve_candidate(candidate) == Some(WHOLE_ROW_KEY),
-        (Expr::Column { name: stored, .. }, candidate @ Expr::Column { .. }) => {
-            definition.column_index(stored) == resolve_candidate(candidate)
-        }
+        (
+            Expr::Column { name: stored, .. } | Expr::SchemaColumn { name: stored, .. },
+            candidate @ (Expr::Column { .. } | Expr::SchemaColumn { .. }),
+        ) => definition
+            .column_index(stored)
+            .is_some_and(|column| resolve_candidate(candidate) == Some(column)),
         (
             Expr::Unary {
                 operator: left_op,
@@ -2457,8 +2465,11 @@ where
             },
         ) => {
             left_kind == right_kind
-                && left_name.eq_ignore_ascii_case(right_name)
-                && left_bound_oid == right_bound_oid
+                && match (left_bound_oid, right_bound_oid) {
+                    (Some(left), Some(right)) => left == right,
+                    (None, None) => left_name.eq_ignore_ascii_case(right_name),
+                    _ => false,
+                }
                 && left_bound_strict == right_bound_strict
                 && left_argument_names == right_argument_names
                 && left_variadic == right_variadic
@@ -2495,6 +2506,7 @@ fn conjunct_implies<'a, Resolve>(
 where
     Resolve: FnMut(&Expr<'a>) -> Option<usize>,
 {
+    let definition = crate::storage::RelationDefinition::from_definition(definition);
     if index_expression_matches(required, query, definition, resolve_candidate) {
         return true;
     }
@@ -2604,7 +2616,7 @@ where
     }
 }
 
-pub(crate) fn predicate_is_implied<'a, Resolve>(
+fn predicate_is_implied<'a, Resolve>(
     required: &Expr<'_>,
     queries: &[Option<&'a Expr<'a>>],
     definition: &TableDef,
@@ -2821,9 +2833,12 @@ where
         let mut resolve_key = |candidate: &Expr<'a>| {
             for (position, expression) in expressions[..index.n_cols].iter().enumerate() {
                 let matches = match expression {
-                    Some(stored) => {
-                        index_expression_matches(stored, candidate, definition, resolve_candidate)
-                    }
+                    Some(stored) => index_expression_matches(
+                        stored,
+                        candidate,
+                        crate::storage::RelationDefinition::from_definition(definition),
+                        resolve_candidate,
+                    ),
                     None => resolve_candidate(candidate) == Some(index.columns[position] as usize),
                 };
                 if matches {
@@ -3055,9 +3070,12 @@ where
             let key_matches =
                 |position: usize, target: &Expr<'a>, resolve_candidate: &mut Resolve| {
                     match expressions[position] {
-                        Some(stored) => {
-                            index_expression_matches(stored, target, definition, resolve_candidate)
-                        }
+                        Some(stored) => index_expression_matches(
+                            stored,
+                            target,
+                            crate::storage::RelationDefinition::from_definition(definition),
+                            resolve_candidate,
+                        ),
                         None => resolve_candidate(target) == Some(index.columns[position] as usize),
                     }
                 };
@@ -3659,7 +3677,7 @@ pub(crate) fn ordered_index_access_plan<'a>(
                     Some(stored) => index_expression_matches(
                         stored,
                         order_targets[0],
-                        definition,
+                        crate::storage::RelationDefinition::from_definition(definition),
                         &mut resolve_column,
                     ),
                     None => {

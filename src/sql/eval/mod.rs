@@ -13782,7 +13782,7 @@ fn call<'a>(
                     Datum::Int8(v)
                 });
             }
-            if let Some((base, kind)) = timestamp_series_start(&start) {
+            if let Some((base, kind)) = timestamp_series_start(&start)? {
                 if args.len() != 3 {
                     return Err(sql_err!(
                         sqlstate::UNDEFINED_FUNCTION,
@@ -13790,7 +13790,7 @@ fn call<'a>(
                     ));
                 }
                 let stop_micros =
-                    timestamp_series_start(&cast_to(stop, kind.coltype(), arena)?).map(|(m, _)| m);
+                    timestamp_series_start(&cast_to(stop, kind.coltype(), arena)?)?.map(|(m, _)| m);
                 // The step is an interval — coerce a bare string literal, as
                 // PostgreSQL's function resolution does.
                 let Datum::Interval(step_iv) = cast_to(step, ColType::Interval, arena)? else {
@@ -15172,13 +15172,13 @@ pub fn timestamp_series_count(
 /// The base micros and result kind of a temporal `generate_series` start value,
 /// or None when it is not a date/timestamp. A `date` becomes UTC-midnight
 /// timestamptz.
-pub fn timestamp_series_start(d: &Datum) -> Option<(i64, SeriesKind)> {
-    match d {
+pub fn timestamp_series_start(d: &Datum) -> Result<Option<(i64, SeriesKind)>, SqlError> {
+    Ok(match d {
         Datum::Timestamp(v) => Some((*v, SeriesKind::Timestamp)),
         Datum::Timestamptz(v) => Some((*v, SeriesKind::Timestamptz)),
-        Datum::Date(days) => Some((*days as i64 * 86_400_000_000, SeriesKind::Timestamptz)),
+        Datum::Date(days) => Some((cast::date_to_timestamp(*days)?, SeriesKind::Timestamptz)),
         _ => None,
-    }
+    })
 }
 
 /// `json -> key/index` and `json ->> key/index`. A missing member yields NULL;
@@ -16225,7 +16225,7 @@ fn array_concat<'a>(l: Datum<'a>, r: Datum<'a>, arena: &'a Arena) -> Result<Datu
 fn timestamp_micros(name: &str, d: Datum) -> Result<i64, SqlError> {
     match d {
         Datum::Timestamp(t) | Datum::Timestamptz(t) => Ok(t),
-        Datum::Date(day) => Ok(i64::from(day) * 86_400_000_000),
+        Datum::Date(day) => cast::date_to_timestamp(day),
         other => Err(function_argument_mismatch(name, &other)),
     }
 }

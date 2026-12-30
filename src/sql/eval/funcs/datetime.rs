@@ -795,7 +795,7 @@ pub(crate) fn dispatch<'a>(
                     }
                     Datum::Date(value) => {
                         return Ok(Datum::Text(to_char::timestamp(
-                            i64::from(value) * 86_400_000_000,
+                            super::super::cast::date_to_timestamp(value)?,
                             fmt,
                             arena,
                         )?));
@@ -1159,12 +1159,12 @@ pub(crate) fn dispatch<'a>(
                 let s2 = eval_full(args[2], arena, params, row, hooks)?;
                 let e2 = eval_full(args[3], arena, params, row, hooks)?;
                 let (Some(mut a_start), Some(mut a_end)) =
-                    (overlaps_micros(&s1), overlaps_end_micros(&s1, &e1))
+                    (overlaps_micros(&s1)?, overlaps_end_micros(&s1, &e1)?)
                 else {
                     return Ok(Datum::Null);
                 };
                 let (Some(mut b_start), Some(mut b_end)) =
-                    (overlaps_micros(&s2), overlaps_end_micros(&s2, &e2))
+                    (overlaps_micros(&s2)?, overlaps_end_micros(&s2, &e2)?)
                 else {
                     return Ok(Datum::Null);
                 };

@@ -5608,7 +5608,6 @@ pub struct OnConflict<'a> {
 pub struct OnConflictTarget<'a> {
     pub column: Option<&'a str>,
     pub expression: &'a Expr<'a>,
-    pub expression_text: &'a str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

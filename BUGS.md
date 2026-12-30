@@ -43,6 +43,10 @@ validates binary output types even when the query returns no rows.
 Worker coverage includes identity resets at commit, role renames across
 connections, and snapshot imports in implicit transaction blocks. The SQL
 fixtures check diagnostics against behavior verified on PostgreSQL 18.7.
+The conflict inference fixture checks that a stored expression key and
+predicate still match after their routines are renamed. A same-named
+routine selected on the search path must fail inference. The binding probe
+also checks the number of routine calls during DO NOTHING and DO UPDATE.
 Transaction fixtures also cover ordered options, local defaults, and the
 restrictions on changing transaction options after a query or inside a
 savepoint. Worker fixtures also cover resuming a blocked `COPY FROM STDIN`
@@ -82,6 +86,17 @@ It checks that creating, renaming or dropping a trigger, including through a
 routine drop, waits for the COPY transaction's relation lock. The worker
 test checks that COPY into a view resumes a blocked AFTER statement trigger
 and preserves the rows and sequence calls already completed.
+
+The conflict inference fixture checks that the target condition selects the
+same partial indexes in EXPLAIN and in execution. A row outside those
+indexes still inserts. The fixture checks numeric, date and text bounds,
+constant lists, cross-type bounds, rejected predicates and errors before the
+first row. EXPLAIN lists deferrable indexes in selection order, and a write
+stops when it reaches the first deferrable index. Execution and EXPLAIN
+both require SELECT on the columns the inference predicate reads. Finite
+dates beyond the timestamp range compare in order.
+Conversions and arithmetic that require an out-of-range timestamp give
+`22008` before multiplying or adding microseconds.
 
 Reactor fixtures cover an owned worker dispatch alongside new PostgreSQL
 and HTTP connections, a concurrent commit, database-local notifications,

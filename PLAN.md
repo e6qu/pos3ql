@@ -593,9 +593,13 @@ behavior.
   rows of 40-row recursions fail with `54000` (`query result exceeds the
   statement arena`). Each restart must reclaim the previous run's rows, as
   the non-recursive store reuses its own.
-- [ ] `ON CONFLICT` inference proves `OR`, `IN` and non-integer ranges in its
-  `WHERE` against a partial unique index's predicate, as
-  `predicate_implied_by` does.
+- [x] `ON CONFLICT` inference proves `OR`, `IN`, constant `ANY` and `ALL`
+  lists and typed ranges against a partial unique index's predicate.
+  Execution and EXPLAIN use the same inferred indexes. Fixture 1177
+  checks numeric, floating-point, date, timestamp and text comparisons,
+  implicit casts, a qualified target column, unproved branches and analysis
+  errors. Conflict keys and predicates use bound routine identities, including
+  under search path changes and routine renames.
 
 **Rows, records and routines**
 

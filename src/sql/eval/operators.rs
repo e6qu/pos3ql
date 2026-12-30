@@ -646,12 +646,35 @@ pub fn compare_datums(l: &Datum, r: &Datum) -> Result<core::cmp::Ordering, SqlEr
     compare_datums_as("=", l, r)
 }
 
-fn date_timestamp_for_compare(date: i32) -> i64 {
+fn date_midnight(date: i32) -> i128 {
     match date {
-        crate::sql::datetime::DATE_INFINITY => crate::sql::datetime::TIMESTAMP_INFINITY,
-        crate::sql::datetime::DATE_NEG_INFINITY => crate::sql::datetime::TIMESTAMP_NEG_INFINITY,
-        finite => i64::from(finite) * 86_400_000_000,
+        datetime::DATE_INFINITY => i128::MAX,
+        datetime::DATE_NEG_INFINITY => i128::MIN,
+        finite => i128::from(finite) * 86_400_000_000,
     }
+}
+
+fn timestamp_order(timestamp: i64) -> i128 {
+    match timestamp {
+        datetime::TIMESTAMP_INFINITY => i128::MAX,
+        datetime::TIMESTAMP_NEG_INFINITY => i128::MIN,
+        finite => i128::from(finite),
+    }
+}
+
+/// A finite date outside the timestamp range still sorts between the
+/// two infinities.
+fn date_timestamp_order(date: i32, timestamp: i64, zoned: bool) -> Result<Ordering, SqlError> {
+    let micros = date_midnight(date);
+    let date = if zoned
+        && let Ok(local) = i64::try_from(micros)
+        && crate::sql::datetime_input::finite_timestamp_is_valid(local)
+    {
+        i128::from(local_timestamp_for_compare(local)?)
+    } else {
+        micros
+    };
+    Ok(date.cmp(&timestamp_order(timestamp)))
 }
 
 fn local_timestamp_for_compare(timestamp: i64) -> Result<i64, SqlError> {
@@ -1313,14 +1336,10 @@ pub(crate) fn compare_datums_as(
             }
             compare_array_values(ra, rb, *element, &mut |x, y| compare_datums(x, y))?
         }
-        (Datum::Date(a), Datum::Timestamp(b)) => date_timestamp_for_compare(*a).cmp(b),
-        (Datum::Timestamp(a), Datum::Date(b)) => a.cmp(&date_timestamp_for_compare(*b)),
-        (Datum::Date(a), Datum::Timestamptz(b)) => {
-            local_timestamp_for_compare(date_timestamp_for_compare(*a))?.cmp(b)
-        }
-        (Datum::Timestamptz(a), Datum::Date(b)) => a.cmp(&local_timestamp_for_compare(
-            date_timestamp_for_compare(*b),
-        )?),
+        (Datum::Date(a), Datum::Timestamp(b)) => date_timestamp_order(*a, *b, false)?,
+        (Datum::Timestamp(a), Datum::Date(b)) => date_timestamp_order(*b, *a, false)?.reverse(),
+        (Datum::Date(a), Datum::Timestamptz(b)) => date_timestamp_order(*a, *b, true)?,
+        (Datum::Timestamptz(a), Datum::Date(b)) => date_timestamp_order(*b, *a, true)?.reverse(),
         (Datum::Uuid(a), Datum::Uuid(b)) => a.cmp(b),
         (Datum::Bytea(a), Datum::Bytea(b)) => a.cmp(b),
         // Network addresses compare common network bits before mask width and
@@ -1746,7 +1765,7 @@ pub(crate) fn arithmetic<'a>(
         ) => {
             let base = match dt {
                 Datum::Timestamp(t) | Datum::Timestamptz(t) => t,
-                Datum::Date(d) => date_timestamp_for_compare(d),
+                Datum::Date(d) => super::cast::date_to_timestamp(d)?,
                 _ => unreachable!(),
             };
             let signed = if operator == BinaryOp::Sub {
@@ -1837,7 +1856,7 @@ pub(crate) fn arithmetic<'a>(
         }
         (BinaryOp::Add, Datum::Date(date), Datum::Time(time))
         | (BinaryOp::Add, Datum::Time(time), Datum::Date(date)) => {
-            let base = date_timestamp_for_compare(date);
+            let base = super::cast::date_to_timestamp(date)?;
             if matches!(
                 base,
                 datetime::TIMESTAMP_INFINITY | datetime::TIMESTAMP_NEG_INFINITY
@@ -1850,7 +1869,7 @@ pub(crate) fn arithmetic<'a>(
         }
         (BinaryOp::Add, Datum::Date(date), Datum::Timetz(time, offset))
         | (BinaryOp::Add, Datum::Timetz(time, offset), Datum::Date(date)) => {
-            let base = date_timestamp_for_compare(date);
+            let base = super::cast::date_to_timestamp(date)?;
             if matches!(
                 base,
                 datetime::TIMESTAMP_INFINITY | datetime::TIMESTAMP_NEG_INFINITY

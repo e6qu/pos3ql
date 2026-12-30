@@ -1,0 +1,549 @@
+//! Predicate proof for partial unique index inference. These are statement
+//! expressions, so inference never substitutes selectivity estimates for
+//! constants or uses the row proposed by INSERT.
+
+use crate::mem::arena::{Arena, ArenaList};
+use crate::sql::ast::{BinaryOp, Collation, Expr, UnaryOp};
+use crate::sql::eval::{self, SqlError};
+use crate::sql::exec::{CatalogCols, RowCtx, infer_type_res};
+use crate::sql::types::{ArrElem, BtreeOperatorClass, ColType, Datum};
+use crate::storage::RelationDefinition;
+
+use super::Comparison;
+use super::predicate::{self, ProofNode};
+
+#[derive(Clone, Copy)]
+enum Condition<'a> {
+    True,
+    Never,
+    Atom(&'a Expr<'a>),
+    NullTest {
+        key: &'a Expr<'a>,
+        negated: bool,
+    },
+    Comparison {
+        key: &'a Expr<'a>,
+        operator: Comparison,
+        value: Datum<'a>,
+        collation: Collation,
+    },
+    And(&'a [Condition<'a>]),
+    Or(&'a [Condition<'a>]),
+}
+
+impl<'a> ProofNode<'a> for Condition<'a> {
+    fn parts(&self, _: &'a Arena) -> Result<Option<(bool, &'a [Self])>, SqlError> {
+        Ok(match *self {
+            Self::And(parts) => Some((true, parts)),
+            Self::Or(parts) => Some((false, parts)),
+            _ => None,
+        })
+    }
+}
+
+/// The clause is classified once, even when it matches several indexes.
+#[derive(Clone, Copy)]
+pub(crate) struct InferencePredicate<'a> {
+    condition: Condition<'a>,
+}
+
+impl<'a> InferencePredicate<'a> {
+    pub(crate) fn prepare(
+        expression: Option<&'a Expr<'a>>,
+        scope: &CatalogCols<'_>,
+        arena: &'a Arena,
+    ) -> Result<Self, SqlError> {
+        let condition = match expression {
+            None => Condition::True,
+            Some(expression) => {
+                let catalog = super::super::storage_catalog(scope.storage, arena, scope.txid);
+                let expression = eval::fold_constants_in_scope(expression, arena, &catalog, scope)?;
+                Conditions { scope, arena }.read(expression)?
+            }
+        };
+        Ok(Self { condition })
+    }
+
+    pub(crate) fn implies(
+        self,
+        required: Self,
+        scope: &CatalogCols<'_>,
+        arena: &'a Arena,
+    ) -> Result<bool, SqlError> {
+        if matches!(required.condition, Condition::True) {
+            return Ok(true);
+        }
+        let conditions = Conditions { scope, arena };
+        predicate::prove(
+            &required.condition,
+            &self.condition,
+            &|predicate, clause| conditions.atom_proves(*predicate, *clause),
+            arena,
+        )
+    }
+}
+
+struct Conditions<'a, 'scope> {
+    scope: &'scope CatalogCols<'scope>,
+    arena: &'a Arena,
+}
+
+impl<'a> Conditions<'a, '_> {
+    fn expression_type(&self, expression: &Expr<'_>) -> Result<Option<ColType>, SqlError> {
+        Ok(ColType::from_oid(infer_type_res(expression, self.scope)?.0))
+    }
+
+    fn constant(&self, expression: &'a Expr<'a>) -> Result<Option<Datum<'a>>, SqlError> {
+        // Planning has already folded immutable expressions. A remaining
+        // cast or call may use session state, so read only literal values
+        // here.
+        match expression {
+            Expr::Collate { operand, .. } => return self.constant(operand),
+            Expr::Cast {
+                operand: Expr::Null,
+                ..
+            } => return Ok(Some(Datum::Null)),
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::NumericLit(_)
+            | Expr::Str(_)
+            | Expr::BitLit(_)
+            | Expr::BoundLiteral { .. }
+            | Expr::Unary {
+                operator: UnaryOp::Neg,
+                operand: Expr::Int(_) | Expr::Float(_) | Expr::NumericLit(_),
+                ..
+            } => {}
+            _ => return Ok(None),
+        }
+        let catalog =
+            super::super::storage_catalog(self.scope.storage, self.arena, self.scope.txid);
+        let value = eval::eval_full(
+            expression,
+            self.arena,
+            eval::NO_PARAMS,
+            &eval::NoColumns,
+            &eval::EvalHooks {
+                catalog: Some(&catalog),
+                ..eval::NO_HOOKS
+            },
+        )?;
+        Ok(Some(value))
+    }
+
+    fn read(&self, expression: &'a Expr<'a>) -> Result<Condition<'a>, SqlError> {
+        let opaque = Condition::Atom(expression);
+        match *expression {
+            Expr::Binary {
+                operator: operator @ (BinaryOp::And | BinaryOp::Or),
+                ..
+            } => {
+                let mut parts = ArenaList::new(self.arena);
+                self.collect(expression, operator, &mut parts)?;
+                let parts = parts.as_slice();
+                if operator == BinaryOp::And
+                    && parts.iter().any(|part| matches!(part, Condition::Never))
+                {
+                    return Ok(Condition::Never);
+                }
+                if operator == BinaryOp::Or
+                    && parts.iter().any(|part| matches!(part, Condition::True))
+                {
+                    return Ok(Condition::True);
+                }
+                Ok(match parts {
+                    [] if operator == BinaryOp::And => Condition::True,
+                    [] => Condition::Never,
+                    [condition] => *condition,
+                    parts if operator == BinaryOp::And => Condition::And(parts),
+                    parts => Condition::Or(parts),
+                })
+            }
+            Expr::Binary {
+                operator,
+                left,
+                right,
+                ..
+            } => {
+                let Some(comparison) = Comparison::of(operator, true) else {
+                    return Ok(opaque);
+                };
+                if let Some(value) = self.constant(right)? {
+                    return Ok(self
+                        .compare(left, operator, comparison, right, value)?
+                        .unwrap_or(opaque));
+                }
+                if let Some(value) = self.constant(left)? {
+                    return Ok(self
+                        .compare(right, operator, comparison.commuted(), left, value)?
+                        .unwrap_or(opaque));
+                }
+                Ok(opaque)
+            }
+            Expr::IsNull { operand, negated } => Ok(Condition::NullTest {
+                key: operand,
+                negated,
+            }),
+            Expr::InList {
+                operand,
+                list,
+                negated,
+                ..
+            } if list.len() <= predicate::MAX_ARRAY => {
+                let operator = if negated {
+                    BinaryOp::NotEq
+                } else {
+                    BinaryOp::Eq
+                };
+                let comparison = if negated {
+                    Comparison::Ne
+                } else {
+                    Comparison::Eq
+                };
+                let parts = self
+                    .arena
+                    .alloc_slice_with(list.len(), |_| Condition::Never)
+                    .map_err(|_| eval::arena_full())?;
+                for (slot, expression) in parts.iter_mut().zip(list) {
+                    let Some(value) = self.constant(expression)? else {
+                        return Ok(opaque);
+                    };
+                    let Some(comparison) =
+                        self.compare(operand, operator, comparison, expression, value)?
+                    else {
+                        return Ok(opaque);
+                    };
+                    *slot = if matches!(comparison, Condition::Never) {
+                        Condition::Comparison {
+                            key: operand,
+                            operator: Comparison::of(operator, true).expect("IN uses equality"),
+                            value: Datum::Null,
+                            collation: self.collation(operand, expression)?,
+                        }
+                    } else {
+                        comparison
+                    };
+                }
+                Ok(Self::list(parts, negated))
+            }
+            Expr::AnyAll {
+                operand,
+                operator,
+                array,
+                all,
+                ..
+            } => {
+                let Some(comparison) = Comparison::of(operator, true) else {
+                    return Ok(opaque);
+                };
+                let Some(key_type) = self.expression_type(operand)? else {
+                    return Ok(opaque);
+                };
+                let Some(value) = self.constant(array)? else {
+                    return Ok(opaque);
+                };
+                let value = if matches!(array, Expr::Str(_))
+                    && let Some(element) = ArrElem::from_coltype(key_type)
+                {
+                    eval::cast_to(value, ColType::Array(element), self.arena)?
+                } else {
+                    value
+                };
+                let Datum::Array { element, raw } = value else {
+                    return Ok(if value.is_null() {
+                        Condition::Never
+                    } else {
+                        opaque
+                    });
+                };
+                let count = crate::sql::array::elements(raw, element).count();
+                if count > predicate::MAX_ARRAY {
+                    return Ok(opaque);
+                }
+                let collation = self.collation(operand, array)?;
+                let parts = self
+                    .arena
+                    .alloc_slice_with(count, |_| Condition::Never)
+                    .map_err(|_| eval::arena_full())?;
+                for (part, value) in parts
+                    .iter_mut()
+                    .zip(crate::sql::array::elements(raw, element))
+                {
+                    let Some(value) =
+                        self.comparison_value(key_type, Some(element.to_coltype()), value)?
+                    else {
+                        return Ok(opaque);
+                    };
+                    *part = Condition::Comparison {
+                        key: operand,
+                        operator: comparison,
+                        value,
+                        collation,
+                    };
+                }
+                Ok(Self::list(parts, all))
+            }
+            Expr::Unary {
+                operator: UnaryOp::Not,
+                operand,
+                ..
+            } => match self.read(operand)? {
+                Condition::NullTest { key, negated } => Ok(Condition::NullTest {
+                    key,
+                    negated: !negated,
+                }),
+                Condition::Comparison {
+                    key,
+                    operator: Comparison::Eq,
+                    value: Datum::Bool(value),
+                    collation,
+                } => Ok(Condition::Comparison {
+                    key,
+                    operator: Comparison::Eq,
+                    value: Datum::Bool(!value),
+                    collation,
+                }),
+                Condition::Comparison {
+                    key,
+                    operator,
+                    value,
+                    collation,
+                } => Ok(Condition::Comparison {
+                    key,
+                    operator: operator.negated(),
+                    value,
+                    collation,
+                }),
+                _ => Ok(opaque),
+            },
+            _ => Ok(match self.constant(expression)? {
+                Some(Datum::Bool(true)) => Condition::True,
+                Some(Datum::Bool(false) | Datum::Null) => Condition::Never,
+                _ if self.expression_type(expression)? == Some(ColType::Bool) => {
+                    Condition::Comparison {
+                        key: expression,
+                        operator: Comparison::Eq,
+                        value: Datum::Bool(true),
+                        collation: Collation::None,
+                    }
+                }
+                _ => opaque,
+            }),
+        }
+    }
+
+    fn list(parts: &'a [Condition<'a>], all: bool) -> Condition<'a> {
+        match parts {
+            [] if all => Condition::True,
+            [] => Condition::Or(parts),
+            [only] => *only,
+            _ if all => Condition::And(parts),
+            _ => Condition::Or(parts),
+        }
+    }
+
+    fn collect(
+        &self,
+        expression: &'a Expr<'a>,
+        operation: BinaryOp,
+        parts: &mut ArenaList<'a, Condition<'a>>,
+    ) -> Result<(), SqlError> {
+        if let Expr::Binary {
+            operator,
+            left,
+            right,
+            ..
+        } = *expression
+            && operator == operation
+        {
+            self.collect(left, operation, parts)?;
+            return self.collect(right, operation, parts);
+        }
+        let condition = self.read(expression)?;
+        // Non-true constants cannot qualify an OR arm. True is the
+        // identity of AND.
+        if !matches!(
+            (operation, condition),
+            (BinaryOp::Or, Condition::Never) | (BinaryOp::And, Condition::True)
+        ) {
+            parts.push(condition).map_err(|_| eval::arena_full())?;
+        }
+        Ok(())
+    }
+
+    fn compare(
+        &self,
+        key: &'a Expr<'a>,
+        operator: BinaryOp,
+        comparison: Comparison,
+        expression: &'a Expr<'a>,
+        value: Datum<'a>,
+    ) -> Result<Option<Condition<'a>>, SqlError> {
+        let Some(key_type) = self.expression_type(key)? else {
+            return Ok(None);
+        };
+        let input_type = if matches!(expression, Expr::Str(_) | Expr::Null) {
+            None
+        } else {
+            let Some(input_type) = self.expression_type(expression)? else {
+                return Ok(None);
+            };
+            Some(input_type)
+        };
+        let Some(value) = self.comparison_value(key_type, input_type, value)? else {
+            return Ok(None);
+        };
+        if value.is_null() {
+            return Ok(Some(Condition::Never));
+        }
+        // PostgreSQL folds comparisons of a boolean expression to its
+        // truth value or its negation.
+        if let Datum::Bool(value) = value
+            && matches!(operator, BinaryOp::Eq | BinaryOp::NotEq)
+        {
+            return Ok(Some(Condition::Comparison {
+                key,
+                operator: Comparison::Eq,
+                value: Datum::Bool(value == (operator == BinaryOp::Eq)),
+                collation: Collation::None,
+            }));
+        }
+        Ok(Some(Condition::Comparison {
+            key,
+            operator: comparison,
+            value,
+            collation: self.collation(key, expression)?,
+        }))
+    }
+
+    fn comparison_value(
+        &self,
+        key: ColType,
+        input: Option<ColType>,
+        value: Datum<'a>,
+    ) -> Result<Option<Datum<'a>>, SqlError> {
+        use ColType::{Float4, Float8, Int2, Int4, Int8, Numeric, Text, Varchar};
+        if BtreeOperatorClass::for_type(key).is_none() {
+            return Ok(None);
+        }
+        let integer = |ctype| matches!(ctype, Int2 | Int4 | Int8);
+        let text = |ctype| matches!(ctype, Text | Varchar);
+        let normalized = match input {
+            // Unknown text takes the key type. The integer comparison
+            // family also compares integers of different widths exactly.
+            None if value.is_null() => return Ok(Some(value)),
+            None if integer(key) => {
+                eval::cast_to(eval::cast_to(value, key, self.arena)?, Int8, self.arena)?
+            }
+            None => eval::cast_to(value, key, self.arena)?,
+            Some(input) if integer(key) && integer(input) => {
+                eval::cast_to(value, Int8, self.arena)?
+            }
+            Some(input) if key == Numeric && integer(input) => {
+                eval::cast_to(value, Numeric, self.arena)?
+            }
+            Some(input) if key == Float8 && (input == Float4 || integer(input)) => {
+                eval::cast_to(value, Float8, self.arena)?
+            }
+            Some(input) if input == key || (text(key) && text(input)) => value,
+            // A different operator family can insert a cast of the key.
+            // That comparison does not prove a comparison of the original key.
+            Some(_) => return Ok(None),
+        };
+        Ok(Some(normalized))
+    }
+
+    fn collation(&self, left: &'a Expr<'a>, right: &'a Expr<'a>) -> Result<Collation, SqlError> {
+        let definition = self.scope.definition.unwrap_or(RelationDefinition::EMPTY);
+        let row = RowCtx {
+            def: definition,
+            values: &[],
+            alias: self.scope.alias,
+            table_oid: None,
+        };
+        let catalog =
+            super::super::storage_catalog(self.scope.storage, self.arena, self.scope.txid);
+        eval::resolve_comparison_collation(left, right, &row, Some(&catalog))
+    }
+
+    fn same(&self, left: &Expr<'_>, right: &Expr<'_>) -> bool {
+        let definition = self.scope.definition.unwrap_or(RelationDefinition::EMPTY);
+        let mut resolve = |expression: &Expr<'_>| match expression {
+            Expr::Column { name, .. } | Expr::SchemaColumn { name, .. } => {
+                definition.column_index(name)
+            }
+            _ => None,
+        };
+        super::super::scan::index_expression_matches(left, right, definition, &mut resolve)
+    }
+
+    fn atom_proves(
+        &self,
+        predicate: Condition<'a>,
+        clause: Condition<'a>,
+    ) -> Result<bool, SqlError> {
+        Ok(match (predicate, clause) {
+            (Condition::True, _) | (Condition::Never, Condition::Never) => true,
+            (Condition::Atom(left), Condition::Atom(right)) => self.same(left, right),
+            (
+                Condition::NullTest { key, negated },
+                Condition::NullTest {
+                    key: other,
+                    negated: other_negated,
+                },
+            ) => negated == other_negated && self.same(key, other),
+            (
+                Condition::NullTest { key, negated: true },
+                Condition::Comparison { key: other, .. },
+            ) => self.same(key, other),
+            (
+                Condition::Comparison {
+                    key,
+                    operator,
+                    value,
+                    collation,
+                },
+                Condition::Comparison {
+                    key: other,
+                    operator: given,
+                    value: given_value,
+                    collation: given_collation,
+                },
+            ) if collation == given_collation && self.same(key, other) => {
+                // A strict comparison to a NULL array element cannot be
+                // true. PostgreSQL uses that fact when both atoms compare
+                // the same expression.
+                if given_value.is_null() {
+                    return Ok(true);
+                }
+                if value.is_null() {
+                    return Ok(false);
+                }
+                let Some(test) = predicate::implication_test(given, operator) else {
+                    return Ok(false);
+                };
+                test.holds(eval::compare_datums_collated(
+                    self.scope.storage,
+                    self.scope.txid,
+                    collation,
+                    &value,
+                    &given_value,
+                )?)
+            }
+            (
+                Condition::NullTest { key, negated: true },
+                Condition::Atom(Expr::Binary {
+                    operator,
+                    left,
+                    right,
+                    ..
+                }),
+            ) if Comparison::of(*operator, true).is_some() => {
+                self.same(key, left) || self.same(key, right)
+            }
+            _ => false,
+        })
+    }
+}

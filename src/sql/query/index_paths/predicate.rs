@@ -14,7 +14,7 @@ use super::Comparison;
 use super::clauses::{Clause, Restriction};
 
 /// `MAX_SAOP_ARRAY_SIZE`: a longer array is no AND or OR of its elements.
-const MAX_ARRAY: usize = 100;
+pub(super) const MAX_ARRAY: usize = 100;
 
 /// A condition as the proof reads it.
 #[derive(Clone, Copy)]
@@ -138,11 +138,35 @@ impl<'a> Prop<'a> {
 pub(super) type Compare<'c> =
     dyn Fn(usize, &Datum<'_>, &Datum<'_>) -> Result<Ordering, SqlError> + 'c;
 
-/// `predicate_implied_by_recurse`: whether `clause` proves `predicate`.
+pub(super) trait ProofNode<'a>: Sized {
+    fn parts(&self, arena: &'a Arena) -> Result<Option<(bool, &'a [Self])>, SqlError>;
+}
+
+impl<'a> ProofNode<'a> for Prop<'a> {
+    fn parts(&self, arena: &'a Arena) -> Result<Option<(bool, &'a [Self])>, SqlError> {
+        Prop::parts(self, arena)
+    }
+}
+
 pub(super) fn implied_by<'a>(
     predicate: &Prop<'a>,
     clause: &Prop<'a>,
     compare: &Compare<'_>,
+    arena: &'a Arena,
+) -> Result<bool, SqlError> {
+    prove(
+        predicate,
+        clause,
+        &|predicate, clause| simple(predicate, clause, compare),
+        arena,
+    )
+}
+
+/// `predicate_implied_by_recurse`: whether `clause` proves `predicate`.
+pub(super) fn prove<'a, Node: ProofNode<'a>>(
+    predicate: &Node,
+    clause: &Node,
+    atoms: &impl Fn(&Node, &Node) -> Result<bool, SqlError>,
     arena: &'a Arena,
 ) -> Result<bool, SqlError> {
     let clause_parts = clause.parts(arena)?;
@@ -152,7 +176,7 @@ pub(super) fn implied_by<'a>(
         (Some((true, clauses)), predicate_class) => {
             if let Some((true, predicates)) = predicate_class {
                 for predicate in predicates {
-                    if !implied_by(predicate, clause, compare, arena)? {
+                    if !prove(predicate, clause, atoms, arena)? {
                         return Ok(false);
                     }
                 }
@@ -160,13 +184,13 @@ pub(super) fn implied_by<'a>(
             }
             if let Some((false, predicates)) = predicate_class {
                 for predicate in predicates {
-                    if implied_by(predicate, clause, compare, arena)? {
+                    if prove(predicate, clause, atoms, arena)? {
                         return Ok(true);
                     }
                 }
             }
             for clause in clauses {
-                if implied_by(predicate, clause, compare, arena)? {
+                if prove(predicate, clause, atoms, arena)? {
                     return Ok(true);
                 }
             }
@@ -180,14 +204,14 @@ pub(super) fn implied_by<'a>(
                     Some((false, predicates)) => {
                         let mut any = false;
                         for predicate in predicates {
-                            if implied_by(predicate, clause, compare, arena)? {
+                            if prove(predicate, clause, atoms, arena)? {
                                 any = true;
                                 break;
                             }
                         }
                         any
                     }
-                    _ => implied_by(predicate, clause, compare, arena)?,
+                    _ => prove(predicate, clause, atoms, arena)?,
                 };
                 if !proved {
                     return Ok(false);
@@ -197,7 +221,7 @@ pub(super) fn implied_by<'a>(
         }
         (None, Some((true, predicates))) => {
             for predicate in predicates {
-                if !implied_by(predicate, clause, compare, arena)? {
+                if !prove(predicate, clause, atoms, arena)? {
                     return Ok(false);
                 }
             }
@@ -205,19 +229,19 @@ pub(super) fn implied_by<'a>(
         }
         (None, Some((false, predicates))) => {
             for predicate in predicates {
-                if implied_by(predicate, clause, compare, arena)? {
+                if prove(predicate, clause, atoms, arena)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        (None, None) => simple(predicate, clause, compare),
+        (None, None) => atoms(predicate, clause),
     }
 }
 
 /// `RC_implic_table`: the test `predicate constant ? clause constant` that
 /// proves `x pred_op const2` from `x clause_op const1`.
-fn implication_test(clause: Comparison, predicate: Comparison) -> Option<Comparison> {
+pub(super) fn implication_test(clause: Comparison, predicate: Comparison) -> Option<Comparison> {
     use Comparison::{Eq, Ge, Gt, Le, Lt, Ne};
     let row = match clause {
         Lt => [Some(Ge), Some(Ge), None, None, None, Some(Ge)],
@@ -270,12 +294,9 @@ fn simple(
                 is_null: false,
             },
             Prop::Array {
-                column,
-                any,
-                elements,
-                ..
+                column, elements, ..
             },
-        ) => Ok(predicate == column && (!any || !elements.is_empty())),
+        ) => Ok(predicate == column && !elements.is_empty()),
         (
             Prop::Compare {
                 column: predicate_column,

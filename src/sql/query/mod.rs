@@ -85,7 +85,6 @@ pub(crate) use scan::Chained;
 #[cfg(test)]
 pub(crate) use scan::JOIN_CANDIDATES;
 pub use scan::JoinRow;
-pub(crate) use scan::predicate_is_implied;
 pub(crate) use scan::select_hash_join_plan;
 pub(crate) use scan::{
     ChosenConditions, IndexAccessPlan, OrderedIndexAccessPlan, dml_condition_reaches_index,

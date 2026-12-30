@@ -1,0 +1,49 @@
+CREATE TABLE arbiter_rows (id int, amount numeric, label text, due date, mark int);
+CREATE UNIQUE INDEX arbiter_amount ON arbiter_rows (id)
+  WHERE amount >= 1.25 AND label < 'middle';
+CREATE UNIQUE INDEX arbiter_date ON arbiter_rows (id)
+  WHERE due >= DATE '2024-01-01' AND (label = 'a' OR label = 'z');
+
+INSERT INTO arbiter_rows VALUES (1, 2.5, 'a', DATE '2024-02-01', 0);
+INSERT INTO arbiter_rows AS proposed VALUES (1, 2.5, 'a', DATE '2024-02-01', 1)
+  ON CONFLICT (id) WHERE proposed.amount IN (2, 3) AND (label = 'a' OR label = 'b')
+  DO UPDATE SET mark = excluded.mark RETURNING id, mark;
+
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_rows VALUES (1, 2.5, 'a', DATE '2024-02-01', 2)
+  ON CONFLICT (id) WHERE amount IN (2, 3) AND label = 'a' AND due > DATE '2024-01-15'
+  DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_rows VALUES (1, 2.5, 'a', DATE '2024-02-01', 2)
+  ON CONFLICT (id) WHERE DATE '2024-01-15' < due AND label = ANY (ARRAY['z', 'a'])
+  DO NOTHING;
+
+-- NULL array elements and an empty ANY follow PostgreSQL's proof rules.
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_rows VALUES (1, 2.5, 'a', DATE '2024-02-01', 2)
+  ON CONFLICT (id) WHERE amount IN (2, NULL) AND label = 'a' DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_rows VALUES (1, 2.5, 'a', DATE '2024-02-01', 2)
+  ON CONFLICT (id) WHERE amount = ANY ('{}'::numeric[]) DO NOTHING;
+
+-- One unproved OR arm prevents inference, even for an empty source.
+INSERT INTO arbiter_rows SELECT 2, 1, 'a', DATE '2024-02-01', 0 WHERE false
+  ON CONFLICT (id) WHERE (amount >= 2 AND label = 'a') OR label = 'z' DO NOTHING;
+INSERT INTO arbiter_rows VALUES (2, 5, 'a', DATE '2024-02-01', 0)
+  ON CONFLICT (id) WHERE amount IN (1, 3) AND label = 'a' DO NOTHING;
+INSERT INTO arbiter_rows VALUES (2, 5, 'a', DATE '2024-02-01', 0)
+  ON CONFLICT (id) WHERE false AND amount > 2 AND label = 'a' DO NOTHING;
+
+-- The target predicate chooses an index. The index's predicate decides
+-- whether each proposed row belongs to it.
+INSERT INTO arbiter_rows VALUES (1, 0, 'z', DATE '2023-02-01', 3)
+  ON CONFLICT (id) WHERE amount > 2 AND label < 'd' DO NOTHING RETURNING id, mark;
+INSERT INTO arbiter_rows VALUES (1, 2.5, 'a', DATE '2024-02-01', 4)
+  ON CONFLICT (id) WHERE amount >= 2 AND NOT (label >= 'b') DO NOTHING RETURNING id, mark;
+
+-- Unknown columns and invalid predicate forms fail during analysis.
+INSERT INTO arbiter_rows VALUES (2, 5, 'a', DATE '2024-02-01', 0)
+  ON CONFLICT (id) WHERE missing = 1 DO NOTHING;
+INSERT INTO arbiter_rows VALUES (2, 5, 'a', DATE '2024-02-01', 0)
+  ON CONFLICT (id) WHERE count(*) > 0 DO NOTHING;
+INSERT INTO arbiter_rows VALUES (2, 5, 'a', DATE '2024-02-01', 0)
+  ON CONFLICT (id) WHERE amount > 'bad' DO NOTHING;
+
+SELECT id, amount, label, due, mark FROM arbiter_rows ORDER BY mark;
+DROP TABLE arbiter_rows;

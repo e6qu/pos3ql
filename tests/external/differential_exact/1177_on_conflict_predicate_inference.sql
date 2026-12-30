@@ -68,3 +68,21 @@ SELECT DATE '300000-01-01' > TIMESTAMP '2024-01-01',
        TIMESTAMPTZ 'infinity' > DATE '300000-01-01';
 SELECT CAST(DATE '300000-01-01' AS timestamp);
 SELECT DATE '300000-01-01' + INTERVAL '1 day';
+
+CREATE TABLE arbiter_order (id int);
+CREATE UNIQUE INDEX arbiter_first ON arbiter_order (id);
+ALTER TABLE arbiter_order ADD CONSTRAINT arbiter_deferred UNIQUE (id) DEFERRABLE;
+CREATE UNIQUE INDEX arbiter_last ON arbiter_order (id);
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_order VALUES (1) ON CONFLICT (id) DO NOTHING;
+INSERT INTO arbiter_order VALUES (1);
+INSERT INTO arbiter_order VALUES (1) ON CONFLICT (id) DO NOTHING;
+INSERT INTO arbiter_order VALUES (2) ON CONFLICT (id) DO NOTHING;
+DROP TABLE arbiter_order;
+
+CREATE TABLE arbiter_nulls (id int, amount numeric);
+CREATE UNIQUE INDEX arbiter_false ON arbiter_nulls (id) WHERE false;
+CREATE UNIQUE INDEX arbiter_null ON arbiter_nulls (id) WHERE NULL;
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_nulls VALUES (1, 2) ON CONFLICT (id) WHERE NULL DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_nulls VALUES (1, 2) ON CONFLICT (id) WHERE amount > NULL DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_nulls VALUES (1, 2) ON CONFLICT (id) WHERE amount > 1 AND NULL DO NOTHING;
+DROP TABLE arbiter_nulls;

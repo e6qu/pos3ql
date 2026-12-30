@@ -16,6 +16,7 @@ use super::predicate::{self, ProofNode};
 enum Condition<'a> {
     True,
     Never,
+    Unknown(i32),
     Atom(&'a Expr<'a>),
     NullTest {
         key: &'a Expr<'a>,
@@ -30,6 +31,17 @@ enum Condition<'a> {
     },
     And(&'a [Condition<'a>]),
     Or(&'a [Condition<'a>]),
+}
+
+impl Condition<'_> {
+    fn scalar_qualification(self) -> Self {
+        match self {
+            Self::Comparison {
+                value: Datum::Null, ..
+            } => Self::Unknown(crate::sql::types::oid::BOOL),
+            other => other,
+        }
+    }
 }
 
 impl<'a> ProofNode<'a> for Condition<'a> {
@@ -63,6 +75,20 @@ impl<'a> InferencePredicate<'a> {
             }
         };
         Ok(Self { condition })
+    }
+
+    pub(crate) fn prepare_stored(
+        expression: &'a Expr<'a>,
+        scope: &CatalogCols<'_>,
+        arena: &'a Arena,
+    ) -> Result<Self, SqlError> {
+        let mut predicate = Self::prepare(Some(expression), scope, arena)?;
+        // CREATE INDEX coerces its predicate to boolean. ON CONFLICT's
+        // inference expression can still contain an untyped NULL.
+        if matches!(predicate.condition, Condition::Unknown(_)) {
+            predicate.condition = Condition::Unknown(crate::sql::types::oid::BOOL);
+        }
+        Ok(predicate)
     }
 
     pub(crate) fn implies(
@@ -150,7 +176,9 @@ impl<'a> Conditions<'a, '_> {
                 self.collect(expression, operator, &mut parts)?;
                 let parts = parts.as_slice();
                 if operator == BinaryOp::And
-                    && parts.iter().any(|part| matches!(part, Condition::Never))
+                    && parts
+                        .iter()
+                        .any(|part| matches!(part, Condition::Never | Condition::Unknown(_)))
                 {
                     return Ok(Condition::Never);
                 }
@@ -179,22 +207,12 @@ impl<'a> Conditions<'a, '_> {
                 if let Some(value) = self.constant(right)? {
                     return Ok(self
                         .compare(left, operator, comparison, right, value)?
-                        .map_or(opaque, |condition| match condition {
-                            Condition::Comparison {
-                                value: Datum::Null, ..
-                            } => Condition::Never,
-                            condition => condition,
-                        }));
+                        .map_or(opaque, Condition::scalar_qualification));
                 }
                 if let Some(value) = self.constant(left)? {
                     return Ok(self
                         .compare(right, operator, comparison.commuted(), left, value)?
-                        .map_or(opaque, |condition| match condition {
-                            Condition::Comparison {
-                                value: Datum::Null, ..
-                            } => Condition::Never,
-                            condition => condition,
-                        }));
+                        .map_or(opaque, Condition::scalar_qualification));
                 }
                 Ok(opaque)
             }
@@ -222,7 +240,9 @@ impl<'a> Conditions<'a, '_> {
                     return match self.constant(element)? {
                         Some(value) => self
                             .compare(operand, operator, comparison, element, value)
-                            .map(|condition| condition.unwrap_or(opaque)),
+                            .map(|condition| {
+                                condition.map_or(opaque, Condition::scalar_qualification)
+                            }),
                         None => Ok(opaque),
                     };
                 }
@@ -295,7 +315,7 @@ impl<'a> Conditions<'a, '_> {
                 };
                 let Datum::Array { element, raw } = value else {
                     return Ok(if value.is_null() {
-                        Condition::Never
+                        Condition::Unknown(crate::sql::types::oid::BOOL)
                     } else {
                         opaque
                     });
@@ -363,11 +383,19 @@ impl<'a> Conditions<'a, '_> {
                     value,
                     collation,
                 }),
+                Condition::True => Ok(Condition::Never),
+                Condition::Never => Ok(Condition::True),
+                Condition::Unknown(_) => Ok(Condition::Unknown(crate::sql::types::oid::BOOL)),
                 _ => Ok(opaque),
             },
             _ => Ok(match self.constant(expression)? {
                 Some(Datum::Bool(true)) => Condition::True,
-                Some(Datum::Bool(false) | Datum::Null) => Condition::Never,
+                Some(Datum::Bool(false)) => Condition::Never,
+                Some(Datum::Null) => Condition::Unknown(if matches!(expression, Expr::Null) {
+                    crate::sql::types::oid::UNKNOWN
+                } else {
+                    infer_type_res(expression, self.scope)?.0
+                }),
                 _ if self.expression_type(expression)? == Some(ColType::Bool) => {
                     Condition::Comparison {
                         key: expression,
@@ -414,7 +442,8 @@ impl<'a> Conditions<'a, '_> {
         // identity of AND.
         if !matches!(
             (operation, condition),
-            (BinaryOp::Or, Condition::Never) | (BinaryOp::And, Condition::True)
+            (BinaryOp::Or, Condition::Never | Condition::Unknown(_))
+                | (BinaryOp::And, Condition::True)
         ) {
             parts.push(condition).map_err(|_| eval::arena_full())?;
         }
@@ -565,6 +594,7 @@ impl<'a> Conditions<'a, '_> {
     ) -> Result<bool, SqlError> {
         Ok(match (predicate, clause) {
             (Condition::True, _) | (Condition::Never, Condition::Never) => true,
+            (Condition::Unknown(left), Condition::Unknown(right)) => left == right,
             (Condition::Atom(left), Condition::Atom(right)) => self.same(left, right),
             (
                 Condition::NullTest { key, negated },

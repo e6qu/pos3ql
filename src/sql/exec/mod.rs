@@ -8712,11 +8712,24 @@ impl KeyArbiters {
     }
 
     fn immediate(&self) -> impl Iterator<Item = &KeyArbiter> {
-        let first = self.first_deferrable();
-        self.keys.iter().flatten().filter_map(move |key| match key {
-            InferredKey::Immediate(key) if DeferrableArbiter::precedes(first, key.oid) => Some(key),
-            _ => None,
+        self.keys.iter().flatten().filter_map(|key| match key {
+            InferredKey::Immediate(key) => Some(key),
+            InferredKey::Deferrable(_) => None,
         })
+    }
+
+    /// The order comes from the logical relation. Partition clones have
+    /// different OIDs, so prune before mapping their keys.
+    fn before_deferrable(mut self) -> Self {
+        let first = self.first_deferrable();
+        for candidate in &mut self.keys {
+            if matches!(candidate, Some(InferredKey::Immediate(key))
+                if !DeferrableArbiter::precedes(first, key.oid))
+            {
+                *candidate = None;
+            }
+        }
+        self
     }
 }
 
@@ -8988,7 +9001,7 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
                     txid,
                     arena,
                 )?;
-                let required = InferencePredicate::prepare(Some(stored), &stored_scope, arena)?;
+                let required = InferencePredicate::prepare_stored(stored, &stored_scope, arena)?;
                 target.implies(required, &stored_scope, arena)
             })();
             // The proof keeps only its verdict. The prepared target
@@ -9210,6 +9223,13 @@ impl Arbiter {
                 arbiter_oid(definition.exclusions()[*position].index_identity) == oid
             }
             Self::Keys(keys) => keys.keys.iter().flatten().any(|key| key.oid() == oid),
+        }
+    }
+
+    fn for_execution(self) -> Self {
+        match self {
+            Self::Keys(keys) => Self::Keys(keys.before_deferrable()),
+            other => other,
         }
     }
 
@@ -96747,7 +96767,7 @@ where
     let arbiter = match &statement.on_conflict {
         _ if def.kind == crate::storage::TableKind::Foreign => Arbiter::Any(None),
         Some(oc) => match resolve_arbiter(storage, def, oc, statement.alias, txn.txid, arena) {
-            Ok(a) => a,
+            Ok(arbiter) => arbiter.for_execution(),
             Err(e) => return sql_fail(e),
         },
         None => Arbiter::Any(None),

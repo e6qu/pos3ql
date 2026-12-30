@@ -88,7 +88,9 @@ same partial indexes in EXPLAIN and in execution. A row outside those
 indexes still inserts. The fixture checks numeric, date and text bounds,
 constant lists, cross-type bounds, rejected predicates and errors before the
 first row. EXPLAIN lists deferrable indexes in selection order, and a write
-stops when it reaches the first deferrable index. Finite dates beyond the timestamp range compare in order.
+stops when it reaches the first deferrable index. Execution and EXPLAIN
+both require SELECT on the columns the inference predicate reads. Finite
+dates beyond the timestamp range compare in order.
 Conversions and arithmetic that require an out-of-range timestamp give
 `22008` before multiplying or adding microseconds.
 

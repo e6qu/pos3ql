@@ -86,3 +86,20 @@ EXPLAIN (COSTS OFF) INSERT INTO arbiter_nulls VALUES (1, 2) ON CONFLICT (id) WHE
 EXPLAIN (COSTS OFF) INSERT INTO arbiter_nulls VALUES (1, 2) ON CONFLICT (id) WHERE amount > NULL DO NOTHING;
 EXPLAIN (COSTS OFF) INSERT INTO arbiter_nulls VALUES (1, 2) ON CONFLICT (id) WHERE amount > 1 AND NULL DO NOTHING;
 DROP TABLE arbiter_nulls;
+
+CREATE TABLE arbiter_access (id int, state int);
+CREATE UNIQUE INDEX arbiter_access_i ON arbiter_access (id) WHERE state > 0;
+INSERT INTO arbiter_access VALUES (1, 1);
+CREATE ROLE arbiter_loader;
+GRANT INSERT, SELECT (id) ON arbiter_access TO arbiter_loader;
+SET ROLE arbiter_loader;
+INSERT INTO arbiter_access VALUES (1, 1) ON CONFLICT (id) WHERE state > 0 DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_access VALUES (1, 1) ON CONFLICT (id) WHERE state > 0 DO NOTHING;
+RESET ROLE;
+GRANT SELECT (state) ON arbiter_access TO arbiter_loader;
+SET ROLE arbiter_loader;
+INSERT INTO arbiter_access VALUES (1, 1) ON CONFLICT (id) WHERE state > 0 DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_access VALUES (1, 1) ON CONFLICT (id) WHERE state > 0 DO NOTHING;
+RESET ROLE;
+DROP TABLE arbiter_access;
+DROP ROLE arbiter_loader;

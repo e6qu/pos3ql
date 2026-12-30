@@ -1282,8 +1282,9 @@ must imply the index's predicate. For example, `ON CONFLICT (order_id)
 WHERE amount IN (10, 20) DO NOTHING` can infer a unique partial index on
 `order_id` with predicate `amount > 0`. Every arm of an OR must satisfy the
 predicate. PostgreSQL uses this condition to select the index and then
-checks its own predicate on each proposed row. EXPLAIN lists the same
-inferred indexes as execution. [PostgreSQL 18 INSERT](https://www.postgresql.org/docs/18/sql-insert.html)
+checks its own predicate on each proposed row. Execution and EXPLAIN
+require SELECT on columns read by the target predicate. EXPLAIN reports
+the indexes selected for execution. [PostgreSQL 18 INSERT](https://www.postgresql.org/docs/18/sql-insert.html)
 
 UPDATE, DELETE, MERGE, `ON CONFLICT` and validation keep the selected row
 values; if the table or its definition changed before the write is installed,

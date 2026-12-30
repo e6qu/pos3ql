@@ -9109,6 +9109,29 @@ fn deferrable_arbiter<Definition0: crate::storage::DefinitionBacking>(
     )
 }
 
+/// The explicit conflict target, including its partial-index predicate,
+/// reads these columns for SELECT privilege checks.
+pub(super) fn arbiter_read_columns(
+    conflict: &super::ast::OnConflict<'_>,
+    definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    alias: Option<&str>,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> Result<ColumnSet, SqlError> {
+    let mut columns = ColumnSet::EMPTY;
+    for expression in conflict
+        .target
+        .iter()
+        .map(|target| target.expression)
+        .chain(conflict.target_where)
+    {
+        columns |=
+            expression_dml_target_columns(expression, definition, alias, storage, txid, arena)?;
+    }
+    Ok(columns)
+}
+
 /// Resolves an `ON CONFLICT` clause's arbiter, raising PostgreSQL's analysis
 /// errors (a data-independent step: it runs even when no row conflicts).
 pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking>(
@@ -96815,16 +96838,8 @@ where
             arena,
         )?;
         if let Some(conflict) = statement.on_conflict {
-            for target in conflict.target {
-                columns |= expression_dml_target_columns(
-                    target.expression,
-                    def,
-                    statement.alias,
-                    storage,
-                    txn.txid,
-                    arena,
-                )?;
-            }
+            columns |=
+                arbiter_read_columns(&conflict, def, statement.alias, storage, txn.txid, arena)?;
             if let Some(assignments) = conflict.update {
                 for (_, expression) in assignments {
                     columns |= expression_dml_target_columns(
@@ -119992,7 +120007,7 @@ fn require_table_privilege_as(
     ))
 }
 
-fn require_table_column_privilege(
+pub(super) fn require_table_column_privilege(
     storage: &Storage,
     table: usize,
     privilege: crate::storage::PrivilegeSet,

@@ -14457,14 +14457,35 @@ fn plan_write<'a>(
         && let Some(slot) = relation_slot(storage, txid, target.schema, target.name)
     {
         // The analysis and planning errors of the arbiter the write uses.
-        let arbiter = crate::sql::exec::resolve_arbiter(
-            storage,
-            &*storage.table_def(slot, txid),
-            on_conflict,
-            alias,
-            txid,
-            arena,
-        )?;
+        let (arbiter, read) = {
+            let definition = storage.table_def(slot, txid);
+            let arbiter = crate::sql::exec::resolve_arbiter(
+                storage,
+                &definition,
+                on_conflict,
+                alias,
+                txid,
+                arena,
+            )?;
+            let read = crate::sql::exec::arbiter_read_columns(
+                on_conflict,
+                &definition,
+                alias,
+                storage,
+                txid,
+                arena,
+            )?;
+            (arbiter, read)
+        };
+        if !read.is_empty() {
+            crate::sql::exec::require_table_column_privilege(
+                storage,
+                slot,
+                crate::storage::PrivilegeSet::SELECT,
+                read,
+                txid,
+            )?;
+        }
         let conflict = conflict_resolution(
             storage,
             txid,

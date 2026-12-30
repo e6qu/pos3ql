@@ -2055,7 +2055,7 @@ fn srf_count_positional<'a, R: ColumnLookup<'a>>(
             };
             return Ok(n as usize);
         }
-        if let Some((base, kind)) = crate::sql::eval::timestamp_series_start(&start) {
+        if let Some((base, kind)) = crate::sql::eval::timestamp_series_start(&start)? {
             if args.len() != 3 {
                 return Err(sql_err!(
                     sqlstate::UNDEFINED_FUNCTION,
@@ -2067,7 +2067,7 @@ fn srf_count_positional<'a, R: ColumnLookup<'a>>(
             let stop = crate::sql::eval::cast_to(stop, kind.coltype(), arena)?;
             let step = crate::sql::eval::cast_to(step, ColType::Interval, arena)?;
             let (Some((stop_micros, _)), Datum::Interval(step_iv)) =
-                (crate::sql::eval::timestamp_series_start(&stop), step)
+                (crate::sql::eval::timestamp_series_start(&stop)?, step)
             else {
                 return Ok(0);
             };
@@ -6966,7 +6966,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
         } else {
             Datum::Int4(1)
         };
-        if let Some((base, kind)) = crate::sql::eval::timestamp_series_start(&start_val) {
+        if let Some((base, kind)) = crate::sql::eval::timestamp_series_start(&start_val)? {
             if args.len() != 3 {
                 return Err(sql_err!(
                     sqlstate::UNDEFINED_FUNCTION,
@@ -6985,7 +6985,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                 arena,
             )?;
             let (Some((stop_micros, _)), Datum::Interval(step_iv)) = (
-                crate::sql::eval::timestamp_series_start(&stop_val),
+                crate::sql::eval::timestamp_series_start(&stop_val)?,
                 step_val,
             ) else {
                 return Ok(&[]);

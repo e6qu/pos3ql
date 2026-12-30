@@ -1126,6 +1126,10 @@ PostgreSQL's message boundaries for both rows and empty results.
   ([PostgreSQL rules](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/variable.c#L251),
   [bounds](https://github.com/postgres/postgres/blob/REL_18_6/src/timezone/localtime.c#L667)).
   `NaN` returns `0A000`.
+- A finite date beyond the timestamp range sorts between finite timestamps
+  and positive infinity. A conversion that requires that date to fit a
+  timestamp fails with `22008` (`date out of range for timestamp`).
+
 - Date and time input decodes text as PostgreSQL 18.6 does
   ([`datetime.c`](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/datetime.c)).
   Numbers read in the `DateStyle` field order: `'05/01/2024'::date` is May 1

@@ -596,8 +596,9 @@ behavior.
 - [x] `ON CONFLICT` inference proves `OR`, `IN`, constant `ANY` and `ALL`
   lists and typed ranges against a partial unique index's predicate.
   Execution and EXPLAIN use the same inferred indexes. Fixture 1177
-  checks numeric, date and text comparisons, a qualified target column,
-  unproved branches and analysis errors.
+  checks numeric, floating-point, date, timestamp and text comparisons,
+  implicit casts, a qualified target column, unproved branches and analysis
+  errors.
 
 **Rows, records and routines**
 

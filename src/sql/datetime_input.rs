@@ -52,6 +52,10 @@ pub fn set_session_field_order(order: FieldOrder) {
     SESSION_FIELD_ORDER.with(|value| value.set(order));
 }
 
+pub(crate) fn finite_timestamp_is_valid(micros: i64) -> bool {
+    (MIN_TIMESTAMP..END_TIMESTAMP).contains(&micros)
+}
+
 fn session_field_order() -> FieldOrder {
     SESSION_FIELD_ORDER.with(Cell::get)
 }
@@ -70,6 +74,7 @@ const USECS_PER_SEC: i64 = 1_000_000;
 const USECS_PER_DAY: i64 = 86_400_000_000;
 const MIN_TIMESTAMP: i64 = -211_813_488_000_000_000;
 const END_TIMESTAMP: i64 = 9_223_371_331_200_000_000;
+
 /// Julian days 0 (4714-11-24 BC) to `date2j(5874898, 1, 1)`.
 const DATE_END_JULIAN: i64 = 2_147_483_494;
 /// `MAX_TZDISP_HOUR`: numeric zones span at most ±15:59:59.
@@ -1661,7 +1666,7 @@ pub fn parse_timestamp(input: &str, apply_timezone: bool) -> Result<i64, SqlErro
             .checked_sub(i64::from(decoded.east) * USECS_PER_SEC)
             .ok_or_else(out_of_range)?;
     }
-    if !(MIN_TIMESTAMP..END_TIMESTAMP).contains(&value) {
+    if !finite_timestamp_is_valid(value) {
         return Err(out_of_range());
     }
     Ok(value)

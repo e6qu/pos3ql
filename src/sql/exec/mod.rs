@@ -8925,6 +8925,15 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
     };
     let target = crate::sql::error_position::with_analysis(|| {
         if let Some(predicate) = oc.target_where {
+            if let Some(subquery) = predicate.first_subquery() {
+                return Err(crate::sql::error_position::at_node(
+                    sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot use subquery in index predicate"
+                    ),
+                    subquery,
+                ));
+            }
             validate_arbiter_predicate(predicate)?;
             infer_type_res(predicate, &target_scope)?;
             super::query::check_literal_operands_typed(
@@ -9013,17 +9022,6 @@ fn validate_arbiter_predicate(expression: &Expr<'_>) -> Result<(), SqlError> {
         Some((
             sqlstate::WINDOWING_ERROR,
             "window functions are not allowed in index predicates",
-        ))
-    } else if matches!(
-        expression,
-        Expr::Subquery(_)
-            | Expr::Exists(_)
-            | Expr::InSubquery { .. }
-            | Expr::QuantifiedSubquery { .. }
-    ) {
-        Some((
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "cannot use subquery in index predicate",
         ))
     } else {
         None

@@ -138,7 +138,7 @@ impl<'a> Prop<'a> {
 pub(super) type Compare<'c> =
     dyn Fn(usize, &Datum<'_>, &Datum<'_>) -> Result<Ordering, SqlError> + 'c;
 
-pub(super) trait ProofNode<'a>: Sized {
+pub(super) trait ProofNode<'a>: Sized + 'a {
     fn parts(&self, arena: &'a Arena) -> Result<Option<(bool, &'a [Self])>, SqlError>;
 }
 

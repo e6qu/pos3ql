@@ -390,7 +390,7 @@ impl<'a> RowGenerator<'a> {
                 if arguments.iter().any(Datum::is_null) {
                     return Ok(empty());
                 }
-                let Some((next, kind)) = crate::sql::eval::timestamp_series_start(&start) else {
+                let Some((next, kind)) = crate::sql::eval::timestamp_series_start(&start)? else {
                     return Err(sql_err!(
                         sqlstate::UNDEFINED_FUNCTION,
                         "generate_series over timestamps requires a timestamp start"
@@ -407,7 +407,7 @@ impl<'a> RowGenerator<'a> {
                     arena,
                 )?;
                 let (Some((stop, _)), Datum::Interval(step)) =
-                    (crate::sql::eval::timestamp_series_start(&stop), step)
+                    (crate::sql::eval::timestamp_series_start(&stop)?, step)
                 else {
                     return Ok(empty());
                 };

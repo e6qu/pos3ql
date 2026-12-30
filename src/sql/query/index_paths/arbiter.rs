@@ -23,6 +23,7 @@ enum Condition<'a> {
     },
     Comparison {
         key: &'a Expr<'a>,
+        key_type: ColType,
         operator: Comparison,
         value: Datum<'a>,
         collation: Collation,
@@ -90,7 +91,12 @@ struct Conditions<'a, 'scope> {
 
 impl<'a> Conditions<'a, '_> {
     fn expression_type(&self, expression: &Expr<'_>) -> Result<Option<ColType>, SqlError> {
-        Ok(ColType::from_oid(infer_type_res(expression, self.scope)?.0))
+        let (oid, _) = infer_type_res(expression, self.scope)?;
+        Ok(ColType::from_oid(oid).or_else(|| {
+            self.scope
+                .storage
+                .domain_base_type_for_oid(oid, self.scope.txid)
+        }))
     }
 
     fn constant(&self, expression: &'a Expr<'a>) -> Result<Option<Datum<'a>>, SqlError> {
@@ -173,12 +179,22 @@ impl<'a> Conditions<'a, '_> {
                 if let Some(value) = self.constant(right)? {
                     return Ok(self
                         .compare(left, operator, comparison, right, value)?
-                        .unwrap_or(opaque));
+                        .map_or(opaque, |condition| match condition {
+                            Condition::Comparison {
+                                value: Datum::Null, ..
+                            } => Condition::Never,
+                            condition => condition,
+                        }));
                 }
                 if let Some(value) = self.constant(left)? {
                     return Ok(self
                         .compare(right, operator, comparison.commuted(), left, value)?
-                        .unwrap_or(opaque));
+                        .map_or(opaque, |condition| match condition {
+                            Condition::Comparison {
+                                value: Datum::Null, ..
+                            } => Condition::Never,
+                            condition => condition,
+                        }));
                 }
                 Ok(opaque)
             }
@@ -202,28 +218,54 @@ impl<'a> Conditions<'a, '_> {
                 } else {
                     Comparison::Eq
                 };
+                if let [element] = list {
+                    return match self.constant(element)? {
+                        Some(value) => self
+                            .compare(operand, operator, comparison, element, value)
+                            .map(|condition| condition.unwrap_or(opaque)),
+                        None => Ok(opaque),
+                    };
+                }
+                let Some(key_type) = self.expression_type(operand)? else {
+                    return Ok(opaque);
+                };
+                let mut input_oids = [crate::sql::types::oid::UNKNOWN; predicate::MAX_ARRAY + 1];
+                input_oids[0] = infer_type_res(operand, self.scope)?.0;
+                for (oid, expression) in input_oids[1..].iter_mut().zip(list) {
+                    if !matches!(expression, Expr::Str(_) | Expr::Null) {
+                        *oid = infer_type_res(expression, self.scope)?.0;
+                    }
+                }
+                let Ok(input_oid) = self
+                    .scope
+                    .storage
+                    .select_common_type(&input_oids[..=list.len()], self.scope.txid)
+                else {
+                    return Ok(opaque);
+                };
+                let Some(input_type) = ColType::from_oid(input_oid) else {
+                    return Ok(opaque);
+                };
                 let parts = self
                     .arena
                     .alloc_slice_with(list.len(), |_| Condition::Never)
                     .map_err(|_| eval::arena_full())?;
-                for (slot, expression) in parts.iter_mut().zip(list) {
+                for (part, expression) in parts.iter_mut().zip(list) {
                     let Some(value) = self.constant(expression)? else {
                         return Ok(opaque);
                     };
-                    let Some(comparison) =
-                        self.compare(operand, operator, comparison, expression, value)?
+                    let value = eval::cast_to(value, input_type, self.arena)?;
+                    let Some((key_type, value)) =
+                        self.comparison_value(key_type, Some(input_type), value)?
                     else {
                         return Ok(opaque);
                     };
-                    *slot = if matches!(comparison, Condition::Never) {
-                        Condition::Comparison {
-                            key: operand,
-                            operator: Comparison::of(operator, true).expect("IN uses equality"),
-                            value: Datum::Null,
-                            collation: self.collation(operand, expression)?,
-                        }
-                    } else {
-                        comparison
+                    *part = Condition::Comparison {
+                        key: self.comparison_key(operand, key_type)?,
+                        key_type,
+                        operator: comparison,
+                        value,
+                        collation: self.collation(operand, expression)?,
                     };
                 }
                 Ok(Self::list(parts, negated))
@@ -271,13 +313,14 @@ impl<'a> Conditions<'a, '_> {
                     .iter_mut()
                     .zip(crate::sql::array::elements(raw, element))
                 {
-                    let Some(value) =
+                    let Some((key_type, value)) =
                         self.comparison_value(key_type, Some(element.to_coltype()), value)?
                     else {
                         return Ok(opaque);
                     };
                     *part = Condition::Comparison {
-                        key: operand,
+                        key: self.comparison_key(operand, key_type)?,
+                        key_type,
                         operator: comparison,
                         value,
                         collation,
@@ -296,22 +339,26 @@ impl<'a> Conditions<'a, '_> {
                 }),
                 Condition::Comparison {
                     key,
+                    key_type,
                     operator: Comparison::Eq,
                     value: Datum::Bool(value),
                     collation,
                 } => Ok(Condition::Comparison {
                     key,
+                    key_type,
                     operator: Comparison::Eq,
                     value: Datum::Bool(!value),
                     collation,
                 }),
                 Condition::Comparison {
                     key,
+                    key_type,
                     operator,
                     value,
                     collation,
                 } => Ok(Condition::Comparison {
                     key,
+                    key_type,
                     operator: operator.negated(),
                     value,
                     collation,
@@ -324,6 +371,7 @@ impl<'a> Conditions<'a, '_> {
                 _ if self.expression_type(expression)? == Some(ColType::Bool) => {
                     Condition::Comparison {
                         key: expression,
+                        key_type: ColType::Bool,
                         operator: Comparison::Eq,
                         value: Datum::Bool(true),
                         collation: Collation::None,
@@ -392,12 +440,9 @@ impl<'a> Conditions<'a, '_> {
             };
             Some(input_type)
         };
-        let Some(value) = self.comparison_value(key_type, input_type, value)? else {
+        let Some((key_type, value)) = self.comparison_value(key_type, input_type, value)? else {
             return Ok(None);
         };
-        if value.is_null() {
-            return Ok(Some(Condition::Never));
-        }
         // PostgreSQL folds comparisons of a boolean expression to its
         // truth value or its negation.
         if let Datum::Bool(value) = value
@@ -405,17 +450,44 @@ impl<'a> Conditions<'a, '_> {
         {
             return Ok(Some(Condition::Comparison {
                 key,
+                key_type,
                 operator: Comparison::Eq,
                 value: Datum::Bool(value == (operator == BinaryOp::Eq)),
                 collation: Collation::None,
             }));
         }
         Ok(Some(Condition::Comparison {
-            key,
+            key: self.comparison_key(key, key_type)?,
+            key_type,
             operator: comparison,
             value,
             collation: self.collation(key, expression)?,
         }))
+    }
+
+    /// A lossless widening of an integer key to numeric is represented by
+    /// its input expression and numeric comparison type, regardless of
+    /// whether the cast was written or inserted by analysis.
+    fn comparison_key(
+        &self,
+        key: &'a Expr<'a>,
+        key_type: ColType,
+    ) -> Result<&'a Expr<'a>, SqlError> {
+        if key_type == ColType::Numeric
+            && let Expr::Cast {
+                operand,
+                type_mod: -1,
+                ..
+            } = key
+            && self.expression_type(key)? == Some(ColType::Numeric)
+            && matches!(
+                self.expression_type(operand)?,
+                Some(ColType::Int2 | ColType::Int4 | ColType::Int8)
+            )
+        {
+            return Ok(operand);
+        }
+        Ok(key)
     }
 
     fn comparison_value(
@@ -423,36 +495,43 @@ impl<'a> Conditions<'a, '_> {
         key: ColType,
         input: Option<ColType>,
         value: Datum<'a>,
-    ) -> Result<Option<Datum<'a>>, SqlError> {
-        use ColType::{Float4, Float8, Int2, Int4, Int8, Numeric, Text, Varchar};
+    ) -> Result<Option<(ColType, Datum<'a>)>, SqlError> {
+        use ColType::{Date, Float4, Float8, Int2, Int4, Int8, Numeric, Text, Timestamp, Varchar};
         if BtreeOperatorClass::for_type(key).is_none() {
             return Ok(None);
         }
         let integer = |ctype| matches!(ctype, Int2 | Int4 | Int8);
         let text = |ctype| matches!(ctype, Text | Varchar);
-        let normalized = match input {
-            // Unknown text takes the key type. The integer comparison
-            // family also compares integers of different widths exactly.
-            None if value.is_null() => return Ok(Some(value)),
-            None if integer(key) => {
-                eval::cast_to(eval::cast_to(value, key, self.arena)?, Int8, self.arena)?
+        let (key, normalized) = match input {
+            None if value.is_null() => (key, value),
+            None => {
+                let value = eval::cast_to(value, key, self.arena)?;
+                return self.comparison_value(key, Some(key), value);
             }
-            None => eval::cast_to(value, key, self.arena)?,
             Some(input) if integer(key) && integer(input) => {
-                eval::cast_to(value, Int8, self.arena)?
+                (key, eval::cast_to(value, Int8, self.arena)?)
             }
+            Some(Numeric) if integer(key) => (Numeric, value),
             Some(input) if key == Numeric && integer(input) => {
-                eval::cast_to(value, Numeric, self.arena)?
+                (key, eval::cast_to(value, Numeric, self.arena)?)
             }
-            Some(input) if key == Float8 && (input == Float4 || integer(input)) => {
-                eval::cast_to(value, Float8, self.arena)?
+            Some(input)
+                if matches!(key, Float4 | Float8)
+                    && (matches!(input, Float4 | Float8 | Numeric) || integer(input)) =>
+            {
+                (key, eval::cast_to(value, Float8, self.arena)?)
             }
-            Some(input) if input == key || (text(key) && text(input)) => value,
-            // A different operator family can insert a cast of the key.
-            // That comparison does not prove a comparison of the original key.
+            Some(input)
+                if input == key
+                    || (text(key) && text(input))
+                    || matches!((key, input), (Date, Timestamp) | (Timestamp, Date)) =>
+            {
+                (key, value)
+            }
+            // These operators do not share a comparison of the same key.
             Some(_) => return Ok(None),
         };
-        Ok(Some(normalized))
+        Ok(Some((key, normalized)))
     }
 
     fn collation(&self, left: &'a Expr<'a>, right: &'a Expr<'a>) -> Result<Collation, SqlError> {
@@ -501,17 +580,22 @@ impl<'a> Conditions<'a, '_> {
             (
                 Condition::Comparison {
                     key,
+                    key_type,
                     operator,
                     value,
                     collation,
                 },
                 Condition::Comparison {
                     key: other,
+                    key_type: given_type,
                     operator: given,
                     value: given_value,
                     collation: given_collation,
                 },
-            ) if collation == given_collation && self.same(key, other) => {
+            ) if key_type == given_type
+                && collation == given_collation
+                && self.same(key, other) =>
+            {
                 // A strict comparison to a NULL array element cannot be
                 // true. PostgreSQL uses that fact when both atoms compare
                 // the same expression.

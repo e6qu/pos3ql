@@ -47,3 +47,24 @@ INSERT INTO arbiter_rows VALUES (2, 5, 'a', DATE '2024-02-01', 0)
 
 SELECT id, amount, label, due, mark FROM arbiter_rows ORDER BY mark;
 DROP TABLE arbiter_rows;
+
+CREATE TABLE arbiter_cross (id int, quantity int, reading real, due date, received timestamp);
+CREATE UNIQUE INDEX arbiter_quantity ON arbiter_cross (id) WHERE quantity >= 1.25;
+CREATE UNIQUE INDEX arbiter_reading ON arbiter_cross (id) WHERE reading >= 1.25;
+CREATE UNIQUE INDEX arbiter_due ON arbiter_cross (id) WHERE due >= TIMESTAMP '2024-01-01 01:00';
+CREATE UNIQUE INDEX arbiter_received ON arbiter_cross (id) WHERE received >= DATE '2024-01-01';
+
+-- Only the numeric proof of quantity uses the implicit cast of the key.
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_cross VALUES (1, 2, 2, '2024-02-01', '2024-02-01')
+  ON CONFLICT (id) WHERE quantity > 2 AND reading > 2 AND due >= DATE '2024-01-02'
+    AND received > TIMESTAMP '2024-01-02 00:00' DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO arbiter_cross VALUES (1, 2, 2, '2024-02-01', '2024-02-01')
+  ON CONFLICT (id) WHERE quantity IN (2, 2.5) DO NOTHING;
+DROP TABLE arbiter_cross;
+
+-- Finite dates can exceed the timestamp range and still compare to infinity.
+SELECT DATE '300000-01-01' > TIMESTAMP '2024-01-01',
+       DATE '300000-01-01' < TIMESTAMP 'infinity',
+       TIMESTAMPTZ 'infinity' > DATE '300000-01-01';
+SELECT CAST(DATE '300000-01-01' AS timestamp);
+SELECT DATE '300000-01-01' + INTERVAL '1 day';

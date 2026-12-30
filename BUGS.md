@@ -86,7 +86,10 @@ and preserves the rows and sequence calls already completed.
 The conflict inference fixture checks that the target condition selects the
 same partial indexes in EXPLAIN and in execution. A row outside those
 indexes still inserts. The fixture checks numeric, date and text bounds,
-constant lists, rejected predicates and errors before the first row.
+constant lists, cross-type bounds, rejected predicates and errors before the
+first row. Finite dates beyond the timestamp range compare in order.
+Conversions and arithmetic that require an out-of-range timestamp give
+`22008` before multiplying or adding microseconds.
 
 Reactor fixtures cover an owned worker dispatch alongside new PostgreSQL
 and HTTP connections, a concurrent commit, database-local notifications,

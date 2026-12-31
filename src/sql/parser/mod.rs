@@ -9727,7 +9727,16 @@ impl<'a> Parser<'a> {
         let target_position = crate::sql::ast::SourcePosition::new(Some(self.peek_at));
         if self.eat_op("(")? {
             loop {
+                let parenthesized = self.peeked == Tok::Op("(");
                 let expression = self.index_element_key()?;
+                let bare_column = !parenthesized
+                    && matches!(
+                        expression,
+                        Expr::Column {
+                            qualifier: None,
+                            ..
+                        }
+                    );
                 let collation = if self.eat_ident("collate")? {
                     Some(self.collation_name()?)
                 } else {
@@ -9755,6 +9764,7 @@ impl<'a> Parser<'a> {
                     &mut target,
                     crate::sql::ast::OnConflictTarget {
                         expression,
+                        bare_column,
                         collation,
                         operator_class,
                         ordering_specified,

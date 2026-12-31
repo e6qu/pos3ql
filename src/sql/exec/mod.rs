@@ -8995,13 +8995,10 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
             }
             let bound = bind_target_expression(target.expression, &target_scope, false, arena)?;
             infer_type_res(bound, &target_scope).map_err(|error| {
-                if matches!(
-                    target.expression,
-                    Expr::Column {
-                        qualifier: None,
-                        ..
-                    }
-                ) {
+                if target.bare_column {
+                    // This reference was synthesized from the index element.
+                    // Keep the lookup's hint and replace its token position.
+                    let _ = crate::sql::error_position::take_position(&error);
                     crate::sql::error_position::at_source_position(error, oc.target_position)
                 } else {
                     error
@@ -9031,16 +9028,13 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
                 .collation
                 .map(|collation| {
                     ddl::resolve_parsed_collation(storage, txid, collation).map_err(|error| {
-                        match target.expression {
-                            Expr::Column {
-                                qualifier: None, ..
-                            } => crate::sql::error_position::at_source_position(
+                        if target.bare_column {
+                            crate::sql::error_position::at_source_position(
                                 error,
                                 oc.target_position,
-                            ),
-                            expression => {
-                                crate::sql::error_position::at_expression(error, expression)
-                            }
+                            )
+                        } else {
+                            crate::sql::error_position::at_expression(error, target.expression)
                         }
                     })
                 })

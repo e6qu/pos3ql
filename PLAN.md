@@ -608,6 +608,8 @@ behavior.
   of twelve parent indexes when a row conflicts only on the last leaf index.
   Stored rule output includes conflict expressions, non-default operator
   classes, collations, and the target predicate.
+  Bare target column errors point at the list opening. Expression errors
+  retain the written reference position.
 
 **Rows, records and routines**
 

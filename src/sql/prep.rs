@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::mem::arena::Arena;
 use crate::mem::budget::{Budget, BudgetError};
 use crate::mem::buffer::FixedBuf;
+use crate::mem::fixed_vec::FixedVec;
 use crate::sql::eval::sqlstate;
 use crate::sql_err;
 use crate::storage::SqlName;
@@ -13,6 +14,7 @@ use crate::storage::SqlName;
 use super::eval::SqlError;
 use super::type_inputs::{BoundInputs, InputImage};
 use core::cell::Cell;
+use core::ops::Range;
 
 /// PostgreSQL's unsigned 16-bit prepared-parameter boundary.
 pub const MAX_PREP_PARAMS: usize = u16::MAX as usize;
@@ -46,11 +48,14 @@ pub(crate) struct NewPrepared<'a> {
 }
 
 pub struct SqlPreparedPool {
-    slots: Vec<Slot>,
+    slots: FixedVec<Slot>,
     /// Named statements the pool admits (`max_prepared`); the remaining
     /// slots hold the unnamed statement and statements portals still run.
     named_capacity: usize,
-    request: FixedBuf,
+    data: FixedBuf,
+    /// Owners in byte order so compaction never overwrites a live source.
+    byte_order: FixedVec<ByteOwner>,
+    live_bytes: usize,
     request_owner: Option<RequestInputOwner>,
     /// The running simple-query request's parse notices reached its output.
     /// A rerun of its first statement keeps that output, so it must not
@@ -65,7 +70,14 @@ pub struct SqlPreparedPool {
     next_plan: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ByteOwner {
+    Statement(usize),
+    Request,
+}
+
 struct RequestInputOwner {
+    bytes: Range<usize>,
     source: super::type_inputs::Source,
     text_len: usize,
     progress: RequestInputProgress,
@@ -100,9 +112,8 @@ struct Slot {
     image: InputImage,
     /// Source text when it differs from the statement, statement text unless
     /// the source holds it, parameter type OIDs, result type OIDs, then bound
-    /// type inputs. All share the slot's configured `prepared_bytes`
-    /// reservation.
-    data: FixedBuf,
+    /// type inputs, in the session's shared byte buffer.
+    bytes: Range<usize>,
     source_len: usize,
     /// Where the statement text starts: inside the source when the source
     /// holds it, else just after the source.
@@ -141,21 +152,6 @@ impl Slot {
         self.results_start() + self.n_results.unwrap_or(0) * 4
     }
 
-    fn text(&self) -> &str {
-        core::str::from_utf8(
-            &self.data.readable()[self.text_start()..self.text_start() + self.text_len],
-        )
-        .expect("prepared text was stored from valid UTF-8")
-    }
-
-    fn source(&self) -> &str {
-        if self.source_len == 0 {
-            return self.text();
-        }
-        core::str::from_utf8(&self.data.readable()[..self.source_len])
-            .expect("prepared source was stored from valid UTF-8")
-    }
-
     fn owner(&self) -> super::type_input_plans::Owner {
         match self.origin {
             PreparedOrigin::Sql => super::type_input_plans::Owner::SqlPrepared(self.plan),
@@ -163,17 +159,25 @@ impl Slot {
         }
     }
 
-    fn view(&self) -> PreparedStatement<'_> {
+    fn view<'a>(&'a self, bytes: &'a [u8]) -> PreparedStatement<'a> {
         let parameters = self.parameters_start();
         let results = self.results_start();
         let inputs = self.inputs_start();
-        let bytes = self.data.readable();
+        let text =
+            core::str::from_utf8(&bytes[self.text_start()..self.text_start() + self.text_len])
+                .expect("prepared text was stored from valid UTF-8");
+        let source = if self.source_len == 0 {
+            text
+        } else {
+            core::str::from_utf8(&bytes[..self.source_len])
+                .expect("prepared source was stored from valid UTF-8")
+        };
         PreparedStatement {
             name: self.name.as_str(),
             origin: self.origin,
             kind: self.kind,
-            source: self.source(),
-            text: self.text(),
+            source,
+            text,
             parameter_types: PreparedTypeOids {
                 bytes: &bytes[parameters..results],
             },
@@ -314,10 +318,18 @@ impl SqlPreparedPool {
             .saturating_add(1)
     }
 
+    const fn owner_count(config: &Config) -> usize {
+        Self::slot_count(config).saturating_add(1)
+    }
+
+    const fn data_capacity(config: &Config) -> usize {
+        Self::owner_count(config).saturating_mul(config.prepared_bytes)
+    }
+
     pub const fn budget_bytes(config: &Config) -> usize {
-        Self::slot_count(config)
-            .saturating_add(1)
-            .saturating_mul(config.prepared_bytes)
+        Self::data_capacity(config)
+            .saturating_add(Self::slot_count(config).saturating_mul(size_of::<Slot>()))
+            .saturating_add(Self::owner_count(config).saturating_mul(size_of::<ByteOwner>()))
             .saturating_add(super::type_input_plans::RoutineInputPlans::budget_bytes(
                 config,
             ))
@@ -330,38 +342,43 @@ impl SqlPreparedPool {
 
     pub fn new(config: &Config, budget: &mut Budget) -> Result<Self, BudgetError> {
         let count = Self::slot_count(config);
-        let mut slots = Vec::with_capacity(count);
+        let mut slots = FixedVec::new(budget, "prepared_slots", count)?;
         for _ in 0..count {
-            slots.push(Slot {
-                active: false,
-                retained: false,
-                name: SqlName::EMPTY,
-                origin: PreparedOrigin::Sql,
-                kind: super::ProtocolStatement::Utility,
-                image: InputImage::Prepared,
-                data: FixedBuf::new(budget, "prepared_data", config.prepared_bytes)?,
-                source_len: 0,
-                text_start: 0,
-                text_len: 0,
-                parameters_start: 0,
-                n_params: 0,
-                n_results: None,
-                input_bytes: 0,
-                prepared_at: 0,
-                generic_plans: 0,
-                custom_plans: 0,
-                attempt_generic_plans: 0,
-                attempt_custom_plans: 0,
-                plan: 0,
-                planner_ready: false,
-            });
+            slots
+                .push(Slot {
+                    active: false,
+                    retained: false,
+                    name: SqlName::EMPTY,
+                    origin: PreparedOrigin::Sql,
+                    kind: super::ProtocolStatement::Utility,
+                    image: InputImage::Prepared,
+                    bytes: 0..0,
+                    source_len: 0,
+                    text_start: 0,
+                    text_len: 0,
+                    parameters_start: 0,
+                    n_params: 0,
+                    n_results: None,
+                    input_bytes: 0,
+                    prepared_at: 0,
+                    generic_plans: 0,
+                    custom_plans: 0,
+                    attempt_generic_plans: 0,
+                    attempt_custom_plans: 0,
+                    plan: 0,
+                    planner_ready: false,
+                })
+                .expect("prepared slots were reserved at startup");
         }
-        let request = FixedBuf::new(budget, "sql_request_type_inputs", config.prepared_bytes)?;
+        let data = FixedBuf::new(budget, "prepared_data", Self::data_capacity(config))?;
+        let byte_order = FixedVec::new(budget, "prepared_byte_owners", Self::owner_count(config))?;
         let routine_inputs = super::type_input_plans::RoutineInputPlans::new(config, budget)?;
         Ok(Self {
             slots,
             named_capacity: config.max_prepared,
-            request,
+            data,
+            byte_order,
+            live_bytes: 0,
             request_owner: None,
             request_notices: false,
             plan_attempt: false,
@@ -373,6 +390,62 @@ impl SqlPreparedPool {
             transient_plan: None,
             next_plan: 1,
         })
+    }
+
+    fn byte_range(&mut self, owner: ByteOwner) -> &mut Range<usize> {
+        match owner {
+            ByteOwner::Statement(index) => &mut self.slots[index].bytes,
+            ByteOwner::Request => &mut self.request_owner.as_mut().expect("live request").bytes,
+        }
+    }
+
+    /// Reclaims gaps only when the tail cannot hold the next record. Slot
+    /// identities stay stable for bound and pending portals.
+    fn make_room(&mut self, length: usize) {
+        assert!(length <= self.data.capacity() - self.live_bytes);
+        if length <= self.data.capacity() - self.data.len() {
+            return;
+        }
+        let mut next = 0;
+        for index in 0..self.byte_order.len() {
+            let owner = self.byte_order[index];
+            let bytes = self.byte_range(owner).clone();
+            let end = next + bytes.len();
+            if next != bytes.start {
+                self.data.move_within(bytes, next);
+                *self.byte_range(owner) = next..end;
+            }
+            next = end;
+        }
+        debug_assert_eq!(next, self.live_bytes);
+        self.data.truncate_to(next);
+    }
+
+    fn record_bytes(&mut self, owner: ByteOwner, start: usize) -> Range<usize> {
+        let end = self.data.len();
+        self.live_bytes += end - start;
+        self.byte_order
+            .push(owner)
+            .expect("one byte owner per live slot or request");
+        start..end
+    }
+
+    fn release_bytes(&mut self, owner: ByteOwner) {
+        self.live_bytes -= core::mem::take(self.byte_range(owner)).len();
+        let index = self
+            .byte_order
+            .iter()
+            .position(|&entry| entry == owner)
+            .expect("live byte owner");
+        let count = self.byte_order.len();
+        self.byte_order.copy_within(index + 1..count, index);
+        let _ = self.byte_order.pop();
+        let end = self
+            .byte_order
+            .last()
+            .copied()
+            .map_or(0, |last| self.byte_range(last).end);
+        self.data.truncate_to(end);
     }
 
     /// Stores a statement under its name, failing on a name already in use
@@ -458,37 +531,39 @@ impl SqlPreparedPool {
         } else {
             new.text
         };
-        if source
+        let length = source
             .len()
             .saturating_add(stored_text.len())
             .saturating_add(new.parameter_types.len().saturating_mul(4))
             .saturating_add(results.len().saturating_mul(4))
-            .saturating_add(inputs.len())
-            > self.slots[index].data.capacity()
-        {
+            .saturating_add(inputs.len());
+        if length > self.data.capacity() - self.live_bytes {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "prepared statement text and type metadata exceed prepared_bytes"
+                "prepared statement text and type metadata exceed the session's prepared_bytes pool"
             ));
         }
         let plan = self.reserve_plan_ids(1)?;
-        let slot = &mut self.slots[index];
-        slot.data.clear();
+        self.make_room(length);
+        let start = self.data.len();
         assert!(
-            slot.data.append(source.as_bytes()),
+            self.data.append(source.as_bytes()),
             "capacity checked above"
         );
         assert!(
-            slot.data.append(stored_text.as_bytes()),
+            self.data.append(stored_text.as_bytes()),
             "capacity checked above"
         );
         for type_oid in new.parameter_types.iter().chain(results) {
             assert!(
-                slot.data.append(&type_oid.to_be_bytes()),
+                self.data.append(&type_oid.to_be_bytes()),
                 "capacity checked above"
             );
         }
-        assert!(slot.data.append(inputs), "capacity checked above");
+        assert!(self.data.append(inputs), "capacity checked above");
+        let bytes = self.record_bytes(ByteOwner::Statement(index), start);
+        let slot = &mut self.slots[index];
+        slot.bytes = bytes;
         slot.active = true;
         slot.retained = false;
         slot.name = name;
@@ -526,12 +601,12 @@ impl SqlPreparedPool {
             stored.active || stored.retained,
             "a prepared statement slot is read only while named or bound"
         );
-        stored.view()
+        stored.view(&self.data.readable()[stored.bytes.clone()])
     }
 
     /// The statement named `name`.
     pub(crate) fn named(&self, name: &str) -> Option<PreparedStatement<'_>> {
-        self.find(name).map(|slot| self.slots[slot].view())
+        self.find(name).map(|slot| self.statement(slot))
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -561,8 +636,13 @@ impl SqlPreparedPool {
     /// reuses their bytes. The connection calls this before any statement
     /// can store or close prepared statements.
     pub(crate) fn set_portal_references(&mut self, referenced: impl Fn(usize) -> bool) {
-        for (index, slot) in self.slots.iter_mut().enumerate() {
+        for index in 0..self.slots.len() {
+            let slot = &mut self.slots[index];
+            let was_retained = slot.retained;
             slot.retained = referenced(index);
+            if was_retained && !slot.retained && !slot.active {
+                self.release_bytes(ByteOwner::Statement(index));
+            }
         }
     }
 
@@ -592,6 +672,7 @@ impl SqlPreparedPool {
         if !slot.retained {
             let owner = slot.owner();
             self.routine_inputs.retire(owner);
+            self.release_bytes(ByteOwner::Statement(index));
         }
     }
 
@@ -618,9 +699,13 @@ impl SqlPreparedPool {
     /// Forgets every statement, including those portals ran, for a new
     /// session.
     pub(crate) fn reset(&mut self) {
-        for slot in &mut self.slots {
-            slot.active = false;
-            slot.retained = false;
+        for index in 0..self.slots.len() {
+            let slot = &mut self.slots[index];
+            if slot.active || slot.retained {
+                slot.active = false;
+                slot.retained = false;
+                self.release_bytes(ByteOwner::Statement(index));
+            }
         }
     }
 
@@ -649,16 +734,14 @@ impl SqlPreparedPool {
         if owner.source != source {
             return Ok(None);
         }
-        if self.request.readable().get(..owner.text_len) != Some(text.as_bytes()) {
+        let bytes = &self.data.readable()[owner.bytes.clone()];
+        if bytes.get(..owner.text_len) != Some(text.as_bytes()) {
             return Err(sql_err!(
                 sqlstate::SERIALIZATION_FAILURE,
                 "active type-input source was replaced"
             ));
         }
-        Ok(Some((
-            &self.request.readable()[owner.text_len..],
-            owner.progress,
-        )))
+        Ok(Some((&bytes[owner.text_len..], owner.progress)))
     }
 
     pub(crate) fn request_input_progress(&self) -> Option<RequestInputProgress> {
@@ -678,24 +761,30 @@ impl SqlPreparedPool {
         bindings: &[super::type_inputs::Binding<'_>],
         progress: RequestInputProgress,
     ) -> Result<(), SqlError> {
-        let bytes = super::type_inputs::encoded_len(bindings)?;
-        if text
-            .len()
-            .checked_add(bytes)
-            .is_none_or(|bytes| bytes > self.request.capacity())
-        {
+        let encoded = super::type_inputs::encoded_len(bindings)?;
+        let length = text.len().saturating_add(encoded);
+        let old_length = self
+            .request_owner
+            .as_ref()
+            .map_or(0, |owner| owner.bytes.len());
+        if length > self.data.capacity() - (self.live_bytes - old_length) {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "active SQL source and bound inputs exceed prepared_bytes"
+                "active SQL source and bound inputs exceed the session's prepared_bytes pool"
             ));
         }
-        self.request.clear();
-        assert!(
-            self.request.append(text.as_bytes()),
-            "capacity checked above"
-        );
-        super::type_inputs::encode(bindings, &mut self.request)?;
+        if self.request_owner.is_some() {
+            self.release_bytes(ByteOwner::Request);
+        }
+        self.make_room(length);
+        let start = self.data.len();
+        assert!(self.data.append(text.as_bytes()), "capacity checked above");
+        super::type_inputs::encode_into(bindings, self.data.writable())
+            .expect("bindings and capacity checked above");
+        self.data.advance(encoded);
+        let bytes = self.record_bytes(ByteOwner::Request, start);
         self.request_owner = Some(RequestInputOwner {
+            bytes,
             source,
             text_len: text.len(),
             progress,
@@ -717,8 +806,10 @@ impl SqlPreparedPool {
     pub(crate) fn clear_request_type_inputs(&mut self) {
         self.keep_plan_attempt();
         self.request_notices = false;
-        self.request_owner = None;
-        self.request.clear();
+        if self.request_owner.is_some() {
+            self.release_bytes(ByteOwner::Request);
+            self.request_owner = None;
+        }
         if let Some(generation) = self.transient_plan.take() {
             self.routine_inputs.retire_transient(generation);
         }
@@ -846,9 +937,9 @@ impl SqlPreparedPool {
     }
 
     pub(crate) fn visit(&self, mut visitor: impl FnMut(PreparedStatement<'_>)) {
-        for slot in &self.slots {
+        for (index, slot) in self.slots.iter().enumerate() {
             if slot.active && !slot.name.as_str().is_empty() {
-                visitor(slot.view());
+                visitor(self.statement(index));
             }
         }
     }
@@ -889,7 +980,7 @@ impl SqlPreparedPool {
         if !core::mem::take(&mut self.plan_attempt) {
             return;
         }
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut() {
             slot.generic_plans -= core::mem::take(&mut slot.attempt_generic_plans);
             slot.custom_plans -= core::mem::take(&mut slot.attempt_custom_plans);
         }
@@ -900,7 +991,7 @@ impl SqlPreparedPool {
         if !core::mem::take(&mut self.plan_attempt) {
             return;
         }
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut() {
             slot.attempt_generic_plans = 0;
             slot.attempt_custom_plans = 0;
         }
@@ -1158,7 +1249,7 @@ mod tests {
             .unwrap();
         assert_eq!(pool.statement(second).text, "SELECT 2");
         assert!(first == second || pool.find("") == Some(second));
-        let oversized = "x".repeat(Config::default_dev().prepared_bytes + 1);
+        let oversized = "x".repeat(pool.data.capacity() + 1);
         let failed = pool
             .store(statement("", PreparedOrigin::Protocol, &oversized))
             .unwrap_err();
@@ -1170,31 +1261,45 @@ mod tests {
     }
 
     #[test]
-    fn a_portal_keeps_its_closed_statement_until_it_goes() {
-        let mut pool = pool(1, 1);
+    fn a_portal_pins_bytes_until_its_last_reference_goes() {
+        let mut pool = pool(2, 1);
+        let fragment = "a".repeat(pool.data.capacity() / 4);
+        let large = "b".repeat(pool.data.capacity() / 2);
+        pool.store(statement("gap", PreparedOrigin::Sql, &fragment))
+            .unwrap();
         let slot = pool
-            .store(statement("kept", PreparedOrigin::Protocol, "SELECT $1"))
+            .store(statement("kept", PreparedOrigin::Protocol, &large))
             .unwrap();
         pool.set_portal_references(|index| index == slot);
         assert!(pool.remove("kept"));
         assert!(pool.find("kept").is_none());
-        // The name is free again, but the running statement's bytes are not
-        // reused while its portal is open.
-        let other = pool
-            .store(statement("kept", PreparedOrigin::Sql, "SELECT 9"))
-            .unwrap();
+        assert!(pool.remove("gap"));
+        let full = pool
+            .store(statement("kept", PreparedOrigin::Sql, &large))
+            .unwrap_err();
+        assert_eq!(full.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
+        assert!(pool.find("kept").is_none());
+        // The new statement fits only after compacting the retained bytes.
+        let other = crate::mem::guard::forbid_alloc(|| {
+            pool.store(statement("kept", PreparedOrigin::Sql, &fragment))
+        })
+        .unwrap();
         assert_ne!(other, slot);
-        assert_eq!(pool.statement(slot).text, "SELECT $1");
+        assert_eq!(pool.statement(slot).text, large);
+        assert_eq!(pool.statement(slot).parameter_types.iter().next(), Some(23));
         pool.set_portal_references(|_| false);
+        pool.store(statement("new", PreparedOrigin::Protocol, &large))
+            .unwrap();
+        assert_eq!(pool.named("new").unwrap().text, large);
         assert!(pool.remove("kept"));
-        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.named("new").unwrap().text, large);
     }
 
     #[test]
     fn a_statement_inside_its_query_string_is_stored_once() {
         let mut pool = pool(1, 1);
-        let capacity = pool.slots[0].data.capacity();
-        // The query string fills the slot but for the type OIDs; its
+        let capacity = pool.data.capacity();
+        // The query string fills the pool but for the type OIDs; its
         // statement, a slice of it, takes no further room.
         let mut source = "SELECT $1; ".to_string();
         source.push_str(&"-".repeat(capacity - source.len() - 8));
@@ -1210,7 +1315,7 @@ mod tests {
         assert_eq!(prepared.text, "SELECT $1");
         assert_eq!(prepared.parameter_types.iter().collect::<Vec<_>>(), [23]);
         assert!(pool.remove("whole"));
-        // A query string one byte longer exceeds `prepared_bytes`, loudly.
+        // One byte more exceeds the whole pool.
         source.push('-');
         let refused = pool
             .store(NewPrepared {
@@ -1219,5 +1324,50 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(refused.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
+    }
+
+    #[test]
+    fn a_request_shares_bytes_and_survives_failed_replacement() {
+        let mut pool = pool(1, 1);
+        let source = super::super::type_inputs::Source::RootCommand { statement: 0 };
+        let mut budget = Budget::new(super::super::txn::TxnState::budget_bytes(8));
+        let txn = super::super::txn::TxnState::new(&mut budget, 8).unwrap();
+        let progress = RequestInputProgress {
+            next: 0,
+            waiting: None,
+            complete: false,
+            mark: txn.statement_mark(0, 0),
+            deadline: 0,
+        };
+        let text = "a".repeat(pool.data.capacity() / 2);
+        let other = "b".repeat(pool.data.capacity() / 4);
+        pool.store(statement("gap", PreparedOrigin::Sql, &other))
+            .unwrap();
+        pool.save_request_input_progress(source, &text, &[], progress)
+            .unwrap();
+        assert!(pool.remove("gap"));
+        // The request moves when the new statement would run off the tail.
+        pool.store(statement("kept", PreparedOrigin::Sql, &other))
+            .unwrap();
+        let (bytes, _) = pool.request_type_inputs(source, &text).unwrap().unwrap();
+        assert_eq!(
+            bytes.len(),
+            super::super::type_inputs::encoded_len(&[]).unwrap()
+        );
+        let oversized = "x".repeat(pool.data.capacity());
+        let refused = pool
+            .save_request_input_progress(source, &oversized, &[], progress)
+            .unwrap_err();
+        assert_eq!(refused.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
+        assert!(pool.request_type_inputs(source, &text).unwrap().is_some());
+        assert_eq!(pool.named("kept").unwrap().text, other);
+
+        assert!(pool.remove("kept"));
+        pool.save_request_input_progress(source, &text, &[], progress)
+            .unwrap();
+        pool.clear_request_type_inputs();
+        assert!(pool.request_type_inputs(source, &text).unwrap().is_none());
+        assert_eq!(pool.live_bytes, 0);
+        assert!(pool.data.is_empty());
     }
 }

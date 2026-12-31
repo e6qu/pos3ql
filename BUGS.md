@@ -5,6 +5,12 @@ Track unfinished release work in [PLAN.md](PLAN.md). The
 [verification guide](CONTRIBUTING.md#verification) lists the worker and
 recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
+Prepared-statement tests cover the exact session byte limit, a retained
+portal surviving compaction after Close or DEALLOCATE, reuse after its
+last reference goes, and an active input image surviving a failed
+replacement. The wire probes run under the allocation guard, including the
+65,535-parameter SQL and protocol cases.
+
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call
 two overloads after a change to the search path and a routine rename and move.

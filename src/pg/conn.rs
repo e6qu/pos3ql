@@ -8621,6 +8621,8 @@ mod tests {
             config.max_tables = 8;
             config.row_overlay_slots = 128;
             config.max_prepared = 2;
+            config.max_portals = 4;
+            config.prepared_bytes = 2 << 10;
             config.wal_bytes = 1 << 20;
             config.wal_buffer_bytes = 1 << 16;
             let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
@@ -8629,8 +8631,12 @@ mod tests {
             conn.enter_ready_for_tests(&engine);
             message(&mut conn, &mut engine, wire::FMSG_QUERY, b"BEGIN\0");
             let name = if reset == 3 { "" } else { "saved" };
-            parse(&mut conn, &mut engine, name, "SELECT 1 AS original_value");
+            let gap = format!("PREPARE gap AS SELECT 0 /*{}*/\0", "a".repeat(6_000));
+            message(&mut conn, &mut engine, wire::FMSG_QUERY, gap.as_bytes());
+            let original = format!("SELECT 1 AS original_value /*{}*/", "b".repeat(10_000));
+            parse(&mut conn, &mut engine, name, &original);
             bind(&mut conn, &mut engine, "kept", name);
+            message(&mut conn, &mut engine, wire::FMSG_CLOSE, b"Sgap\0");
             match reset {
                 0 => {
                     message(&mut conn, &mut engine, wire::FMSG_CLOSE, b"Ssaved\0");
@@ -8658,12 +8664,9 @@ mod tests {
                 3 => {}
                 _ => unreachable!(),
             }
-            parse(
-                &mut conn,
-                &mut engine,
-                name,
-                "SELECT 99 AS replacement_value",
-            );
+            // The tail is too short until compaction moves the retained SQL.
+            let replacement = format!("SELECT 99 AS replacement_value /*{}*/", "c".repeat(5_000));
+            parse(&mut conn, &mut engine, name, &replacement);
             let description = message(&mut conn, &mut engine, wire::FMSG_DESCRIBE, b"Pkept\0");
             assert!(
                 description
@@ -8684,8 +8687,8 @@ mod tests {
                 wire::FMSG_CLOSE,
                 if reset == 3 { b"S\0" } else { b"Ssaved\0" },
             );
-            // Both slots are reusable after the last portal releases its source.
-            parse(&mut conn, &mut engine, "one", "SELECT 2");
+            // This text would exceed the pool if the closed portal still held its source.
+            parse(&mut conn, &mut engine, "one", &original);
             parse(&mut conn, &mut engine, "two", "SELECT 3");
             message(&mut conn, &mut engine, wire::FMSG_QUERY, b"ROLLBACK\0");
             drop(conn);
@@ -9871,7 +9874,7 @@ mod tests {
         sql
     }
 
-    /// The `prepared_bytes` [`wide_sql_prepare_query`]'s statement needs:
+    /// The bytes [`wide_sql_prepare_query`]'s statement needs:
     /// its whole query string, which holds the statement's text once, and a
     /// four-byte type OID per parameter and per result column.
     const WIDE_SQL_PREPARE_QUERY_BYTES: usize = 852_118;
@@ -9889,6 +9892,7 @@ mod tests {
         config.conn_send_buffer_bytes = 1 << 20;
         config.sql_arena_bytes = 32 << 20;
         config.max_prepared = 4;
+        config.max_portals = 4;
         config.prepared_bytes = prepared_bytes;
         config.portal_bytes = 512 << 10;
         config
@@ -9911,17 +9915,17 @@ mod tests {
     }
 
     /// `pg_prepared_statements` shows a SQL PREPARE's whole query string, so
-    /// its slot holds that string, with the statement's own text inside it
-    /// rather than copied, and its type OIDs: exactly
-    /// `WIDE_SQL_PREPARE_BYTES`. One byte less is a loud 54000.
+    /// its record holds that string, with the statement's own text inside
+    /// it, and its type OIDs. All ten budget contributions can fund the
+    /// single statement. A pool below the exact byte count reports 54000.
     #[test]
     fn a_wide_sql_prepare_needs_its_query_string_and_type_oids_only() {
         assert_eq!(wide_sql_prepare_query().len(), WIDE_SQL_PREPARE_QUERY_BYTES);
         let directory =
             std::env::temp_dir().join(format!("pos3ql-wide-prepare-{}", std::process::id()));
         for (prepared_bytes, fits) in [
-            (WIDE_SQL_PREPARE_BYTES - 1, false),
-            (WIDE_SQL_PREPARE_BYTES, true),
+            ((WIDE_SQL_PREPARE_BYTES - 1) / 10, false),
+            (WIDE_SQL_PREPARE_BYTES.div_ceil(10), true),
         ] {
             let config = wide_parameter_config(&directory, prepared_bytes);
             let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
@@ -9940,7 +9944,7 @@ mod tests {
             } else {
                 assert!(
                     text.contains(
-                        "prepared statement text and type metadata exceed prepared_bytes"
+                        "prepared statement text and type metadata exceed the session's prepared_bytes pool"
                     ),
                     "{text}"
                 );
@@ -9955,7 +9959,7 @@ mod tests {
     fn parse_bind_and_execute_share_the_complete_statement_parameter_width() {
         let directory =
             std::env::temp_dir().join(format!("pos3ql-wide-bind-{}", std::process::id()));
-        let config = wide_parameter_config(&directory, WIDE_SQL_PREPARE_BYTES);
+        let config = wide_parameter_config(&directory, WIDE_SQL_PREPARE_BYTES.div_ceil(10));
         let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
         let mut engine = Engine::new(&config, &mut budget).expect("engine");
         let mut connection = Conn::new(&config, &mut budget).expect("connection");

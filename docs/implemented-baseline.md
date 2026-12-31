@@ -45,6 +45,12 @@ as in PostgreSQL's `READ COMMITTED`, `REPEATABLE READ` and `SERIALIZABLE`. See
 When history or lock capacity fills, the statement fails with a named
 capacity error (`54000`) instead of growing memory.
 
+SQL `PREPARE` and wire Parse draw text, type OIDs and checked literals from
+the same fixed byte pool per session. A long statement can use space left by
+shorter statements. The 65,535-parameter fixture uses 1,114,262 bytes for its
+query string and type OIDs. A bound portal keeps its statement through Close
+or `DEALLOCATE`. See [prepared-statement capacity](postgresql-18-compatibility.md#prepared-statement-capacity).
+
 ## Reads keep their selected data
 
 A query that pauses for storage keeps the rows, definitions and saved files it
@@ -73,6 +79,9 @@ which queries stream.
 - `COPY` follows PostgreSQL's formats, triggers and error order, and a large
   `COPY ... TO STDOUT` streams like a large `SELECT`. See
   [COPY and generated columns](postgresql-18-compatibility.md#copy-and-generated-columns).
+  Text, CSV and binary COPY into a view apply defaults and the WHERE filter
+  before `INSTEAD OF INSERT` row triggers. View statement triggers can
+  resume after a wait. Trigger DDL waits on the COPY transaction's relation lock.
 - PL/pgSQL and SQL-language routines, triggers, procedures with transaction
   control and `DO` blocks work; a procedure that waits resumes at the waiting
   statement without repeating finished work. See
@@ -90,6 +99,18 @@ permission checks use current state, as in PostgreSQL. See
 [object identity](postgresql-18-compatibility.md#object-identity-and-bound-references)
 and [views, rules and catalog snapshots](postgresql-18-compatibility.md#views-rules-and-catalog-snapshots).
 
+All 65 `information_schema` views can be read. They include dependencies of
+parsed routines and generated columns, trigger order and visibility, type and
+array descriptors, character sets, inherited type grants and foreign-data
+options. Mapping options and column grants follow PostgreSQL's access rules.
+`CHECK ... NO INHERIT` stays on the declaring table, including an added
+`NOT VALID` check, and retains that flag after journal and checkpoint recovery.
+
+`ON CONFLICT` inference uses the same partial indexes in EXPLAIN and in
+execution. It compares typed ranges and constant `OR`, `IN`, `ANY` and
+`ALL` forms. Conflict keys and predicates keep bound routine identities across
+search path changes and routine renames.
+
 `ANALYZE` produces PostgreSQL's `pg_stats` figures for tables that fit its
 sample, and background maintenance never removes data that active readers,
 prepared transactions or backups need. See
@@ -97,6 +118,18 @@ prepared transactions or backups need. See
 and [operations](operations.md#scheduled-work-and-schema-migrations).
 
 ## What the tests establish
+
+The Npgsql suite runs against both servers. It covers prepared parameter
+rebinding, batches, column descriptions, binary COPY and cancellation,
+savepoints and pooled session reset. Binary COPY emits its header with the
+first row's message or with the trailer for an empty export. Both output
+paths validate binary column types before the COPY response.
+
+The curated differential covers `CHECK ... NO INHERIT` in fixtures 296 and
+742, type catalogs in 1174, information schema dependencies and triggers in
+1175, COPY into views in 1176 and conflict inference in 1177. Recovery and
+worker fixtures cover the same features where a wait or restart changes the
+execution path.
 
 Allocation guards, fault simulation, recovery after deleting local data, and
 comparisons with real PostgreSQL and real drivers test these boundaries;

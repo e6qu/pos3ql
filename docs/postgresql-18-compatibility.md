@@ -297,7 +297,7 @@ PostgreSQL's message boundaries for both rows and empty results.
   PostgreSQL's parse analysis does: a literal cast to a built-in type
   (`''::tsquery`, `int4 '7'`) or converted by analysis runs its input function
   once there, raising its notice or error, and the statement keeps the
-  converted value in its `prepared_bytes` slot (`54000` beyond). A cast's
+  converted value in the session's prepared-statement pool. A cast's
   length coercion and constant folding (`1/0`) run when the statement is
   planned, at each `EXECUTE`. An input notice or error carries the literal's
   cursor position when it is cast, assigned, compared or passed to a full-text
@@ -2045,7 +2045,7 @@ Exhaustion returns `54000` naming the pool, before any partial effect.
 | `write_step_levels` (optional, default 4, at most 64) | Levels of multi-step statements (rule actions on tables with rules, rules on `WITH` targets) nested in one another's steps whose progress a write keeps; a routine call after rows changed one level deeper fails with `54000` naming the setting |
 | `routine_input_slots` | Per-backend routine plan instances |
 | `max_join_relations` (optional, default 128, 2 to 255) | Relations one query's join search plans; a query of more fails with `54000` naming the setting. Reserves the shared genetic search pool (about 2 KB per relation) and saved-file scan slots per query workspace. See [query planning](query-planning.md#joins) |
-| `max_prepared`, `prepared_bytes` | Named prepared statements per session, from SQL `PREPARE` and protocol Parse together, and bytes per statement, shared with bound portals |
+| `max_prepared`, `prepared_bytes` | Named prepared statements per session and the byte contribution used to size their shared session pool. SQL `PREPARE` and wire Parse count toward the same limit |
 | `cursor_bytes`, `cursor_query_bytes` | See [cursors](#cursor-capacity) |
 | `conn_send_buffer_bytes`, `result_spool_bytes`, `result_spool_leases` | Result output: the send buffer, then rows queued in the shared spool for a slow client (a private reserve of the send-buffer size holds closing messages). Only a client lagging by more than the spool gets `54000`; the largest single message must fit the send buffer. A paged portal (`Execute` with a row limit) that cannot stream (another shape, or suspended portals hold every `result_stream_slots` stream) buffers its result in `portal_result_bytes` and fails with `54000` naming it when full |
 | `plan_build_bytes`, `plan_build_leases` (required; starter 16 MiB and 64) | Shared build sides of streamed sorts and streamed or cursor-read hash joins; a build that does not fit runs the statement as it ran without streaming (the result spools; a cursor saves its rows at `DECLARE`) |
@@ -2062,6 +2062,18 @@ Fixed per-query-workspace limits: 1,024 snapshot and file-owner slots, 64 scan
 sources, 64 point-read sources, and 64 copied point reads. At 85% heap use,
 writing commands wait for cache reclamation before taking effect; reads,
 commits, and cancellation proceed.
+
+### Prepared-statement capacity
+
+The session reserves `(max_prepared + max_portals + 2) * prepared_bytes`
+bytes at startup. The extra two contributions account for the unnamed
+statement and active input preparation. With the defaults, a 12 KiB
+statement can fit in the 560 KiB pool. SQL `PREPARE` stores its whole
+simple-query string, as shown by `pg_prepared_statements.statement`.
+The pool also holds parameter and result type OIDs and checked literal values.
+Exceeding the named-statement limit or running out of shared bytes returns
+`54000` and names the relevant setting. `DEALLOCATE` and wire Close free
+the name. Close any bound portals to release the bytes they still hold.
 
 ### `work_mem`
 

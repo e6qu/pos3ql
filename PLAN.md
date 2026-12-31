@@ -100,8 +100,9 @@ The remaining deployment claims require the separate-host qualification below.
 
 Each row groups the work for one release requirement. Ship each behavior
 change with its regression tests, documentation and removal of superseded
-paths. A bundle closes when its acceptance checks pass on `main`. The
-checklists below track the work within each bundle.
+paths. A bundle closes when its acceptance checks pass on `main`.
+The checklists track open work. Established behavior and coverage are in
+the [implemented baseline](docs/implemented-baseline.md).
 
 | Bundle | Acceptance check |
 |---|---|
@@ -122,11 +123,13 @@ revision.
 
 The [December 2026 runner rehearsal](https://github.com/e6qu/pos3ql/actions/runs/49031851791)
 ran the fixture, MinIO and SeaweedFS with both PostgreSQL controls on one host.
-Use the [performance guide](docs/performance.md) to repeat the run and record a
-separate-host baseline before selecting storage costs or sizing deployment.
+The [December 31 rehearsal on main](https://github.com/e6qu/pos3ql/actions/runs/52994908536)
+uses the same runner matrix. Use the [performance guide](docs/performance.md)
+to collect the dedicated-host repeats and the separate-host baseline before
+selecting storage costs or sizing deployment.
 
-- [ ] Repeat the same-host matrix three times and save the raw results and
-  dated report in the [benchmark index](benchmarks/README.md).
+- [ ] Repeat the same-host matrix three times on the same dedicated host.
+  Link the raw results and dated report from the [benchmark index](benchmarks/README.md).
 - [ ] Record the two fixed hosts, their roles, network path and independent
   S3-compatible service without recording credentials.
 - [ ] Run the `external` profile repeatedly against both PostgreSQL controls.
@@ -414,12 +417,6 @@ lists the shared pools today.
   cannot reserve statistics space, the old statistics stay usable).
 - [ ] Reduce the remaining catalog reservations from measured component
   costs.
-- [ ] Prepared statement text draws on a shared pool instead of a fixed
-  `prepared_bytes` slot each: a SQL `PREPARE` keeps its whole query string,
-  as `pg_prepared_statements.statement` shows it, so one simple-query string
-  over the slot (8 KiB by default) that contains a `PREPARE` fails with
-  `54000` today. Until then the differential capacity config sizes every
-  slot for the 65,535-parameter `PREPARE` query string (1,114,262 bytes).
 - [ ] Commit-time catalog history captures only the rows a change touches:
   `pg_type`, `pg_shdepend`, `pg_description`, `pg_publication_rel`,
   `pg_policy`, `pg_statistic_ext`, `pg_partitioned_table`, `pg_rewrite` and
@@ -533,15 +530,6 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   function's literal notices repeat on its second call in a session, where
   PostgreSQL's cached plan raises none.
 
-**Client coverage**
-
-- [x] Run Npgsql against PostgreSQL and pos3ql. The fixture checks binary
-  prepared parameter rebinding, batches and column descriptions, binary
-  COPY including cancellation and empty exports, savepoint recovery, and
-  pooled session reset. Binary COPY output keeps the header in the first
-  row's message, or in the trailer's message for an empty export. Both
-  output paths validate binary column types before the COPY response.
-
 **Done when:** the checks compare only the public interface; no statement is
 refused for an internal figure; the items above are closed; and the client
 suites, differential corpora and regression schedule pass on every native
@@ -565,6 +553,8 @@ behavior.
   function fails with `0A000` today.
 - [ ] Renaming or moving a built-in function changes its catalog entry: every
   built-in name lookup consults a renamed or moved row.
+- [ ] `CREATE TRANSFORM` for language-specific type conversion hooks
+  returns `0A000`. The catalog view is readable and returns no rows.
 - [ ] `CREATE PUBLICATION ... FOR TABLES IN SCHEMA information_schema`
   (and `ALTER PUBLICATION ... ADD`) fails with `0A000`: publication schema
   membership is stored only for user schemas, so a built-in schema it may
@@ -588,18 +578,11 @@ behavior.
   plans no join over such a table, which the general executor runs.
   PostgreSQL's autovacuum analyzes a table once 50 rows plus 10% of it have
   changed.
-- [ ] A correlated recursive `WITH` query keeps every outer row's run in the
-  statement arena's persistent tail until the statement ends: 5000 outer
-  rows of 40-row recursions fail with `54000` (`query result exceeds the
-  statement arena`). Each restart must reclaim the previous run's rows, as
-  the non-recursive store reuses its own.
-- [x] `ON CONFLICT` inference proves `OR`, `IN`, constant `ANY` and `ALL`
-  lists and typed ranges against a partial unique index's predicate.
-  Execution and EXPLAIN use the same inferred indexes. Fixture 1177
-  checks numeric, floating-point, date, timestamp and text comparisons,
-  implicit casts, a qualified target column, unproved branches and analysis
-  errors. Conflict keys and predicates use bound routine identities, including
-  under search path changes and routine renames.
+- [ ] Reclaim a correlated recursive `WITH` query's arena rows after each
+  outer row, as the non-recursive store does. The original reproducer was
+  5,000 outer rows of 40-row recursions with `54000` (`query result exceeds
+  the statement arena`). The December 31 bounded run timed out before it
+  reached that error.
 
 **Rows, records and routines**
 
@@ -607,7 +590,9 @@ behavior.
   `pg_tables` in a column, a cast, a routine signature or `%ROWTYPE`):
   refused with `0A000` today. `DROP TYPE pg_class` and routine lookups by
   such a signature already raise PostgreSQL's errors.
-- [ ] A scalar function as a `FROM` item (`FROM t, nextval('s') x`).
+- [ ] A built-in scalar function as a `FROM` item. `FROM abs(-1)` and
+  `FROM t, nextval('s') x` return `0A000`. A user-defined scalar routine
+  already returns a one-row relation.
 - [ ] PL/pgSQL `WITH ... INSERT/UPDATE/DELETE` statements, and PL/pgSQL
   writes with `WITH` queries whose nested `AFTER` trigger waits.
 - [ ] Routine variables in a static write starting with `WITH`, a
@@ -640,20 +625,7 @@ behavior.
   reaching typed tables (`CREATE TABLE t OF c`): refused with `0A000` today.
 - [ ] Partition keys that are expressions or carry `COLLATE`; `HASH` keys of
   other types.
-- [x] `CHECK ... NO INHERIT` stays on the declaring table, including when
-  a check is added with `NOT VALID`. Fixtures 296 and 742 cover inheritance
-  and merging, and the journal and checkpoint retain the flag.
 - [ ] Exclusion element operator class options.
-- [x] `COPY FROM STDIN` into a view with an `INSTEAD OF INSERT` trigger.
-  Text, CSV and binary inputs apply view defaults and the WHERE condition
-  before row triggers. Stored views, materialized views and sequences check
-  the column list, privileges and column options before any wrong-type
-  refusal. Trigger creation, renaming and dropping wait on the relation lock
-  held by a running COPY. View statement triggers use the same resumable
-  completion as table triggers. Fixture 1176, the binary COPY differential
-  and the worker lock-wait test cover these behaviors.
-- [x] Record server files, server programs, freezing and non-UTF8 input or
-  output in the [COPY compatibility limits](docs/postgresql-18-compatibility.md#copy-and-generated-columns).
 - [ ] Built-in objects that PostgreSQL lets a superuser change: `ALTER
   CONVERSION` of a built-in conversion (rename, owner, schema), and `CREATE
   RULE`, `ALTER RULE ... RENAME` and `DROP RULE` (`pg_settings_u`,
@@ -665,17 +637,6 @@ behavior.
   need a durable record of changed built-in rows; `0A000` today. `pg_class` and the other system catalogs
   refuse rules as PostgreSQL does (`42501`), and a view's `_RETURN` rule gives
   `2BP01`.
-- [x] Read all 65 `information_schema` views. Fixture 1175 covers the final
-  ten views, including dependencies of parsed routine bodies and generated
-  columns, trigger order and visibility, and the empty transforms view.
-  Transform DDL still returns `0A000` because it requires language type hooks.
-- [x] Read the seven `information_schema` views for composite types, type
-  descriptors, array elements, type grants and character sets. The existing
-  domains view applies type usage grants and reads the declared base type.
-  Fixture 1174 covers column grants, inherited type privileges and rollback.
-- [x] Read the five `information_schema` foreign-data helper views. Their
-  public projections use PostgreSQL's role and column visibility rules, and
-  the private relations check access before reading mapping options.
 - [ ] `VERBOSE` reports of a built-in or TOAST relation and of a
   database-wide `VACUUM` or `ANALYZE` (`0A000` today: pos3ql derives the
   built-in catalogs when read and has no figures to report for them).
@@ -704,6 +665,11 @@ regression schedule pass on every native target.
 
 **Goal:** a user can choose hardware and trust failover from published
 evidence.
+
+Release package tests rehearse promotion and fencing on one host. The
+separate-host run needs two fixed hosts, an independent TLS object store
+and a client routing endpoint that can direct connections to the promoted
+server. Use new or disposable environments with a dedicated bucket or prefix.
 
 - [ ] Recover acknowledged writes on a replacement after discarding the
   old server and disk in both transaction modes. Reroute real clients and

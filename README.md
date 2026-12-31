@@ -30,12 +30,13 @@ that holds one pos3ql instance and all its SQL databases.
 [Replacement](docs/operations.md#controlled-replacement) moves write ownership to
 another server.
 
-**Where commits are saved** (`object_store`):
+Deploy with `object_store = on`. Object storage holds the durable copy.
+`object_store = off` is available for local development and tests.
 
 | Setting | Before a success response | If local disk is lost |
 |---|---|---|
-| `off` | The local recovery journal is synced to disk. | Local-only data is lost. |
 | `on` | Transaction data is uploaded and the durable commit record is updated. | The database recovers from object storage. |
+| `off` | The development recovery journal is synced to local disk. | Local-only data is lost. |
 
 **How transactions share data** (`transaction_mode`, required):
 
@@ -50,7 +51,10 @@ another server.
 Rollback and savepoints work in both modes. The mode is fixed for the server's
 lifetime.
 
-Every memory and capacity reservation is an explicit setting. The
+Startup-sized pools make allocation predictable. Batches reuse space as queries
+advance. Some current paths still hold one slot per row until the transaction
+ends. The [capacity roadmap](PLAN.md#share-fixed-capacity-by-demand) tracks
+those limits. Every capacity reservation is an explicit setting. The
 [operations guide](docs/operations.md) explains them and
 [architecture](docs/architecture.md#memory-and-physical-size) gives their limits.
 

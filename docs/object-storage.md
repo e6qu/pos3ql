@@ -1,9 +1,10 @@
 # S3-compatible object storage
 
-With `object_store = on` (durable mode), committed data is saved in object
-storage. RAM and disk are caches: a replacement server can recover everything
-from the configured bucket and prefix. With `object_store = off` (local mode),
-the local journal file is the durable copy; losing that disk loses the data.
+Deploy with `object_store = on`. The object store is the sole durable tier.
+RAM and local disk cache data and buffer in-flight requests. A replacement
+server can recover from the configured bucket and prefix with empty caches.
+`object_store = off` is a development and test setting with a local recovery
+journal. Losing that disk loses the local database.
 
 pos3ql talks directly to the S3 HTTP API with one built-in client: no vendor
 SDK, translation proxy, or behavior chosen by the provider's brand. Bucket
@@ -16,8 +17,8 @@ commit path, checkpoints and caches.
 
 | Mode | `COMMIT` succeeds after | Losing the server's disk |
 |---|---|---|
-| `object_store = off` | The local journal is synced to disk. | Loses local-only data. |
 | `object_store = on` | The transaction's log objects are uploaded and the commit head is conditionally updated. | Loses nothing committed; recovery reads object storage. |
+| `object_store = off` (development and testing) | The local journal is synced to disk. | Loses local-only data. |
 
 **User example:** after `COMMIT` succeeds in durable mode, losing the server's
 disk does not lose the saved order.

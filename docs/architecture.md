@@ -1,7 +1,8 @@
 # How pos3ql works
 
-pos3ql serves PostgreSQL SQL and protocol clients while saving durable state in
-an S3-compatible object store. A configured object prefix contains one pos3ql
+pos3ql serves PostgreSQL SQL and protocol clients. An S3-compatible object store
+is the sole durable tier for deployment. RAM and local disk are replaceable
+caches and working buffers. A configured object prefix contains one pos3ql
 instance's durable state, including its SQL databases. One active process owns
 the right to publish changes to that prefix. This is a single active writer
 process, not a rule that every storage request must run in sequence. Ownership
@@ -1204,8 +1205,8 @@ The commit head is ordered because confirmed transactions need one recoverable
 history. This does not require serial uploads. More upload slots do not remove
 root-update latency or conflicts between transactions updating the same row.
 
-With `object_store = off`, success instead requires local journal durability.
-That mode cannot recover lost local-only data from an object store.
+The development and test setting `object_store = off` syncs a local recovery
+journal before acknowledging success. Loss of that journal loses the database.
 
 No success response crosses the durability boundary. If durable publication
 fails, buffered success responses waiting on it are replaced by that error; a
@@ -1313,17 +1314,23 @@ fragmentation or old/new overlap during a replacement can exhaust bytes or
 descriptors independently. File configurations must name each byte/lease pair
 explicitly.
 
+Pools bound the amount of work resident at each step. A scan can read a saved
+table larger than its working buffer by processing and releasing batches.
+Some current write paths retain per-row state until commit and can hit a
+row-count ceiling. The [capacity roadmap](../PLAN.md#share-fixed-capacity-by-demand)
+tracks planning and scheduling work to reuse those buffers across write batches.
+
 ### Shared memory pools
 
 | Setting | What it holds | Notes |
 |---|---|---|
-| `row_overlay_slots` | Resident row metadata for ordinary tables in all databases | Not multiplied by `max_tables`. Saved rows stream from immutable generations; only resident changes, uncheckpointed journal replay and needed history use slots. A write that finds no slot while committed changes await a checkpoint waits for that checkpoint's cleanup (bounded by `statement_timeout`, cancellable), then resumes at its row, including rows an `INSERT` routes to partitions; with nothing to reclaim, or where the statement cannot yield (`COPY`), it fails. A transaction's own uncommitted rows keep their slots until it ends, so a 10,000-row `INSERT` under 8,192 slots fails at once: no checkpoint can free them. In local mode (`object_store = off`) no checkpoint moves rows out of memory, so every row of every table keeps its slot and a full pool fails without waiting |
+| `row_overlay_slots` | Resident row metadata for ordinary tables in all databases | Saved rows stream from immutable object-store generations. Resident changes, uncheckpointed replay and needed history occupy the shared slots. A write can await checkpoint cleanup and resume at its row, subject to cancellation and `statement_timeout`. A path without resumable admission, such as COPY, still fails when it runs out. Uncommitted rows currently hold slots until the transaction ends. For example, a 10,000-row `INSERT` under 8,192 slots fails with `54000`. Development mode (`object_store = off`) retains all table rows in this pool |
 | `txn_rows`, `max_value_indexes` (derived) | The pending key index: for each unique key, referenced key, unique index key (expressions evaluated; rows outside a partial index's predicate hold none) or exclusion constraint's `=` elements a check probes, the key hashes of every row's newest uncommitted image, so a check reads only the uncommitted rows that may hold its key | Holds (`max_connections` + `max_prepared_transactions` + `max_subscriptions`) × `txn_rows` entries (one per uncommitted row version per probed key; 655,360 at the defaults, 32 bytes each) and 2 × `max_value_indexes` keys. A key is indexed from the first check that probes it; its slot is reused for another key once no uncommitted row holds an entry for it. Exhaustion fails the write with `54000` (`pending key index is full` or `has no free key registration`) |
 | `large_object_pages` | The internal large-object table | Separate from `row_overlay_slots` |
 | `row_history_slots` | MVCC row history across all tables and large objects | `max_row_versions_per_row` is a separate per-row bound. An update owns its history slot before durability; on pressure, admission examines at most 64 row metadata positions, then waits for a checkpoint as `row_overlay_slots` does, or returns the named error. Locking mode reserves none |
 | `row_work_bytes` / `row_work_leases` | Retained row-ID lists, DML buffers and saved procedural row state | Read captures reserve their known row count; write buffers grow geometrically within the pool, and a moving buffer keeps both ranges charged until copied. An update and a long report compete for the same budget |
 | `execution_control_bytes` / `execution_control_leases` | Procedural positions, frames, source images, local declarations and value slots, named-output bindings, saved outputs, caught error directories and text | Ranges are sized to actual source text and maximum lexical, loop and handler nesting, and admitted before local initializers. Each PL/pgSQL variable takes a 32-byte value slot. Startup accounting includes lease and free-range records |
-| `table_metadata_bytes` / `table_metadata_leases` | Actual-length columns, physical column numbers, constraints, pending edit mappings, index bindings, saved checked SQL inputs, TRUNCATE identities, prepared value-index keys | Starter: 64 MiB and 8,192 leases. Prepared index keys hold one range per row a transaction writes into an indexed table until its commit publishes them, so 8,192 leases bound such a transaction to fewer than 8,192 rows (a 10,000-row `INSERT` into an indexed table fails at `COMMIT`). Exhaustion fails before the journal becomes durable |
+| `table_metadata_bytes` / `table_metadata_leases` | Actual-length columns, physical column numbers, constraints, pending edit mappings, index bindings, saved checked SQL inputs, TRUNCATE identities, prepared value-index keys | Starter: 64 MiB and 8,192 leases. Prepared index keys currently hold one range per indexed row until commit publishes them. A 10,000-row indexed transaction can exhaust these leases and receive `54000` at `COMMIT`, before durable publication |
 | `statistics_bytes` / `statistics_leases` | Analyzed-column statistics images: each table's column records and the bytes of their most common values and histogram bounds (up to the statistics target each, values over 1,024 bytes excluded) | Starter: 1 MiB and 1,024 ranges. `ANALYZE orders(total)` merges that column with existing records and reserves the replacement before publishing |
 | `index_statistics_slots` | Index activity counters | Starter: 4,096. Reserved at index creation; a table without indexes owns none |
 | `definition_image_slots` | Retained execution-schema identities | A paused trigger pins its completion's existing image rather than reserving another |

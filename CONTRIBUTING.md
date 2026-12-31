@@ -100,8 +100,9 @@ A focused regression on a suitable runner:
 cargo test --lib --locked regression_name -- --nocapture
 ```
 
-`examples/dev.conf` starts a development executable with local-only
-durability. Keep credentials in an owner-only file and out of commits, PR
+`examples/dev.conf` starts a development executable with a local journal.
+Use object storage to test deployment durability and cache-loss recovery.
+Keep credentials in an owner-only file and out of commits, PR
 bodies, logs and retained evidence.
 
 SQL test harnesses build their Python clients with

@@ -24,9 +24,10 @@ is shown by a check anyone can rerun:
    psycopg2, psycopg 3, SQLAlchemy, Alembic, pgJDBC, Npgsql, node-postgres,
    pgx), the differential corpora and the vendored regression schedule pass on
    every native target.
-2. **Durability.** A confirmed commit survives loss of the server's disk:
-   the empty-cache recovery tests pass in both transaction modes (`mvcc` and
-   `locking`).
+2. **Durability.** Object storage is the sole durable tier for deployments.
+   RAM and local disk are replaceable caches. A confirmed commit survives
+   loss of the server and its disk, as the empty-cache recovery tests show
+   in both transaction modes (`mvcc` and `locking`).
 3. **No stalls.** No statement holds a SQL worker while it waits for object
    storage, except where durable commit order requires it. A test with a
    delayed object-store GET shows another client making progress.
@@ -34,9 +35,11 @@ is shown by a check anyone can rerun:
    SQL workers. The number is fixed at startup and changes by configuration
    reload without losing work. Every correctness gate passes with several
    workers and while the number changes.
-5. **Fixed memory.** All memory, disk and concurrency limits are set before
-   startup; no runtime heap growth occurs; running out gives a named error;
-   shared pools follow demand.
+5. **Predictable memory and latency.** Reserve memory and cache capacity at
+   startup. Plan queries and schedule batches so large reads and writes
+   reuse that space as they progress. A pool limits how much work can be
+   resident at once. Report a named error when required state cannot be
+   admitted after bounded reclamation or waiting.
 6. **Failover.** A failed server is replaced from object storage by a tested,
    documented procedure that reroutes clients.
 7. **Evidence.** Published, repeatable measurements against PostgreSQL 18
@@ -107,7 +110,7 @@ the [implemented baseline](docs/implemented-baseline.md).
 | Bundle | Acceptance check |
 |---|---|
 | 1. Executor and worker progress | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. [#821](https://github.com/e6qu/pos3ql/pull/821) landed wide retained joins and commit resume improvements. [#830](https://github.com/e6qu/pos3ql/pull/830) moved SQL dispatch off the socket reactor so it can keep serving other sessions. [#831](https://github.com/e6qu/pos3ql/pull/831) tied lock retries to the registered blocker. See the remaining [worker](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [resume](#pause-and-resume-the-remaining-paths) checks. |
-| 2. Capacity and overload | Transactions and concurrent workloads stay within the startup budget. Overload releases state, reports named errors and leaves capacity for commit, rollback, required reads and cleanup. See [fixed capacity](#share-fixed-capacity-by-demand). |
+| 2. Capacity and overload | Reads and transactions process more rows than fit in their resident pools by planning and scheduling reusable batches. Concurrent workloads stay within the startup budget and keep progressing through checkpoints and object-store waits. Overload releases state and reports named errors. See [fixed capacity](#share-fixed-capacity-by-demand). |
 | 3. PostgreSQL application compatibility | PostgreSQL results, errors and effects match on the audited surface. Unsupported features return documented errors. The client, migration, dump and restore, differential and regression suites pass on every native target. [#832](https://github.com/e6qu/pos3ql/pull/832) added Npgsql coverage and fixed binary COPY output. [#833](https://github.com/e6qu/pos3ql/pull/833) completed foreign-data catalog views and fixed scan counts on cold-read retries. [#834](https://github.com/e6qu/pos3ql/pull/834) added the type and character-set views. All 65 information schema views can now be read. See [public behavior](#match-postgresql-at-the-public-interface) and [feature gaps](#implement-refused-features). |
 | 4. Durability, recovery and failover | After the active server and its disk are discarded, a replacement recovers acknowledged commits in both transaction modes. Real clients reconnect to the replacement, and an isolated former publisher cannot continue writing. See [production qualification](#qualify-production-deployment). |
 | 5. Object-store performance and release qualification | Plan choice uses measured object-store costs. Repeated separate-host runs publish the tested data sizes, workloads, latency, throughput, memory, object request cost and recovery time against both PostgreSQL controls. See [object-store planning](#plan-queries-for-object-storage) and [production qualification](#qualify-production-deployment). |
@@ -397,20 +400,31 @@ worker instead of the server.
 
 ### Share fixed capacity by demand
 
-**Goal:** fixed startup pools of memory and disk follow current demand instead
-of private per-table reservations. [Architecture](docs/architecture.md#shared-memory-pools)
-lists the shared pools today.
+**Goal:** startup-sized arenas and shared pools keep allocation predictable.
+Batch size limits the work resident at each step. Plan shape and scheduling
+keep queries moving while reads, writes, checkpoints and commits compete for
+the same resources. Committed data and recoverable transaction state live in
+object storage. Local memory and disk cache that data and buffer in-flight work.
 
-- [ ] A transaction writes more rows than `row_overlay_slots`, `txn_rows` or
-  `table_metadata_leases` hold: its uncommitted rows and prepared index keys
-  move out of memory (a 10,000-row `INSERT` fails with `54000` under the
-  8,192 defaults today, as no checkpoint can free its own rows).
-- [ ] Local mode (`object_store = off`) saves checkpointed rows outside
-  memory, so its tables together can hold more rows than
-  `row_overlay_slots`.
-- [ ] A write that cannot pause (`COPY FROM`, a statement after its first
-  unreplayable effect) waits for a checkpoint when `row_overlay_slots` or
-  `row_history_slots` are exhausted, without a restart (`54000` today).
+A 10,000-row `INSERT` currently returns `54000` with the default 8,192
+`row_overlay_slots` because its own uncommitted rows keep their slots.
+Prepared index keys and other transaction state have similar lifetime limits.
+The [pool inventory](docs/architecture.md#shared-memory-pools) lists the
+current behavior.
+
+- [ ] Execute `INSERT ... SELECT` and `COPY FROM` in reusable row batches.
+  Encode rows and index changes into bounded object-store write batches.
+  Uncommitted batches remain private until the transaction's single commit
+  publication. Check constraints and indexes against earlier batches, preserve
+  read-your-writes, and retain savepoint rollback and prepared transaction recovery.
+- [ ] Plan large reads as bounded operator stages. Stream rows and reuse
+  batch buffers across scans, joins and aggregates where the plan permits.
+  Choose plans with explicit working-set and object-request costs. Check row
+  order, cursor position and cancellation across batch boundaries.
+- [ ] Yield at a row batch or durable I/O boundary when a write needs
+  checkpoint cleanup or object-store capacity. Resume at the saved position
+  without repeating defaults, sequence calls or triggers. Keep work available
+  to other sessions while maintenance and publication progress.
 - [ ] Reserve forward progress for commit, rollback, required reads and
   maintenance; reclaim in bounded steps; report pinned capacity and named
   exhaustion; reserve replacements before effects (if analyzing `orders`
@@ -432,9 +446,12 @@ lists the shared pools today.
   [historical embedded measurements](https://github.com/e6qu/pos3ql/blob/4054a6d3c79e916728f8e84d84139eae6d86b501/benchmarks/baselines/2026-10-30-embedded-lazy-definitions/README.md)
   only at identical capacities.
 
-**Done when:** total reserved memory is unchanged, capacity is conserved, no
-runtime heap growth occurs, release after errors is safe, and the
-measurement matrix supports any claimed embedded minimum.
+**Done when:** with the same startup budget, read and write tests complete
+workloads larger than the resident pools and return PostgreSQL's results and
+effects. Failure, cancellation and rollback release capacity. Mixed-load
+runs measure p50 and p99 for the large statements and concurrent short queries
+alongside resident memory and object requests. Recovery after deleting both
+local caches verifies acknowledged writes.
 
 ### Match PostgreSQL at the public interface
 

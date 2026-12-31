@@ -25,7 +25,10 @@ Object-store qualification races two independent clients on the same
 create-only write and on two replacements from the same ETag. Each race
 must admit one writer, and both clients must immediately read the winning
 bytes and see the key in LIST. The other client checks visibility after
-DELETE.
+DELETE. The qualification covers the profile-v1 conditional writes and
+completed objects. The [endpoint comparison](docs/object-storage.md#consistency-by-endpoint)
+records which configurations still need qualification, including
+distributed filer routing and read-before-completion APIs.
 
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call

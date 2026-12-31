@@ -438,6 +438,13 @@ versions and index keys to stay resident.
   Reuse immutable batch identities when uploads retry. Publish one commit
   record through the qualified store's atomic compare-and-swap. A lost
   response is checked against that exact publication before reporting success.
+- [ ] Measure any [bulk transfer optimization](docs/object-storage.md#bulk-uploads-and-append)
+  against completed immutable batches at the same memory budget. First compare
+  reading multipart parts during upload on S3 and a SeaweedFS release with
+  `GetPart`. Measure bulk throughput, request count and small-transaction p99
+  under concurrent load. Exercise failed and replaced parts, lost completion
+  responses and bounded cleanup. Publish one head after all named bytes are
+  durable, with the same recovery guarantees as the baseline.
 - [ ] Plan large reads as bounded operator stages. Stream rows and reuse
   batch buffers across scans, joins and aggregates where the plan permits.
   Choose plans with explicit working-set and object-request costs. Check row
@@ -717,6 +724,10 @@ server. Use new or disposable environments with a dedicated bucket or prefix.
   of each deployment. Race writes from both hosts against the same key and
   verify the winner through each endpoint. Exercise recovery while object
   visibility or replica progress lags wherever the proposed profile permits it.
+  Qualify self-hosted production topologies independently of their CI
+  services. Native Google and Azure protocols and S3 directory buckets need
+  separate transport qualification. Floci can cover emulator compatibility
+  and restart behavior once a pinned release passes the v1 tests.
 - [ ] Recover acknowledged writes on a replacement after discarding the
   old server and disk in both transaction modes. Reroute real clients and
   test that the isolated former publisher cannot continue writing.

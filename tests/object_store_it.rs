@@ -549,11 +549,11 @@ fn conditional_writes_have_one_winner_visible_to_both_clients() {
         let (left, right) = std::thread::scope(|scope| {
             let left = scope.spawn(|| {
                 start.wait();
-                first.put(&key, payloads[0], condition)
+                first.put(&key, payloads[0], condition).map_err(Box::new)
             });
             let right = scope.spawn(|| {
                 start.wait();
-                second.put(&key, payloads[1], condition)
+                second.put(&key, payloads[1], condition).map_err(Box::new)
             });
             (left.join().unwrap(), right.join().unwrap())
         });
@@ -570,7 +570,7 @@ fn conditional_writes_have_one_winner_visible_to_both_clients() {
             reader
                 .list(&prefix, |key| keys.push(key.to_owned()))
                 .unwrap();
-            assert_eq!(keys, [key.clone()]);
+            assert_eq!(keys, std::slice::from_ref(&key));
         }
         etag
     };

@@ -526,3 +526,73 @@ fn put_get_range_list_cas_delete() {
         c.delete(page_key).unwrap();
     }
 }
+
+#[test]
+fn conditional_writes_have_one_winner_visible_to_both_clients() {
+    let Some(mut first) = client() else {
+        eprintln!("POS3QL_OBJECT_STORE_ENDPOINT not set; skipping object-store integration test");
+        return;
+    };
+    let mut second = client().expect("the same configured endpoint");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let prefix = format!("it/{}/cas-race-{nonce}/", std::process::id());
+    let key = format!("{prefix}head");
+
+    let compete = |first: &mut S3Client,
+                   second: &mut S3Client,
+                   condition: Precondition<'_>,
+                   payloads: [&[u8]; 2]| {
+        let start = std::sync::Barrier::new(2);
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| {
+                start.wait();
+                first.put(&key, payloads[0], condition)
+            });
+            let right = scope.spawn(|| {
+                start.wait();
+                second.put(&key, payloads[1], condition)
+            });
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        let (winner, etag) = match (left, right) {
+            (Ok(etag), Err(error)) if error.is_precondition_failed() => (0, etag),
+            (Err(error), Ok(etag)) if error.is_precondition_failed() => (1, etag),
+            other => panic!("expected exactly one conditional write to succeed, got {other:?}"),
+        };
+        for reader in [first, second] {
+            let read = reader.get(&key, None).unwrap();
+            assert_eq!(read.etag, etag);
+            assert_eq!(reader.body_bytes(), payloads[winner]);
+            let mut keys = Vec::new();
+            reader
+                .list(&prefix, |key| keys.push(key.to_owned()))
+                .unwrap();
+            assert_eq!(keys, [key.clone()]);
+        }
+        etag
+    };
+
+    let created = compete(
+        &mut first,
+        &mut second,
+        Precondition::IfNoneMatchAny,
+        [b"create-left", b"create-right"],
+    );
+    let replaced = compete(
+        &mut first,
+        &mut second,
+        Precondition::IfMatch(&created),
+        [b"replace-left", b"replace-right"],
+    );
+    assert_ne!(created, replaced);
+    first.delete(&key).unwrap();
+    assert!(second.get(&key, None).unwrap_err().is_not_found());
+    second
+        .list(&prefix, |key| {
+            panic!("independent LIST still returned {key} after DELETE")
+        })
+        .unwrap();
+}

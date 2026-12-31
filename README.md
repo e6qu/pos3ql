@@ -33,6 +33,11 @@ another server.
 Deploy with `object_store = on`. Object storage holds the durable copy.
 `object_store = off` is available for local development and tests.
 
+Pos3ql's transactional assurance depends on the configured object store.
+SQL transactions retain their requested isolation and atomicity. A successful
+commit carries the durability and failover guarantees of the qualified storage
+deployment. See the [object-store comparison](docs/object-storage.md#consistency-by-endpoint).
+
 | Setting | Before a success response | If local disk is lost |
 |---|---|---|
 | `on` | Transaction data is uploaded and the durable commit record is updated. | The database recovers from object storage. |

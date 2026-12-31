@@ -85,7 +85,59 @@ S3 behavior; it is not a new wire protocol. It freezes:
 Changing any item requires a new profile version, updated fixtures and
 qualification against every required endpoint.
 
-### Preventing an old server from overwriting a replacement
+## Storage assurance profiles
+
+Pos3ql's transactional assurance is bounded by the durability, consistency
+and atomic publication guarantees of its configured object store. PostgreSQL's
+SQL isolation levels still describe which concurrent database changes a
+transaction may see. The storage profile describes what an acknowledged commit
+survives and when a replacement can safely serve it. In a deployment, the
+commit head in object storage is the authority for recovery.
+
+| Endpoint capability | What pos3ql can promise |
+|---|---|
+| Atomic conditional writes and strong object visibility in the authoritative namespace | Profile v1. The store serializes updates to the commit head and makes newly written objects visible. Pos3ql qualifies recovery of acknowledged commits from empty caches in that same namespace. The endpoint's own durability determines which storage failures that promise covers. |
+| Atomic conditional writes with delayed reads or listings | Candidate for a separate profile. Publish by atomic compare-and-swap. Recovery must establish the authoritative head and wait for every referenced object by identity before serving it. Delayed listing can postpone cleanup. This profile needs fault tests for stale reads, missing objects and failover before deployment. |
+| Eventual visibility with no atomic conditional write or equivalent authority | Insufficient as the sole authority for read-write transactions. Repeated reads can still report an old version while competing writers proceed. |
+| Asynchronously replicated copy | A recoverable copy of the commits it has received and verified. Promotion requires a proven recovery point and write ownership in the destination. An acknowledgement from the source says nothing about whether that commit has reached the copy. |
+
+Small transactions on qualified stores commit from one staging window. The
+bulk design uses many ordered, immutable batches and depends on the store
+making them durable and atomically
+publishing their commit record. A transport retry can resend a batch or verify
+an ambiguous publication using the same identity. A conditional conflict
+requires ownership and transaction validation before any retry against a
+different head. For example, an invoice and its lines become visible together
+even when the lines were uploaded in several batches. If a separate bulk
+mode can only confirm batches independently, selecting that mode must be
+explicit. It must report which batches committed and offer a retry position.
+See the [capacity roadmap](../PLAN.md#share-fixed-capacity-by-demand).
+
+## Consistency by endpoint
+
+This comparison covers the S3 reference service and the two independent
+implementations exercised by [CI](#qualification), as of December 31, 2026.
+
+| Capability | AWS S3 general purpose bucket | MinIO | SeaweedFS |
+|---|---|---|---|
+| Read and list after a successful write | Strong consistency for new objects, overwrites, deletes and listings in the bucket. [AWS consistency model](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel) | Strict read-after-write and list-after-write on the documented supported backing filesystems. Distributed deployments backed by NFS lack that guarantee. [Pinned release consistency guide](https://raw.githubusercontent.com/minio/minio/RELEASE.2025-10-15T17-29-55Z/docs/distributed/README.md) | Depends on the filer topology. The maintainer documents immediate visibility with filers using a shared metadata store and lag between filers replicating independent metadata stores. Verify GET and LIST through the routes used by both the active server and its replacement. [Filer topology discussion](https://github.com/seaweedfs/seaweedfs/discussions/8981), [filer replication](https://github.com/seaweedfs/seaweedfs/wiki/Filer-Store-Replication) |
+| Conditional create and replace | `PutObject` supports `If-None-Match: *` and ETag `If-Match`. Conditions apply to one current key. [Conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | The pinned community build is exercised for both conditions. Current AIStor documentation lists both on `PutObject`. [Pinned release](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z), [AIStor API](https://docs.min.io/aistor/developers/s3-api-compatibility/) | Both conditions are exercised on the pinned build. Upstream describes conditions serialized by the filer that owns the key. Qualify multi-filer deployments and membership changes separately. [Conditional operations](https://github.com/seaweedfs/seaweedfs/wiki/S3-Conditional-Operations), [4.46 release](https://github.com/seaweedfs/seaweedfs/releases/tag/4.46) |
+| Separate replicated destination | Bucket replication is asynchronous, including across Regions. [Replication guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication.html) | Replication between clusters is a separate configuration. Asynchronous bucket and site replication can acknowledge the source before the copy. [Bucket replication](https://docs.min.io/aistor/administration/replication/bucket-replication/), [site replication](https://docs.min.io/aistor/administration/replication/site-replication/) | Filer metadata replication and cross-site synchronization can lag. Object data redundancy and the durability of filer metadata both matter. [Filer stores](https://github.com/seaweedfs/seaweedfs/wiki/Filer-Stores), [filer synchronization](https://github.com/seaweedfs/seaweedfs/issues/10019) |
+| pos3ql qualification coverage | Reference API contract. Run the external suite for the actual bucket, credentials and endpoint. | CI runs one MinIO server from the rebuild of `RELEASE.2025-10-15T17-29-55Z` pinned by image digest. | CI runs SeaweedFS 4.46 in `mini` mode, pinned by image digest. |
+
+### AWS S3 consistency and conditional-write history
+
+| Date | What changed |
+|---|---|
+| March 2006 | AWS launched S3 with independent object operations. Early S3 offered atomic updates per key with eventual visibility for overwrites, deletes and listings. [Launch](https://press.aboutamazon.com/news-releases/news-release-details/amazon-web-services-launches-amazon-s3-simple-storage-service/), [archived developer guide](https://awsdocs.s3.amazonaws.com/S3/latest/s3-dg.pdf#page=12) |
+| August 4, 2015 | Read-after-write for newly created objects reached US East (N. Virginia), completing coverage for new objects across Regions. [AWS document history](https://docs.aws.amazon.com/AmazonS3/latest/userguide/WhatsNew.html) |
+| December 1, 2020 | AWS made S3 reads and listings strongly consistent, including after overwrites and deletes. [AWS announcement](https://aws.amazon.com/blogs/aws/amazon-s3-update-strong-read-after-write-consistency/), [consistency model](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel) |
+| August 20, 2024 | `If-None-Match: *` added atomic create-if-absent for `PutObject` and `CompleteMultipartUpload`. [AWS announcement](https://aws.amazon.com/about-aws/whats-new/2024/08/amazon-s3-conditional-writes/) |
+| November 25, 2024 | `If-Match` added ETag compare-and-swap for `PutObject` and `CompleteMultipartUpload` in general purpose and directory buckets. [AWS announcement](https://aws.amazon.com/about-aws/whats-new/2024/11/amazon-s3-functionality-conditional-writes/) |
+| 2025 | Express One Zone added atomic rename within a directory bucket. AWS also added ETag-conditional deletes in general purpose buckets and destination preconditions for `CopyObject`. [Rename](https://aws.amazon.com/about-aws/whats-new/2025/06/amazon-s3-express-one-zone-atomic-renaming-objects-api/), [delete](https://aws.amazon.com/about-aws/whats-new/2025/09/amazon-s3-conditional-deletes-s3-general-purpose-buckets/), [copy](https://aws.amazon.com/about-aws/whats-new/2025/10/amazon-s3-conditional-write-functionality-copy-operations/) |
+| 2026 | S3 Files added a filesystem interface with its own synchronization rules. S3 Tables added replica promotion and replication metrics for Iceberg tables. The ordinary object API still offers atomic updates by key. [S3 Files](https://aws.amazon.com/about-aws/whats-new/2026/04/amazon-s3-files/), [replica promotion](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-tables-replication-writable-tables/), [replication metrics](https://aws.amazon.com/about-aws/whats-new/2026/12/s3-tables-cloudwatch-metrics/), [object consistency](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel) |
+
+## Preventing an old server from overwriting a replacement
 
 The `writer-fence` object records which process may write. For example, after
 you replace a failed primary, that primary must not overwrite newer commits if
@@ -214,10 +266,12 @@ exact requests and failures:
    checked-in profile-v1 fixtures. A fixture change is a reviewed profile
    change, not a way to make a behavior change pass.
 2. **Black-box durability suite** runs the production client against both
-   servers: conditional create and compare-and-swap, opaque ETags, full and
-   ranged reads, prefix listing, idempotent deletion, signing, commit-batch
-   recovery, delta-checkpoint carry-forward, and cold start with both local
-   caches absent. The deterministic fixture forces multi-page listing.
+   servers. Independent clients race conditional creation and replacement
+   and check that only one wins. The suite also checks post-write visibility,
+   opaque ETags, full and ranged reads, prefix listing, idempotent deletion,
+   signing, commit-batch recovery, delta-checkpoint carry-forward, and cold
+   start with both local caches absent. The deterministic fixture forces
+   multi-page listing.
 3. **External endpoints.** The same executable, with no provider-specific
    expectations, can target a separately operated endpoint:
 

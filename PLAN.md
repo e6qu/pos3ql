@@ -25,9 +25,10 @@ is shown by a check anyone can rerun:
    pgx), the differential corpora and the vendored regression schedule pass on
    every native target.
 2. **Durability.** Object storage is the sole durable tier for deployments.
-   RAM and local disk are replaceable caches. A confirmed commit survives
-   loss of the server and its disk, as the empty-cache recovery tests show
-   in both transaction modes (`mvcc` and `locking`).
+   RAM and local disk are replaceable caches. A confirmed commit survives loss
+   of the server and its disk on a qualified object store, in both transaction
+   modes (`mvcc` and `locking`). Each deployment states the additional
+   failures its object store can withstand.
 3. **No stalls.** No statement holds a SQL worker while it waits for object
    storage, except where durable commit order requires it. A test with a
    delayed object-store GET shows another client making progress.
@@ -55,6 +56,14 @@ pos3ql matches PostgreSQL 18 where applications, drivers and tools can depend
 on the behavior. It does not spend effort reproducing PostgreSQL's internal
 choices: object storage has different latency, request costs and caching than
 PostgreSQL's disk pages, so pos3ql plans and stores data its own way.
+
+**Object-store durability and failover are a deliberate PostgreSQL exception.**
+Pos3ql's transactional assurance is bounded by the underlying store. The
+capability profile defines what a successful commit proves, how ambiguous
+publication is resolved, and which failure domains recovery covers.
+SQL isolation levels keep their PostgreSQL meaning. A weaker bulk mode
+would require an explicit choice and its own failure contract. See
+[storage assurance profiles](docs/object-storage.md#storage-assurance-profiles).
 
 **Public: must match PostgreSQL 18.**
 
@@ -426,6 +435,9 @@ versions and index keys to stay resident.
   The current journal stages the whole transaction in `wal_buffer_bytes`.
   Publication still takes one transaction-wide record sequence, so the batch
   design needs a commit record that names and orders its private write batches.
+  Reuse immutable batch identities when uploads retry. Publish one commit
+  record through the qualified store's atomic compare-and-swap. A lost
+  response is checked against that exact publication before reporting success.
 - [ ] Plan large reads as bounded operator stages. Stream rows and reuse
   batch buffers across scans, joins and aggregates where the plan permits.
   Choose plans with explicit working-set and object-request costs. Check row
@@ -701,6 +713,10 @@ separate-host run needs two fixed hosts, an independent TLS object store
 and a client routing endpoint that can direct connections to the promoted
 server. Use new or disposable environments with a dedicated bucket or prefix.
 
+- [ ] Record the [storage assurance profile](docs/object-storage.md#storage-assurance-profiles)
+  of each deployment. Race writes from both hosts against the same key and
+  verify the winner through each endpoint. Exercise recovery while object
+  visibility or replica progress lags wherever the proposed profile permits it.
 - [ ] Recover acknowledged writes on a replacement after discarding the
   old server and disk in both transaction modes. Reroute real clients and
   test that the isolated former publisher cannot continue writing.

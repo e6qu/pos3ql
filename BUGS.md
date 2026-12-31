@@ -21,6 +21,12 @@ The journal rejects an undersized prepared-transaction capture before
 changing the journal or the prior capture. A test retries the same staged
 transaction after this capacity error.
 
+Object-store qualification races two independent clients on the same
+create-only write and on two replacements from the same ETag. Each race
+must admit one writer, and both clients must immediately read the winning
+bytes and see the key in LIST. The other client checks visibility after
+DELETE.
+
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call
 two overloads after a change to the search path and a routine rename and move.

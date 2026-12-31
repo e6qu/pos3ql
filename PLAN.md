@@ -584,6 +584,10 @@ behavior.
   the statement arena`). The December 31 bounded run timed out before it
   reached that error.
 
+- The [implemented baseline](docs/implemented-baseline.md#schema-changes-and-catalogs)
+  describes partial-index inference and how it retains bound routine identities
+  under search path changes and routine renames.
+
 **Rows, records and routines**
 
 - [ ] Built-in relations' row types as named types (`pg_class`,

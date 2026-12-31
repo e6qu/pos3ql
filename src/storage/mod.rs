@@ -22354,6 +22354,7 @@ impl Storage {
             crate::sql::StatementWait::ExclusiveStep => (Some("Extension"), Some("ExclusiveStep")),
             crate::sql::StatementWait::CommitSlot => (Some("Extension"), Some("CommitQueueSlot")),
             crate::sql::StatementWait::ClientOutput => (Some("Client"), Some("ClientWrite")),
+            crate::sql::StatementWait::WorkerTurn => (None, None),
             crate::sql::StatementWait::Timer => (Some("Timeout"), Some("PgSleep")),
             crate::sql::StatementWait::ReplicationSlot => {
                 (Some("IPC"), Some("ReplicationSlotDrop"))

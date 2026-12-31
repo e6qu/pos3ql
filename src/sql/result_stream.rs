@@ -233,11 +233,12 @@ impl Engine {
                 ))
             ) || matches!(source, Ok(Some(query::StreamSource::Appended { .. })))
                 && set_query;
-            // Conservative: every resident entry and every saved generation.
+            // Estimate the current reader's working set. Opening the scan
+            // checks its captured snapshot against the actual byte budget.
             let table_position = |table| {
                 crate::storage::RowCursor::position_bytes(
                     self.shared.storage.resident_row_entries(table),
-                    self.max_spill_generations_per_table,
+                    self.shared.storage.spill_generation_count(table),
                 )
             };
             let positions = match source {
@@ -821,7 +822,7 @@ impl Engine {
                 Ok(StreamStep::Respool)
             }
             Ok(DeliveryStop::Wait(wait)) => {
-                state.resumed = true;
+                state.resumed = wait != StatementWait::WorkerTurn;
                 stream.state = Some(state);
                 if txn.suspended_statement_context().is_none() {
                     txn.suspend_statement(
@@ -937,6 +938,7 @@ impl Engine {
         lock_timeout_expired: bool,
     ) -> Result<Result<DeliveryStop, SqlError>, WireFull> {
         let mut row_attempted = state.resumed;
+        let mut rows_this_turn = 0;
         loop {
             if let Err(error) = query::check_timeout() {
                 return Ok(Err(error));
@@ -949,6 +951,9 @@ impl Engine {
             // client has room for it.
             if responder.output_backlogged() {
                 return Ok(Ok(DeliveryStop::Wait(StatementWait::ClientOutput)));
+            }
+            if rows_this_turn == ROWS_PER_WORKER_TURN {
+                return Ok(Ok(DeliveryStop::Wait(StatementWait::WorkerTurn)));
             }
             // A delivered row's receipts are never replayed: each new row
             // starts with empty statement memory, so a long stream cannot
@@ -1007,6 +1012,7 @@ impl Engine {
                     }
                     row_attempted = false;
                     state.emitted += u64::from(emitted);
+                    rows_this_turn += 1;
                     self.statement_progressed();
                 }
                 Ok(None) => {

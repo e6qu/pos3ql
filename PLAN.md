@@ -412,11 +412,20 @@ Prepared index keys and other transaction state have similar lifetime limits.
 The [pool inventory](docs/architecture.md#shared-memory-pools) lists the
 current behavior.
 
+COPY input reuses a row buffer across wire frames, and COPY and retained
+result streams return the worker between batches. Eligible `INSERT ... SELECT`
+sources with `UNION ALL` pull their branches in order through a retained
+reader. Commit still requires the transaction's pending WAL records, row
+versions and index keys to stay resident.
+
 - [ ] Execute `INSERT ... SELECT` and `COPY FROM` in reusable row batches.
   Encode rows and index changes into bounded object-store write batches.
   Uncommitted batches remain private until the transaction's single commit
   publication. Check constraints and indexes against earlier batches, preserve
   read-your-writes, and retain savepoint rollback and prepared transaction recovery.
+  The current journal stages the whole transaction in `wal_buffer_bytes`.
+  Publication still takes one transaction-wide record sequence, so the batch
+  design needs a commit record that names and orders its private write batches.
 - [ ] Plan large reads as bounded operator stages. Stream rows and reuse
   batch buffers across scans, joins and aggregates where the plan permits.
   Choose plans with explicit working-set and object-request costs. Check row

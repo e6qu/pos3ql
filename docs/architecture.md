@@ -497,10 +497,19 @@ in `pg_stat_activity`), when a row waits for an object download, and when a row
 waits for a lock. Delivered rows are final: a wait inside a row re-evaluates
 only that row, and an effect makes only the rest of that row read
 synchronously. The stream's scans and builds resume at their read
-positions, so their downloads never count toward the restart bound; a list
+positions, so their downloads never count toward the restart bound. A
+stream also returns its worker after 1,024 completed row steps when it can
+keep sending. A list
 probe's run reads, which start over with the row, count across the row's
 attempts until it is delivered. A delivered row's receipts are released before the next row,
 so memory holds one row's receipts however long the stream runs.
+
+`COPY FROM STDIN` reads each wire frame in windows of its startup-sized
+row buffer (`copy_line_bytes`). A complete row must fit in the buffer. A wire
+frame can supply several windows, or a row can span several frames. After
+1,024 row steps the worker returns the connection with its frame position
+and COPY transaction intact. It can resume without new input or repeating
+rows already accepted.
 
 Every other large result spools, decided before any of its rows reach the
 client; `pos3ql_result_stream_spooled_total` counts those by reason (`shape`,
@@ -1353,7 +1362,7 @@ row-work memory.
 | `cursor_query_bytes` | Per-cursor query state, including the declared type IDs a `WITH HOLD` cursor keeps after commit |
 | `cursor_bytes` | Per-cursor typed output rows, sharing their bytes and `floor(cursor_bytes / 6)` row positions with the saved input rows (with their `ORDER BY` values) a scrollable cursor evaluates again or an ordered cursor sorts |
 | `conn_send_buffer_bytes` | Reserved twice per connection: the send buffer and the private output reserve that holds a result's closing messages. The largest single backend message must fit it |
-| `result_stream_bytes`, `result_stream_slots` | `result_stream_slots` result streams per connection of `result_stream_bytes` each; both required (starter: 256 KiB, minimum 64 KiB, and 2 slots, at least 1); zero bytes disables streams. The estimate counts every resident row of the table, so a table with many uncheckpointed rows spools instead |
+| `result_stream_bytes`, `result_stream_slots` | `result_stream_slots` result streams per connection of `result_stream_bytes` each; both required (starter: 256 KiB, minimum 64 KiB, and 2 slots, at least 1); zero bytes disables streams. Admission estimates the resident rows and saved generations each reader currently needs. The opened reader checks its captured snapshot against the actual byte budget |
 | Held notifications | 64 KiB per connection for notifications that arrive while a result is in progress; a listener further behind is closed rather than sent a truncated stream |
 
 Tables store their actual columns, not a maximum-width array; dropped columns

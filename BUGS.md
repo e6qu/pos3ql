@@ -11,6 +11,16 @@ last reference goes, and an active input image surviving a failed
 replacement. The wire probes run under the allocation guard, including the
 65,535-parameter SQL and protocol cases.
 
+COPY input tests use CSV with embedded newlines and binary rows split across
+wire frames. A single frame can exceed the row buffer and span worker turns.
+The tests check the accepted row count and one completion at CopyDone.
+The retained result regression checks the rows and completion after a
+worker turn without new client input.
+
+The journal rejects an undersized prepared-transaction capture before
+changing the journal or the prior capture. A test retries the same staged
+transaction after this capacity error.
+
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call
 two overloads after a change to the search path and a routine rename and move.

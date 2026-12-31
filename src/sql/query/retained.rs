@@ -3757,6 +3757,14 @@ impl<'a> RetainedSelect<'a> {
         arena: &'a Arena,
         responder: &mut Responder<'_>,
     ) -> Result<Option<Self>, SqlError> {
+        let statement = if statement.set_body.is_some() {
+            let Some(appended) = appended_select(statement, storage, txid, arena)? else {
+                return Ok(None);
+            };
+            appended
+        } else {
+            statement
+        };
         Self::open_statement_for(
             storage,
             txid,
@@ -4047,9 +4055,10 @@ impl<'a> RetainedSelect<'a> {
             .and_then(|from| from.base.subquery)
             .and_then(literal_source);
         let literals = literal_count.is_some();
-        // A driven write reads the queries of a `UNION ALL` over `WITH`
-        // queries in turn, as PostgreSQL's Append under its ModifyTable.
+        // A cursor or write reads the queries of a `UNION ALL` in turn,
+        // as PostgreSQL's Append under ModifyTable or a cursor plan does.
         let appended = if mode == RetainedMode::Cursor
+            || statement_use == StatementUse::WriteSource
             || statement_use == StatementUse::Driven && deferred_arena.is_some()
         {
             appended_leaves(statement, arena)?

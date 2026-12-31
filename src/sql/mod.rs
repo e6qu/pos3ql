@@ -1180,7 +1180,6 @@ pub struct EngineShared {
     /// Per-connection retained-read allocation for resuming large results.
     result_stream_bytes: usize,
     /// Saved generations a table scan can retain, bounding a stream's capture.
-    max_spill_generations_per_table: usize,
     result_streams_opened: AtomicU64,
     result_streams_spooled: [AtomicU64; 3],
     /// Shared overflow file for connections' queued AFTER trigger events.
@@ -1557,7 +1556,10 @@ pub(crate) struct DatabaseLogin {
     pub connection_limit: i32,
 }
 
-/// The resource that must change before a suspended statement can resume.
+/// Completed row steps a stream or COPY input can process in one dispatch.
+pub(crate) const ROWS_PER_WORKER_TURN: usize = 1024;
+
+/// Why a suspended statement returned its worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatementWait {
     Lock,
@@ -1572,6 +1574,8 @@ pub enum StatementWait {
     /// A shared step stopped before what only an exclusive step may do; the
     /// statement reruns as an exclusive step.
     ExclusiveStep,
+    /// The next batch is ready for another worker dispatch.
+    WorkerTurn,
     /// A commit waits for a free `commit_queue_slots` slot, which the
     /// receipt of an earlier published commit returns.
     CommitSlot,
@@ -6259,7 +6263,6 @@ impl Engine {
             cache_waiters: AtomicBool::new(false),
             wal_upload: AtomicBool::new(config.wal_upload && config.object_store_on),
             result_stream_bytes: config.result_stream_bytes,
-            max_spill_generations_per_table: config.max_spill_generations_per_table,
             result_streams_opened: AtomicU64::new(0),
             result_streams_spooled: [const { AtomicU64::new(0) }; 3],
             commit_progress: core::sync::atomic::AtomicU8::new(CommitProgressMode::Inline as u8),
@@ -14234,7 +14237,8 @@ impl Engine {
             | StatementWait::ObjectIo
             | StatementWait::ClientOutput
             | StatementWait::Timer
-            | StatementWait::ExclusiveStep => 0,
+            | StatementWait::ExclusiveStep
+            | StatementWait::WorkerTurn => 0,
         }
     }
 

@@ -17136,10 +17136,53 @@ pub(crate) fn builtin_operator_class_family(oid: i32) -> Option<(i32, i32)> {
         .map(|class| (class.family_oid(), class.input_oid()))
 }
 
-pub(crate) fn builtin_btree_class_by_name(name: &str) -> Option<(i32, i32)> {
-    BUILTIN_TREE_HASH_CLASSES
+/// The class selected by a btree operator class name in the current path.
+pub(crate) fn btree_operator_class_oid(
+    storage: &Storage,
+    txid: u32,
+    written: crate::sql::ast::QualName<'_>,
+) -> Option<i32> {
+    let builtin = || {
+        BUILTIN_TREE_HASH_CLASSES
+            .iter()
+            .find_map(|class| (class.1 == 403 && class.2 == written.name).then_some(class.0))
+    };
+    let user = |schema: &str| {
+        storage
+            .operator_class_slot_exact(schema, written.name, txid)
+            .map(|slot| storage.operator_class(slot).oid())
+    };
+    match written.schema {
+        Some("pg_catalog") => builtin(),
+        Some(schema) => user(schema),
+        None => storage
+            .path()
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                crate::storage::PathEntry::Catalog => builtin(),
+                crate::storage::PathEntry::Schema(slot) => user(
+                    storage
+                        .schema_def_for(usize::from(*slot), txid)
+                        .name
+                        .as_str(),
+                ),
+                _ => None,
+            }),
+    }
+}
+
+/// Whether this class is the default for its own declared input type.
+pub(crate) fn btree_operator_class_is_default(storage: &Storage, txid: u32, oid: i32) -> bool {
+    if let Some(class) = BUILTIN_TREE_HASH_CLASSES
         .iter()
-        .find_map(|class| (class.1 == 403 && class.2 == name).then_some((class.3, class.4)))
+        .find(|class| class.0 == oid)
+    {
+        return class.5;
+    }
+    crate::storage::OperatorClassOid::parse(oid)
+        .and_then(|oid| storage.operator_class_slot_by_oid(oid, txid))
+        .is_some_and(|slot| storage.operator_class_for(slot, txid).default)
 }
 
 /// A built-in binary operator's name, left and right operand types and

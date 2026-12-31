@@ -7,6 +7,7 @@ use crate::sql::ast::{BinaryOp, CallKind, Collation, Expr, UnaryOp, rewrite_expr
 use crate::sql::eval::{self, CatalogAccess, RoutineCallTarget, SqlError, sqlstate};
 use crate::sql::exec::{CatalogCols, RowCtx, infer_routine_argument_oid, infer_type_res};
 use crate::sql::types::{ArrElem, BtreeOperatorClass, ColType, Datum};
+use crate::sql_err;
 use crate::storage::RelationDefinition;
 
 use super::Comparison;

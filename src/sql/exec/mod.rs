@@ -8897,51 +8897,40 @@ fn arbiter_operator_class(
     storage: &Storage,
     txid: u32,
 ) -> Result<(i32, i32), SqlError> {
-    let builtin = || crate::sql::catalog::builtin_btree_class_by_name(written.name);
-    let user = |schema: &str| {
-        storage
-            .operator_class_slot_exact(schema, written.name, txid)
-            .map(|slot| arbiter_catalog_class(storage, slot, txid))
-    };
-    let class = match written.schema {
-        Some("pg_catalog") => builtin(),
-        Some(schema) => {
-            if !storage.namespace_exists(schema, txid) {
-                return Err(sql_err!(
-                    sqlstate::INVALID_SCHEMA_NAME,
-                    "schema \"{}\" does not exist",
-                    schema
-                ));
-            }
-            storage.require_schema_usage(schema, txid)?;
-            user(schema)
+    if let Some(schema) = written.schema {
+        if !storage.namespace_exists(schema, txid) {
+            return Err(sql_err!(
+                sqlstate::INVALID_SCHEMA_NAME,
+                "schema \"{}\" does not exist",
+                schema
+            ));
         }
-        None => storage
-            .path()
-            .entries()
-            .iter()
-            .find_map(|entry| match entry {
-                crate::storage::PathEntry::Catalog => builtin(),
-                crate::storage::PathEntry::Schema(slot) => user(
-                    storage
-                        .schema_def_for(usize::from(*slot), txid)
-                        .name
-                        .as_str(),
-                ),
-                _ => None,
-            }),
-    };
-    class.ok_or_else(|| {
-        let name = match written.schema {
-            Some(schema) => crate::stack_format!(130, "{}.{}", schema, written.name),
-            None => crate::stack_format!(130, "{}", written.name),
-        };
-        sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
-            "operator class \"{}\" does not exist for access method \"btree\"",
-            name.as_str()
-        )
-    })
+        storage.require_schema_usage(schema, txid)?;
+    }
+    let oid =
+        crate::sql::catalog::btree_operator_class_oid(storage, txid, written).ok_or_else(|| {
+            let name = match written.schema {
+                Some(schema) => crate::stack_format!(130, "{}.{}", schema, written.name),
+                None => crate::stack_format!(130, "{}", written.name),
+            };
+            sql_err!(
+                sqlstate::UNDEFINED_OBJECT,
+                "operator class \"{}\" does not exist for access method \"btree\"",
+                name.as_str()
+            )
+        })?;
+    if let Some(class) = crate::sql::catalog::builtin_operator_class_family(oid) {
+        return Ok(class);
+    }
+    let slot = crate::storage::OperatorClassOid::parse(oid)
+        .and_then(|oid| storage.operator_class_slot_by_oid(oid, txid))
+        .ok_or_else(|| {
+            sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "conflict target operator class is unavailable"
+            )
+        })?;
+    Ok(arbiter_catalog_class(storage, slot, txid))
 }
 
 fn arbiter_catalog_class(storage: &Storage, slot: usize, txid: u32) -> (i32, i32) {

@@ -606,6 +606,8 @@ behavior.
   match uses the operator family and input type. Fixture 1178 also covers
   named constraint SELECT grants, invalid target expressions, and inference
   of twelve parent indexes when a row conflicts only on the last leaf index.
+  Stored rule output includes conflict expressions, non-default operator
+  classes, collations, and the target predicate.
 
 **Rows, records and routines**
 

@@ -53,6 +53,8 @@ also checks that naming a constraint requires SELECT on its key columns.
 The same fixture checks that a statement can infer twelve indexes and report
 every name in text and JSON. Rows routed to two leaves conflict only on the
 last index of each leaf.
+The rule catalog fixture checks how stored conflict targets print their
+expressions, modifiers and predicates.
 Transaction fixtures also cover ordered options, local defaults, and the
 restrictions on changing transaction options after a query or inside a
 savepoint. Worker fixtures also cover resuming a blocked `COPY FROM STDIN`

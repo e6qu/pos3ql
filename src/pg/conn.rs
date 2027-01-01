@@ -10208,13 +10208,16 @@ mod tests {
     fn parse_bind_and_execute_share_the_complete_statement_parameter_width() {
         let directory =
             std::env::temp_dir().join(format!("pos3ql-wide-bind-{}", std::process::id()));
-        let config = wide_parameter_config(&directory, WIDE_SQL_PREPARE_BYTES.div_ceil(10));
+        let query = format!("SELECT ${MAX_BIND_PARAMS}::integer");
+        // The named wire statement stays live through the later SQL PREPARE.
+        let wire_statement_bytes = query.len() + (MAX_BIND_PARAMS + 1) * size_of::<u32>();
+        let prepared_bytes = (wire_statement_bytes + WIDE_SQL_PREPARE_BYTES).div_ceil(10);
+        let config = wide_parameter_config(&directory, prepared_bytes);
         let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
         let mut engine = Engine::new(&config, &mut budget).expect("engine");
         let mut connection = Conn::new(&config, &mut budget).expect("connection");
         connection.enter_ready_for_tests(&engine);
 
-        let query = format!("SELECT ${MAX_BIND_PARAMS}::integer");
         let mut parse = Vec::new();
         parse.extend_from_slice(b"wide_statement\0");
         parse.extend_from_slice(query.as_bytes());
@@ -10333,6 +10336,7 @@ mod tests {
         );
         assert!(response.windows(2).any(|bytes| bytes == b"42"));
         assert!(response.windows(5).any(|bytes| bytes == b"65535"));
+        assert!(connection.sqlprep.find("wide_statement").is_some());
 
         drop(connection);
         drop(engine);

@@ -421,6 +421,10 @@ Prepared index keys and other transaction state have similar lifetime limits.
 The [pool inventory](docs/architecture.md#shared-memory-pools) lists the
 current behavior.
 
+The prepared-statement pool shares one startup byte budget across SQL and
+protocol requests. Its boundary tests cover one statement filling the pool and
+a named wire statement remaining live while SQL prepares a second one.
+
 COPY input reuses a row buffer across wire frames, and COPY and retained
 result streams return the worker between batches. Eligible `INSERT ... SELECT`
 sources with `UNION ALL` pull their branches in order through a retained

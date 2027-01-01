@@ -9,7 +9,10 @@ Prepared-statement tests cover the exact session byte limit, a retained
 portal surviving compaction after Close or DEALLOCATE, reuse after its
 last reference goes, and an active input image surviving a failed
 replacement. The wire probes run under the allocation guard, including the
-65,535-parameter SQL and protocol cases.
+65,535-parameter SQL and protocol cases. The combined wire and SQL fixture
+budgets for both live statements and checks that SQL PREPARE preserves the
+named wire statement. The separate SQL test checks admission at its own pool
+boundary.
 
 COPY input tests use CSV with embedded newlines and binary rows split across
 wire frames. A single frame can exceed the row buffer and span worker turns.

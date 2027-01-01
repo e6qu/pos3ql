@@ -32,6 +32,9 @@ DELETE. The qualification covers the profile-v1 conditional writes and
 completed objects. The [endpoint comparison](docs/object-storage.md#consistency-by-endpoint)
 records which configurations still need qualification, including
 distributed filer routing and read-before-completion APIs.
+The restart probe writes a checkpoint and later commits, ends the writer,
+restarts the persistent Floci service, and verifies recovery with an empty
+pos3ql data directory.
 
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call

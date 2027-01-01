@@ -186,54 +186,96 @@ fn run_sql(engine: &mut Engine, budget: &mut Budget, sql_text: &str) -> String {
     String::from_utf8_lossy(buf.readable()).to_string()
 }
 
+fn write_recovery_fixture(cfg: &Config) {
+    let mut budget = Budget::new(engine_budget_bytes(cfg));
+    let mut engine = Engine::new(cfg, &mut budget).unwrap();
+    run_sql(
+        &mut engine,
+        &mut budget,
+        "CREATE TABLE ledger (id int, amount int)",
+    );
+    run_sql(
+        &mut engine,
+        &mut budget,
+        "INSERT INTO ledger VALUES (1, 100)",
+    );
+    run_sql(&mut engine, &mut budget, "CHECKPOINT");
+    // These commits land only in uploaded WAL segments, not any SST.
+    run_sql(
+        &mut engine,
+        &mut budget,
+        "INSERT INTO ledger VALUES (2, 200)",
+    );
+    run_sql(
+        &mut engine,
+        &mut budget,
+        "UPDATE ledger SET amount = 150 WHERE id = 1",
+    );
+    run_sql(
+        &mut engine,
+        &mut budget,
+        "INSERT INTO ledger VALUES (3, 300)",
+    );
+}
+
+fn check_recovery_fixture(cfg: &Config) {
+    let mut budget = Budget::new(engine_budget_bytes(cfg));
+    let mut engine = Engine::new(cfg, &mut budget).unwrap();
+    let out = run_sql(
+        &mut engine,
+        &mut budget,
+        "SELECT id, amount FROM ledger ORDER BY id",
+    );
+    assert!(out.contains("150"), "updated row lost: {out}");
+    assert!(
+        out.contains("200") && out.contains("300"),
+        "inserts lost: {out}"
+    );
+}
+
 #[test]
 fn rpo_zero_disk_loss_recovery() {
-    // wal_upload = on: writes after a checkpoint survive TOTAL disk loss
-    // (no local WAL), because committed batches were uploaded.
     let Some((mut cfg, directory)) = engine_config("rpo", "a") else {
         eprintln!("POS3QL_OBJECT_STORE_ENDPOINT not set; skipping");
         return;
     };
     cfg.wal_upload = true;
+    write_recovery_fixture(&cfg);
 
-    {
-        let mut budget = Budget::new(engine_budget_bytes(&cfg));
-        let mut e = Engine::new(&cfg, &mut budget).unwrap();
-        run_sql(
-            &mut e,
-            &mut budget,
-            "CREATE TABLE ledger (id int, amount int)",
-        );
-        run_sql(&mut e, &mut budget, "INSERT INTO ledger VALUES (1, 100)");
-        run_sql(&mut e, &mut budget, "CHECKPOINT");
-        // These commits land only in uploaded WAL segments, not any SST.
-        run_sql(&mut e, &mut budget, "INSERT INTO ledger VALUES (2, 200)");
-        run_sql(
-            &mut e,
-            &mut budget,
-            "UPDATE ledger SET amount = 150 WHERE id = 1",
-        );
-        run_sql(&mut e, &mut budget, "INSERT INTO ledger VALUES (3, 300)");
-    }
-    // Total disk loss: brand-new empty data dir, same bucket and prefix.
-    let mut cfg2 = cfg.clone();
-    let dir = directory.0.join("wiped");
-    cfg2.data_dir = dir.to_str().unwrap().to_string();
-    {
-        let mut budget = Budget::new(engine_budget_bytes(&cfg2));
-        let mut e = Engine::new(&cfg2, &mut budget).unwrap();
-        let out = run_sql(
-            &mut e,
-            &mut budget,
-            "SELECT id, amount FROM ledger ORDER BY id",
-        );
-        // The post-checkpoint tail must be present despite the wipe.
-        assert!(out.contains("150"), "updated row lost: {out}");
-        assert!(
-            out.contains("200") && out.contains("300"),
-            "inserts lost: {out}"
-        );
-    }
+    // Start with an empty data directory and recover the same namespace.
+    cfg.data_dir = directory.0.join("wiped").to_str().unwrap().to_string();
+    check_recovery_fixture(&cfg);
+}
+
+fn restart_probe_config() -> (Config, TestDirectory) {
+    let id = std::env::var("POS3QL_OBJECT_STORE_RESTART_ID")
+        .expect("restart probes require a shared POS3QL_OBJECT_STORE_RESTART_ID");
+    assert!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "restart probe ID must contain only ASCII letters, numbers and hyphens"
+    );
+    let (mut cfg, directory) = engine_config("restart-probe", "empty")
+        .expect("restart probes require POS3QL_OBJECT_STORE_ENDPOINT");
+    cfg.object_store_prefix = format!("it/restart-{id}/");
+    cfg.wal_upload = true;
+    (cfg, directory)
+}
+
+#[test]
+#[ignore = "run before externally restarting the object store"]
+fn restart_probe_write() {
+    let (cfg, _directory) = restart_probe_config();
+    write_recovery_fixture(&cfg);
+}
+
+#[test]
+#[ignore = "run after restarting the same object store with its persisted data"]
+fn restart_probe_recover() {
+    let (cfg, _directory) = restart_probe_config();
+    check_recovery_fixture(&cfg);
 }
 
 #[test]

@@ -127,7 +127,7 @@ This comparison reflects upstream documentation as of December 31, 2026.
 | Azure Blob Storage | Strong reads and listings at the primary. [Concurrency model](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage) | `If-None-Match: *` and ETag `If-Match` on native `Put Blob` and `Put Block List`. A Blob endpoint needs its own request and authentication profile. [Conditional headers](https://learn.microsoft.com/en-us/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations) | Geo-redundant accounts copy data asynchronously to their secondary region. Last Sync Time bounds how far replication has progressed. No native pos3ql qualification yet. [Redundancy](https://learn.microsoft.com/en-us/azure/storage/common/storage-redundancy), [Last Sync Time](https://learn.microsoft.com/en-us/azure/storage/common/last-sync-time-get) |
 | Self-hosted MinIO | Strict read and list after write on supported backing filesystems. Distributed storage on NFS lacks that guarantee. [Pinned release consistency guide](https://raw.githubusercontent.com/minio/minio/RELEASE.2025-10-15T17-29-55Z/docs/distributed/README.md) | CI exercises both S3 write conditions on the pinned community build. [Pinned release](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z) | Asynchronous replication between clusters can lag. CI runs one server, rebuilt from `RELEASE.2025-10-15T17-29-55Z` and pinned by image digest. [Bucket replication](https://docs.min.io/aistor/administration/replication/bucket-replication/) |
 | Self-hosted SeaweedFS | Filers using a shared metadata store see changes immediately. Filers replicating independent metadata stores can lag. Verify GET and LIST through every route used in failover. [Filer topology](https://github.com/seaweedfs/seaweedfs/discussions/8981) | CI exercises both S3 conditions. Upstream describes serialization by the filer that owns the key. Qualify multi-filer routing and membership changes. [Conditional operations](https://github.com/seaweedfs/seaweedfs/wiki/S3-Conditional-Operations) | Both filer metadata and object data must survive the configured failure scenario. CI runs one instance of 4.46 in `mini` mode. [Filer replication](https://github.com/seaweedfs/seaweedfs/wiki/Filer-Store-Replication), [4.46 release](https://github.com/seaweedfs/seaweedfs/releases/tag/4.46) |
-| Self-hosted Floci | AWS emulator for development and CI. Check GET and LIST with two clients against the selected image and storage mode. [S3 API](https://github.com/floci-io/floci/blob/main/docs/services/s3.md) | 1.5.7 contains the fix for ignored `PutObject` and multipart completion conditions. Verify exactly one winner for both conditional operations on the selected release. [Conditional write fix](https://github.com/floci-io/floci/pull/566), [1.5.7 release](https://github.com/floci-io/floci/releases/tag/1.5.7) | Memory mode loses data on restart, hybrid can lose unflushed writes, and persistence modes are useful for restart testing. Floci is outside the current pos3ql CI matrix. [Storage modes](https://github.com/floci-io/floci/blob/main/docs/configuration/storage.md) |
+| Self-hosted Floci | AWS emulator for development and CI. The CI job checks GET and LIST with two clients on the pinned 2.7.0 release. [S3 API](https://github.com/floci-io/floci/blob/2.7.0/docs/services/s3.md) | 1.5.7 contains the fix for ignored `PutObject` and multipart completion conditions. The CI job races v1 conditional `PutObject` writes with signature validation enabled. [Conditional write fix](https://github.com/floci-io/floci/pull/566), [2.7.0 release](https://github.com/floci-io/floci/releases/tag/2.7.0) | CI checks one process restart with S3 in persistent mode. Memory mode loses data on restart, hybrid can lose unflushed writes, and replication is configuration-only in this release. [Storage modes](https://github.com/floci-io/floci/blob/2.7.0/docs/configuration/storage.md), [S3 replication](https://github.com/floci-io/floci/blob/2.7.0/docs/services/s3.md) |
 
 ### AWS S3 consistency and conditional-write history
 
@@ -296,22 +296,25 @@ Backups and exports use the same client and capacities; see
 
 ## Qualification
 
-CI runs two independent S3 implementations, MinIO and SeaweedFS, pinned by
-image digest and running on the test machine, plus a deterministic fixture for
-exact requests and failures:
+CI runs MinIO, SeaweedFS and the Floci emulator on the test machine, pinned by
+image digest. A deterministic fixture checks exact requests and failures.
 
 1. **Golden-wire tests** compare exact requests, signing inputs, parsed
    responses, pagination, error mapping, TLS transport and retries with
    checked-in profile-v1 fixtures. A fixture change is a reviewed profile
    change, not a way to make a behavior change pass.
-2. **Black-box durability suite** runs the production client against both
-   servers. Independent clients race conditional creation and replacement
+2. **Black-box endpoint suite** runs the production client against each
+   service. Independent clients race conditional creation and replacement
    and check that only one wins. The suite also checks post-write visibility,
    opaque ETags, full and ranged reads, prefix listing, idempotent deletion,
    signing, commit-batch recovery, delta-checkpoint carry-forward, and cold
    start with both local caches absent. The deterministic fixture forces
    multi-page listing.
-3. **External endpoints.** The same executable, with no provider-specific
+3. **Object-store restart.** The Floci job writes a checkpoint and subsequent
+   commits, then kills and restarts the emulator with the same storage volume.
+   A fresh pos3ql process recovers the checkpoint and later commits with empty
+   local caches. This exercises persistence across a process restart.
+4. **External endpoints.** The same executable, with no provider-specific
    expectations, can target a separately operated endpoint:
 
 ```sh
@@ -329,8 +332,8 @@ Set `POS3QL_OBJECT_STORE_SESSION_TOKEN` for temporary credentials,
 `POS3QL_OBJECT_STORE_TLS_CA_FILE` for a private certificate authority.
 
 The CI services share a host with the tests, so they prove portability across
-implementations, not behavior of a separately operated service; that is part of
-[qualifying production deployment](../PLAN.md#qualify-production-deployment).
+implementations. Separately operated endpoints and their failure domains are
+covered by [production deployment qualification](../PLAN.md#qualify-production-deployment).
 
 CI architecture guards reject vendor SDK dependencies, provider-named branches
 or settings, and fallbacks that change protocol semantics. No S3 request, XML,

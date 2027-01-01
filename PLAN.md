@@ -730,8 +730,10 @@ server. Use new or disposable environments with a dedicated bucket or prefix.
   visibility or replica progress lags wherever the proposed profile permits it.
   Qualify self-hosted production topologies independently of their CI
   services. Native Google and Azure protocols and S3 directory buckets need
-  separate transport qualification. Floci can cover emulator compatibility
-  and restart behavior once a pinned release passes the v1 tests.
+  separate transport qualification. The pinned Floci CI job exercises
+  the v1 compatibility contract and recovery from a persistent emulator
+  after a process restart. Production qualification requires testing the
+  deployment's actual storage redundancy and failover routes.
 - [ ] Recover acknowledged writes on a replacement after discarding the
   old server and disk in both transaction modes. Reroute real clients and
   test that the isolated former publisher cannot continue writing.

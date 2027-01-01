@@ -322,6 +322,10 @@ To compare the two:
   PR.
 - SeaweedFS qualification uses the upstream GHCR release image at the same
   digest as its Docker Hub publication.
+- Floci qualification pins the Linux amd64 manifest from the
+  [upstream 2.7.0 release](https://github.com/floci-io/floci/releases/tag/2.7.0),
+  built from revision `a1562d0`. The job enables Signature Version 4
+  verification and persists S3 data in a test volume for the restart probe.
 
 ### Writing regressions
 

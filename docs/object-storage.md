@@ -164,10 +164,12 @@ referenced bytes are complete and durable under the selected profile.
 
 The [multipart probe](https://github.com/e6qu/pos3ql/blob/main/tools/probe-object-store-multipart.py) reads full
 parts and ranges, checks the bytes selected by the completion ETags, and
-verifies that missing parts and invalid uploads leave completed objects
-untouched. It discards a completion receipt and recovers the exact object
-bytes before publishing a test record. It also checks that abort and cleanup
-leave the probe prefix empty in both object and multipart listings.
+verifies that create-only completion preserves the bytes and ETag of an
+existing object. It discards a completion receipt and recovers the exact
+object bytes before publishing a test record. Cleanup can find uploads whose
+initiation receipts were lost. It pages through the run's prefix, checks
+that each upload belongs to a key the probe initiated, and verifies that the
+object and upload listings are empty after cleanup.
 On the tested SeaweedFS 4.60 instance, the completed part's ETag differed
 from the upload ETag even though the completed bytes matched. Verify the
 bytes independently of ETag equality across those operations.

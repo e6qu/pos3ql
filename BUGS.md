@@ -41,6 +41,9 @@ selects, and verifies that abort leaves no readable data.
 It checks that an open upload has no completed object, recovers the exact
 bytes after discarding a completion receipt, and asserts that both object and
 in-progress upload listings are empty after cleanup.
+It verifies that a create-only multipart completion keeps the existing
+object and that bounded cleanup finds two unacknowledged uploads for the
+same key across listing pages.
 It uses curl's normal path handling with SigV4. The release archive checks
 documentation links against its packaged files.
 

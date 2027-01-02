@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 PART_BYTES = 5 * 1024 * 1024
 STATUS_HEADER = "x-amz-multipart-upload-status"
 ENV = "POS3QL_OBJECT_STORE_"
+INVALID_PART_ERRORS = ("InvalidPart", "InvalidPartOrder")
 
 
 def require(condition, message):
@@ -70,6 +71,8 @@ class Probe:
         self.prefix = "pos3ql-multipart-" + uuid.uuid4().hex
         self.keys = set()
         self.uploads = set()
+        self.started_keys = set()
+        self.initiations = 0
 
     def request(
         self,
@@ -142,9 +145,15 @@ class Probe:
                     response_headers[name.lower()] = value.strip()
             return Response(status, response_headers, body)
 
-    def begin(self, key):
+    def begin(self, key, *, discard_receipt=False):
         self.keys.add(key)
-        receipt = self.request("POST", key, query={"uploads": ""})
+        self.started_keys.add(key)
+        self.initiations += 1
+        receipt = self.request(
+            "POST", key, query={"uploads": ""}, discard_receipt=discard_receipt
+        )
+        if receipt is None:
+            return None
         response = ET.fromstring(receipt.body)
         upload_id = response.findtext("{*}UploadId")
         require(
@@ -208,7 +217,7 @@ class Probe:
         return time.perf_counter(), observed_etag
 
     def complete(
-        self, key, upload_id, etags, *, allow_invalid_part=False, discard_receipt=False
+        self, key, upload_id, etags, *, expected_errors=(), discard_receipt=False
     ):
         root = ET.Element("CompleteMultipartUpload")
         for number, etag in enumerate(etags, 1):
@@ -221,18 +230,18 @@ class Probe:
             "POST",
             key,
             query={"uploadId": upload_id},
-            headers=("Content-Type: application/xml",),
+            headers=("Content-Type: application/xml", "If-None-Match: *"),
             data=manifest,
-            expected=(200, 400) if allow_invalid_part else (200,),
+            expected=(200, 400, 412) if expected_errors else (200,),
             discard_receipt=discard_receipt,
         )
         if receipt is None:
             return
         response = ET.fromstring(receipt.body)
-        if allow_invalid_part and element_name(response) == "Error":
+        if expected_errors and element_name(response) == "Error":
             error = response.findtext("{*}Code")
             require(
-                error in ("InvalidPart", "InvalidPartOrder"),
+                error in expected_errors,
                 f"unexpected completion error for {key}: {receipt.body[:300]!r}",
             )
             return error
@@ -262,9 +271,63 @@ class Probe:
         self.request("DELETE", key, query={"uploadId": upload_id}, expected=(204,))
         self.uploads.remove((key, upload_id))
 
+    def list_owned_uploads(self):
+        prefix = self.prefix + "/"
+        query = {"uploads": "", "prefix": prefix, "max-uploads": 1}
+        uploads = set()
+        for _ in range(self.initiations + 1):
+            receipt = self.request("GET", None, query=query)
+            result = ET.fromstring(receipt.body)
+            truncated = result.findtext("{*}IsTruncated")
+            entries = result.findall("{*}Upload")
+            require(
+                element_name(result) == "ListMultipartUploadsResult"
+                and truncated in ("true", "false")
+                and len(entries) <= 1,
+                "invalid page of multipart uploads",
+            )
+            for entry in entries:
+                full_key = entry.findtext("{*}Key") or ""
+                upload_id = entry.findtext("{*}UploadId")
+                key = full_key.removeprefix(prefix)
+                require(
+                    full_key.startswith(prefix)
+                    and key in self.started_keys
+                    and upload_id,
+                    f"multipart listing escaped this run's initiated keys: {full_key!r}",
+                )
+                require(
+                    (key, upload_id) not in uploads,
+                    "multipart listing repeated an upload",
+                )
+                uploads.add((key, upload_id))
+                require(
+                    len(uploads) <= self.initiations,
+                    "multipart listing returned more uploads than the probe attempted",
+                )
+            if truncated == "false":
+                return uploads
+            marker = (
+                result.findtext("{*}NextKeyMarker"),
+                result.findtext("{*}NextUploadIdMarker"),
+            )
+            require(
+                len(entries) == 1 and marker == (full_key, upload_id),
+                "multipart listing did not advance to the last upload",
+            )
+            query["key-marker"], query["upload-id-marker"] = marker
+        raise RuntimeError(
+            "multipart listing exceeded the number of attempted initiations"
+        )
+
     def cleanup(self):
         errors = []
-        for key, upload_id in sorted(self.uploads):
+        owned_uploads = self.uploads.copy()
+        try:
+            owned_uploads.update(self.list_owned_uploads())
+        except (RuntimeError, subprocess.SubprocessError, ET.ParseError) as error:
+            errors.append(str(error))
+        for key, upload_id in sorted(owned_uploads):
             try:
                 self.request(
                     "DELETE", key, query={"uploadId": upload_id}, expected=(204, 404)
@@ -328,13 +391,13 @@ def qualify(probe, files, bodies):
         missing_etag not in (original, replacement), "unexpected fixture ETag collision"
     )
     missing_error = probe.complete(
-        key, upload_id, (missing_etag,), allow_invalid_part=True
+        key, upload_id, (missing_etag,), expected_errors=INVALID_PART_ERRORS
     )
     require(missing_error, "completion accepted an ETag that was never uploaded")
     probe.request("GET", key, expected=(404,))
 
     replaced_error = probe.complete(
-        key, upload_id, (original,), allow_invalid_part=True
+        key, upload_id, (original,), expected_errors=INVALID_PART_ERRORS
     )
     if replaced_error:
         probe.request("GET", key, expected=(404,))
@@ -370,6 +433,44 @@ def read_object(probe, key, expected_body):
     receipt = probe.request("GET", key)
     require(receipt.body == expected_body, f"{key} returned the wrong bytes")
     return time.perf_counter()
+
+
+def qualify_immutable_completion(probe, files, bodies):
+    key = "guarded-object"
+    original_etag = probe.put(key, files[0])
+    upload_id = probe.begin(key)
+    part_etag = probe.put(key, files[1], upload_id, 1)
+    error = probe.complete(
+        key, upload_id, (part_etag,), expected_errors=("PreconditionFailed",)
+    )
+    require(
+        error == "PreconditionFailed",
+        "multipart completion replaced a create-only object",
+    )
+    receipt = probe.request("GET", key)
+    require(
+        receipt.headers.get("etag") == original_etag and receipt.body == bodies[0],
+        "failed conditional completion changed the existing object",
+    )
+    return error
+
+
+def qualify_unreceipted_uploads(probe, files, bodies):
+    key = "orphan"
+    probe.begin(key, discard_receipt=True)
+    probe.begin(key, discard_receipt=True)
+    uploads = sorted(
+        upload_id
+        for listed_key, upload_id in probe.list_owned_uploads()
+        if listed_key == key
+    )
+    require(
+        len(uploads) == 2, "listing lost an upload with a discarded initiation receipt"
+    )
+    for upload_id in uploads:
+        etag = probe.put(key, files[0], upload_id, 1)
+        probe.get_part(key, upload_id, 1, etag, bodies[0], "IN_PROGRESS", span=(8, 23))
+    return len(uploads)
 
 
 def qualify_completion_recovery(probe, files, bodies):
@@ -460,6 +561,12 @@ def main():
         try:
             qualification = qualify(probe, files, bodies)
             qualify_completion_recovery(probe, files, bodies)
+            qualification["immutable_completion_conflict"] = (
+                qualify_immutable_completion(probe, files, bodies)
+            )
+            qualification["uploads_recovered_without_receipt"] = (
+                qualify_unreceipted_uploads(probe, files, bodies)
+            )
             measurements = compare(probe, files, bodies)
         finally:
             probe.cleanup()

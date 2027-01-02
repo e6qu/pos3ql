@@ -443,12 +443,15 @@ versions and index keys to stay resident.
   record through the qualified store's atomic compare-and-swap. A lost
   response is checked against that exact publication before reporting success.
 - [ ] Measure any [bulk transfer optimization](docs/object-storage.md#bulk-uploads-and-append)
-  against completed immutable batches at the same memory budget. First compare
-  reading multipart parts during upload on S3 and a SeaweedFS release with
-  `GetPart`. Measure bulk throughput, request count and small-transaction p99
-  under concurrent load. Exercise failed and replaced parts, lost completion
-  responses and bounded cleanup. Publish one head after all named bytes are
-  durable, with the same recovery guarantees as the baseline.
+  against completed immutable batches at the same memory budget. The
+  SeaweedFS 4.60 source-tree probe compares two batches and checks ranges,
+  invalid and replaced parts, create-only completion, recovery after a
+  discarded completion receipt, competing publication and bounded cleanup
+  after lost initiation receipts. The two CI trials alternate the transfer
+  order. Repeat on AWS S3 and measure bulk throughput,
+  request count and small-transaction p99 under concurrent SQL load. Extend
+  the recovery checks to the production commit path before publishing one
+  head, with the same recovery guarantees as the baseline.
 - [ ] Plan large reads as bounded operator stages. Stream rows and reuse
   batch buffers across scans, joins and aggregates where the plan permits.
   Choose plans with explicit working-set and object-request costs. Check row

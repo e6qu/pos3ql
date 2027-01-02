@@ -35,6 +35,20 @@ distributed filer routing and read-before-completion APIs.
 The restart probe writes a checkpoint and later commits, ends the writer,
 restarts the persistent Floci service, and verifies recovery with an empty
 pos3ql data directory.
+The multipart probe checks ranges before completion, verifies that completion
+with an unknown ETag fails, checks which bytes a previously uploaded ETag
+selects, and verifies that abort leaves no readable data.
+It checks that an open upload has no completed object, recovers the exact
+bytes after discarding a completion receipt, and asserts that both object and
+in-progress upload listings are empty after cleanup.
+It verifies that a create-only multipart completion keeps the existing
+object and that bounded cleanup finds two unacknowledged uploads for the
+same key across listing pages.
+Two completed candidates compete for one head generation. The probe
+verifies that one wins, the stale retry fails, and removing the losing
+candidate leaves the winning record and its data visible.
+It uses curl's normal path handling with SigV4. The release archive checks
+documentation links against its packaged files.
 
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call

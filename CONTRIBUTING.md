@@ -320,8 +320,9 @@ To compare the two:
   can fail to pull). Keep services, selectors and client adapters on one
   digest; verify updates against Docker Hub and record the comparison in the
   PR.
-- SeaweedFS qualification uses the upstream GHCR release image at the same
-  digest as its Docker Hub publication.
+- SeaweedFS qualification uses the upstream 4.60 Linux amd64 release manifest.
+  GHCR and Docker Hub publish the same manifest. The historical performance
+  matrix keeps its own pinned image.
 - Floci qualification pins the Linux amd64 manifest from the
   [upstream 2.7.0 release](https://github.com/floci-io/floci/releases/tag/2.7.0),
   built from revision `a1562d0`. The job enables Signature Version 4

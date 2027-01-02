@@ -38,6 +38,8 @@ pos3ql data directory.
 The multipart probe checks ranges before completion, verifies that completion
 with an unknown ETag fails, checks which bytes a previously uploaded ETag
 selects, and verifies that abort leaves no readable data.
+It uses curl's normal path handling with SigV4. The release archive checks
+documentation links against its packaged files.
 
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call

@@ -162,7 +162,7 @@ count, peak working set and commit p99 with failed part uploads, interrupted
 completion and orphan cleanup. Publish the commit head only after all
 referenced bytes are complete and durable under the selected profile.
 
-The [multipart probe](../tools/probe-object-store-multipart.py) reads full
+The [multipart probe](https://github.com/e6qu/pos3ql/blob/main/tools/probe-object-store-multipart.py) reads full
 parts and ranges, checks the bytes selected by the completion ETags, and
 verifies that abort leaves neither a readable part nor a completed object.
 On the tested SeaweedFS 4.60 instance, the completed part's ETag differed
@@ -177,8 +177,8 @@ the client process startup and exclude fixture setup and cleanup.
 
 CI runs the probe against SeaweedFS. To run it against another endpoint,
 set the [external qualification variables](#qualification) with explicit
-TLS and point them at a disposable, unversioned bucket. Run
-`python3 tools/probe-object-store-multipart.py`. Use a general purpose bucket
+TLS and point them at a disposable, unversioned bucket. In a source checkout,
+run `python3 tools/probe-object-store-multipart.py`. Use a general purpose bucket
 on AWS with permissions for ordinary object reads and writes, multipart
 operations and `s3:GetIncompleteUpload`. The probe uses a unique prefix and
 cleans up the objects and upload IDs it creates. Its two-batch timing is

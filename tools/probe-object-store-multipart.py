@@ -38,6 +38,7 @@ class Probe:
         self.directory = Path(directory)
         endpoint = os.environ[ENV + "ENDPOINT"]
         bucket = os.environ[ENV + "BUCKET"]
+        require(bucket and bucket not in (".", ".."), "invalid bucket path segment")
         region = os.environ[ENV + "REGION"]
         scheme = {"on": "https", "off": "http"}[os.environ[ENV + "TLS"]]
         parsed = urllib.parse.urlsplit(f"{scheme}://{endpoint}")
@@ -80,7 +81,6 @@ class Probe:
                 "--silent",
                 "--show-error",
                 "--globoff",
-                "--path-as-is",
                 "--proto",
                 "=http,https",
                 "--max-time",

@@ -83,6 +83,16 @@ The conflict inference fixture checks that a stored expression key and
 predicate still match after their routines are renamed. A same-named
 routine selected on the search path must fail inference. The binding probe
 also checks the number of routine calls during DO NOTHING and DO UPDATE.
+The conflict target modifier fixture checks each index position separately
+when a key repeats with different collations or comparison methods. It
+also checks that naming a constraint requires SELECT on its key columns.
+The same fixture checks that a statement can infer twelve indexes and report
+every name in text and JSON. Rows routed to two leaves conflict only on the
+last index of each leaf.
+The rule catalog fixture checks how stored conflict targets print their
+expressions, modifiers and predicates.
+The conflict inference fixture checks diagnostic positions for missing
+columns written as bare keys, parenthesized keys and function arguments.
 Transaction fixtures also cover ordered options, local defaults, and the
 restrictions on changing transaction options after a query or inside a
 savepoint. Worker fixtures also cover resuming a blocked `COPY FROM STDIN`

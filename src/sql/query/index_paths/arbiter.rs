@@ -4,9 +4,10 @@
 
 use crate::mem::arena::{Arena, ArenaFull, ArenaList};
 use crate::sql::ast::{BinaryOp, CallKind, Collation, Expr, UnaryOp, rewrite_expression};
-use crate::sql::eval::{self, CatalogAccess, RoutineCallTarget, SqlError};
+use crate::sql::eval::{self, CatalogAccess, RoutineCallTarget, SqlError, sqlstate};
 use crate::sql::exec::{CatalogCols, RowCtx, infer_routine_argument_oid, infer_type_res};
 use crate::sql::types::{ArrElem, BtreeOperatorClass, ColType, Datum};
+use crate::sql_err;
 use crate::storage::RelationDefinition;
 
 use super::Comparison;
@@ -14,11 +15,35 @@ use super::predicate::{self, ProofNode};
 
 /// Gives target calls the same routine identities as the stored index
 /// expressions. Resolve each call in the statement's typed relation scope.
-pub(crate) fn bind_target_routines<'a>(
+pub(crate) fn bind_target_expression<'a>(
     expression: &'a Expr<'a>,
     scope: &CatalogCols<'_>,
+    predicate: bool,
     arena: &'a Arena,
 ) -> Result<&'a Expr<'a>, SqlError> {
+    use crate::sql::error_position;
+
+    if let Some(subquery) = expression.first_subquery() {
+        let context = if predicate {
+            "index predicate"
+        } else {
+            "index expression"
+        };
+        return Err(error_position::at_node(
+            sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot use subquery in {}",
+                context
+            ),
+            subquery,
+        ));
+    }
+    let context = if predicate {
+        "index predicates"
+    } else {
+        "index expressions"
+    };
+
     struct BindError(SqlError);
     impl From<ArenaFull> for BindError {
         fn from(_: ArenaFull) -> Self {
@@ -30,20 +55,37 @@ pub(crate) fn bind_target_routines<'a>(
         node: &'a Expr<'a>,
         scope: &CatalogCols<'_>,
         catalog: &dyn CatalogAccess,
+        context: &str,
         arena: &'a Arena,
     ) -> Result<Option<&'a Expr<'a>>, BindError> {
         let Expr::Call {
-            kind: CallKind::Routine,
-            bound_oid: None,
+            kind,
+            bound_oid,
             name,
             args,
             argument_names,
             variadic,
+            over,
             ..
         } = *node
         else {
             return Ok(None);
         };
+        let illegal = |code, kind| {
+            BindError(error_position::at_expression(
+                sql_err!(code, "{} are not allowed in {}", kind, context),
+                node,
+            ))
+        };
+        if over.is_some() {
+            return Err(illegal(sqlstate::WINDOWING_ERROR, "window functions"));
+        }
+        if kind != CallKind::Routine {
+            if node.is_aggregate_use() {
+                return Err(illegal(sqlstate::GROUPING_ERROR, "aggregate functions"));
+            }
+            return Ok(None);
+        }
         let mut types = [0; crate::storage::MAX_ROUTINE_ARGUMENTS];
         let Some(types) = types.get_mut(..args.len()) else {
             return Ok(None);
@@ -51,23 +93,52 @@ pub(crate) fn bind_target_routines<'a>(
         for (output, arg) in types.iter_mut().zip(args) {
             *output = infer_routine_argument_oid(arg, scope).map_err(BindError)?;
         }
-        let Some(RoutineCallTarget::Stored { oid, .. }) = catalog
+        let resolved = catalog
             .resolve_routine_call(
                 name,
                 CallKind::Routine,
-                None,
+                bound_oid,
                 argument_names,
                 variadic,
                 types,
             )
-            .map_err(BindError)?
-        else {
-            return Ok(None);
+            .map_err(BindError)?;
+        let (oid, aggregate, set_returning) = match resolved {
+            Some(RoutineCallTarget::Builtin { oid, .. }) => {
+                let signature = crate::sql::catalog::builtin_callable_by_oid(oid)
+                    .expect("resolved builtin routine has a signature");
+                (None, signature.kind == b'a', signature.returns_set)
+            }
+            Some(RoutineCallTarget::Stored { oid, .. }) => {
+                let slot = scope
+                    .storage
+                    .routine_slot_by_oid(oid, scope.txid)
+                    .expect("resolved user routine is visible");
+                let kind = scope.storage.routine_for(slot, scope.txid).kind;
+                (
+                    Some(oid),
+                    matches!(kind, crate::storage::RoutineKind::Aggregate(_)),
+                    kind.is_set_returning(),
+                )
+            }
+            _ => return Ok(None),
         };
+        if aggregate {
+            return Err(illegal(sqlstate::GROUPING_ERROR, "aggregate functions"));
+        }
+        if set_returning {
+            return Err(illegal(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions",
+            ));
+        }
+        if oid == bound_oid {
+            return Ok(None);
+        }
         let args = crate::sql::ast::rewrite_expressions(
             args,
             arena,
-            &mut |child| bind(child, scope, catalog, arena),
+            &mut |child| bind(child, scope, catalog, context, arena),
             &mut false,
         )?;
         let mut call = *node;
@@ -78,14 +149,14 @@ pub(crate) fn bind_target_routines<'a>(
         } = &mut call
         {
             *inputs = args;
-            *bound_oid = Some(oid);
+            *bound_oid = oid;
         }
         Ok(Some(arena.alloc(call)?))
     }
 
     let catalog = super::super::storage_catalog(scope.storage, arena, scope.txid);
     rewrite_expression(expression, arena, &mut |node| {
-        bind(node, scope, &catalog, arena)
+        bind(node, scope, &catalog, context, arena)
     })
     .map_err(|BindError(error)| error)
 }
@@ -101,7 +172,18 @@ pub(crate) fn same_expression(
         }
         _ => None,
     };
-    super::super::scan::index_expression_matches(stored, target, definition, &mut resolve)
+    super::super::scan::index_expression_matches_with_call_names(
+        stored,
+        target,
+        definition,
+        &mut resolve,
+        |left, right| {
+            // User routines have OIDs here. Catalog routines can be spelled
+            // with or without the explicit pg_catalog qualifier.
+            left.strip_prefix("pg_catalog.").unwrap_or(left)
+                == right.strip_prefix("pg_catalog.").unwrap_or(right)
+        },
+    )
 }
 
 #[derive(Clone, Copy)]

@@ -20,6 +20,12 @@ CREATE RULE r6 AS ON INSERT TO t371 DO ALSO INSERT INTO l371 VALUES (new.a, new.
   ON CONFLICT DO NOTHING;
 CREATE RULE r7 AS ON UPDATE TO t371 DO ALSO INSERT INTO l371
   SELECT DISTINCT a, c FROM x371 xx ORDER BY 1;
+CREATE UNIQUE INDEX l371_lower ON l371 (lower(b) COLLATE "C" text_pattern_ops) WHERE a > 0;
+CREATE RULE r8 AS ON INSERT TO t371 DO ALSO INSERT INTO l371 AS q VALUES (new.a, new.b)
+  ON CONFLICT (pg_catalog.lower(q.b) COLLATE "C" varchar_pattern_ops)
+  WHERE q.a > 0 DO NOTHING;
+CREATE RULE r9 AS ON INSERT TO t371 DO ALSO INSERT INTO l371 VALUES (new.a, new.b)
+  ON CONFLICT (a pg_catalog.int4_ops) DO NOTHING;
 SELECT rulename, pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class = 't371'::regclass ORDER BY 1;
 SELECT rulename, pg_get_ruledef(oid, true) FROM pg_rewrite WHERE ev_class = 't371'::regclass ORDER BY 1;
 SELECT rulename, definition FROM pg_rules WHERE tablename = 't371' ORDER BY 1;

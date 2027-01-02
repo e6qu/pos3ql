@@ -3656,20 +3656,26 @@ pub(crate) fn rule_action_definition<'a>(
                 }
             }
             if let Some(conflict) = insert.on_conflict {
-                // `get_insert_query_def`: the arbiter columns unqualified.
+                // Inference expressions read the target with bare column names.
                 output.push(" ON CONFLICT")?;
                 if !conflict.target.is_empty() {
+                    let inference = Context {
+                        joined: &rows[2..3],
+                        qualify: false,
+                        ..context
+                    };
                     output.push("(")?;
                     for (index, element) in conflict.target.iter().enumerate() {
-                        let Some(column) = element.column else {
-                            return Ok(None);
-                        };
                         if index != 0 {
                             output.push(", ")?;
                         }
-                        push_identifier(&mut output, column)?;
+                        write_inference_element(&inference, element, &mut output)?;
                     }
                     output.push(")")?;
+                    if let Some(predicate) = conflict.target_where {
+                        output.keyword(" WHERE ", -8, 8, 1)?;
+                        inference.write(predicate, Some(oid::BOOL), &mut output)?;
+                    }
                 } else if let Some(constraint) = conflict.constraint {
                     output.push(" ON CONSTRAINT ")?;
                     push_identifier(&mut output, constraint)?;
@@ -3746,6 +3752,60 @@ pub(crate) fn rule_action_definition<'a>(
         }
     }
     Ok(output.supported.then(|| output.text.as_str()))
+}
+
+fn write_inference_element(
+    context: &Context<'_>,
+    element: &crate::sql::ast::OnConflictTarget<'_>,
+    output: &mut Output<'_>,
+) -> Result<(), SqlError> {
+    if element.ordering_specified || element.nulls_order_specified {
+        return output.unsupported();
+    }
+    let expression = element.expression;
+    let parenthesize = !matches!(
+        expression,
+        Expr::Column { .. }
+            | Expr::SchemaColumn { .. }
+            | Expr::Call {
+                kind: CallKind::Routine,
+                ..
+            }
+    ) && context.row_field(expression).is_none();
+    if parenthesize {
+        output.push("(")?;
+    }
+    context.write(expression, None, output)?;
+    if parenthesize {
+        output.push(")")?;
+    }
+    if let Some(collation) = &element.collation {
+        let Some((_, name)) = context.collation_name(collation)? else {
+            return output.unsupported();
+        };
+        output.push(" COLLATE ")?;
+        output.push(name)?;
+    }
+    if let Some(written) = element.operator_class {
+        let lookup = |name| super::btree_operator_class_oid(context.storage, context.txid, name);
+        let Some(class) = lookup(written) else {
+            return output.unsupported();
+        };
+        if !super::btree_operator_class_is_default(context.storage, context.txid, class) {
+            output.push(" ")?;
+            if let Some(schema) = written.schema
+                && lookup(crate::sql::ast::QualName {
+                    schema: None,
+                    name: written.name,
+                }) != Some(class)
+            {
+                push_identifier(output, schema)?;
+                output.push(".")?;
+            }
+            push_identifier(output, written.name)?;
+        }
+    }
+    Ok(())
 }
 
 /// A string constant of type `unknown`: quoted, without a type label.

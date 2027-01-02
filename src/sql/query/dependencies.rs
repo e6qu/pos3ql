@@ -1392,6 +1392,9 @@ fn collect_statement(
                     for target in conflict.target {
                         collect_expr!(target.expression, Some(&scope), no_excluded)?;
                     }
+                    if let Some(predicate) = conflict.target_where {
+                        collect_expr!(predicate, Some(&scope), no_excluded)?;
+                    }
                     for (_, expression) in conflict.update.into_iter().flatten() {
                         collect_expr!(expression, Some(&scope), excluded)?;
                     }

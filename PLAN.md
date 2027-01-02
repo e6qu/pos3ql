@@ -636,6 +636,16 @@ behavior.
 - The [implemented baseline](docs/implemented-baseline.md#schema-changes-and-catalogs)
   describes partial-index inference and how it retains bound routine identities
   under search path changes and routine renames.
+- [x] Conflict targets can specify collations and operator classes on
+  columns or expressions. A collation and class written together must match
+  the same index key. Names are resolved in the current search path, and the
+  match uses the operator family and input type. Fixture 1178 also covers
+  named constraint SELECT grants, invalid target expressions, and inference
+  of twelve parent indexes when a row conflicts only on the last leaf index.
+  Stored rule output includes conflict expressions, non-default operator
+  classes, collations, and the target predicate.
+  Bare target column errors point at the list opening. Expression errors
+  retain the written reference position.
 
 **Rows, records and routines**
 

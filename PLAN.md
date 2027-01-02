@@ -445,11 +445,11 @@ versions and index keys to stay resident.
 - [ ] Measure any [bulk transfer optimization](docs/object-storage.md#bulk-uploads-and-append)
   against completed immutable batches at the same memory budget. The
   SeaweedFS 4.60 source-tree probe compares two batches and checks ranges,
-  replacement, completion and abort. Repeat on AWS S3 and measure bulk
-  throughput, request count and small-transaction p99 under concurrent SQL
-  load. Exercise failed parts, lost completion responses and bounded cleanup.
-  Verify the exact bytes selected by completion before publishing one head,
-  with the same recovery guarantees as the baseline.
+  invalid and replaced parts, completion with a discarded receipt, and
+  cleanup verified by listings. Repeat on AWS S3 and measure bulk throughput,
+  request count and small-transaction p99 under concurrent SQL load. Extend
+  the recovery checks to the production commit path before publishing one
+  head, with the same recovery guarantees as the baseline.
 - [ ] Plan large reads as bounded operator stages. Stream rows and reuse
   batch buffers across scans, joins and aggregates where the plan permits.
   Choose plans with explicit working-set and object-request costs. Check row

@@ -164,7 +164,10 @@ referenced bytes are complete and durable under the selected profile.
 
 The [multipart probe](https://github.com/e6qu/pos3ql/blob/main/tools/probe-object-store-multipart.py) reads full
 parts and ranges, checks the bytes selected by the completion ETags, and
-verifies that abort leaves neither a readable part nor a completed object.
+verifies that missing parts and invalid uploads leave completed objects
+untouched. It discards a completion receipt and recovers the exact object
+bytes before publishing a test record. It also checks that abort and cleanup
+leave the probe prefix empty in both object and multipart listings.
 On the tested SeaweedFS 4.60 instance, the completed part's ETag differed
 from the upload ETag even though the completed bytes matched. Verify the
 bytes independently of ETag equality across those operations.
@@ -180,10 +183,10 @@ set the [external qualification variables](#qualification) with explicit
 TLS and point them at a disposable, unversioned bucket. In a source checkout,
 run `python3 tools/probe-object-store-multipart.py`. Use a general purpose bucket
 on AWS with permissions for ordinary object reads and writes, multipart
-operations and `s3:GetIncompleteUpload`. The probe uses a unique prefix and
-cleans up the objects and upload IDs it creates. Its two-batch timing is
-transport evidence. SQL throughput, concurrent transaction p99 and recovery
-from an ambiguous completion still need workload tests.
+operations including listing in-progress uploads, and `s3:GetIncompleteUpload`.
+The probe uses a unique prefix and cleans up the objects and upload IDs it
+creates. Its two-batch timing is transport evidence. SQL throughput, concurrent
+transaction p99 and recovery through the production commit path need workload tests.
 
 Two other AWS launches are useful away from commit publication. Additional
 checksums can help verify transfers and backup scrubs. S3 annotations can

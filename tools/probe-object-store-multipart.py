@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -31,6 +32,12 @@ def config_line(name, value):
 
 def element_name(element):
     return element.tag.rsplit("}", 1)[-1]
+
+
+class Response(NamedTuple):
+    status: int
+    headers: dict
+    body: bytes
 
 
 class Probe:
@@ -65,9 +72,19 @@ class Probe:
         self.uploads = set()
 
     def request(
-        self, method, key, *, query=None, headers=(), data=None, expected=(200,)
+        self,
+        method,
+        key,
+        *,
+        query=None,
+        headers=(),
+        data=None,
+        expected=(200,),
+        discard_receipt=False,
     ):
-        url = f"{self.base}/{urllib.parse.quote(self.prefix + '/' + key, safe='/')}"
+        url = self.base
+        if key is not None:
+            url += "/" + urllib.parse.quote(self.prefix + "/" + key, safe="/")
         if query:
             url += "?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
         with tempfile.TemporaryDirectory(dir=self.directory) as output:
@@ -107,6 +124,9 @@ class Probe:
                 stdout=subprocess.PIPE,
                 check=True,
             )
+            if discard_receipt:
+                # The request ran to completion, but the caller has no HTTP receipt.
+                return None
             status = int(result.stdout)
             body = body_file.read_bytes()
             require(
@@ -120,12 +140,12 @@ class Probe:
                 elif ":" in line:
                     name, value = line.split(":", 1)
                     response_headers[name.lower()] = value.strip()
-            return response_headers, body
+            return Response(status, response_headers, body)
 
     def begin(self, key):
         self.keys.add(key)
-        _, body = self.request("POST", key, query={"uploads": ""})
-        response = ET.fromstring(body)
+        receipt = self.request("POST", key, query={"uploads": ""})
+        response = ET.fromstring(receipt.body)
         upload_id = response.findtext("{*}UploadId")
         require(
             element_name(response) == "InitiateMultipartUploadResult" and upload_id,
@@ -137,17 +157,15 @@ class Probe:
     def put(self, key, data, upload_id=None, number=None):
         if upload_id is None:
             self.keys.add(key)
-            headers, _ = self.request(
-                "PUT", key, headers=("If-None-Match: *",), data=data
-            )
+            receipt = self.request("PUT", key, headers=("If-None-Match: *",), data=data)
         else:
-            headers, _ = self.request(
+            receipt = self.request(
                 "PUT",
                 key,
                 query={"partNumber": number, "uploadId": upload_id},
                 data=data,
             )
-        etag = headers.get("etag", "")
+        etag = receipt.headers.get("etag", "")
         require(
             etag.startswith('"') and etag.endswith('"'),
             f"missing quoted ETag for {key}",
@@ -155,7 +173,7 @@ class Probe:
         return etag
 
     def get_part(self, key, upload_id, number, etag, expected_body, state, span=None):
-        headers, body = self.request(
+        receipt = self.request(
             "GET",
             key,
             query={"part": "", "partNumber": number, "uploadId": upload_id},
@@ -163,10 +181,10 @@ class Probe:
             expected=(200,) if span is None else (206,),
         )
         require(
-            headers.get(STATUS_HEADER) == state,
+            receipt.headers.get(STATUS_HEADER) == state,
             f"{key} part {number} should be {state}",
         )
-        observed_etag = headers.get("etag", "")
+        observed_etag = receipt.headers.get("etag", "")
         require(
             observed_etag.startswith('"') and observed_etag.endswith('"'),
             f"{key} part {number} returned no quoted ETag",
@@ -178,15 +196,20 @@ class Probe:
         if span is not None:
             start, end = span
             require(
-                headers.get("content-range")
+                receipt.headers.get("content-range")
                 == f"bytes {start}-{end}/{len(expected_body)}",
                 f"{key} part {number} returned the wrong Content-Range",
             )
             expected_body = expected_body[start : end + 1]
-        require(body == expected_body, f"{key} part {number} returned the wrong bytes")
+        require(
+            receipt.body == expected_body,
+            f"{key} part {number} returned the wrong bytes",
+        )
         return time.perf_counter(), observed_etag
 
-    def complete(self, key, upload_id, etags, *, allow_invalid_part=False):
+    def complete(
+        self, key, upload_id, etags, *, allow_invalid_part=False, discard_receipt=False
+    ):
         root = ET.Element("CompleteMultipartUpload")
         for number, etag in enumerate(etags, 1):
             part = ET.SubElement(root, "Part")
@@ -194,28 +217,46 @@ class Probe:
             ET.SubElement(part, "ETag").text = etag
         manifest = self.directory / "complete.xml"
         manifest.write_bytes(ET.tostring(root))
-        _, body = self.request(
+        receipt = self.request(
             "POST",
             key,
             query={"uploadId": upload_id},
             headers=("Content-Type: application/xml",),
             data=manifest,
             expected=(200, 400) if allow_invalid_part else (200,),
+            discard_receipt=discard_receipt,
         )
-        response = ET.fromstring(body)
+        if receipt is None:
+            return
+        response = ET.fromstring(receipt.body)
         if allow_invalid_part and element_name(response) == "Error":
             error = response.findtext("{*}Code")
             require(
                 error in ("InvalidPart", "InvalidPartOrder"),
-                f"unexpected completion error for {key}: {body[:300]!r}",
+                f"unexpected completion error for {key}: {receipt.body[:300]!r}",
             )
             return error
         # S3 can report XML Error after sending HTTP 200 on this operation.
         require(
             element_name(response) == "CompleteMultipartUploadResult",
-            f"could not complete {key}: {body[:300]!r}",
+            f"could not complete {key}: {receipt.body[:300]!r}",
         )
         self.uploads.remove((key, upload_id))
+
+    def recover_completed(self, key, upload_id, expected_bytes):
+        receipt = self.request("GET", key, expected=(200, 404))
+        if receipt.status == 404:
+            return None
+        require(
+            receipt.body == expected_bytes, f"{key} recovered the wrong completed bytes"
+        )
+        etag = receipt.headers.get("etag", "")
+        require(
+            etag.startswith('"') and etag.endswith('"'),
+            f"missing completed ETag for {key}",
+        )
+        self.uploads.remove((key, upload_id))
+        return etag
 
     def abort(self, key, upload_id):
         self.request("DELETE", key, query={"uploadId": upload_id}, expected=(204,))
@@ -237,11 +278,47 @@ class Probe:
                 errors.append(str(error))
         require(not errors, f"cleanup failed under {self.prefix}: {'; '.join(errors)}")
 
+    def check_empty_prefix(self):
+        prefix = self.prefix + "/"
+        for query, root, entry in (
+            (
+                {"list-type": 2, "prefix": prefix, "max-keys": 1},
+                "ListBucketResult",
+                "Contents",
+            ),
+            (
+                {"uploads": "", "prefix": prefix, "max-uploads": 1},
+                "ListMultipartUploadsResult",
+                "Upload",
+            ),
+        ):
+            receipt = self.request("GET", None, query=query)
+            result = ET.fromstring(receipt.body)
+            require(
+                element_name(result) == root
+                and result.findtext("{*}IsTruncated") == "false"
+                and result.find("{*}" + entry) is None,
+                f"cleanup left {entry} under {prefix}: {receipt.body[:300]!r}",
+            )
+
 
 def qualify(probe, files, bodies):
     key = "replace"
     upload_id = probe.begin(key)
     original = probe.put(key, files[0], upload_id, 1)
+    probe.request(
+        "GET",
+        key,
+        query={"part": "", "partNumber": 2, "uploadId": upload_id},
+        expected=(404,),
+    )
+    probe.request(
+        "PUT",
+        key,
+        query={"partNumber": 0, "uploadId": upload_id},
+        data=files[1],
+        expected=(400,),
+    )
     probe.get_part(key, upload_id, 1, original, bodies[0], "IN_PROGRESS", span=(8, 23))
     replacement = probe.put(key, files[1], upload_id, 1)
     require(replacement != original, "a different part must have a different ETag")
@@ -290,9 +367,41 @@ def qualify(probe, files, bodies):
 
 
 def read_object(probe, key, expected_body):
-    _, body = probe.request("GET", key)
-    require(body == expected_body, f"{key} returned the wrong bytes")
+    receipt = probe.request("GET", key)
+    require(receipt.body == expected_body, f"{key} returned the wrong bytes")
     return time.perf_counter()
+
+
+def qualify_completion_recovery(probe, files, bodies):
+    key = "recover"
+    head = "recovered-head"
+    upload_id = probe.begin(key)
+    etags = tuple(
+        probe.put(key, file, upload_id, number) for number, file in enumerate(files, 1)
+    )
+    expected_bytes = bodies[0] + bodies[1]
+
+    # A missing receipt is also possible when the completion was never sent.
+    require(
+        probe.recover_completed(key, upload_id, expected_bytes) is None,
+        "an open upload was treated as a completed object",
+    )
+    probe.request("GET", head, expected=(404,))
+
+    probe.complete(key, upload_id, etags, discard_receipt=True)
+    etag = probe.recover_completed(key, upload_id, expected_bytes)
+    require(
+        etag is not None, "completion with a discarded receipt could not be recovered"
+    )
+    probe.get_part(key, upload_id, 2, None, bodies[1], "COMPLETED", span=(8, 23))
+
+    record = (
+        json.dumps({"key": f"{probe.prefix}/{key}", "etag": etag}) + "\n"
+    ).encode()
+    record_file = probe.directory / "head.json"
+    record_file.write_bytes(record)
+    probe.put(head, record_file)
+    read_object(probe, head, record)
 
 
 def compare(probe, files, bodies):
@@ -350,9 +459,13 @@ def main():
             path.write_bytes(body)
         try:
             qualification = qualify(probe, files, bodies)
+            qualify_completion_recovery(probe, files, bodies)
             measurements = compare(probe, files, bodies)
         finally:
             probe.cleanup()
+        probe.check_empty_prefix()
+        qualification["recovered_completion_before_publication"] = True
+        qualification["cleanup_verified_empty"] = True
         print(json.dumps({"qualification": qualification, **measurements}, indent=2))
 
 

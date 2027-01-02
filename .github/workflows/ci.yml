@@ -872,7 +872,7 @@ jobs:
         run: |
           set -euo pipefail
           report="$RUNNER_TEMP/seaweedfs-multipart.json"
-          python3 tools/probe-object-store-multipart.py | tee "$report"
+          python3 tools/probe-object-store-multipart.py --trials 2 | tee "$report"
           {
             echo '### SeaweedFS 4.60 multipart transport probe'
             echo '```json'

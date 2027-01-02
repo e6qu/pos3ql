@@ -44,6 +44,9 @@ in-progress upload listings are empty after cleanup.
 It verifies that a create-only multipart completion keeps the existing
 object and that bounded cleanup finds two unacknowledged uploads for the
 same key across listing pages.
+Two completed candidates compete for one head generation. The probe
+verifies that one wins, the stale retry fails, and removing the losing
+candidate leaves the winning record and its data visible.
 It uses curl's normal path handling with SigV4. The release archive checks
 documentation links against its packaged files.
 

@@ -446,8 +446,9 @@ versions and index keys to stay resident.
   against completed immutable batches at the same memory budget. The
   SeaweedFS 4.60 source-tree probe compares two batches and checks ranges,
   invalid and replaced parts, create-only completion, recovery after a
-  discarded completion receipt and bounded cleanup after lost initiation
-  receipts. Repeat on AWS S3 and measure bulk throughput,
+  discarded completion receipt, competing publication and bounded cleanup
+  after lost initiation receipts. The two CI trials alternate the transfer
+  order. Repeat on AWS S3 and measure bulk throughput,
   request count and small-transaction p99 under concurrent SQL load. Extend
   the recovery checks to the production commit path before publishing one
   head, with the same recovery guarantees as the baseline.

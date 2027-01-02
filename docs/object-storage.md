@@ -166,7 +166,10 @@ The [multipart probe](https://github.com/e6qu/pos3ql/blob/main/tools/probe-objec
 parts and ranges, checks the bytes selected by the completion ETags, and
 verifies that create-only completion preserves the bytes and ETag of an
 existing object. It discards a completion receipt and recovers the exact
-object bytes before publishing a test record. Cleanup can find uploads whose
+object bytes before publishing a test record. Two completed candidates then
+race to replace that record from the same ETag. The probe verifies that one
+wins, a stale retry fails, and deleting the losing data leaves the winning
+record and its referenced bytes readable. Cleanup can find uploads whose
 initiation receipts were lost. It pages through the run's prefix, checks
 that each upload belongs to a key the probe initiated, and verifies that the
 object and upload listings are empty after cleanup.
@@ -178,7 +181,9 @@ The probe also compares two 5 MiB completed objects with a two-part upload. Both
 paths upload part two while reading part one. The report gives time to verify
 the first batch, time to verify all completed bytes and request counts.
 The multipart result includes a full read after completion. Times include
-the client process startup and exclude fixture setup and cleanup.
+the client process startup and exclude fixture setup and cleanup. CI runs
+two trials, one in each order, and reports each result. Pass `--trials 2` to
+run the same comparison against an external endpoint.
 
 CI runs the probe against SeaweedFS. To run it against another endpoint,
 set the [external qualification variables](#qualification) with explicit

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Compare two completed objects with two readable multipart parts."""
+"""Qualify multipart publication and compare two bounded transfer paths."""
 
+import argparse
 import concurrent.futures
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import NamedTuple
 import urllib.parse
@@ -39,6 +41,13 @@ class Response(NamedTuple):
     status: int
     headers: dict
     body: bytes
+
+
+class PublicationCandidate(NamedTuple):
+    key: str
+    etag: str
+    payload: bytes
+    record: Path
 
 
 class Probe:
@@ -496,34 +505,88 @@ def qualify_completion_recovery(probe, files, bodies):
     )
     probe.get_part(key, upload_id, 2, None, bodies[1], "COMPLETED", span=(8, 23))
 
-    record = (
-        json.dumps({"key": f"{probe.prefix}/{key}", "etag": etag}) + "\n"
-    ).encode()
-    record_file = probe.directory / "head.json"
-    record_file.write_bytes(record)
-    probe.put(head, record_file)
-    read_object(probe, head, record)
+    record = write_publication_record(probe, key, etag)
+    previous_head_etag = probe.put(head, record)
+    read_object(probe, head, record.read_bytes())
+    return head, previous_head_etag
 
 
-def compare(probe, files, bodies):
-    def milliseconds(begin, end):
-        return round((end - begin) * 1000, 3)
+def write_publication_record(probe, key, etag):
+    record = probe.directory / f"head-{key}.json"
+    record.write_text(json.dumps({"key": f"{probe.prefix}/{key}", "etag": etag}) + "\n")
+    return record
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as reader:
-        start = time.perf_counter()
-        probe.put("object-1", files[0])
-        first = reader.submit(read_object, probe, "object-1", bodies[0])
-        probe.put("object-2", files[1])
+
+def qualify_publication_race(probe, files, bodies, head, previous_head_etag):
+    candidates = []
+    for number, (file, payload) in enumerate(zip(files, bodies, strict=True), 1):
+        key = f"candidate-{number}"
+        upload_id = probe.begin(key)
+        part_etag = probe.put(key, file, upload_id, 1)
+        probe.complete(key, upload_id, (part_etag,))
+        completed = probe.request("GET", key)
+        etag = completed.headers.get("etag", "")
+        require(
+            completed.body == payload and etag.startswith('"') and etag.endswith('"'),
+            f"{key} must be complete before publishing",
+        )
+        candidates.append(
+            PublicationCandidate(
+                key, etag, payload, write_publication_record(probe, key, etag)
+            )
+        )
+
+    condition = (f"If-Match: {previous_head_etag}",)
+    start = threading.Barrier(len(candidates), timeout=10)
+
+    def publish(candidate):
+        start.wait()
+        return probe.request(
+            "PUT", head, headers=condition, data=candidate.record, expected=(200, 412)
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as writers:
+        responses = list(writers.map(publish, candidates))
+
+    statuses = [response.status for response in responses]
+    require(sorted(statuses) == [200, 412], f"expected one head update, got {statuses}")
+    winner = candidates[statuses.index(200)]
+    loser = candidates[statuses.index(412)]
+    published = probe.request("GET", head)
+    new_etag = responses[statuses.index(200)].headers.get("etag", "")
+    require(
+        new_etag
+        and new_etag != previous_head_etag
+        and published.headers.get("etag") == new_etag
+        and published.body == winner.record.read_bytes(),
+        "a fresh reader did not see the winning publication",
+    )
+
+    probe.request("DELETE", loser.key, expected=(204,))
+    probe.request("GET", loser.key, expected=(404,))
+    probe.request("PUT", head, headers=condition, data=loser.record, expected=(412,))
+    retained = probe.request("GET", head)
+    require(
+        retained.headers.get("etag") == new_etag and retained.body == published.body,
+        "a stale publication changed the winning head",
+    )
+    payload = probe.request("GET", winner.key, headers=(f"If-Match: {winner.etag}",))
+    require(
+        payload.body == winner.payload,
+        "losing cleanup removed or changed the winning data",
+    )
+
+
+def compare(probe, files, bodies, trials):
+    def completed_objects(reader, key):
+        first_key, second_key = f"{key}-1", f"{key}-2"
+        probe.put(first_key, files[0])
+        first = reader.submit(read_object, probe, first_key, bodies[0])
+        probe.put(second_key, files[1])
         first_verified = first.result()
-        end = read_object(probe, "object-2", bodies[1])
-        objects = {
-            "first_verified_ms": milliseconds(start, first_verified),
-            "all_verified_ms": milliseconds(start, end),
-            "requests": 4,
-        }
+        return first_verified, read_object(probe, second_key, bodies[1]), 4
 
-        start = time.perf_counter()
-        key = "multipart"
+    def multipart(reader, key):
         upload_id = probe.begin(key)
         first_etag = probe.put(key, files[0], upload_id, 1)
         first = reader.submit(
@@ -533,20 +596,30 @@ def compare(probe, files, bodies):
         first_verified, _ = first.result()
         probe.get_part(key, upload_id, 2, second_etag, bodies[1], "IN_PROGRESS")
         probe.complete(key, upload_id, (first_etag, second_etag))
-        end = read_object(probe, key, bodies[0] + bodies[1])
-        multipart = {
-            "first_verified_ms": milliseconds(start, first_verified),
-            "all_verified_ms": milliseconds(start, end),
-            "requests": 7,
-        }
-    return {
-        "part_bytes": PART_BYTES,
-        "completed_objects": objects,
-        "multipart": multipart,
-    }
+        return first_verified, read_object(probe, key, bodies[0] + bodies[1]), 7
+
+    paths = (("completed_objects", completed_objects), ("multipart", multipart))
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as reader:
+        for trial in range(1, trials + 1):
+            ordered = paths if trial % 2 else paths[::-1]
+            measurements = {}
+            for name, run in ordered:
+                started = time.perf_counter()
+                first, end, requests = run(reader, f"trial-{trial}/{name}")
+                measurements[name] = {
+                    "first_verified_ms": round((first - started) * 1000, 3),
+                    "all_verified_ms": round((end - started) * 1000, 3),
+                    "requests": requests,
+                }
+            results.append({"order": [name for name, _ in ordered], **measurements})
+    return {"part_bytes": PART_BYTES, "trials": results}
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trials", type=int, choices=range(1, 9), default=1)
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pos3ql-multipart-") as directory:
         probe = Probe(directory)
         print(f"Testing isolated prefix {probe.prefix}", file=sys.stderr, flush=True)
@@ -560,18 +633,20 @@ def main():
             path.write_bytes(body)
         try:
             qualification = qualify(probe, files, bodies)
-            qualify_completion_recovery(probe, files, bodies)
+            head, previous_head_etag = qualify_completion_recovery(probe, files, bodies)
+            qualify_publication_race(probe, files, bodies, head, previous_head_etag)
             qualification["immutable_completion_conflict"] = (
                 qualify_immutable_completion(probe, files, bodies)
             )
             qualification["uploads_recovered_without_receipt"] = (
                 qualify_unreceipted_uploads(probe, files, bodies)
             )
-            measurements = compare(probe, files, bodies)
+            measurements = compare(probe, files, bodies, args.trials)
         finally:
             probe.cleanup()
         probe.check_empty_prefix()
         qualification["recovered_completion_before_publication"] = True
+        qualification["one_winning_publication_after_loser_cleanup"] = True
         qualification["cleanup_verified_empty"] = True
         print(json.dumps({"qualification": qualification, **measurements}, indent=2))
 

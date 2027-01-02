@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Compare two completed objects with two readable multipart parts."""
+
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import uuid
+import xml.etree.ElementTree as ET
+
+
+PART_BYTES = 5 * 1024 * 1024
+STATUS_HEADER = "x-amz-multipart-upload-status"
+ENV = "POS3QL_OBJECT_STORE_"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def config_line(name, value):
+    require("\r" not in value and "\n" not in value, f"invalid curl {name}")
+    return name + " = " + json.dumps(value, ensure_ascii=False) + "\n"
+
+
+def element_name(element):
+    return element.tag.rsplit("}", 1)[-1]
+
+
+class Probe:
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        endpoint = os.environ[ENV + "ENDPOINT"]
+        bucket = os.environ[ENV + "BUCKET"]
+        region = os.environ[ENV + "REGION"]
+        scheme = {"on": "https", "off": "http"}[os.environ[ENV + "TLS"]]
+        parsed = urllib.parse.urlsplit(f"{scheme}://{endpoint}")
+        require(
+            parsed.hostname
+            and not (parsed.username or parsed.path or parsed.query or parsed.fragment),
+            "endpoint must be a hostname with an optional port",
+        )
+        self.base = {
+            "path": f"{scheme}://{endpoint}/{urllib.parse.quote(bucket, safe='')}",
+            "virtual_hosted": f"{scheme}://{bucket}.{endpoint}",
+        }[os.environ.get(ENV + "ADDRESSING", "path")]
+        access_key = os.environ[ENV + "ACCESS_KEY"]
+        secret_key = os.environ[ENV + "SECRET_KEY"]
+        self.curl_config = config_line("aws-sigv4", f"aws:amz:{region}:s3")
+        # Keep test or temporary credentials out of argv and request logs.
+        self.curl_config += config_line("user", f"{access_key}:{secret_key}")
+        if token := os.environ.get(ENV + "SESSION_TOKEN"):
+            self.curl_config += config_line("header", f"x-amz-security-token: {token}")
+        if ca := os.environ.get(ENV + "TLS_CA_FILE"):
+            self.curl_config += config_line("cacert", ca)
+        self.prefix = "pos3ql-multipart-" + uuid.uuid4().hex
+        self.keys = set()
+        self.uploads = set()
+
+    def request(
+        self, method, key, *, query=None, headers=(), data=None, expected=(200,)
+    ):
+        url = f"{self.base}/{urllib.parse.quote(self.prefix + '/' + key, safe='/')}"
+        if query:
+            url += "?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
+        with tempfile.TemporaryDirectory(dir=self.directory) as output:
+            header_file = Path(output) / "headers"
+            body_file = Path(output) / "body"
+            command = [
+                "curl",
+                "--disable",
+                "--config",
+                "-",
+                "--silent",
+                "--show-error",
+                "--globoff",
+                "--path-as-is",
+                "--proto",
+                "=http,https",
+                "--max-time",
+                "30",
+                "--max-filesize",
+                str(2 * PART_BYTES),
+                "--request",
+                method,
+                "--dump-header",
+                str(header_file),
+                "--output",
+                str(body_file),
+                "--write-out",
+                "%{http_code}",
+            ]
+            for header in headers:
+                command.extend(("--header", header))
+            if data is not None:
+                command.extend(("--data-binary", "@" + str(data)))
+            result = subprocess.run(
+                [*command, url],
+                input=self.curl_config,
+                text=True,
+                stdout=subprocess.PIPE,
+                check=True,
+            )
+            status = int(result.stdout)
+            body = body_file.read_bytes()
+            require(
+                status in expected,
+                f"{method} {key} returned HTTP {status}, expected {expected}: {body[:300]!r}",
+            )
+            response_headers = {}
+            for line in header_file.read_text(encoding="iso-8859-1").splitlines():
+                if line.startswith("HTTP/"):
+                    response_headers.clear()
+                elif ":" in line:
+                    name, value = line.split(":", 1)
+                    response_headers[name.lower()] = value.strip()
+            return response_headers, body
+
+    def begin(self, key):
+        self.keys.add(key)
+        _, body = self.request("POST", key, query={"uploads": ""})
+        response = ET.fromstring(body)
+        upload_id = response.findtext("{*}UploadId")
+        require(
+            element_name(response) == "InitiateMultipartUploadResult" and upload_id,
+            f"invalid multipart initiation for {key}",
+        )
+        self.uploads.add((key, upload_id))
+        return upload_id
+
+    def put(self, key, data, upload_id=None, number=None):
+        if upload_id is None:
+            self.keys.add(key)
+            headers, _ = self.request(
+                "PUT", key, headers=("If-None-Match: *",), data=data
+            )
+        else:
+            headers, _ = self.request(
+                "PUT",
+                key,
+                query={"partNumber": number, "uploadId": upload_id},
+                data=data,
+            )
+        etag = headers.get("etag", "")
+        require(
+            etag.startswith('"') and etag.endswith('"'),
+            f"missing quoted ETag for {key}",
+        )
+        return etag
+
+    def get_part(self, key, upload_id, number, etag, expected_body, state, span=None):
+        headers, body = self.request(
+            "GET",
+            key,
+            query={"part": "", "partNumber": number, "uploadId": upload_id},
+            headers=() if span is None else (f"Range: bytes={span[0]}-{span[1]}",),
+            expected=(200,) if span is None else (206,),
+        )
+        require(
+            headers.get(STATUS_HEADER) == state,
+            f"{key} part {number} should be {state}",
+        )
+        observed_etag = headers.get("etag", "")
+        require(
+            observed_etag.startswith('"') and observed_etag.endswith('"'),
+            f"{key} part {number} returned no quoted ETag",
+        )
+        require(
+            etag is None or observed_etag == etag,
+            f"{key} part {number} returned {observed_etag}, expected {etag}",
+        )
+        if span is not None:
+            start, end = span
+            require(
+                headers.get("content-range")
+                == f"bytes {start}-{end}/{len(expected_body)}",
+                f"{key} part {number} returned the wrong Content-Range",
+            )
+            expected_body = expected_body[start : end + 1]
+        require(body == expected_body, f"{key} part {number} returned the wrong bytes")
+        return time.perf_counter(), observed_etag
+
+    def complete(self, key, upload_id, etags, *, allow_invalid_part=False):
+        root = ET.Element("CompleteMultipartUpload")
+        for number, etag in enumerate(etags, 1):
+            part = ET.SubElement(root, "Part")
+            ET.SubElement(part, "PartNumber").text = str(number)
+            ET.SubElement(part, "ETag").text = etag
+        manifest = self.directory / "complete.xml"
+        manifest.write_bytes(ET.tostring(root))
+        _, body = self.request(
+            "POST",
+            key,
+            query={"uploadId": upload_id},
+            headers=("Content-Type: application/xml",),
+            data=manifest,
+            expected=(200, 400) if allow_invalid_part else (200,),
+        )
+        response = ET.fromstring(body)
+        if allow_invalid_part and element_name(response) == "Error":
+            error = response.findtext("{*}Code")
+            require(
+                error in ("InvalidPart", "InvalidPartOrder"),
+                f"unexpected completion error for {key}: {body[:300]!r}",
+            )
+            return error
+        # S3 can report XML Error after sending HTTP 200 on this operation.
+        require(
+            element_name(response) == "CompleteMultipartUploadResult",
+            f"could not complete {key}: {body[:300]!r}",
+        )
+        self.uploads.remove((key, upload_id))
+
+    def abort(self, key, upload_id):
+        self.request("DELETE", key, query={"uploadId": upload_id}, expected=(204,))
+        self.uploads.remove((key, upload_id))
+
+    def cleanup(self):
+        errors = []
+        for key, upload_id in sorted(self.uploads):
+            try:
+                self.request(
+                    "DELETE", key, query={"uploadId": upload_id}, expected=(204, 404)
+                )
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                errors.append(str(error))
+        for key in sorted(self.keys):
+            try:
+                self.request("DELETE", key, expected=(204, 404))
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                errors.append(str(error))
+        require(not errors, f"cleanup failed under {self.prefix}: {'; '.join(errors)}")
+
+
+def qualify(probe, files, bodies):
+    key = "replace"
+    upload_id = probe.begin(key)
+    original = probe.put(key, files[0], upload_id, 1)
+    probe.get_part(key, upload_id, 1, original, bodies[0], "IN_PROGRESS", span=(8, 23))
+    replacement = probe.put(key, files[1], upload_id, 1)
+    require(replacement != original, "a different part must have a different ETag")
+    probe.get_part(key, upload_id, 1, replacement, bodies[1], "IN_PROGRESS")
+    missing_etag = '"00000000000000000000000000000000"'
+    require(
+        missing_etag not in (original, replacement), "unexpected fixture ETag collision"
+    )
+    missing_error = probe.complete(
+        key, upload_id, (missing_etag,), allow_invalid_part=True
+    )
+    require(missing_error, "completion accepted an ETag that was never uploaded")
+    probe.request("GET", key, expected=(404,))
+
+    replaced_error = probe.complete(
+        key, upload_id, (original,), allow_invalid_part=True
+    )
+    if replaced_error:
+        probe.request("GET", key, expected=(404,))
+        selected_etag, selected_body = replacement, bodies[1]
+        probe.complete(key, upload_id, (selected_etag,))
+    else:
+        # An endpoint may still retain the earlier part and select it by ETag.
+        selected_etag, selected_body = original, bodies[0]
+    _, completed_etag = probe.get_part(
+        key, upload_id, 1, None, selected_body, "COMPLETED"
+    )
+    read_object(probe, key, selected_body)
+
+    key = "abort"
+    upload_id = probe.begin(key)
+    probe.put(key, files[0], upload_id, 1)
+    probe.abort(key, upload_id)
+    probe.request(
+        "GET",
+        key,
+        query={"part": "", "partNumber": 1, "uploadId": upload_id},
+        expected=(404,),
+    )
+    probe.request("GET", key, expected=(404,))
+    return {
+        "unknown_etag_error": missing_error,
+        "replaced_etag_completion": replaced_error or "selected_earlier_part",
+        "completed_part_etag_matches_upload": completed_etag == selected_etag,
+    }
+
+
+def read_object(probe, key, expected_body):
+    _, body = probe.request("GET", key)
+    require(body == expected_body, f"{key} returned the wrong bytes")
+    return time.perf_counter()
+
+
+def compare(probe, files, bodies):
+    def milliseconds(begin, end):
+        return round((end - begin) * 1000, 3)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as reader:
+        start = time.perf_counter()
+        probe.put("object-1", files[0])
+        first = reader.submit(read_object, probe, "object-1", bodies[0])
+        probe.put("object-2", files[1])
+        first_verified = first.result()
+        end = read_object(probe, "object-2", bodies[1])
+        objects = {
+            "first_verified_ms": milliseconds(start, first_verified),
+            "all_verified_ms": milliseconds(start, end),
+            "requests": 4,
+        }
+
+        start = time.perf_counter()
+        key = "multipart"
+        upload_id = probe.begin(key)
+        first_etag = probe.put(key, files[0], upload_id, 1)
+        first = reader.submit(
+            probe.get_part, key, upload_id, 1, first_etag, bodies[0], "IN_PROGRESS"
+        )
+        second_etag = probe.put(key, files[1], upload_id, 2)
+        first_verified, _ = first.result()
+        probe.get_part(key, upload_id, 2, second_etag, bodies[1], "IN_PROGRESS")
+        probe.complete(key, upload_id, (first_etag, second_etag))
+        end = read_object(probe, key, bodies[0] + bodies[1])
+        multipart = {
+            "first_verified_ms": milliseconds(start, first_verified),
+            "all_verified_ms": milliseconds(start, end),
+            "requests": 7,
+        }
+    return {
+        "part_bytes": PART_BYTES,
+        "completed_objects": objects,
+        "multipart": multipart,
+    }
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="pos3ql-multipart-") as directory:
+        probe = Probe(directory)
+        print(f"Testing isolated prefix {probe.prefix}", file=sys.stderr, flush=True)
+        patterns = (bytes(range(251)), bytes(range(250, -1, -1)))
+        bodies = tuple(
+            (pattern * (PART_BYTES // len(pattern) + 1))[:PART_BYTES]
+            for pattern in patterns
+        )
+        files = [Path(directory) / f"part-{number}" for number in (1, 2)]
+        for path, body in zip(files, bodies, strict=True):
+            path.write_bytes(body)
+        try:
+            qualification = qualify(probe, files, bodies)
+            measurements = compare(probe, files, bodies)
+        finally:
+            probe.cleanup()
+        print(json.dumps({"qualification": qualification, **measurements}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

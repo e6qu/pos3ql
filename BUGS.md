@@ -35,6 +35,9 @@ distributed filer routing and read-before-completion APIs.
 The restart probe writes a checkpoint and later commits, ends the writer,
 restarts the persistent Floci service, and verifies recovery with an empty
 pos3ql data directory.
+The multipart probe checks ranges before completion, verifies that completion
+with an unknown ETag fails, checks which bytes a previously uploaded ETag
+selects, and verifies that abort leaves no readable data.
 
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call

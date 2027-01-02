@@ -246,6 +246,9 @@ jobs:
               "$RUNNER_TEMP/native-test-artifact/$suite" "$GITHUB_SHA" "$NATIVE_TARGET")
             python3 tools/test_command.py "$native_test_binary" \
               io:: mem::mutex::tests type_ domain_ enum_ composite_ table_name catalog_creation_ \
+              sql::prep::tests:: prepared_statement_cleanup_ complete_statement_parameter_width \
+              copy_input_batches_frames_ result_stream_resumes_its_position_after_a_worker_turn \
+              insert_union_all_uses_a_retained_source undersized_prepare_capture_leaves_the_stage_retryable \
               timezone_abbreviation_ fixed_default_abbreviations_ degree_special_and_random_math_ \
               maintenance_metadata_ cleanup_download_overlap_ object_store::http::tests:: \
               reader_scratch_is_synchronized_and_startup_bounded database_default_collation_is_bounded_ \
@@ -764,8 +767,19 @@ jobs:
           - implementation: minio
             port: 19400
             image: alpine/minio@sha256:cf23643a6cf9ce159c57643ceb88279e431262282428c9e0bf3a7ef1a97e84b4
+          # Upstream Floci 2.7.0 Linux amd64 release manifest, built from a1562d0.
+          - implementation: floci
+            port: 19500
+            image: docker.io/floci/floci@sha256:94a3fd95f8ea95db5c1ca485e394c7fd6858c90226c0817fafdd5f383cb4fd30
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      POS3QL_OBJECT_STORE_ENDPOINT: 127.0.0.1:${{ matrix.port }}
+      POS3QL_OBJECT_STORE_BUCKET: pos3ql-contract
+      POS3QL_OBJECT_STORE_REGION: us-east-1
+      POS3QL_OBJECT_STORE_ACCESS_KEY: ${{ matrix.implementation == 'floci' && 'test' || 'pos3ql-contract' }}
+      POS3QL_OBJECT_STORE_SECRET_KEY: ${{ matrix.implementation == 'floci' && 'test' || 'pos3ql-contract-secret' }}
+      POS3QL_OBJECT_STORE_TLS: off
     steps:
       - uses: actions/checkout@v5
 
@@ -788,22 +802,36 @@ jobs:
           set -eu
           readiness_url="http://127.0.0.1:$PORT/"
           readiness_options=()
-          if [ "$IMPLEMENTATION" = seaweedfs ]; then
-            docker run -d --name object-store -p "$PORT:8333" \
-              -e AWS_ACCESS_KEY_ID=pos3ql-contract \
-              -e AWS_SECRET_ACCESS_KEY=pos3ql-contract-secret \
-              -e S3_BUCKET=pos3ql-contract "$IMAGE" mini -dir=/data
-          else
-            docker run -d --name object-store --user 0:0 -p "$PORT:9000" \
-              -e MINIO_ROOT_USER=pos3ql-contract \
-              -e MINIO_ROOT_PASSWORD=pos3ql-contract-secret \
-              "$IMAGE" server /data
-            # Wait for the bucket metadata and write quorum before creating the bucket.
-            readiness_url="${readiness_url}minio/health/cluster"
-            readiness_options=(--fail)
-          fi
+          case "$IMPLEMENTATION" in
+            seaweedfs)
+              docker run -d --name object-store -p "127.0.0.1:$PORT:8333" \
+                -e "AWS_ACCESS_KEY_ID=$POS3QL_OBJECT_STORE_ACCESS_KEY" \
+                -e "AWS_SECRET_ACCESS_KEY=$POS3QL_OBJECT_STORE_SECRET_KEY" \
+                -e "S3_BUCKET=$POS3QL_OBJECT_STORE_BUCKET" "$IMAGE" mini -dir=/data
+              ;;
+            minio)
+              docker run -d --name object-store --user 0:0 -p "127.0.0.1:$PORT:9000" \
+                -e "MINIO_ROOT_USER=$POS3QL_OBJECT_STORE_ACCESS_KEY" \
+                -e "MINIO_ROOT_PASSWORD=$POS3QL_OBJECT_STORE_SECRET_KEY" \
+                "$IMAGE" server /data
+              readiness_url="${readiness_url}minio/health/cluster"
+              readiness_options=(--fail)
+              ;;
+            floci)
+              docker run -d --name object-store -p "127.0.0.1:$PORT:4566" \
+                --mount type=volume,source=floci-s3,target=/app/data \
+                -e FLOCI_STORAGE_SERVICES_S3_MODE=persistent \
+                -e FLOCI_AUTH_VALIDATE_SIGNATURES=true "$IMAGE"
+              readiness_url="${readiness_url}_floci/health"
+              readiness_options=(--fail)
+              ;;
+            *)
+              echo "Unknown object store implementation: $IMPLEMENTATION" >&2
+              exit 1
+              ;;
+          esac
           for attempt in $(seq 1 100); do
-            if curl --silent --output /dev/null "${readiness_options[@]}" "$readiness_url"; then
+            if curl --silent --max-time 2 --output /dev/null "${readiness_options[@]}" "$readiness_url"; then
               break
             fi
             if [ "$attempt" = 100 ]; then
@@ -812,21 +840,14 @@ jobs:
             fi
             sleep 0.2
           done
-          if [ "$IMPLEMENTATION" = minio ]; then
+          if [ "$IMPLEMENTATION" != seaweedfs ]; then
             curl --fail --silent --show-error \
-              --aws-sigv4 "aws:amz:us-east-1:s3" \
-              --user pos3ql-contract:pos3ql-contract-secret \
-              --request PUT "http://127.0.0.1:$PORT/pos3ql-contract"
+              --aws-sigv4 "aws:amz:$POS3QL_OBJECT_STORE_REGION:s3" \
+              --user "$POS3QL_OBJECT_STORE_ACCESS_KEY:$POS3QL_OBJECT_STORE_SECRET_KEY" \
+              --request PUT "http://$POS3QL_OBJECT_STORE_ENDPOINT/$POS3QL_OBJECT_STORE_BUCKET"
           fi
 
       - name: Wait for the shared bucket contract
-        env:
-          POS3QL_OBJECT_STORE_ENDPOINT: 127.0.0.1:${{ matrix.port }}
-          POS3QL_OBJECT_STORE_BUCKET: pos3ql-contract
-          POS3QL_OBJECT_STORE_REGION: us-east-1
-          POS3QL_OBJECT_STORE_ACCESS_KEY: pos3ql-contract
-          POS3QL_OBJECT_STORE_SECRET_KEY: pos3ql-contract-secret
-          POS3QL_OBJECT_STORE_TLS: off
         run: |
           set -eu
           for attempt in $(seq 1 50); do
@@ -844,14 +865,21 @@ jobs:
           done
 
       - name: Run the shared compatibility qualification
-        env:
-          POS3QL_OBJECT_STORE_ENDPOINT: 127.0.0.1:${{ matrix.port }}
-          POS3QL_OBJECT_STORE_BUCKET: pos3ql-contract
-          POS3QL_OBJECT_STORE_REGION: us-east-1
-          POS3QL_OBJECT_STORE_ACCESS_KEY: pos3ql-contract
-          POS3QL_OBJECT_STORE_SECRET_KEY: pos3ql-contract-secret
-          POS3QL_OBJECT_STORE_TLS: off
         run: cargo test --locked --test object_store_it -- --test-threads=1
+
+      - name: Recover acknowledged commits after an emulator restart
+        if: matrix.implementation == 'floci'
+        env:
+          POS3QL_OBJECT_STORE_RESTART_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -eu
+          cargo test --locked --test object_store_it restart_probe_write -- --exact --ignored
+          docker kill object-store
+          docker start object-store
+          curl --fail --silent --show-error --retry 30 --retry-all-errors \
+            --retry-delay 1 --max-time 2 --output /dev/null \
+            "http://$POS3QL_OBJECT_STORE_ENDPOINT/_floci/health"
+          cargo test --locked --test object_store_it restart_probe_recover -- --exact --ignored
 
       - name: Endpoint diagnostics
         if: failure()

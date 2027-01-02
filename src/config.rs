@@ -88,9 +88,10 @@ pub struct Config {
     /// genetic join search's pool and saved-file scan capacity, reserved at
     /// startup. A query of more relations fails with 54000.
     pub max_join_relations: usize,
-    /// Prepared-statement slots in each connection's wire and SQL pools.
+    /// Named prepared statements in each connection's SQL and wire namespace.
     pub max_prepared: usize,
-    /// Stored query text and metadata per wire or SQL prepared statement.
+    /// Byte budget contributed by each named, unnamed, portal and active
+    /// request slot to the connection's shared prepared-statement pool.
     pub prepared_bytes: usize,
     /// Per-backend controls for caller-owned and static routine-input plans.
     /// Encoded values lease actual bytes from shared table_metadata_bytes.

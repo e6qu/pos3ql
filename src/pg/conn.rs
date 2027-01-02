@@ -1433,6 +1433,9 @@ impl Conn {
         auth: &AuthContext,
         tls_config: Option<&std::sync::Arc<rustls::ServerConfig>>,
     ) -> After {
+        if let Some(copy) = &mut self.copy {
+            copy.rows_this_turn = 0;
+        }
         loop {
             if matches!(self.phase, Phase::Ready | Phase::SkipToSync)
                 && self
@@ -1505,8 +1508,8 @@ impl Conn {
                 crate::sql::StatementWait::CommitSlot => {
                     self.parked_generation != engine.commit_slot_releases()
                 }
-                // The retry is the exclusive step it waited for.
-                crate::sql::StatementWait::ExclusiveStep => true,
+                crate::sql::StatementWait::ExclusiveStep
+                | crate::sql::StatementWait::WorkerTurn => true,
             }
     }
 
@@ -1530,6 +1533,9 @@ impl Conn {
             return Some(PendingResponse::closed());
         }
         self.parked = false;
+        if let Some(copy) = &mut self.copy {
+            copy.rows_this_turn = 0;
+        }
         let output_mark = self.output_mark();
         self.publication_hold = Some(output_mark);
         let mut resuming = true;
@@ -1608,14 +1614,17 @@ impl Conn {
         let client = (self.parked_wait == crate::sql::StatementWait::ClientOutput
             && self.transport_output_empty())
         .then_some(Duration::ZERO);
-        // No event will report an exclusive step's turn: it is ready now.
-        let exclusive = (self.parked_wait == crate::sql::StatementWait::ExclusiveStep)
-            .then_some(Duration::ZERO);
+        // These dispatches are ready without a new socket or storage event.
+        let next_turn = matches!(
+            self.parked_wait,
+            crate::sql::StatementWait::ExclusiveStep | crate::sql::StatementWait::WorkerTurn
+        )
+        .then_some(Duration::ZERO);
         [
             lock,
             sleep,
             client,
-            exclusive,
+            next_turn,
             self.statement_wait_remaining(),
         ]
         .into_iter()
@@ -3260,39 +3269,55 @@ impl Conn {
     }
 
     fn copy_data_chunk(&mut self, engine: &mut Engine, total: usize) -> Step {
-        // Stage the chunk, unless it is staged already for a row that waited;
-        // a row larger than the staging buffer is the COPY's first error
-        // (drained like any other).
-        let overflowed = !self.copy.as_ref().expect("in copy-in mode").waiting && {
-            let payload = &self.recv.readable()[5..total];
-            !self.copy_buf.append(payload)
-        };
-        if overflowed {
+        loop {
             let copy = self.copy.as_mut().expect("in copy-in mode");
-            if copy.failed.is_none() {
-                copy.failed = Some(crate::sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "COPY row exceeds copy_line_bytes ({})",
-                    self.copy_buf.capacity()
-                ));
+            if copy.failed.is_some() {
+                self.copy_buf.clear();
+                copy.data_offset = 0;
+                return Step::Continue;
+            }
+            if copy.rows_this_turn >= crate::sql::ROWS_PER_WORKER_TURN {
+                self.park(crate::sql::StatementWait::WorkerTurn, 0);
+                engine.park_backend_statement(self.id, self.parked_wait);
+                return Step::Parked;
+            }
+            // A frame can hold many rows, and a row can straddle frames.
+            // Keep the frame in recv while its successive windows are read.
+            if !copy.waiting {
+                let start = 5 + copy.data_offset;
+                let bytes = (total - start).min(self.copy_buf.capacity() - self.copy_buf.len());
+                assert!(
+                    self.copy_buf
+                        .append(&self.recv.readable()[start..start + bytes]),
+                    "COPY input window fits its buffer"
+                );
+                copy.data_offset += bytes;
+            }
+            let step = if copy.setup.fmt.binary {
+                self.copy_binary_chunk(engine)
+            } else {
+                self.copy_text_chunk(engine)
+            };
+            if !matches!(step, Step::Continue) {
+                return step;
+            }
+            let copy = self.copy.as_mut().expect("in copy-in mode");
+            if copy.data_offset == total - 5
+                && (copy.rows_this_turn < crate::sql::ROWS_PER_WORKER_TURN
+                    || self.copy_buf.is_empty())
+            {
+                copy.data_offset = 0;
+                return Step::Continue;
             }
         }
-        // Binary framing is length-based, not line-based.
-        if self
-            .copy
-            .as_ref()
-            .expect("in copy-in mode")
-            .setup
-            .fmt
-            .binary
-        {
-            return self.copy_binary_chunk(engine);
-        }
+    }
+
+    fn copy_text_chunk(&mut self, engine: &mut Engine) -> Step {
         let lock_timeout_expired = self.lock_timeout_expired();
         let copy = self.copy.as_mut().expect("in copy-in mode");
         let csv = copy.setup.fmt.csv;
         let (quote, escape) = (copy.setup.fmt.quote, copy.setup.fmt.escape);
-        loop {
+        while copy.rows_this_turn < crate::sql::ROWS_PER_WORKER_TURN {
             // A CSV row can carry a newline inside a quoted field, so its end is
             // found quote-aware, not at the first newline.
             let readable = self.copy_buf.readable();
@@ -3392,7 +3417,9 @@ impl Conn {
                 }
             }
             self.copy_buf.consume(line_end + 1);
+            copy.rows_this_turn += 1;
         }
+        Step::Continue
     }
 
     /// Parks a COPY whose row or end waits; its message runs it again.
@@ -3438,7 +3465,7 @@ impl Conn {
                 }
             }
         }
-        loop {
+        while copy.rows_this_turn < crate::sql::ROWS_PER_WORKER_TURN {
             match binary_frame(self.copy_buf.readable()) {
                 BinaryFrame::Incomplete => {
                     if self.copy_buf.len() == self.copy_buf.capacity() && copy.failed.is_none() {
@@ -3463,6 +3490,7 @@ impl Conn {
                 BinaryFrame::Trailer => {
                     copy.end_seen = true;
                     self.copy_buf.consume(2);
+                    copy.rows_this_turn += 1;
                 }
                 BinaryFrame::Row(len) => {
                     if copy.waiting {
@@ -3514,9 +3542,11 @@ impl Conn {
                         }
                     }
                     self.copy_buf.consume(len);
+                    copy.rows_this_turn += 1;
                 }
             }
         }
+        Step::Continue
     }
 
     fn copy_finish(&mut self, engine: &mut Engine) -> Step {
@@ -4831,6 +4861,8 @@ impl Conn {
                     binary_header_pending,
                     extended: true,
                     waiting: false,
+                    data_offset: 0,
+                    rows_this_turn: 0,
                 });
                 self.copy_buf.clear();
                 return Step::Continue;
@@ -5089,6 +5121,8 @@ impl Conn {
                         binary_header_pending,
                         extended: false,
                         waiting: false,
+                        data_offset: 0,
+                        rows_this_turn: 0,
                     });
                     self.copy_buf.clear();
                     self.recv.consume(total);
@@ -6837,6 +6871,9 @@ struct CopyInProgress {
     /// staged in `copy_buf`, and the parked message runs it again without
     /// staging that message's data a second time.
     waiting: bool,
+    /// Payload bytes of the retained CopyData frame already staged or read.
+    data_offset: usize,
+    rows_this_turn: usize,
 }
 
 /// An engine wait (a row lock, an installing commit, an object read): it
@@ -7388,6 +7425,218 @@ mod tests {
             bytes = &bytes[1 + length as usize..];
         }
         false
+    }
+
+    #[test]
+    fn copy_input_batches_frames_larger_than_the_row_buffer() {
+        let rows = crate::sql::ROWS_PER_WORKER_TURN + 3;
+        for binary in [false, true] {
+            let mut config = Config::default_dev();
+            config.data_dir = std::env::temp_dir()
+                .join(format!(
+                    "pos3ql-copy-batches-{}-{binary}",
+                    std::process::id()
+                ))
+                .to_string_lossy()
+                .into_owned();
+            config.remove_test_data_dir_on_drop();
+            config.max_tables = 8;
+            config.row_overlay_slots = rows * 2;
+            config.copy_line_bytes = 64;
+            config.wal_bytes = 4 << 20;
+            config.wal_buffer_bytes = 1 << 20;
+            let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
+            let mut engine = Engine::new(&config, &mut budget).unwrap();
+            let mut conn = Conn::new(&config, &mut budget).unwrap();
+            conn.enter_ready_for_tests(&engine);
+            let mut reader = Conn::new(&config, &mut budget).unwrap();
+            reader.id = 2;
+            reader.enter_ready_for_tests(&engine);
+
+            assert!(conn.recv.append(&frontend(
+                wire::FMSG_QUERY,
+                b"CREATE TABLE frame_rows (n integer PRIMARY KEY, label text)\0",
+            )));
+            assert!(matches!(conn.process_message(&mut engine), Step::Continue));
+            conn.send.clear();
+            let setup = if binary {
+                b"COPY frame_rows FROM STDIN (FORMAT binary)\0".as_slice()
+            } else {
+                b"COPY frame_rows FROM STDIN (FORMAT csv)\0".as_slice()
+            };
+            assert!(conn.recv.append(&frontend(wire::FMSG_QUERY, setup)));
+            assert!(matches!(conn.process_message(&mut engine), Step::Continue));
+            assert!(conn.copy.is_some());
+            conn.send.clear();
+
+            let mut data = Vec::new();
+            let label = b"one\ntwo";
+            if binary {
+                data.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+                data.extend_from_slice(&[0; 8]);
+                for n in 1..=rows as i32 {
+                    data.extend_from_slice(&2i16.to_be_bytes());
+                    data.extend_from_slice(&4i32.to_be_bytes());
+                    data.extend_from_slice(&n.to_be_bytes());
+                    data.extend_from_slice(&(label.len() as i32).to_be_bytes());
+                    data.extend_from_slice(label);
+                }
+                data.extend_from_slice(&(-1i16).to_be_bytes());
+            } else {
+                use core::fmt::Write as _;
+                let mut text = String::new();
+                for n in 1..=rows {
+                    writeln!(&mut text, "{n},\"one\ntwo\"").unwrap();
+                }
+                data = text.into_bytes();
+            }
+            // Split the first header or quoted CSV row across frames.
+            assert!(
+                conn.recv
+                    .append(&frontend(wire::FMSG_COPY_DATA, &data[..7]))
+            );
+            assert!(matches!(conn.process_message(&mut engine), Step::Continue));
+            assert!(
+                conn.recv
+                    .append(&frontend(wire::FMSG_COPY_DATA, &data[7..]))
+            );
+            assert!(matches!(
+                crate::mem::guard::forbid_alloc(|| conn.process_message(&mut engine)),
+                Step::Parked
+            ));
+            assert_eq!(conn.parked_wait, crate::sql::StatementWait::WorkerTurn);
+            assert_eq!(
+                conn.copy.as_ref().unwrap().count,
+                crate::sql::ROWS_PER_WORKER_TURN as u64
+            );
+            assert!(reader.recv.append(&frontend(
+                wire::FMSG_QUERY,
+                b"SELECT count(*) FROM frame_rows\0",
+            )));
+            assert!(matches!(
+                reader.process_message(&mut engine),
+                Step::Continue
+            ));
+            let empty_row = [b'D', 0, 0, 0, 11, 0, 1, 0, 0, 0, 1, b'0'];
+            assert!(
+                reader
+                    .send
+                    .readable()
+                    .windows(empty_row.len())
+                    .any(|bytes| bytes == empty_row)
+            );
+            assert!(conn.parked_retry_ready(&engine, false));
+            crate::mem::guard::forbid_alloc(|| conn.retry_parked(&mut engine, &[0; 16], false))
+                .expect("ready for another batch");
+            assert!(conn.recv.is_empty());
+            assert_eq!(conn.copy.as_ref().unwrap().count, rows as u64);
+            assert!(!has_backend_message(
+                conn.send.readable(),
+                wire::MSG_ERROR_RESPONSE
+            ));
+
+            assert!(conn.recv.append(&frontend(wire::FMSG_COPY_DONE, b"")));
+            assert!(matches!(conn.process_message(&mut engine), Step::Continue));
+            let tag = format!("COPY {rows}\0");
+            assert!(
+                conn.send
+                    .readable()
+                    .windows(tag.len())
+                    .any(|bytes| bytes == tag.as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_stream_resumes_its_position_after_a_worker_turn() {
+        let mut config = Config::default_dev();
+        config.data_dir = std::env::temp_dir()
+            .join(format!("pos3ql-result-turns-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        config.remove_test_data_dir_on_drop();
+        config.max_tables = 8;
+        config.row_overlay_slots = 128;
+        config.conn_send_buffer_bytes = 64 << 10;
+        let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
+        let mut engine = Engine::new(&config, &mut budget).unwrap();
+        let mut conn = Conn::new(&config, &mut budget).unwrap();
+        conn.enter_ready_for_tests(&engine);
+
+        let batch = crate::sql::ROWS_PER_WORKER_TURN;
+        let sql = format!(
+            "SELECT g FROM generate_series(1, {batch}) g \
+             UNION ALL SELECT -1 FROM generate_series(1, 1)\0"
+        );
+        assert!(
+            conn.recv
+                .append(&frontend(wire::FMSG_QUERY, sql.as_bytes()))
+        );
+        assert!(matches!(
+            crate::mem::guard::forbid_alloc(|| conn.process_message(&mut engine)),
+            Step::Parked
+        ));
+        assert_eq!(conn.parked_wait, crate::sql::StatementWait::WorkerTurn);
+        let kinds = backend_kinds(conn.send.readable());
+        assert_eq!(kinds.len(), batch + 1);
+        assert_eq!(kinds[0], wire::MSG_ROW_DESCRIPTION);
+        assert!(kinds[1..].iter().all(|&kind| kind == wire::MSG_DATA_ROW));
+        conn.send.clear();
+        crate::mem::guard::forbid_alloc(|| conn.retry_parked(&mut engine, &[0; 16], false))
+            .expect("ready for another batch");
+        assert_eq!(backend_kinds(conn.send.readable()), b"DCZ");
+        assert!(conn.send.readable().windows(2).any(|bytes| bytes == b"-1"));
+    }
+
+    #[test]
+    fn insert_union_all_uses_a_retained_source() {
+        let mut config = Config::default_dev();
+        config.data_dir = std::env::temp_dir()
+            .join(format!("pos3ql-insert-append-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        config.remove_test_data_dir_on_drop();
+        config.max_tables = 8;
+        config.row_overlay_slots = 128;
+        let mut budget = crate::sql::test_engine_budget(&config, 1 << 29);
+        let mut engine = Engine::new(&config, &mut budget).unwrap();
+        let mut conn = Conn::new(&config, &mut budget).unwrap();
+        conn.enter_ready_for_tests(&engine);
+        let source = "SELECT g FROM generate_series(1, 3) g \
+                      UNION ALL SELECT g FROM generate_series(4, 6) g";
+        let arena = Arena::new(&mut budget, "append plan", 512 << 10).unwrap();
+        let select = crate::sql::parser::parse_query(source, &arena).unwrap();
+        let reader = crate::sql::query::RetainedSelect::open_write_source(
+            engine.test_storage_mut(),
+            0,
+            select,
+            &[],
+            &arena,
+            &mut Responder::new(&mut conn.send),
+        )
+        .unwrap();
+        assert!(reader.is_some());
+        drop(reader);
+        conn.send.clear();
+
+        let sql = format!(
+            "CREATE TABLE append_target (n integer PRIMARY KEY); \
+             INSERT INTO append_target {source}; SELECT sum(n) FROM append_target\0"
+        );
+        assert!(
+            conn.recv
+                .append(&frontend(wire::FMSG_QUERY, sql.as_bytes()))
+        );
+        assert!(matches!(conn.process_message(&mut engine), Step::Continue));
+        let messages = conn.send.readable();
+        assert!(!has_backend_message(messages, wire::MSG_ERROR_RESPONSE));
+        assert!(messages.windows(11).any(|bytes| bytes == b"INSERT 0 6\0"));
+        let sum_row = [b'D', 0, 0, 0, 12, 0, 1, 0, 0, 0, 2, b'2', b'1'];
+        assert!(
+            messages
+                .windows(sum_row.len())
+                .any(|bytes| bytes == sum_row)
+        );
     }
 
     #[test]
@@ -8621,6 +8870,8 @@ mod tests {
             config.max_tables = 8;
             config.row_overlay_slots = 128;
             config.max_prepared = 2;
+            config.max_portals = 4;
+            config.prepared_bytes = 2 << 10;
             config.wal_bytes = 1 << 20;
             config.wal_buffer_bytes = 1 << 16;
             let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
@@ -8629,8 +8880,12 @@ mod tests {
             conn.enter_ready_for_tests(&engine);
             message(&mut conn, &mut engine, wire::FMSG_QUERY, b"BEGIN\0");
             let name = if reset == 3 { "" } else { "saved" };
-            parse(&mut conn, &mut engine, name, "SELECT 1 AS original_value");
+            let gap = format!("PREPARE gap AS SELECT 0 /*{}*/\0", "a".repeat(6_000));
+            message(&mut conn, &mut engine, wire::FMSG_QUERY, gap.as_bytes());
+            let original = format!("SELECT 1 AS original_value /*{}*/", "b".repeat(10_000));
+            parse(&mut conn, &mut engine, name, &original);
             bind(&mut conn, &mut engine, "kept", name);
+            message(&mut conn, &mut engine, wire::FMSG_CLOSE, b"Sgap\0");
             match reset {
                 0 => {
                     message(&mut conn, &mut engine, wire::FMSG_CLOSE, b"Ssaved\0");
@@ -8658,12 +8913,9 @@ mod tests {
                 3 => {}
                 _ => unreachable!(),
             }
-            parse(
-                &mut conn,
-                &mut engine,
-                name,
-                "SELECT 99 AS replacement_value",
-            );
+            // The tail is too short until compaction moves the retained SQL.
+            let replacement = format!("SELECT 99 AS replacement_value /*{}*/", "c".repeat(5_000));
+            parse(&mut conn, &mut engine, name, &replacement);
             let description = message(&mut conn, &mut engine, wire::FMSG_DESCRIBE, b"Pkept\0");
             assert!(
                 description
@@ -8684,8 +8936,8 @@ mod tests {
                 wire::FMSG_CLOSE,
                 if reset == 3 { b"S\0" } else { b"Ssaved\0" },
             );
-            // Both slots are reusable after the last portal releases its source.
-            parse(&mut conn, &mut engine, "one", "SELECT 2");
+            // This text would exceed the pool if the closed portal still held its source.
+            parse(&mut conn, &mut engine, "one", &original);
             parse(&mut conn, &mut engine, "two", "SELECT 3");
             message(&mut conn, &mut engine, wire::FMSG_QUERY, b"ROLLBACK\0");
             drop(conn);
@@ -9871,7 +10123,7 @@ mod tests {
         sql
     }
 
-    /// The `prepared_bytes` [`wide_sql_prepare_query`]'s statement needs:
+    /// The bytes [`wide_sql_prepare_query`]'s statement needs:
     /// its whole query string, which holds the statement's text once, and a
     /// four-byte type OID per parameter and per result column.
     const WIDE_SQL_PREPARE_QUERY_BYTES: usize = 852_118;
@@ -9889,6 +10141,7 @@ mod tests {
         config.conn_send_buffer_bytes = 1 << 20;
         config.sql_arena_bytes = 32 << 20;
         config.max_prepared = 4;
+        config.max_portals = 4;
         config.prepared_bytes = prepared_bytes;
         config.portal_bytes = 512 << 10;
         config
@@ -9911,17 +10164,17 @@ mod tests {
     }
 
     /// `pg_prepared_statements` shows a SQL PREPARE's whole query string, so
-    /// its slot holds that string, with the statement's own text inside it
-    /// rather than copied, and its type OIDs: exactly
-    /// `WIDE_SQL_PREPARE_BYTES`. One byte less is a loud 54000.
+    /// its record holds that string, with the statement's own text inside
+    /// it, and its type OIDs. All ten budget contributions can fund the
+    /// single statement. A pool below the exact byte count reports 54000.
     #[test]
     fn a_wide_sql_prepare_needs_its_query_string_and_type_oids_only() {
         assert_eq!(wide_sql_prepare_query().len(), WIDE_SQL_PREPARE_QUERY_BYTES);
         let directory =
             std::env::temp_dir().join(format!("pos3ql-wide-prepare-{}", std::process::id()));
         for (prepared_bytes, fits) in [
-            (WIDE_SQL_PREPARE_BYTES - 1, false),
-            (WIDE_SQL_PREPARE_BYTES, true),
+            ((WIDE_SQL_PREPARE_BYTES - 1) / 10, false),
+            (WIDE_SQL_PREPARE_BYTES.div_ceil(10), true),
         ] {
             let config = wide_parameter_config(&directory, prepared_bytes);
             let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
@@ -9940,7 +10193,7 @@ mod tests {
             } else {
                 assert!(
                     text.contains(
-                        "prepared statement text and type metadata exceed prepared_bytes"
+                        "prepared statement text and type metadata exceed the session's prepared_bytes pool"
                     ),
                     "{text}"
                 );
@@ -9955,13 +10208,16 @@ mod tests {
     fn parse_bind_and_execute_share_the_complete_statement_parameter_width() {
         let directory =
             std::env::temp_dir().join(format!("pos3ql-wide-bind-{}", std::process::id()));
-        let config = wide_parameter_config(&directory, WIDE_SQL_PREPARE_BYTES);
+        let query = format!("SELECT ${MAX_BIND_PARAMS}::integer");
+        // The named wire statement stays live through the later SQL PREPARE.
+        let wire_statement_bytes = query.len() + (MAX_BIND_PARAMS + 1) * size_of::<u32>();
+        let prepared_bytes = (wire_statement_bytes + WIDE_SQL_PREPARE_BYTES).div_ceil(10);
+        let config = wide_parameter_config(&directory, prepared_bytes);
         let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
         let mut engine = Engine::new(&config, &mut budget).expect("engine");
         let mut connection = Conn::new(&config, &mut budget).expect("connection");
         connection.enter_ready_for_tests(&engine);
 
-        let query = format!("SELECT ${MAX_BIND_PARAMS}::integer");
         let mut parse = Vec::new();
         parse.extend_from_slice(b"wide_statement\0");
         parse.extend_from_slice(query.as_bytes());
@@ -10080,6 +10336,7 @@ mod tests {
         );
         assert!(response.windows(2).any(|bytes| bytes == b"42"));
         assert!(response.windows(5).any(|bytes| bytes == b"65535"));
+        assert!(connection.sqlprep.find("wide_statement").is_some());
 
         drop(connection);
         drop(engine);

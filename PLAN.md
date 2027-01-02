@@ -24,9 +24,11 @@ is shown by a check anyone can rerun:
    psycopg2, psycopg 3, SQLAlchemy, Alembic, pgJDBC, Npgsql, node-postgres,
    pgx), the differential corpora and the vendored regression schedule pass on
    every native target.
-2. **Durability.** A confirmed commit survives loss of the server's disk:
-   the empty-cache recovery tests pass in both transaction modes (`mvcc` and
-   `locking`).
+2. **Durability.** Object storage is the sole durable tier for deployments.
+   RAM and local disk are replaceable caches. A confirmed commit survives loss
+   of the server and its disk on a qualified object store, in both transaction
+   modes (`mvcc` and `locking`). Each deployment states the additional
+   failures its object store can withstand.
 3. **No stalls.** No statement holds a SQL worker while it waits for object
    storage, except where durable commit order requires it. A test with a
    delayed object-store GET shows another client making progress.
@@ -34,9 +36,11 @@ is shown by a check anyone can rerun:
    SQL workers. The number is fixed at startup and changes by configuration
    reload without losing work. Every correctness gate passes with several
    workers and while the number changes.
-5. **Fixed memory.** All memory, disk and concurrency limits are set before
-   startup; no runtime heap growth occurs; running out gives a named error;
-   shared pools follow demand.
+5. **Predictable memory and latency.** Reserve memory and cache capacity at
+   startup. Plan queries and schedule batches so large reads and writes
+   reuse that space as they progress. A pool limits how much work can be
+   resident at once. Report a named error when required state cannot be
+   admitted after bounded reclamation or waiting.
 6. **Failover.** A failed server is replaced from object storage by a tested,
    documented procedure that reroutes clients.
 7. **Evidence.** Published, repeatable measurements against PostgreSQL 18
@@ -52,6 +56,14 @@ pos3ql matches PostgreSQL 18 where applications, drivers and tools can depend
 on the behavior. It does not spend effort reproducing PostgreSQL's internal
 choices: object storage has different latency, request costs and caching than
 PostgreSQL's disk pages, so pos3ql plans and stores data its own way.
+
+**Object-store durability and failover are a deliberate PostgreSQL exception.**
+Pos3ql's transactional assurance is bounded by the underlying store. The
+capability profile defines what a successful commit proves, how ambiguous
+publication is resolved, and which failure domains recovery covers.
+SQL isolation levels keep their PostgreSQL meaning. A weaker bulk mode
+would require an explicit choice and its own failure contract. See
+[storage assurance profiles](docs/object-storage.md#storage-assurance-profiles).
 
 **Public: must match PostgreSQL 18.**
 
@@ -100,13 +112,14 @@ The remaining deployment claims require the separate-host qualification below.
 
 Each row groups the work for one release requirement. Ship each behavior
 change with its regression tests, documentation and removal of superseded
-paths. A bundle closes when its acceptance checks pass on `main`. The
-checklists below track the work within each bundle.
+paths. A bundle closes when its acceptance checks pass on `main`.
+The checklists track open work. Established behavior and coverage are in
+the [implemented baseline](docs/implemented-baseline.md).
 
 | Bundle | Acceptance check |
 |---|---|
 | 1. Executor and worker progress | All retained joins use the shared pull executor, including joins wider than eight inputs. Eligible reads and effectful paths yield on cold storage waits. Cursor positions and effects survive resume, cancellation, rollback and worker reload. [#821](https://github.com/e6qu/pos3ql/pull/821) landed wide retained joins and commit resume improvements. [#830](https://github.com/e6qu/pos3ql/pull/830) moved SQL dispatch off the socket reactor so it can keep serving other sessions. [#831](https://github.com/e6qu/pos3ql/pull/831) tied lock retries to the registered blocker. See the remaining [worker](#run-sql-on-a-reloadable-pool-of-cpu-workers) and [resume](#pause-and-resume-the-remaining-paths) checks. |
-| 2. Capacity and overload | Transactions and concurrent workloads stay within the startup budget. Overload releases state, reports named errors and leaves capacity for commit, rollback, required reads and cleanup. See [fixed capacity](#share-fixed-capacity-by-demand). |
+| 2. Capacity and overload | Reads and transactions process more rows than fit in their resident pools by planning and scheduling reusable batches. Concurrent workloads stay within the startup budget and keep progressing through checkpoints and object-store waits. Overload releases state and reports named errors. See [fixed capacity](#share-fixed-capacity-by-demand). |
 | 3. PostgreSQL application compatibility | PostgreSQL results, errors and effects match on the audited surface. Unsupported features return documented errors. The client, migration, dump and restore, differential and regression suites pass on every native target. [#832](https://github.com/e6qu/pos3ql/pull/832) added Npgsql coverage and fixed binary COPY output. [#833](https://github.com/e6qu/pos3ql/pull/833) completed foreign-data catalog views and fixed scan counts on cold-read retries. [#834](https://github.com/e6qu/pos3ql/pull/834) added the type and character-set views. All 65 information schema views can now be read. See [public behavior](#match-postgresql-at-the-public-interface) and [feature gaps](#implement-refused-features). |
 | 4. Durability, recovery and failover | After the active server and its disk are discarded, a replacement recovers acknowledged commits in both transaction modes. Real clients reconnect to the replacement, and an isolated former publisher cannot continue writing. See [production qualification](#qualify-production-deployment). |
 | 5. Object-store performance and release qualification | Plan choice uses measured object-store costs. Repeated separate-host runs publish the tested data sizes, workloads, latency, throughput, memory, object request cost and recovery time against both PostgreSQL controls. See [object-store planning](#plan-queries-for-object-storage) and [production qualification](#qualify-production-deployment). |
@@ -122,11 +135,13 @@ revision.
 
 The [December 2026 runner rehearsal](https://github.com/e6qu/pos3ql/actions/runs/49031851791)
 ran the fixture, MinIO and SeaweedFS with both PostgreSQL controls on one host.
-Use the [performance guide](docs/performance.md) to repeat the run and record a
-separate-host baseline before selecting storage costs or sizing deployment.
+The [December 31 rehearsal on main](https://github.com/e6qu/pos3ql/actions/runs/52994908536)
+uses the same runner matrix. Use the [performance guide](docs/performance.md)
+to collect the dedicated-host repeats and the separate-host baseline before
+selecting storage costs or sizing deployment.
 
-- [ ] Repeat the same-host matrix three times and save the raw results and
-  dated report in the [benchmark index](benchmarks/README.md).
+- [ ] Repeat the same-host matrix three times on the same dedicated host.
+  Link the raw results and dated report from the [benchmark index](benchmarks/README.md).
 - [ ] Record the two fixed hosts, their roles, network path and independent
   S3-compatible service without recording credentials.
 - [ ] Run the `external` profile repeatedly against both PostgreSQL controls.
@@ -394,32 +409,60 @@ worker instead of the server.
 
 ### Share fixed capacity by demand
 
-**Goal:** fixed startup pools of memory and disk follow current demand instead
-of private per-table reservations. [Architecture](docs/architecture.md#shared-memory-pools)
-lists the shared pools today.
+**Goal:** startup-sized arenas and shared pools keep allocation predictable.
+Batch size limits the work resident at each step. Plan shape and scheduling
+keep queries moving while reads, writes, checkpoints and commits compete for
+the same resources. Committed data and recoverable transaction state live in
+object storage. Local memory and disk cache that data and buffer in-flight work.
 
-- [ ] A transaction writes more rows than `row_overlay_slots`, `txn_rows` or
-  `table_metadata_leases` hold: its uncommitted rows and prepared index keys
-  move out of memory (a 10,000-row `INSERT` fails with `54000` under the
-  8,192 defaults today, as no checkpoint can free its own rows).
-- [ ] Local mode (`object_store = off`) saves checkpointed rows outside
-  memory, so its tables together can hold more rows than
-  `row_overlay_slots`.
-- [ ] A write that cannot pause (`COPY FROM`, a statement after its first
-  unreplayable effect) waits for a checkpoint when `row_overlay_slots` or
-  `row_history_slots` are exhausted, without a restart (`54000` today).
+A 10,000-row `INSERT` currently returns `54000` with the default 8,192
+`row_overlay_slots` because its own uncommitted rows keep their slots.
+Prepared index keys and other transaction state have similar lifetime limits.
+The [pool inventory](docs/architecture.md#shared-memory-pools) lists the
+current behavior.
+
+The prepared-statement pool shares one startup byte budget across SQL and
+protocol requests. Its boundary tests cover one statement filling the pool and
+a named wire statement remaining live while SQL prepares a second one.
+
+COPY input reuses a row buffer across wire frames, and COPY and retained
+result streams return the worker between batches. Eligible `INSERT ... SELECT`
+sources with `UNION ALL` pull their branches in order through a retained
+reader. Commit still requires the transaction's pending WAL records, row
+versions and index keys to stay resident.
+
+- [ ] Execute `INSERT ... SELECT` and `COPY FROM` in reusable row batches.
+  Encode rows and index changes into bounded object-store write batches.
+  Uncommitted batches remain private until the transaction's single commit
+  publication. Check constraints and indexes against earlier batches, preserve
+  read-your-writes, and retain savepoint rollback and prepared transaction recovery.
+  The current journal stages the whole transaction in `wal_buffer_bytes`.
+  Publication still takes one transaction-wide record sequence, so the batch
+  design needs a commit record that names and orders its private write batches.
+  Reuse immutable batch identities when uploads retry. Publish one commit
+  record through the qualified store's atomic compare-and-swap. A lost
+  response is checked against that exact publication before reporting success.
+- [ ] Measure any [bulk transfer optimization](docs/object-storage.md#bulk-uploads-and-append)
+  against completed immutable batches at the same memory budget. First compare
+  reading multipart parts during upload on S3 and a SeaweedFS release with
+  `GetPart`. Measure bulk throughput, request count and small-transaction p99
+  under concurrent load. Exercise failed and replaced parts, lost completion
+  responses and bounded cleanup. Publish one head after all named bytes are
+  durable, with the same recovery guarantees as the baseline.
+- [ ] Plan large reads as bounded operator stages. Stream rows and reuse
+  batch buffers across scans, joins and aggregates where the plan permits.
+  Choose plans with explicit working-set and object-request costs. Check row
+  order, cursor position and cancellation across batch boundaries.
+- [ ] Yield at a row batch or durable I/O boundary when a write needs
+  checkpoint cleanup or object-store capacity. Resume at the saved position
+  without repeating defaults, sequence calls or triggers. Keep work available
+  to other sessions while maintenance and publication progress.
 - [ ] Reserve forward progress for commit, rollback, required reads and
   maintenance; reclaim in bounded steps; report pinned capacity and named
   exhaustion; reserve replacements before effects (if analyzing `orders`
   cannot reserve statistics space, the old statistics stay usable).
 - [ ] Reduce the remaining catalog reservations from measured component
   costs.
-- [ ] Prepared statement text draws on a shared pool instead of a fixed
-  `prepared_bytes` slot each: a SQL `PREPARE` keeps its whole query string,
-  as `pg_prepared_statements.statement` shows it, so one simple-query string
-  over the slot (8 KiB by default) that contains a `PREPARE` fails with
-  `54000` today. Until then the differential capacity config sizes every
-  slot for the 65,535-parameter `PREPARE` query string (1,114,262 bytes).
 - [ ] Commit-time catalog history captures only the rows a change touches:
   `pg_type`, `pg_shdepend`, `pg_description`, `pg_publication_rel`,
   `pg_policy`, `pg_statistic_ext`, `pg_partitioned_table`, `pg_rewrite` and
@@ -435,9 +478,12 @@ lists the shared pools today.
   [historical embedded measurements](https://github.com/e6qu/pos3ql/blob/4054a6d3c79e916728f8e84d84139eae6d86b501/benchmarks/baselines/2026-10-30-embedded-lazy-definitions/README.md)
   only at identical capacities.
 
-**Done when:** total reserved memory is unchanged, capacity is conserved, no
-runtime heap growth occurs, release after errors is safe, and the
-measurement matrix supports any claimed embedded minimum.
+**Done when:** with the same startup budget, read and write tests complete
+workloads larger than the resident pools and return PostgreSQL's results and
+effects. Failure, cancellation and rollback release capacity. Mixed-load
+runs measure p50 and p99 for the large statements and concurrent short queries
+alongside resident memory and object requests. Recovery after deleting both
+local caches verifies acknowledged writes.
 
 ### Match PostgreSQL at the public interface
 
@@ -533,15 +579,6 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   function's literal notices repeat on its second call in a session, where
   PostgreSQL's cached plan raises none.
 
-**Client coverage**
-
-- [x] Run Npgsql against PostgreSQL and pos3ql. The fixture checks binary
-  prepared parameter rebinding, batches and column descriptions, binary
-  COPY including cancellation and empty exports, savepoint recovery, and
-  pooled session reset. Binary COPY output keeps the header in the first
-  row's message, or in the trailer's message for an empty export. Both
-  output paths validate binary column types before the COPY response.
-
 **Done when:** the checks compare only the public interface; no statement is
 refused for an internal figure; the items above are closed; and the client
 suites, differential corpora and regression schedule pass on every native
@@ -565,6 +602,8 @@ behavior.
   function fails with `0A000` today.
 - [ ] Renaming or moving a built-in function changes its catalog entry: every
   built-in name lookup consults a renamed or moved row.
+- [ ] `CREATE TRANSFORM` for language-specific type conversion hooks
+  returns `0A000`. The catalog view is readable and returns no rows.
 - [ ] `CREATE PUBLICATION ... FOR TABLES IN SCHEMA information_schema`
   (and `ALTER PUBLICATION ... ADD`) fails with `0A000`: publication schema
   membership is stored only for user schemas, so a built-in schema it may
@@ -588,17 +627,14 @@ behavior.
   plans no join over such a table, which the general executor runs.
   PostgreSQL's autovacuum analyzes a table once 50 rows plus 10% of it have
   changed.
-- [ ] A correlated recursive `WITH` query keeps every outer row's run in the
-  statement arena's persistent tail until the statement ends: 5000 outer
-  rows of 40-row recursions fail with `54000` (`query result exceeds the
-  statement arena`). Each restart must reclaim the previous run's rows, as
-  the non-recursive store reuses its own.
-- [x] `ON CONFLICT` inference proves `OR`, `IN`, constant `ANY` and `ALL`
-  lists and typed ranges against a partial unique index's predicate.
-  Execution and EXPLAIN use the same inferred indexes. Fixture 1177
-  checks numeric, floating-point, date, timestamp and text comparisons,
-  implicit casts, a qualified target column, unproved branches and analysis
-  errors. Conflict keys and predicates use bound routine identities, including
+- [ ] Reclaim a correlated recursive `WITH` query's arena rows after each
+  outer row, as the non-recursive store does. The original reproducer was
+  5,000 outer rows of 40-row recursions with `54000` (`query result exceeds
+  the statement arena`). The December 31 bounded run timed out before it
+  reached that error.
+
+- The [implemented baseline](docs/implemented-baseline.md#schema-changes-and-catalogs)
+  describes partial-index inference and how it retains bound routine identities
   under search path changes and routine renames.
 
 **Rows, records and routines**
@@ -607,7 +643,9 @@ behavior.
   `pg_tables` in a column, a cast, a routine signature or `%ROWTYPE`):
   refused with `0A000` today. `DROP TYPE pg_class` and routine lookups by
   such a signature already raise PostgreSQL's errors.
-- [ ] A scalar function as a `FROM` item (`FROM t, nextval('s') x`).
+- [ ] A built-in scalar function as a `FROM` item. `FROM abs(-1)` and
+  `FROM t, nextval('s') x` return `0A000`. A user-defined scalar routine
+  already returns a one-row relation.
 - [ ] PL/pgSQL `WITH ... INSERT/UPDATE/DELETE` statements, and PL/pgSQL
   writes with `WITH` queries whose nested `AFTER` trigger waits.
 - [ ] Routine variables in a static write starting with `WITH`, a
@@ -640,20 +678,7 @@ behavior.
   reaching typed tables (`CREATE TABLE t OF c`): refused with `0A000` today.
 - [ ] Partition keys that are expressions or carry `COLLATE`; `HASH` keys of
   other types.
-- [x] `CHECK ... NO INHERIT` stays on the declaring table, including when
-  a check is added with `NOT VALID`. Fixtures 296 and 742 cover inheritance
-  and merging, and the journal and checkpoint retain the flag.
 - [ ] Exclusion element operator class options.
-- [x] `COPY FROM STDIN` into a view with an `INSTEAD OF INSERT` trigger.
-  Text, CSV and binary inputs apply view defaults and the WHERE condition
-  before row triggers. Stored views, materialized views and sequences check
-  the column list, privileges and column options before any wrong-type
-  refusal. Trigger creation, renaming and dropping wait on the relation lock
-  held by a running COPY. View statement triggers use the same resumable
-  completion as table triggers. Fixture 1176, the binary COPY differential
-  and the worker lock-wait test cover these behaviors.
-- [x] Record server files, server programs, freezing and non-UTF8 input or
-  output in the [COPY compatibility limits](docs/postgresql-18-compatibility.md#copy-and-generated-columns).
 - [ ] Built-in objects that PostgreSQL lets a superuser change: `ALTER
   CONVERSION` of a built-in conversion (rename, owner, schema), and `CREATE
   RULE`, `ALTER RULE ... RENAME` and `DROP RULE` (`pg_settings_u`,
@@ -665,17 +690,6 @@ behavior.
   need a durable record of changed built-in rows; `0A000` today. `pg_class` and the other system catalogs
   refuse rules as PostgreSQL does (`42501`), and a view's `_RETURN` rule gives
   `2BP01`.
-- [x] Read all 65 `information_schema` views. Fixture 1175 covers the final
-  ten views, including dependencies of parsed routine bodies and generated
-  columns, trigger order and visibility, and the empty transforms view.
-  Transform DDL still returns `0A000` because it requires language type hooks.
-- [x] Read the seven `information_schema` views for composite types, type
-  descriptors, array elements, type grants and character sets. The existing
-  domains view applies type usage grants and reads the declared base type.
-  Fixture 1174 covers column grants, inherited type privileges and rollback.
-- [x] Read the five `information_schema` foreign-data helper views. Their
-  public projections use PostgreSQL's role and column visibility rules, and
-  the private relations check access before reading mapping options.
 - [ ] `VERBOSE` reports of a built-in or TOAST relation and of a
   database-wide `VACUUM` or `ANALYZE` (`0A000` today: pos3ql derives the
   built-in catalogs when read and has no figures to report for them).
@@ -705,6 +719,21 @@ regression schedule pass on every native target.
 **Goal:** a user can choose hardware and trust failover from published
 evidence.
 
+Release package tests rehearse promotion and fencing on one host. The
+separate-host run needs two fixed hosts, an independent TLS object store
+and a client routing endpoint that can direct connections to the promoted
+server. Use new or disposable environments with a dedicated bucket or prefix.
+
+- [ ] Record the [storage assurance profile](docs/object-storage.md#storage-assurance-profiles)
+  of each deployment. Race writes from both hosts against the same key and
+  verify the winner through each endpoint. Exercise recovery while object
+  visibility or replica progress lags wherever the proposed profile permits it.
+  Qualify self-hosted production topologies independently of their CI
+  services. Native Google and Azure protocols and S3 directory buckets need
+  separate transport qualification. The pinned Floci CI job exercises
+  the v1 compatibility contract and recovery from a persistent emulator
+  after a process restart. Production qualification requires testing the
+  deployment's actual storage redundancy and failover routes.
 - [ ] Recover acknowledged writes on a replacement after discarding the
   old server and disk in both transaction modes. Reroute real clients and
   test that the isolated former publisher cannot continue writing.

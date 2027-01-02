@@ -5,7 +5,7 @@ use super::{
     eval::{SqlError, sqlstate},
     types::Datum,
 };
-use crate::mem::{arena::Arena, buffer::FixedBuf};
+use crate::mem::arena::Arena;
 use crate::sql_err;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -736,17 +736,6 @@ fn capture_value<'a>(
     })
 }
 
-/// Appends atomically; the source owner's configured buffer bounds all values.
-pub(crate) fn encode(bindings: &[Binding<'_>], output: &mut FixedBuf) -> Result<(), SqlError> {
-    let length = encoded_len(bindings)?;
-    if length > output.capacity() - output.len() {
-        return Err(full());
-    }
-    encode_into(bindings, output.writable())?;
-    output.advance(length);
-    Ok(())
-}
-
 pub(crate) fn encode_into(bindings: &[Binding<'_>], output: &mut [u8]) -> Result<usize, SqlError> {
     encode_for(bindings, output, Owner::Durable)
 }
@@ -1176,11 +1165,18 @@ pub(crate) fn value<'a>(encoded: &'a [u8], arena: &'a Arena) -> Result<Datum<'a>
 mod tests {
     use super::*;
     use crate::mem::budget::Budget;
+    use crate::mem::buffer::FixedBuf;
     use crate::sql::{
         ast::{SelectItem, Stmt},
         parser::Parser,
         types::{ArrElem, ColType},
     };
+
+    fn encode(bindings: &[Binding<'_>], output: &mut FixedBuf) -> Result<(), SqlError> {
+        let length = encode_into(bindings, output.writable())?;
+        output.advance(length);
+        Ok(())
+    }
 
     #[test]
     fn source_rebase_keeps_captured_types_when_uncached_casts_are_inserted() {

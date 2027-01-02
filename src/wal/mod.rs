@@ -3373,9 +3373,9 @@ impl Wal {
             self.release_stage(index, &mut stage);
             return Ok(lsn_floor);
         }
-        let mut journal = self.journal();
         let staged = stage.buffer.readable();
         let mut record_count = 0_u64;
+        let mut capture_bytes = 0;
         let mut staged_offset = 0;
         while staged_offset < staged_len {
             assert!(
@@ -3394,12 +3394,25 @@ impl Wal {
             );
             staged_offset += total;
             record_count += 1;
+            // The prepared image keeps the LSN, length and raw record.
+            // Only the journal record's CRC is omitted.
+            capture_bytes += total - size_of::<u32>();
+        }
+        if let Some(records) = captured_records.as_ref()
+            && capture_bytes > records.capacity()
+        {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "prepared transaction exceeds wal_buffer_bytes ({})",
+                records.capacity()
+            ));
         }
         let final_lsn = lsn_floor
             .checked_add(record_count)
             .and_then(|lsn| lsn.checked_add(1))
             .ok_or_else(|| sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "WAL LSN space exhausted"))?;
         let boundary_bytes = HEADER_LEN + encoded_payload_len(boundary);
+        let mut journal = self.journal();
         if journal.buffer.capacity() - journal.buffer.len() < staged_len + boundary_bytes {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -3465,16 +3478,12 @@ impl Wal {
                 let total = HEADER_LEN + payload_len;
                 let raw = &durable[at + 16..at + total];
                 let lsn = &durable[at + 8..at + 16];
-                if !records.append(lsn)
-                    || !records.append(&(raw.len() as u32).to_le_bytes())
-                    || !records.append(raw)
-                {
-                    return Err(sql_err!(
-                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                        "prepared transaction exceeds wal_buffer_bytes ({})",
-                        records.capacity()
-                    ));
-                }
+                assert!(
+                    records.append(lsn)
+                        && records.append(&(raw.len() as u32).to_le_bytes())
+                        && records.append(raw),
+                    "the prepared image was sized before journal mutation"
+                );
                 at += total;
             }
         }
@@ -19985,6 +19994,38 @@ mod tests {
             }
             assert_eq!(wal.commit_stage(1, 16).unwrap(), 34);
         });
+        wal.commit();
+    }
+
+    #[test]
+    fn undersized_prepare_capture_leaves_the_stage_retryable() {
+        let dir = temp_dir("prepare-capture-capacity");
+        let config = test_config(&dir);
+        let mut budget = Budget::new(1 << 20);
+        let wal = Wal::open(&config, &mut budget).unwrap();
+        let boundary = WalOp::PrepareTransaction {
+            transaction_id: 1,
+            owner: crate::storage::RoleOid::BOOTSTRAP,
+            database: 5,
+            prepared_at: 0,
+            gid: "prepare_capture",
+        };
+        wal.stage(1, 1, &WalOp::DatabaseScope { oid: 5 }).unwrap();
+        let mark = wal.stage_mark(1);
+        let mut small = FixedBuf::new(&mut budget, "small capture", 8).unwrap();
+        assert!(small.append(b"old"));
+        let error = wal
+            .finish_stage(1, 0, &boundary, Some(&mut small))
+            .unwrap_err();
+        assert_eq!(error.sqlstate, "54000");
+        assert_eq!(small.readable(), b"old");
+        assert_eq!(wal.stage_mark(1), mark);
+        assert!(wal.journal().buffer.is_empty());
+
+        let mut enough = FixedBuf::new(&mut budget, "prepare capture", mark).unwrap();
+        assert!(wal.finish_stage(1, 0, &boundary, Some(&mut enough)).is_ok());
+        assert!(!enough.is_empty());
+        assert_eq!(wal.stage_mark(1), 0);
         wal.commit();
     }
 

@@ -5,6 +5,37 @@ Track unfinished release work in [PLAN.md](PLAN.md). The
 [verification guide](CONTRIBUTING.md#verification) lists the worker and
 recovery checks. Add a row here only with a reproducer, the observed behavior
 and the exact external blocker or reason the defect cannot be repaired.
+Prepared-statement tests cover the exact session byte limit, a retained
+portal surviving compaction after Close or DEALLOCATE, reuse after its
+last reference goes, and an active input image surviving a failed
+replacement. The wire probes run under the allocation guard, including the
+65,535-parameter SQL and protocol cases. The combined wire and SQL fixture
+budgets for both live statements and checks that SQL PREPARE preserves the
+named wire statement. The separate SQL test checks admission at its own pool
+boundary.
+
+COPY input tests use CSV with embedded newlines and binary rows split across
+wire frames. A single frame can exceed the row buffer and span worker turns.
+The tests check the accepted row count and one completion at CopyDone.
+The retained result regression checks the rows and completion after a
+worker turn without new client input.
+
+The journal rejects an undersized prepared-transaction capture before
+changing the journal or the prior capture. A test retries the same staged
+transaction after this capacity error.
+
+Object-store qualification races two independent clients on the same
+create-only write and on two replacements from the same ETag. Each race
+must admit one writer, and both clients must immediately read the winning
+bytes and see the key in LIST. The other client checks visibility after
+DELETE. The qualification covers the profile-v1 conditional writes and
+completed objects. The [endpoint comparison](docs/object-storage.md#consistency-by-endpoint)
+records which configurations still need qualification, including
+distributed filer routing and read-before-completion APIs.
+The restart probe writes a checkpoint and later commits, ends the writer,
+restarts the persistent Floci service, and verifies recovery with an empty
+pos3ql data directory.
+
 The dependency information schema fixture checks routine, view, constraint
 and generated-column references. It checks that a domain condition can call
 two overloads after a change to the search path and a routine rename and move.

@@ -100,8 +100,9 @@ A focused regression on a suitable runner:
 cargo test --lib --locked regression_name -- --nocapture
 ```
 
-`examples/dev.conf` starts a development executable with local-only
-durability. Keep credentials in an owner-only file and out of commits, PR
+`examples/dev.conf` starts a development executable with a local journal.
+Use object storage to test deployment durability and cache-loss recovery.
+Keep credentials in an owner-only file and out of commits, PR
 bodies, logs and retained evidence.
 
 SQL test harnesses build their Python clients with
@@ -321,6 +322,10 @@ To compare the two:
   PR.
 - SeaweedFS qualification uses the upstream GHCR release image at the same
   digest as its Docker Hub publication.
+- Floci qualification pins the Linux amd64 manifest from the
+  [upstream 2.7.0 release](https://github.com/floci-io/floci/releases/tag/2.7.0),
+  built from revision `a1562d0`. The job enables Signature Version 4
+  verification and persists S3 data in a test volume for the restart probe.
 
 ### Writing regressions
 
